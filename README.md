@@ -2,7 +2,13 @@
 
 Fusion is a local-first agent for local models. Chat about a project, edit code, and run approved tools from the Mac app. Connect Ollama, llama.cpp, LiteLLM, or another OpenAI-compatible server that you control. The web companion and headless Node runtime can run on your own infrastructure.
 
-**Public beta.** [Download the Mac DMG from GitHub Releases](https://github.com/MntDew1031/fusion/releases). See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work.
+**Public beta.** See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work.
+
+## Download
+
+- **Mac — 1.0 Beta 1 (macOS 14+).** Download the DMG from [GitHub Releases](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-466). Updates are available in the app.
+- **Windows — Early Preview (x64).** Download the installer from the [Windows Preview prerelease](https://github.com/MntDew1031/fusion/releases/tag/windows-preview-latest). Windows shows an “unknown publisher” warning because the build has no public signing certificate yet. Click **More info → Run anyway**. Updates are available in the app.
+- **Linux — Early Preview (x86_64).** Download the AppImage or `.deb` from [GitHub Releases](https://github.com/MntDew1031/fusion/releases). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds.
 
 ## Start on Mac
 
@@ -10,7 +16,7 @@ Fusion is a local-first agent for local models. Chat about a project, edit code,
 2. In **Settings → Models**, add the URL of your local model server and choose a model.
 3. Start a chat and, if needed, grant access to a project folder.
 
-The [self-hosting guide](docs/self-hosting.md) covers the Web Beta companion. [Development](docs/development.md) covers source builds and tests. Windows and Linux have separate release schedules; an iPhone app is planned.
+The [self-hosting guide](docs/self-hosting.md) covers the Web Beta companion. [Development](docs/development.md) covers source builds and tests. An iPhone app is planned.
 
 ## Optional account providers
 
