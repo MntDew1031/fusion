@@ -17,7 +17,7 @@ A local-first agent for local models.
 
 | Tool approval | Model settings | Side Chat |
 | --- | --- | --- |
-| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="880"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="880"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Fusion project chat next to a Side Chat" width="880"> |
+| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="290"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="290"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Fusion project chat next to a Side Chat" width="290"> |
 
 ## Downloads
 
@@ -42,7 +42,7 @@ See [known limitations](docs/macos/1.0-known-limitations.md) before relying on F
 
 | Browser | Phone browser |
 | --- | --- |
-| <img src="docs/images/fusion-web-chat.png" alt="Fusion Web chat in a desktop browser" width="880"> | <img src="docs/images/fusion-web-phone.png" alt="Fusion Web chat in a phone browser" width="880"> |
+| <img src="docs/images/fusion-web-chat.png" alt="Fusion Web chat in a desktop browser" width="600"> | <img src="docs/images/fusion-web-phone.png" alt="Fusion Web chat in a phone browser" width="200"> |
 
 ## Optional account providers
 
