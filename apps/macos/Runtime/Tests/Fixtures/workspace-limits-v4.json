@@ -1,0 +1,36 @@
+{
+  "fileBytes": 262144,
+  "fragmentBytes": 16384,
+  "resultBytes": 2097152,
+  "frameBytes": 4194304,
+  "vectors": [
+    {
+      "name": "control",
+      "unit": "\u0001",
+      "count": 262144,
+      "byteCount": 262144,
+      "sha256": "f317dd9d6ba01c465d82e4c4d55d01d270dda69db4a01a64c587a5593ac6084d"
+    },
+    {
+      "name": "quote-backslash",
+      "unit": "\"\\",
+      "count": 131072,
+      "byteCount": 262144,
+      "sha256": "db4dda09eb137b0c55ff9604bff5bc6ee0f6b8d97a132fe9091678d79a80258e"
+    },
+    {
+      "name": "crlf",
+      "unit": "\r\n",
+      "count": 131072,
+      "byteCount": 262144,
+      "sha256": "ab15e326fd4395954abe6e4cac7fe50bce25cbf61b7054effd438aaae6991568"
+    },
+    {
+      "name": "unicode",
+      "unit": "é😀é",
+      "count": 29127,
+      "byteCount": 262143,
+      "sha256": "845be8c9282f44d815588199fd88c16491a3e4ee36bea23170586fc376936b97"
+    }
+  ]
+}

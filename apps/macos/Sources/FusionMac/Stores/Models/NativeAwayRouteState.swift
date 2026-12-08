@@ -1,0 +1,170 @@
+import AppKit
+import Foundation
+import Network
+import Observation
+
+/// Stores only network identifiers and route preferences. Existing model and proof
+/// blobs, and their endpoint-bound Keychain records, remain independently owned.
+@MainActor @Observable final class NativeAwayRouteState {
+    private struct Alternate: Codable {
+        let homeAddress: String
+        let settings: NativeAwaySettings
+    }
+
+    private struct Saved: Codable {
+        var homes: [NativeHomeNetwork] = []
+        var providers: [String: Alternate] = [:]
+    }
+
+    private static let key = "nativeModelAwayRoutes.v1"
+    private var saved = Saved()
+    private var unreadable = false
+    @ObservationIgnored private var observesHomeStatus = false
+    private var consent: [NativeLocalProviderKind: NativeAwayConsent] = [:]
+    private(set) var gateway: NativeGatewayMAC?
+    private(set) var tailscaleConnected = true
+    @ObservationIgnored private let readTailscale: @MainActor () -> Bool
+    @ObservationIgnored private let defaults: UserDefaults?
+    @ObservationIgnored private let readGateway: @MainActor () -> NativeGatewayMAC?
+    @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored private var wake: NSObjectProtocol?
+
+    init(defaults: UserDefaults? = nil, observeNetwork: Bool = false,
+         readGateway: @escaping @MainActor () -> NativeGatewayMAC? = { NativeGatewayMACSource.current() },
+         readTailscale: @escaping @MainActor () -> Bool = {
+             !NativeNetworkObservation.tailscaleAddresses(NativeNetworkObservation.systemInterfaces()).isEmpty
+         }) {
+        self.defaults = defaults
+        self.readGateway = readGateway
+        self.readTailscale = readTailscale
+        if let raw = defaults?.object(forKey: Self.key) {
+            if let data = raw as? Data, data.count <= 16_384,
+               let decoded = try? JSONDecoder().decode(Saved.self, from: data),
+               decoded.homes.count <= 16, decoded.providers.count <= 4 {
+                saved = decoded
+            } else { unreadable = true }
+        }
+        refresh()
+        if observeNetwork {
+            let monitor = NWPathMonitor()
+            self.monitor = monitor
+            monitor.pathUpdateHandler = { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh(networkChanged: true) }
+            }
+            monitor.start(queue: DispatchQueue(label: "com.obsidian-raven.fusion.model-network"))
+            wake = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh(networkChanged: true) }
+            }
+        }
+    }
+
+    deinit {
+        monitor?.cancel()
+        if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }
+    }
+
+    var homes: [NativeHomeNetwork] { saved.homes }
+    var isManaged: Bool { unreadable || !saved.homes.isEmpty }
+
+    func settings(_ connection: NativeModelConnection) -> NativeAwaySettings {
+        guard let alternate = saved.providers[connection.kind.rawValue],
+              alternate.homeAddress == connection.baseURL else { return .init() }
+        return alternate.settings
+    }
+
+    var homeStatus: String {
+        guard let gateway else { return "Current network: Fusion can't read this router" }
+        guard let home = homes.first(where: { $0.gatewayMAC == gateway }) else {
+            return "Current network: not a saved home"
+        }
+        return "Current network: recognised as \(home.label)"
+    }
+
+    func refreshHomeStatus() {
+        observesHomeStatus = true
+        refresh()
+    }
+
+    func refresh(networkChanged: Bool = false) {
+        let current = isManaged || observesHomeStatus ? readGateway() : nil
+        if networkChanged || current != gateway { consent.removeAll() }
+        if current != gateway { gateway = current }
+        let tailscale = isManaged ? readTailscale() : true
+        if tailscale != tailscaleConnected { tailscaleConnected = tailscale }
+    }
+
+    func decision(_ connection: NativeModelConnection) -> NativeAwayRouteDecision {
+        if unreadable && NativeAwayRouting.isHomeAddress(connection.baseURL) {
+            return .init(route: .unavailable, baseURL: nil)
+        }
+        let decision = NativeAwayRouting.decision(homeAddress: connection.baseURL,
+            settings: settings(connection), savedHomes: homes, gatewayMAC: gateway,
+            consent: consent[connection.kind], kind: connection.kind)
+        // Tailscale off: no utun interface carries a 100.64.0.0/10 address, so nothing may be sent.
+        return decision.route == .tailscale && !tailscaleConnected ? .init(route: .tailscaleDown, baseURL: nil) : decision
+    }
+
+    func saveSettings(_ connection: NativeModelConnection, settings: NativeAwaySettings) throws {
+        var next = saved
+        next.providers[connection.kind.rawValue] = .init(homeAddress: connection.baseURL, settings: settings)
+        try commit(next)
+        consent.removeValue(forKey: connection.kind)
+    }
+
+    func answer(_ connection: NativeModelConnection, with answer: NativeAwayConsent) {
+        refresh()
+        guard decision(connection).route == .ask else { return }
+        consent[connection.kind] = answer
+    }
+
+    func saveHome(label: String) throws {
+        let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...32).contains(name.count), name.utf8.count <= 128,
+              !name.unicodeScalars.contains(where: { [.control, .format].contains($0.properties.generalCategory) })
+        else { throw NativeAwayStateError.invalidLabel }
+        refreshHomeStatus()
+        guard let gateway else { throw NativeAwayStateError.missingGateway }
+        var next = saved
+        if let index = next.homes.firstIndex(where: { $0.gatewayMAC == gateway }) {
+            next.homes[index].label = name
+        } else {
+            guard next.homes.count < 16 else { throw NativeAwayStateError.tooManyHomes }
+            next.homes.append(.init(label: name, gatewayMAC: gateway))
+        }
+        try commit(next)
+        refresh(networkChanged: true)
+    }
+
+    func removeHome(_ id: UUID) throws {
+        var next = saved
+        next.homes.removeAll { $0.id == id }
+        try commit(next)
+        refresh(networkChanged: true)
+    }
+
+    private func commit(_ next: Saved) throws {
+        guard !unreadable else { throw NativeModelConnectionError.preferencesUnavailable }
+        let bytes = try JSONEncoder().encode(next)
+        guard bytes.count <= 16_384 else { throw NativeModelConnectionError.preferencesUnavailable }
+        defaults?.set(bytes, forKey: Self.key)
+        saved = next
+    }
+}
+
+enum NativeAwayStateError: Error, LocalizedError {
+    case invalidLabel, missingGateway, tooManyHomes, unavailable, verifyAtHome, catalogUnavailable, tailscaleDisconnected, localNameNeedsHome
+    var errorDescription: String? {
+        switch self {
+        case .invalidLabel: "Enter a home network label of up to 32 characters."
+        case .missingGateway: "Fusion can't read this router. Connect at home and try again."
+        case .tooManyHomes: "Remove a saved home before adding another."
+        case .unavailable: "Away from home. This provider is unavailable."
+        case .localNameNeedsHome: "Press This is my home network in Providers and models before using a .local address."
+        case .tailscaleDisconnected: "Tailscale isn't connected. Turn on Tailscale on this Mac, then try again."
+        case .catalogUnavailable: "Model discovery is unavailable on this route. Enter the model name manually."
+        case .verifyAtHome: "Verify this home address while connected to a saved home network."
+        }
+    }
+}

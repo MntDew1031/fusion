@@ -1,0 +1,135 @@
+{
+  "standardLicenses": {
+    "Apache-2.0": {
+      "file": "Apache-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+    }
+  },
+  "packages": {
+    "@ai-sdk/provider-utils@4.0.40": {
+      "url": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-4.0.40.tgz",
+      "integrity": "sha512-OL5IrpUm9Y8Dwy+w/vvFwPotS6m52O9W0op2oXgXdCROMJIBalBI0oro6OIBYkPxvm5Xg02GSkoQN25RlR0bnw==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {},
+      "rootNotices": {},
+      "useDeclaredSPDX": true,
+      "componentNotices": [
+        {
+          "file": "provider-utils-4.0.40-zod3-ISC.txt",
+          "sha256": "6dd0d97acd4d13f4608a0f530f0487e0ff20812888bd1803aecfaaa17ff0f849",
+          "member": "package/src/to-json-schema/zod3-to-json-schema/LICENSE"
+        },
+        {
+          "file": "provider-utils-4.0.40-secure-json-parse-BSD-3-Clause.txt",
+          "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
+          "member": "package/src/secure-json-parse.ts (license header)"
+        }
+      ]
+    },
+    "@isaacs/ttlcache@2.1.5": {
+      "url": "https://registry.npmjs.org/@isaacs/ttlcache/-/ttlcache-2.1.5.tgz",
+      "integrity": "sha512-VwGZqqjAWPICTmxUZnbpEfO60LhPWzquik+bmyXGY7pYRn6diEvCI5i6Ca+J6o2y4vS73HrpuMTo2dOvUevH8w==",
+      "spdx": "BlueOak-1.0.0",
+      "author": "Isaac Z. Schlueter",
+      "rootLicenses": {
+        "LICENSE.md": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004"
+      },
+      "rootNotices": {}
+    },
+    "@mastra/core@1.59.0": {
+      "url": "https://registry.npmjs.org/@mastra/core/-/core-1.59.0.tgz",
+      "integrity": "sha512-LMPkEtGcAeaCBq0IPPk/yuaaA/p8+BJjaZnNREkoJ4l7p5/CBpFqu3fHfMoBLoiabqCqF+5kaw6JFNztq/4Vtw==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {},
+      "rootNotices": {},
+      "useDeclaredSPDX": true
+    },
+    "@workflow/serde@4.1.0-beta.2": {
+      "url": "https://registry.npmjs.org/@workflow/serde/-/serde-4.1.0-beta.2.tgz",
+      "integrity": "sha512-8kkeoQKLDaKXefjV5dbhBj2aErfKp1Mc4pb6tj8144cF+Em5SPbyMbyLCHp+BVrFfFVCBluCtMx+jjvaFVZGww==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {
+        "LICENSE.md": "39248a57eaac37e120c65bae851c6382bf722fc87c3452bf6a245caef96db739"
+      },
+      "rootNotices": {},
+      "useDeclaredSPDX": true
+    },
+    "lru-cache@11.5.2": {
+      "url": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.2.tgz",
+      "integrity": "sha512-4pfM1Ff0x50o0tQwb5ucw/RzNyD0/YJME6IVcStalZuMWxdt3sR3huStTtxz4PUmvZfRguvDejasvQ2kifR11g==",
+      "spdx": "BlueOak-1.0.0",
+      "author": "Isaac Z. Schlueter",
+      "rootLicenses": {
+        "LICENSE.md": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004"
+      },
+      "rootNotices": {}
+    },
+    "@ai-sdk/provider-utils@4.0.66": {
+      "url": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-4.0.66.tgz",
+      "integrity": "sha512-tITCIYBJlxD4PmDIAI2VXb67yEbWRepvJBJrv2pIY5vMRUta51AFRxLlxm0IexRGdIBGuQ10+ClClZMXtawkbA==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {},
+      "rootNotices": {},
+      "useDeclaredSPDX": true,
+      "componentNotices": [
+        {
+          "file": "provider-utils-4.0.40-zod3-ISC.txt",
+          "sha256": "6dd0d97acd4d13f4608a0f530f0487e0ff20812888bd1803aecfaaa17ff0f849",
+          "member": "package/src/to-json-schema/zod3-to-json-schema/LICENSE"
+        },
+        {
+          "file": "provider-utils-4.0.40-secure-json-parse-BSD-3-Clause.txt",
+          "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
+          "member": "package/src/secure-json-parse.ts (license header)"
+        }
+      ]
+    },
+    "@ai-sdk/provider-utils@5.0.81": {
+      "url": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-5.0.81.tgz",
+      "integrity": "sha512-pfvvdQ3d1WxdBuug/mnGEP6E48cPokwD8dMBnsFeeAUp0/rb/H2aj0f3mwOiY62gu/Cu5GO44e+SE5nDHyBWMA==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {},
+      "rootNotices": {},
+      "useDeclaredSPDX": true,
+      "componentNotices": [
+        {
+          "file": "provider-utils-4.0.40-zod3-ISC.txt",
+          "sha256": "6dd0d97acd4d13f4608a0f530f0487e0ff20812888bd1803aecfaaa17ff0f849",
+          "member": "package/src/to-json-schema/zod3-to-json-schema/LICENSE"
+        },
+        {
+          "file": "provider-utils-4.0.40-secure-json-parse-BSD-3-Clause.txt",
+          "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
+          "member": "package/src/secure-json-parse.ts (license header)"
+        }
+      ]
+    },
+    "@workflow/serde@4.1.0": {
+      "url": "https://registry.npmjs.org/@workflow/serde/-/serde-4.1.0.tgz",
+      "integrity": "sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ==",
+      "spdx": "Apache-2.0",
+      "author": null,
+      "rootLicenses": {
+        "LICENSE.md": "39248a57eaac37e120c65bae851c6382bf722fc87c3452bf6a245caef96db739"
+      },
+      "rootNotices": {},
+      "useDeclaredSPDX": true
+    },
+    "lru-cache@11.5.3": {
+      "url": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",
+      "integrity": "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==",
+      "spdx": "BlueOak-1.0.0",
+      "author": "Isaac Z. Schlueter",
+      "rootLicenses": {
+        "LICENSE.md": "8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004"
+      },
+      "rootNotices": {}
+    }
+  }
+}

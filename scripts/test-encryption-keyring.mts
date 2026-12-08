@@ -1,0 +1,18 @@
+import assert from "node:assert/strict";
+process.env.FUSION_ENCRYPTION_KEY_ID = "key-v1";
+process.env.FUSION_CONNECTION_SECRET = "fusion-keyring-secret-one-at-least-32-characters";
+const { decryptWithKeyring, encryptWithKeyring, encryptionKeyringStatus } = await import("../src/lib/encryption-keyring");
+const envelope = encryptWithKeyring("test-store", { secret: "value" });
+assert.equal(envelope.keyId, "key-v1");
+assert.deepEqual(JSON.parse(decryptWithKeyring("test-store", envelope).plaintext), { secret: "value" });
+process.env.FUSION_ENCRYPTION_KEY_ID = "key-v2";
+process.env.FUSION_CONNECTION_SECRET = "fusion-keyring-secret-two-at-least-32-characters";
+process.env.FUSION_ENCRYPTION_PREVIOUS_KEYS = "key-v1:fusion-keyring-secret-one-at-least-32-characters";
+const rotated = decryptWithKeyring("test-store", envelope);
+assert.equal(rotated.keyId, "key-v1"); assert.equal(rotated.needsRotation, true);
+const rewritten = encryptWithKeyring("test-store", JSON.parse(rotated.plaintext));
+assert.equal(rewritten.keyId, "key-v2"); assert.equal(decryptWithKeyring("test-store", rewritten).needsRotation, false);
+assert.deepEqual(encryptionKeyringStatus(), { currentKeyId: "key-v2", readableKeyIds: ["key-v2", "key-v1"], previousKeyCount: 1 });
+assert.throws(() => decryptWithKeyring("other-store", envelope));
+for (const key of ["FUSION_ENCRYPTION_KEY_ID","FUSION_CONNECTION_SECRET","FUSION_ENCRYPTION_PREVIOUS_KEYS"]) delete process.env[key];
+console.log("Fusion encryption keyring rotation regression passed.");

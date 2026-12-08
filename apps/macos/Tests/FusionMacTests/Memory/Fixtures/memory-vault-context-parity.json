@@ -1,0 +1,66 @@
+{
+  "folders": [
+    "shared/Notes",
+    "workspaces/parity",
+    "workspaces/other"
+  ],
+  "files": [
+    {
+      "path": "shared/Notes/Guide.md",
+      "content": "# Guide\ncafé 🔍\n"
+    },
+    {
+      "path": "workspaces/parity/Plan.md",
+      "content": "# Plan\nLine one\nLine two"
+    },
+    {
+      "path": "handoffs/Handoff.md",
+      "content": "# Handoff\nNext step.\n"
+    },
+    {
+      "path": "shared/Huge.md",
+      "repeatCharacter": "Q",
+      "repeatCount": 32000
+    },
+    {
+      "path": "workspaces/other/Secret.md",
+      "content": "PRIVATE_PARITY_MARKER"
+    }
+  ],
+  "pins": [
+    "shared/Notes/Guide.md",
+    "workspaces/parity/Plan.md",
+    "handoffs/Handoff.md",
+    "shared/Huge.md",
+    "workspaces/other/Secret.md"
+  ],
+  "defaultWriteFolder": "shared/Notes",
+  "cases": [
+    {
+      "workspaceKey": "parity",
+      "canInspect": true,
+      "loadedPaths": [
+        "shared/Notes/Guide.md",
+        "workspaces/parity/Plan.md",
+        "handoffs/Handoff.md"
+      ],
+      "omittedPaths": [
+        "shared/Huge.md"
+      ],
+      "expected": "MEMORY VAULT (portable per-user files)\nCurrent workspace key: parity\nDefault write folder: shared/Notes. Use this folder unless the user explicitly names a different Memory Vault destination.\nInventory counts: 2 shared, 1 current workspace, 1 handoffs, 1 other workspace. File names from unrelated workspaces are not injected automatically; use inspectMemoryVault only when the user or task calls for cross-workspace context.\nWhen a Memory Vault note materially informs your answer, cite its exact path as [Memory: shared/path.md], [Memory: handoffs/path.md], or [Memory: workspaces/<workspace-key>/path.md]. Never cite a memory you did not read.\nPinned context:\n--- shared/Notes/Guide.md ---\n# Guide\ncafé 🔍\n\n\n--- workspaces/parity/Plan.md ---\n# Plan\nLine one\nLine two\n\n--- handoffs/Handoff.md ---\n# Handoff\nNext step.\n\nSome pinned files exceeded the preload budget. Use inspectMemoryVault to read them deliberately."
+    },
+    {
+      "workspaceKey": "parity",
+      "canInspect": false,
+      "loadedPaths": [
+        "shared/Notes/Guide.md",
+        "workspaces/parity/Plan.md",
+        "handoffs/Handoff.md"
+      ],
+      "omittedPaths": [
+        "shared/Huge.md"
+      ],
+      "expected": "MEMORY VAULT (portable per-user files)\nCurrent workspace key: parity\nDefault write folder: shared/Notes. Use this folder unless the user explicitly names a different Memory Vault destination.\nInventory counts: 2 shared, 1 current workspace, 1 handoffs, 1 other workspace. File names and contents from unrelated workspaces are not injected into this isolated runtime.\nWhen a Memory Vault note materially informs your answer, cite its exact path as [Memory: shared/path.md], [Memory: handoffs/path.md], or [Memory: workspaces/<workspace-key>/path.md]. Never cite a memory you did not read.\nPinned context:\n--- shared/Notes/Guide.md ---\n# Guide\ncafé 🔍\n\n\n--- workspaces/parity/Plan.md ---\n# Plan\nLine one\nLine two\n\n--- handoffs/Handoff.md ---\n# Handoff\nNext step.\n\nSome pinned files exceeded the preload budget and are not available in this request."
+    }
+  ]
+}

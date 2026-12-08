@@ -1,0 +1,583 @@
+import SwiftUI
+
+struct ChatModelPicker: View {
+    @Environment(NativeModelConnectionStore.self) private var local
+    @Environment(NativeChatModelSelectionStore.self) private var selection
+    @Environment(NativeCodexSubscriptionStore.self) private var codex
+    @Environment(NativeClaudeSubscriptionStore.self) private var claude
+    @Environment(\.chatGPTConnections) private var chatGPT
+    let disabled: Bool
+    var isResponding = false
+    var hasProjectReadAccess = false
+    var chatKey: NativeChatModelSelectionKey? = nil
+    var keyboardOpenRequest: WorkspaceStore.ChatModelChooserRequest? = nil
+    var keyboardOpenAdmitted = false
+    var retireKeyboardOpenRequest: (UUID) -> Void = { _ in }
+    @State private var contextDraft = ""
+    @State private var outputDraft = ""
+    @State private var contextIntent: ChatModelContextIntent?
+    @State private var outputIntent: ChatModelContextIntent?
+    @State private var reasoningIntent: ChatModelReasoningIntent?
+    @State private var choiceError: String?
+    @State private var replacementNotice: String?
+    @State private var requestedMissingProjectCatalog: ProjectCatalogScope?
+
+    private struct ProjectCatalogScope: Hashable {
+        let chat: NativeChatModelSelectionKey
+        let generation: UUID
+    }
+    @State private var hovered = false
+    @AppStorage(NativeSettingsTab.storageKey) private var settingsTab = NativeSettingsTab.models
+    @Environment(\.openWindow) private var openWindow
+
+    private var provider: NativeLocalProviderKind { selection.provider(for: chatKey) }
+    private var persistCatalogObservations: Bool { chatKey?.isVolatile != true }
+    private var usesUnifiedChatGPT: Bool { chatGPT != nil }
+    private var codexReference: NativeCodexConnectionReference {
+        selection.effectiveCodexConnection(for: chatKey) ?? .managedCodex
+    }
+    private var isChatGPTChoice: Bool {
+        if case .chatGPTRegistration = codexReference { return true }
+        return false
+    }
+    private var connectionTitle: String { provider == .codex && usesUnifiedChatGPT ? "ChatGPT" : provider.displayName }
+    private var chatGPTGeneration: UUID? {
+        guard case .chatGPTRegistration(let id) = codexReference else { return nil }
+        return chatGPT?.catalogGeneration(for: id)
+    }
+    private var activeCodex: NativeCodexSubscriptionStore? {
+        switch codexReference {
+        case .managedCodex: return usesUnifiedChatGPT ? nil : codex
+        case .chatGPTRegistration(let id): return chatGPT?.connection(for: id)
+        }
+    }
+    private var projectCatalogScope: ProjectCatalogScope? {
+        guard provider == .codex, isChatGPTChoice, hasProjectReadAccess, let chatKey, !chatKey.isVolatile,
+              let chatGPTGeneration else { return nil }
+        return ProjectCatalogScope(chat: chatKey, generation: chatGPTGeneration)
+    }
+
+    private func loadMissingProjectCatalog() {
+        guard let scope = projectCatalogScope, requestedMissingProjectCatalog != scope,
+              let activeCodex, activeCodex.projectModels == nil, !activeCodex.loadingModels else { return }
+        activeCodex.loadModels()
+        if activeCodex.loadingProjectModels { requestedMissingProjectCatalog = scope }
+    }
+
+    private var chosen: String { selection.modelID(for: provider, local: local, chat: chatKey) ?? "" }
+    private var options: [NativeChatModelOption] {
+        guard provider.isSubscription else {
+            return local.hasUnavailablePreferences ? [] : selection.options(for: provider, local: local, chat: chatKey)
+        }
+        var result = catalog ?? []
+        if !chosen.isEmpty && !result.contains(where: { $0.id.utf8.elementsEqual(chosen.utf8) }) {
+            result.insert(.init(id: chosen, displayName: chosen), at: 0)
+        }
+        return result
+    }
+    @State private var showsChooser = false
+    @State private var keyboardOpenedRequestID: UUID?
+    @State private var pendingChoice: ChatModelChoiceIntent?
+    private var connection: NativeModelConnection? { selection.choice(for: chatKey)?.presentationConnection }
+    private var routeAvailable: Bool { selection.routeAvailable(for: chatKey, local: local) }
+    private var manualModel: Bool { selection.isManualModel(for: chatKey, local: local) }
+    private var unavailableModel: Bool {
+        guard routeAvailable, !chosen.isEmpty else { return false }
+        if provider == .custom { return selection.isUnavailableModel(for: chatKey, local: local) }
+        return catalog.map { rows in !rows.contains { $0.id.utf8.elementsEqual(chosen.utf8) } } ?? false
+    }
+    private var currentSubscriptionDefaultID: String? {
+        guard chatKey != nil, unavailableModel, signedIn else { return nil }
+        switch provider {
+        case .codex:
+            let defaults = activeCodex?.models.filter {
+                $0.isDefault && (!hasProjectReadAccess || activeCodex?.projectModelProblem(for: $0.id) == nil)
+            } ?? []
+            return defaults.count == 1 ? defaults.first?.id : nil
+        case .claude: return catalog?.first { $0.id.utf8.elementsEqual("default".utf8) }?.id
+        default: return nil
+        }
+    }
+    private var selectionProblem: String? {
+        if selection.choices(for: chatKey) == nil { return "This chat has no saved model choice. Choose a connection before sending." }
+        if provider == .codex, usesUnifiedChatGPT, !signedIn { return nil }
+        if !routeAvailable {
+            return isChatGPTChoice
+                ? "The saved ChatGPT connection is unavailable. Sign in in Models settings, then choose the new connection explicitly. This choice remains saved."
+                : "The saved connection is missing or changed. Choose its configured replacement explicitly; no request will use a different server automatically."
+        }
+        if provider == .codex, isChatGPTChoice, hasProjectReadAccess, activeCodex?.loadingProjectModels == true { return nil }
+        if provider == .codex, isChatGPTChoice, hasProjectReadAccess, !chosen.isEmpty,
+           let problem = activeCodex?.projectModelProblem(for: chosen) { return problem }
+        if unavailableModel { return NativeModelConnectionError.modelNoLongerListed.errorDescription }
+        if provider.isSubscription, let effort = selection.reasoningEffort(for: chatKey),
+           chosenCatalogModel?.reasoningEfforts?.contains(where: { $0.effort.utf8.elementsEqual(effort.utf8) }) != true {
+            return "The saved reasoning level is not available for this model. Choose a listed level or Provider default before sending."
+        }
+        return nil
+    }
+    private var subscriptionConnectionID: String? { provider == .codex ? activeCodex?.chatAdmissionID : provider == .claude ? claude.chatAdmissionID : nil }
+    private var signedIn: Bool { provider == .codex ? activeCodex?.isConnected == true : provider == .claude ? claude.isConnected : true }
+    private var loading: Bool { selection.isCatalogLoading(for: provider, codexConnection: codexReference) || (provider == .codex && activeCodex?.loadingModels == true) || (provider == .claude && claude.loadingModels) }
+    private var catalog: [NativeChatModelOption]? {
+        guard provider == .codex, isChatGPTChoice, hasProjectReadAccess, let activeCodex else {
+            return accountCatalog
+        }
+        guard activeCodex.projectModels != nil else { return nil }
+        return accountCatalog?.filter { activeCodex.projectModelProblem(for: $0.id) == nil }
+    }
+    private var accountCatalog: [NativeChatModelOption]? {
+        guard routeAvailable else { return nil }
+        if provider == .codex, isChatGPTChoice {
+            return selection.currentCatalog(for: .codex, local: local, codexConnection: codexReference)
+        }
+        if provider == .codex { return codex.isConnected && codex.hasLoadedModels ? codex.models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts,
+                  defaultReasoningEffort: $0.defaultReasoningEffort, isHidden: $0.isHidden)
+        } : nil }
+        if provider == .claude { return claude.isConnected && claude.hasLoadedModels ? claude.models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts,
+                  reportedResolvedModelID: $0.resolvedModel)
+        } : nil }
+        return selection.currentCatalog(for: provider, local: local)
+    }
+    private var catalogError: String? {
+        selection.currentCatalogError(for: provider, local: local, codexConnection: codexReference)
+            ?? (provider == .codex ? activeCodex?.modelStatus : provider == .claude ? claude.modelStatus : nil)
+    }
+    private var chosenCatalogModel: NativeChatModelOption? {
+        catalog?.first { $0.id.utf8.elementsEqual(chosen.utf8) }
+    }
+    private var presentation: ChatModelChooserPresentation {
+        .init(provider: provider, connection: connection, chosen: chosen, catalog: catalog, loading: loading,
+              error: catalogError, connected: signedIn, credentialPending: local.pendingCredentials.contains(provider),
+              credentialFailed: local.keyFailures.contains(provider), preferencesUnavailable: local.hasUnavailablePreferences, selectionProblem: selectionProblem,
+              lastReportedContextLimit: selection.choice(for: chatKey)?.lastReportedContextLimit,
+              codexConnection: codexReference, warning: provider == .claude ? claude.modelWarning : nil,
+              effectiveContextCapacity: effectiveConfiguration?.contextCapacity,
+              providerMaximumOutputTokens: effectiveConfiguration?.providerMaximumOutputTokens,
+              localGenerationOutputAllowanceTokens: effectiveConfiguration?.effectiveMaximumTurnOutputTokens,
+              requestedOutputOverrideTokens: effectiveConfiguration?.requestedOutputOverrideTokens,
+              settingsContextOverride: selection.choice(for: chatKey)?.manualContextLimit == nil &&
+                  effectiveConfiguration?.contextCapacity?.provenance == .manual,
+              manual: manualModel, unifiedChatGPT: usesUnifiedChatGPT)
+    }
+    private var effectiveConfiguration: NativeModelConfiguration? {
+        guard !provider.isSubscription else { return nil }
+        return try? selection.configuration(local: local, chat: chatKey, refreshNetwork: false)
+    }
+    private var modelTitle: String {
+        if local.hasUnavailablePreferences && !provider.isSubscription { return "Connection unavailable" }
+        if unavailableModel { return "Model unavailable" }
+        let title = options.first { $0.id.utf8.elementsEqual(chosen.utf8) }?.displayName ?? (chosen.isEmpty ? "Choose a model" : chosen)
+        return NativeProviderAutomaticModel.title(provider: provider, modelID: chosen, fallback: title)
+    }
+    private var localRouteLabel: String? {
+        guard !provider.isSubscription,
+              let saved = local.connections.first(where: { $0.kind == provider }),
+              NativeAwayRouting.isHomeAddress(saved.baseURL) else { return nil }
+        switch local.awayDecision(for: provider).route {
+        case .home: return "Home"
+        case .tailscale: return "Tailscale"
+        case .ask, .unavailable: return "Unavailable"
+        case .tailscaleDown: return "Tailscale isn't connected"
+        }
+    }
+
+    private var pickerContent: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button { showsChooser.toggle() } label: {
+                HStack(spacing: Spectrum.Space.xs) {
+                    Text(modelTitle)
+                        .foregroundStyle(Spectrum.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let localRouteLabel {
+                        Text(localRouteLabel)
+                            .font(.caption)
+                            .fixedSize()
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("chat.modelRoute")
+                    }
+                    if provider.isSubscription, let effort = selection.reasoningEffort(for: chatKey) {
+                        Text(effort).foregroundStyle(Spectrum.secondary).fixedSize()
+                    }
+                    Image(systemName: "chevron.down").font(.system(size: 9))
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: Spectrum.TypeSize.control))
+                .frame(maxWidth: 200)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(height: Spectrum.Metric.control)
+                .background(hovered && !disabled && selection.isLoaded ? Spectrum.composerControlHover : .clear,
+                            in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .disabled(disabled || !selection.isLoaded)
+            .accessibilityLabel("Model and connection for the next message")
+            .accessibilityValue("\(modelTitle), \(connectionTitle), \(localRouteLabel.map { "\($0), " } ?? "")\(presentation.destination), \(presentation.status)\(isResponding ? ", response running" : "")")
+            .accessibilityIdentifier("chat.modelChooser")
+            .help("\(chosen) · \(connectionTitle) · \(presentation.destination). \(presentation.detail) Running responses keep their original model.")
+            .sheet(isPresented: $showsChooser) {
+                chooserSheet
+            }
+            if let replacementNotice {
+                Text(replacementNotice)
+                    .font(.caption2)
+                    .foregroundStyle(Spectrum.secondary)
+                    .lineLimit(1)
+                    .help(replacementNotice)
+                    .accessibilityIdentifier("chat.modelReplacementNotice")
+            }
+            if provider == .codex, isChatGPTChoice, activeCodex?.isConnected == true {
+                HStack(spacing: Spectrum.Space.xs) {
+                    Text("Using ChatGPT plan")
+                    Link("Manage usage", destination: URL(string: "https://chatgpt.com/settings/usage")!)
+                }
+                .font(.caption2)
+                .foregroundStyle(Spectrum.secondary)
+                .accessibilityIdentifier("chat.chatGPTPlan")
+            }
+        }
+    }
+
+    private var chooserSheet: some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+                    ChatModelChooserPanel(provider: Binding(get: { provider }, set: changeProvider),
+                        destinations: Dictionary(uniqueKeysWithValues: NativeLocalProviderKind.allCases.map { kind in
+                            if kind == .codex, usesUnifiedChatGPT {
+                                return (kind, chatGPT?.activeMergedRegistrationID == nil ? "Not connected" : "Connected")
+                            }
+                            return (kind, local.hasUnavailablePreferences && !kind.isSubscription ? "Settings unavailable" : ChatModelChooserPresentation.destination(provider: kind, connection: local.connections.first { $0.kind == kind }))
+                        }), chosen: chosen, models: options, catalogIDs: Set((catalog ?? []).map(\.wireID)),
+                        presentation: presentation, canChoose: signedIn && !disabled && routeAvailable,
+                        canRefresh: signedIn && routeAvailable && !loading && !local.pendingCredentials.contains(provider) && (provider.isSubscription || local.catalogRouteID(for: provider) != nil),
+                        choose: { choose($0) }, refresh: { Task { await refresh() } }, settings: showSettings,
+                        checkForCatalogUpdates: {
+                            if provider == .codex { activeCodex?.refreshModelsIfStale() }
+                            else if provider == .claude { claude.refreshModelsIfStale() }
+                        },
+                        codexConnection: codexReference, chatGPTRegistrationID: chatGPT?.activeMergedRegistrationID,
+                        unifiedChatGPT: usesUnifiedChatGPT,
+                        selectCodexConnection: changeCodexConnection,
+                        scopeLabel: chatKey == nil ? "Default for new chats · existing chats stay unchanged" : "This chat · running responses stay unchanged",
+                        contextLimit: provider.isSubscription ? nil : $contextDraft, applyContext: applyContext,
+                        effectiveOutputAllowance: provider.isSubscription ? nil :
+                            "\((selection.choice(for: chatKey)?.maximumTurnOutputTokens ?? NativeRuntimeGenerateRequest.defaultMaximumTurnOutputTokens).formatted()) tokens",
+                        outputAllowance: provider.isSubscription ? nil : $outputDraft,
+                        applyOutputAllowance: provider.isSubscription ? nil : applyOutputAllowance,
+                        reasoningEffort: provider.isSubscription ? selection.reasoningEffort(for: chatKey) : nil,
+                        reasoningOptions: provider.isSubscription ? chosenCatalogModel?.reasoningEfforts : nil,
+                        reportedDefaultReasoningEffort: provider == .codex ? chosenCatalogModel?.defaultReasoningEffort : nil,
+                        canChooseReasoning: provider.isSubscription && signedIn && !disabled && chosenCatalogModel != nil,
+                        chooseReasoning: provider.isSubscription ? applyReasoning : nil,
+                        manualSelection: manualModel, unavailableSelection: unavailableModel,
+                        manualState: { selection.customModelState(for: chatKey, local: local, typedID: $0) },
+                        chooseManual: { choose($0, manualEntry: true) })
+                    if let id = currentSubscriptionDefaultID {
+                        Button("Use current default") { choose(id) }
+                            .disabled(disabled || loading)
+                            .padding(.horizontal, Spectrum.Space.lg)
+                    }
+                    if !routeAvailable {
+                        if provider == .codex && usesUnifiedChatGPT {
+                            Button("Open ChatGPT settings", action: showSettings).padding(.horizontal, Spectrum.Space.lg)
+                        } else {
+                            Button("Use configured connection for this chat") { changeProvider(provider) }
+                                .disabled(!provider.isSubscription && !local.connections.contains { $0.kind == provider })
+                                .padding(.horizontal, Spectrum.Space.lg)
+                        }
+                    }
+                    if let error = choiceError ?? selection.errorMessage {
+                        Text(error).font(.caption).foregroundStyle(Spectrum.warning).padding(.horizontal, Spectrum.Space.lg)
+                    }
+                    HStack {
+                        Spacer()
+                        Button("Cancel", role: .cancel) { showsChooser = false }
+                            .keyboardShortcut(.cancelAction)
+                            .disabled(pendingChoice != nil)
+                    }.padding(.horizontal, Spectrum.Space.lg)
+        }
+        .padding(.bottom, Spectrum.Space.sm)
+        .background(Spectrum.menu, in: RoundedRectangle(cornerRadius: Spectrum.Radius.panel))
+        .overlay {
+            RoundedRectangle(cornerRadius: Spectrum.Radius.panel)
+                .strokeBorder(Spectrum.separator, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .confirmationDialog("Switch model and reset its manual context limit?", isPresented: Binding(
+            get: { pendingChoice != nil }, set: { if !$0 { pendingChoice = nil } }), titleVisibility: .visible) {
+                if let intent = pendingChoice {
+                    Button("Switch model") { commit(intent) }
+                    Button("Cancel", role: .cancel) { pendingChoice = nil }
+                }
+        } message: {
+            Text("The manual limit belongs to the selected model. Choosing a different model restores automatic planning; you can set its limit in Context & request limits. Other chats are unchanged. Running responses are unchanged.")
+        }
+    }
+
+    private var keyboardLifecycle: some View {
+        pickerContent
+        .onAppear { openFromKeyboardRequest() }
+        .onChange(of: chatKey) { _, _ in
+            showsChooser = false; pendingChoice = nil; contextIntent = nil; outputIntent = nil; reasoningIntent = nil
+            choiceError = nil; replacementNotice = nil; replaceUnavailableModel()
+        }
+        .onChange(of: hasProjectReadAccess) { _, _ in replaceUnavailableModel() }
+        .onChange(of: disabled) { _, disabled in if !disabled { replaceUnavailableModel() } }
+        .onChange(of: isResponding) { _, responding in if !responding { replaceUnavailableModel() } }
+        .onChange(of: keyboardOpenRequest?.requestID) { _, _ in openFromKeyboardRequest() }
+        .onChange(of: keyboardOpenAdmitted) { _, admitted in
+            if admitted { openFromKeyboardRequest() }
+            else {
+                if keyboardOpenedRequestID != nil { showsChooser = false }
+                if let requestID = keyboardOpenRequest?.requestID { retireKeyboardOpenRequest(requestID) }
+            }
+        }
+        .onChange(of: selection.choices(for: chatKey)?.revision) { _, _ in if !showsChooser { resetContextDraft() } }
+        .onChange(of: showsChooser) { _, showing in
+            if showing { resetContextDraft() }
+            else {
+                pendingChoice = nil
+                if let requestID = keyboardOpenedRequestID {
+                    keyboardOpenedRequestID = nil
+                    retireKeyboardOpenRequest(requestID)
+                }
+            }
+        }
+        .onDisappear {
+            pendingChoice = nil
+            if let requestID = keyboardOpenRequest?.requestID ?? keyboardOpenedRequestID {
+                retireKeyboardOpenRequest(requestID)
+            }
+            keyboardOpenedRequestID = nil
+        }
+    }
+
+    private var catalogLifecycle: some View {
+        // The built-in Ollama preset is available before anyone has chosen
+        // a model connection. Probe that preset only on a chooser action.
+        let usesBuiltInPreset = local.connections.first { $0.kind == provider } == NativeModelConnection.developerDefault
+        let mayDiscover = !usesBuiltInPreset || showsChooser
+        return keyboardLifecycle
+        .task(id: "\(mayDiscover)-\(selection.isLoaded)-\(provider.rawValue)-\(local.pendingCredentials.contains(provider))-\(local.catalogRouteID(for: provider)?.uuidString ?? "account")-\(codexReference)-\(chatGPTGeneration?.uuidString ?? "none")") {
+            if provider == .codex, isChatGPTChoice {
+                if let activeCodex, activeCodex.hasLoadedModels { updateCodex(activeCodex.models, connection: codexReference) }
+            } else if provider == .codex {
+                if !usesUnifiedChatGPT, codex.hasLoadedModels { updateCodex(codex.models) }
+            }
+            else if provider == .claude {
+                if persistCatalogObservations { selection.clearCatalog(.claude) }
+                if claude.hasLoadedModels { updateClaude() }
+            }
+            else if mayDiscover, ProcessInfo.processInfo.environment["FUSION_QA_SKIP_AUTOMATIC_MODEL_CATALOG"] != "1" {
+                await refresh()
+            }
+        }
+        .onChange(of: codex.isConnected) { _, connected in
+            if !connected { selection.clearCatalog(.codex) }
+        }
+        .onChange(of: codex.models) { _, models in updateCodex(models) }
+        .onChange(of: codex.loadingModels) { _, loading in
+            if !loading && codex.modelStatus == nil { updateCodex(codex.models) }
+        }
+    }
+
+    private var subscriptionLifecycle: some View {
+        catalogLifecycle
+        .task(id: projectCatalogScope) { loadMissingProjectCatalog() }
+        .onChange(of: chatGPT?.registrationID) { _, _ in
+            if isChatGPTChoice, let activeCodex, activeCodex.hasLoadedModels { updateCodex(activeCodex.models, connection: codexReference) }
+        }
+        .onChange(of: activeCodex?.models) { _, models in
+            if isChatGPTChoice, let models { updateCodex(models, connection: codexReference) }
+        }
+        .onChange(of: activeCodex?.loadingModels) { _, loading in
+            if isChatGPTChoice, loading == false, activeCodex?.modelStatus == nil,
+               let models = activeCodex?.models { updateCodex(models, connection: codexReference) }
+            if loading == false { loadMissingProjectCatalog() }
+        }
+        .onChange(of: claude.isConnected) { _, connected in
+            if !connected { selection.clearCatalog(.claude) }
+        }
+        .onChange(of: claude.models) { _, _ in updateClaude() }
+        .onChange(of: claude.loadingModels) { _, loading in
+            if !loading && claude.modelStatus == nil { updateClaude() }
+        }
+    }
+
+    var body: some View { subscriptionLifecycle }
+
+    private func changeProvider(_ value: NativeLocalProviderKind) {
+        pendingChoice = nil; replacementNotice = nil
+        do { try selection.selectProvider(value, for: chatKey); choiceError = nil; resetContextDraft() }
+        catch { choiceError = "The connection choice could not be saved." }
+    }
+    private func changeCodexConnection(_ value: NativeCodexConnectionReference) {
+        pendingChoice = nil; replacementNotice = nil
+        do { try selection.selectCodexConnection(value, for: chatKey); choiceError = nil; resetContextDraft() }
+        catch { choiceError = "The ChatGPT connection choice could not be saved. Review Models settings." }
+    }
+    private func openFromKeyboardRequest() {
+        guard let requestID = keyboardOpenRequest?.requestID, keyboardOpenAdmitted,
+              !disabled, selection.isLoaded else { return }
+        keyboardOpenedRequestID = requestID
+        showsChooser = true
+    }
+
+    private func choose(_ id: String, manualEntry: Bool = false) {
+        let intent = ChatModelChoiceIntent(provider: provider, modelID: id, connection: local.connections.first { $0.kind == provider }, routeID: local.catalogRouteID(for: provider),
+            chatKey: chatKey, selectionRevision: selection.choices(for: chatKey)?.revision, subscriptionConnectionID: subscriptionConnectionID,
+            codexConnection: provider == .codex ? codexReference : nil, catalogGeneration: provider == .codex ? chatGPTGeneration : nil,
+            manualEntry: manualEntry)
+        if !id.utf8.elementsEqual(chosen.utf8) && connection?.customContextLimit != nil { pendingChoice = intent }
+        else { commit(intent) }
+    }
+    private func commit(_ intent: ChatModelChoiceIntent) {
+        defer { pendingChoice = nil }
+        guard !disabled, intent.chatKey == chatKey, intent.isCurrent(selection: selection, local: local,
+            subscriptionConnectionID: subscriptionConnectionID, catalogGeneration: chatGPTGeneration, catalog: catalog) else {
+            choiceError = "The connection changed. Review the model choice again."; return
+        }
+        if provider.isSubscription {
+            guard signedIn, let accountCatalog, catalog?.contains(where: { $0.id.utf8.elementsEqual(intent.modelID.utf8) }) == true else {
+                choiceError = "That account no longer reports this model. Refresh its catalog."; return
+            }
+            do { try selection.updateCatalog(accountCatalog, for: provider,
+                routeID: isChatGPTChoice ? chatGPTGeneration : nil,
+                codexConnection: provider == .codex ? codexReference : .managedCodex,
+                persistObservation: persistCatalogObservations) }
+            catch { choiceError = "The account model list could not be used."; return }
+        }
+        do {
+            if intent.manualEntry {
+                try selection.selectManualModel(intent.modelID, local: local, chat: chatKey)
+            } else {
+                try selection.selectModel(intent.modelID, local: local, chat: chatKey)
+            }
+            choiceError = nil; replacementNotice = nil
+            showsChooser = false
+            if intent.provider == .ollama { Task { await refresh() } }
+        }
+        catch { choiceError = "That model choice could not be saved. Refresh models or check the connection." }
+    }
+    private func resetContextDraft() {
+        contextDraft = selection.choice(for: chatKey)?.manualContextLimit.map(String.init) ?? ""
+        outputDraft = selection.choice(for: chatKey)?.maximumTurnOutputTokens.map(String.init) ?? ""
+        refreshLimitIntents()
+        refreshReasoningIntent()
+    }
+    private func refreshReasoningIntent() {
+        reasoningIntent = selection.choices(for: chatKey).map {
+            .init(chatKey: chatKey, revision: $0.revision, modelID: chosen, subscriptionConnectionID: subscriptionConnectionID,
+                  codexConnection: provider == .codex ? codexReference : nil,
+                  catalogGeneration: provider == .codex ? chatGPTGeneration : nil)
+        }
+    }
+    private func refreshLimitIntents() {
+        contextIntent = selection.choices(for: chatKey).map { .init(chatKey: chatKey, revision: $0.revision) }
+        outputIntent = contextIntent
+    }
+    private func applyContext() {
+        guard !disabled, contextIntent?.isCurrent(chatKey: chatKey, selection: selection) == true else {
+            choiceError = "The model choice changed. Review its context limit again."; resetContextDraft(); return
+        }
+        do { try selection.setContextLimit(contextDraft, for: chatKey); choiceError = nil; refreshLimitIntents() }
+        catch { choiceError = (error as? NativeModelConnectionError)?.localizedDescription ?? "The context choice could not be saved." }
+    }
+    private func applyOutputAllowance() {
+        guard !disabled, !provider.isSubscription,
+              outputIntent?.isCurrent(chatKey: chatKey, selection: selection) == true else {
+            choiceError = "The model choice changed. Review its reply context reserve again."; resetContextDraft(); return
+        }
+        do { try selection.setOutputAllowance(outputDraft, for: chatKey); choiceError = nil; refreshLimitIntents() }
+        catch { choiceError = (error as? NativeModelConnectionError)?.localizedDescription ??
+            "The reply context reserve was not saved. Enter 64–65,536 whole tokens, or leave blank for 32,768." }
+    }
+    private func applyReasoning(_ effort: String?) {
+        guard !disabled, reasoningIntent?.isCurrent(chatKey: chatKey, selection: selection,
+            subscriptionConnectionID: subscriptionConnectionID, catalogGeneration: chatGPTGeneration, catalog: catalog) == true else {
+            choiceError = "The model or account changed. Review the reasoning choice again."; return
+        }
+        do {
+            if let accountCatalog {
+                try selection.updateCatalog(accountCatalog, for: provider,
+                    routeID: isChatGPTChoice ? chatGPTGeneration : nil,
+                    codexConnection: provider == .codex ? codexReference : .managedCodex,
+                    persistObservation: persistCatalogObservations)
+            }
+            try selection.setReasoningEffort(effort, for: chatKey)
+            refreshReasoningIntent()
+            choiceError = nil
+        } catch { choiceError = "That reasoning level is unavailable for this model. Refresh the catalog." }
+    }
+    private func showSettings() {
+        showsChooser = false
+        settingsTab = .models
+        openWindow(id: FusionSettingsView.windowID)
+    }
+    private func updateCodex(_ models: [NativeCodexModel], connection: NativeCodexConnectionReference = .managedCodex) {
+        let active: NativeCodexSubscriptionStore?
+        let generation: UUID?
+        switch connection {
+        case .managedCodex: active = usesUnifiedChatGPT ? nil : codex; generation = nil
+        case .chatGPTRegistration(let id): active = chatGPT?.connection(for: id); generation = chatGPT?.catalogGeneration(for: id)
+        }
+        guard selection.isLoaded, active?.isConnected == true,
+              connection == .managedCodex || generation != nil else { return }
+        do { try selection.updateCatalog(models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts,
+                  defaultReasoningEffort: $0.defaultReasoningEffort, isHidden: $0.isHidden)
+        }, for: .codex, routeID: generation, codexConnection: connection,
+            persistObservation: persistCatalogObservations)
+            replaceUnavailableModel()
+        }
+        catch { selection.catalogFailed(.codex, message: "The account model list could not be used.",
+            codexConnection: connection, routeID: generation) }
+    }
+    private func replaceUnavailableModel() {
+        guard !disabled, !isResponding, provider == .codex, isChatGPTChoice,
+              let chatKey, let activeCodex else { return }
+        do {
+            if let message = try selection.replaceUnavailableCodexModel(local: local, chat: chatKey,
+                connection: codexReference, subscription: activeCodex, hasProjectReadAccess: hasProjectReadAccess) {
+                replacementNotice = message
+                resetContextDraft()
+            }
+        } catch { choiceError = "The replacement model could not be saved. Choose a model before sending." }
+    }
+
+    private func updateClaude() {
+        guard selection.isLoaded, claude.isConnected else { return }
+        do { try selection.updateCatalog(claude.models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts,
+                  reportedResolvedModelID: $0.resolvedModel)
+        }, for: .claude, persistObservation: persistCatalogObservations) }
+        catch { selection.catalogFailed(.claude, message: "Claude model choices are unavailable.") }
+    }
+    private func refresh() async {
+        let captured = provider
+        guard selection.isLoaded, routeAvailable else { return }
+        if captured == .codex {
+            let connection = codexReference
+            if let activeCodex, activeCodex.isConnected {
+                if !activeCodex.models.isEmpty { updateCodex(activeCodex.models, connection: connection) }
+                activeCodex.loadModels()
+            }
+            return
+        }
+        if captured == .claude {
+            if claude.isConnected { if !claude.models.isEmpty { updateClaude() }; claude.loadModels() }
+            return
+        }
+        await selection.refreshLocalCatalog(for: captured, local: local, detailModelID: chosen,
+            persistObservation: persistCatalogObservations)
+    }
+}

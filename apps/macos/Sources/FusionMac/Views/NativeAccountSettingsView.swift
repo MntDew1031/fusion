@@ -1,0 +1,265 @@
+import FusionCore
+import SwiftUI
+
+struct NativeAccountSettingsView: View {
+    @Environment(NativeConnectionStore.self) private var connection
+    @Environment(NativeDeviceServices.self) private var deviceServices: NativeDeviceServices?
+    @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
+    @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
+    @State private var serverDraft: String?
+    @State private var showsServerSwitch = false
+    @State private var removal = NativeAccountRemovalState()
+
+    private var serverAddress: Binding<String> {
+        Binding(get: { serverDraft ?? connection.serverAddress }, set: { serverDraft = $0 })
+    }
+
+    var body: some View {
+        Form {
+            Section("Fusion account") {
+                TextField("Server", text: serverAddress, prompt: Text("https://fusion.example.com"))
+                    .textContentType(.URL)
+                    .disabled(connection.isBusy)
+                    .onSubmit { connection.connect(to: serverAddress.wrappedValue) }
+                    .accessibilityHint("Enter the HTTPS address of your Fusion server, not a sign-in URL.")
+                HStack {
+                    Button("Sign in using browser", systemImage: "person.crop.circle.badge.checkmark") {
+                        connection.connect(to: serverAddress.wrappedValue)
+                    }
+                    .disabled(connection.isBusy || serverAddress.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if connection.phase == .signingIn || connection.phase == .reconnecting {
+                        Button("Cancel") { connection.cancelSignIn() }
+                    }
+                }
+                Text("Sync is optional. Connect to your own Fusion server to sync chats and memory. Local project files stay on this Mac. Set up models in Models.")
+                    .font(.callout)
+                    .foregroundStyle(Spectrum.secondary)
+            }
+
+            Section("Connection") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let session = connection.connected {
+                        Label(session.account.displayName, systemImage: "checkmark.shield")
+                            .foregroundStyle(Spectrum.success)
+                        Text(session.account.email).foregroundStyle(Spectrum.secondary)
+                        LabeledContent("Organization", value: session.account.organizationId ?? "None")
+                        LabeledContent("Server", value: session.issuer.authority)
+                            .accessibilityLabel("Server: \(session.issuer.authority)")
+                        Text(connection.renewsAutomatically ? "Signed in · renews automatically" : "Signed in")
+                        if let end = connection.sessionEndsAt {
+                            LabeledContent("Session ends", value: end.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        if connection.isBusy {
+                            Label(connection.phase.label, systemImage: "clock")
+                                .foregroundStyle(Spectrum.secondary)
+                        }
+                        Text("Account access only · execution unavailable")
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                        if let hosted = connection.hostedSession {
+                            NativeHostedAccountDetails(hosted: hosted, accountIsBusy: connection.isBusy)
+                            if hosted.canRequestVaultSyncConsent {
+                                Button("Authorize hosted Memory Vault…") { connection.authorizeVaultSync() }
+                                    .disabled(connection.isBusy || hosted.isRunning)
+                            }
+                        }
+                        Button("Sign out of this account", role: .destructive) { connection.signOut() }
+                            .disabled(connection.isBusy)
+                        Text("This does not sign you out of Google or WorkOS in your browser.")
+                            .font(.caption).foregroundStyle(Spectrum.secondary)
+                    } else if connection.isBusy {
+                        Label(connection.phase.label, systemImage: "clock")
+                            .foregroundStyle(Spectrum.secondary)
+                    } else {
+                        Label("No verified account connection", systemImage: "person.crop.circle.badge.questionmark")
+                            .foregroundStyle(Spectrum.secondary)
+                    }
+                    if let notice = connection.notice {
+                        Label(notice, systemImage: connection.hasError ? "exclamationmark.triangle" : "info.circle")
+                            .font(.callout)
+                            .foregroundStyle(connection.hasError ? Spectrum.danger : Spectrum.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Connection status")
+            }
+
+            if let chatSync, connection.connected != nil || chatSync.signInAgainIssuer != nil {
+                Section("Sync") {
+                    NativeChatSyncAccountControl(connection: connection, driver: chatSync, library: deviceServices?.chats)
+                    LabeledContent("Chats last synced", value: syncDate(chatSync.lastSync))
+                    LabeledContent("Vault last synced", value: syncDate(vaultSync?.lastSync))
+                    Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }
+                        .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy || (!chatSync.enabled && vaultSync?.session == nil))
+                    if let notice = vaultSync?.notice { Text(notice).foregroundStyle(Spectrum.secondary) }
+                    ForEach(chatSync.trashed, id: \.chatId) { deleted in
+                        LabeledContent("Chat removed \(syncDate(Date(timeIntervalSince1970: Double(deleted.deletedAt) / 1_000)))") {
+                            Button("Undo delete") { chatSync.restore(deleted, connection: connection, library: deviceServices?.chats) }
+                                .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy)
+                        }
+                    }
+                }
+            }
+
+            if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {
+                NativeHostedShareControls(hosted: hosted, generation: hosted.shareGrantID).id(hosted.shareGrantID)
+            } else {
+                Section("Sharing and hosted citations") { NativeShareAvailabilityView() }
+            }
+
+            Section("Local citation receipts") {
+                if let chats = deviceServices?.chats {
+                    NativeLocalCitationStatus(chats: chats).id(chats.ownerID)
+                } else {
+                    Text("Local chat storage is unavailable.").foregroundStyle(.secondary)
+                }
+            }
+
+            Section("Saved accounts on this Mac") {
+                if connection.accounts.isEmpty {
+                    Text(connection.phase == .loading ? "Reading account metadata…" : "No saved accounts.")
+                        .foregroundStyle(Spectrum.secondary)
+                    if connection.canReloadSavedAccounts {
+                        Button("Retry loading saved accounts") { connection.loadAccounts() }
+                    }
+                }
+                ForEach(connection.accounts, id: \.key) { account in
+                    HStack(alignment: .center) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(account.session.account.displayName)
+                            Text(account.session.issuer.rawValue)
+                                .font(.caption)
+                                .foregroundStyle(Spectrum.secondary)
+                                .lineLimit(1)
+                                .help(account.session.issuer.rawValue)
+                        }
+                        Spacer()
+                        if connection.connected?.key == account.key {
+                            Text("Connected").font(.caption).foregroundStyle(Spectrum.success)
+                        } else {
+                            Button("Reconnect") { connection.reconnect(account) }
+                                .disabled(connection.isBusy)
+                            Button("Remove", role: .destructive) { removal.request(account) }
+                                .disabled(connection.isBusy)
+                        }
+                    }
+                }
+                Text("Credentials stay in this Mac’s Keychain. Reconnecting verifies the saved session with the server before granting account access.")
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .task { connection.loadAccounts() }
+        .onChange(of: connection.serverAddress) { serverDraft = nil }
+        .onChange(of: connection.pendingServerSwitch?.id) { _, id in
+            showsServerSwitch = id != nil
+        }
+        .confirmationDialog(connection.pendingServerSwitch?.title ?? "Switch server?",
+                            isPresented: $showsServerSwitch, titleVisibility: .visible,
+                            presenting: connection.pendingServerSwitch) { request in
+            Button("Switch server", role: .destructive) {
+                serverDraft = nil
+                connection.confirmServerSwitch(request)
+            }
+            Button("Cancel", role: .cancel) {
+                serverDraft = nil
+                connection.cancelServerSwitch(request)
+            }
+        } message: { request in
+            Text(request.message)
+        }
+        .confirmationDialog("Remove saved account from this Mac?", isPresented: $removal.isPresented) {
+            Button("Remove saved account", role: .destructive) {
+                if let account = removal.confirm() { connection.removeSavedAccount(account) }
+            }
+            Button("Cancel", role: .cancel) { removal.cancel() }
+        } message: {
+            Text("This removes its saved credential and account metadata from this Mac. It does not delete project files or sign out browser tabs. An existing server session can remain valid until expiry.")
+        }
+    }
+
+    private func syncDate(_ date: Date?) -> String {
+        date?.formatted(date: .abbreviated, time: .shortened) ?? "Never"
+    }
+}
+
+struct NativeChatSyncAccountControl: View {
+    let connection: NativeConnectionStore
+    let driver: NativeChatSyncDriver
+    let library: NativeChatLibraryService?
+
+    var body: some View {
+        Toggle("Sync chats with this account", isOn: Binding(get: { driver.enabled }, set: {
+            driver.setEnabled($0, connection: connection, library: library)
+        }))
+        .disabled(connection.isBusy || connection.connected == nil || driver.isEnabling || driver.isSyncing ||
+                  library?.usesFolderStorage != true)
+
+        if let notice = driver.notice ?? disabledReason {
+            Text(notice)
+                .foregroundStyle(Spectrum.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings.chatSync.status")
+        }
+        if driver.signInAgainIssuer != nil {
+            Button("Sign in again") { driver.signInAgain(connection: connection) }
+                .disabled(connection.isBusy)
+        }
+    }
+
+    private var disabledReason: String? {
+        if connection.isBusy { return "An account operation is in progress. Try again when it finishes." }
+        if driver.isSyncing { return "Chat sync is in progress." }
+        if library?.usesFolderStorage != true { return "Local chat storage is unavailable." }
+        return nil
+    }
+}
+
+private struct NativeHostedAccountDetails: View {
+    let hosted: NativeHostedSession
+    let accountIsBusy: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProjectFileOriginLabel(.hosted, showsDetail: true)
+            if let handshake = hosted.handshake {
+                LabeledContent("Server version", value: handshake.serverVersion)
+                LabeledContent("Hosted protocol", value: String(handshake.protocolVersion))
+                LabeledContent("Supported client protocols", value: "\(handshake.minClientProtocol)–\(handshake.maxClientProtocol)")
+                LabeledContent("Hosted capabilities", value: handshake.capabilities.joined(separator: ", "))
+            } else {
+                LabeledContent("Server version", value: "Not negotiated")
+            }
+            Button(hosted.isRunning ? "Checking hosted protocol…" : "Check hosted protocol") {
+                hosted.checkConnection(checkEvents: false)
+            }
+            .disabled(accountIsBusy || hosted.isRunning || hosted.isBlocked)
+            .accessibilityHint("Checks compatibility using this account session.")
+            if let notice = hosted.notice {
+                Label(notice, systemImage: hosted.hasError ? "exclamationmark.triangle" : "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(hosted.hasError ? Spectrum.danger : Spectrum.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Hosted connection details")
+    }
+}
+
+/// SwiftUI can dismiss a confirmation before invoking its selected action.
+/// Presentation changes must not discard the action's exact account target.
+struct NativeAccountRemovalState {
+    var isPresented = false
+    private(set) var pending: NativeStoredAccount?
+    mutating func request(_ account: NativeStoredAccount) { pending = account; isPresented = true }
+    mutating func confirm() -> NativeStoredAccount? {
+        let account = pending
+        cancel()
+        return account
+    }
+    mutating func cancel() { pending = nil; isPresented = false }
+}

@@ -1,0 +1,42 @@
+.content {
+  display: grid;
+  align-content: start;
+  gap: var(--spectrum-space-md);
+}
+
+.rows {
+  margin: 0;
+  padding-inline: var(--spectrum-space-md);
+  border-radius: var(--spectrum-radius-lg);
+  background: var(--spectrum-raised);
+  color: var(--spectrum-text);
+  font-size: var(--spectrum-type-control);
+}
+
+.rows > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  align-items: baseline;
+  gap: var(--spectrum-space-md);
+  min-height: 44px;
+  padding-block: var(--spectrum-space-sm);
+}
+
+.rows > div + div { border-top: 1px solid var(--spectrum-separator); }
+.rows dt { font-weight: 600; }
+.rows dd { display: grid; gap: 4px; margin: 0; overflow-wrap: anywhere; }
+.rows dd :is(span, small) { color: var(--spectrum-secondary); }
+.rows dd small { font-size: var(--spectrum-type-caption); }
+
+.export {
+  justify-self: start;
+  min-height: 44px;
+  padding-inline: var(--spectrum-space-md);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--spectrum-radius-sm);
+  background: var(--surface-hover);
+  color: var(--spectrum-text);
+  cursor: pointer;
+}
+
+.export:disabled { color: var(--spectrum-secondary); cursor: default; }

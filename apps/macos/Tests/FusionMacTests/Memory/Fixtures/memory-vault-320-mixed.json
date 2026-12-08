@@ -1,0 +1,70 @@
+{
+  "kind": "fusion.memory-vault",
+  "version": 1,
+  "exportedAt": "2026-11-14T12:34:56.000Z",
+  "directories": [
+    "workspaces/source/Folder"
+  ],
+  "documents": [
+    {
+      "path": "shared/Shared.md",
+      "size": 62,
+      "updatedAt": 1700000000000,
+      "hash": "8d7799e9db408b11519177c7c112df6d44d387d88a27c5d40249e4379ed7f810",
+      "content": "# Shared fixture\nShared preload excluded in mapped workspace.\n"
+    },
+    {
+      "path": "workspaces/source/Folder/Text.txt",
+      "size": 11,
+      "updatedAt": 1700000000000,
+      "hash": "37d3f63b140d737e82b8108a97a227157f5e38ecfa626e96c907e544972baf30",
+      "content": "Plain text\n"
+    },
+    {
+      "path": "workspaces/source/Folder/Data.json",
+      "size": 19,
+      "updatedAt": 1700000000000,
+      "hash": "cb8daed7b30399a1c3c8b83b3b7bee4b774a30fc389afc1d375e4c23a3cc4ae8",
+      "content": "{\"synthetic\":true}\n"
+    },
+    {
+      "path": "workspaces/source/Folder/Configuration.yaml",
+      "size": 16,
+      "updatedAt": 1700000000000,
+      "hash": "598d9ba1f101220d49c5756a499e632f27829ac47bbb4c5d0504df832c501c91",
+      "content": "synthetic: true\n"
+    },
+    {
+      "path": "workspaces/source/Folder/Other.yml",
+      "size": 14,
+      "updatedAt": 1700000000000,
+      "hash": "65228ee0b67abe976d6ae1e31d8d1f668af62399fec58dfb66eb5c47582f9fde",
+      "content": "fixture: true\n"
+    }
+  ],
+  "workspaceConfigs": [
+    {
+      "workspaceKey": "source",
+      "config": {
+        "version": 1,
+        "includeShared": false,
+        "selectedPaths": [
+          "shared/Shared.md",
+          "workspaces/source/Folder/Data.json",
+          "workspaces/source/Folder/Text.txt"
+        ],
+        "defaultWriteFolder": "workspaces/source/Folder",
+        "workspacePresentation": {
+          "label": "Synthetic workspace",
+          "archived": true
+        }
+      }
+    }
+  ],
+  "stats": {
+    "directories": 1,
+    "documents": 5,
+    "revisions": 0,
+    "bytes": 122
+  }
+}

@@ -1,0 +1,268 @@
+import Foundation
+import FusionCore
+import Observation
+
+/// Negotiation belongs to one verified native session, never to the server or account globally.
+@MainActor @Observable
+final class NativeHostedSession {
+    let credentialKey: NativeCredentialKey
+    private(set) var handshake: NativeHostedHandshake?
+    private(set) var isBlocked = false
+    private(set) var isRunning = false
+    private(set) var notice: String?
+    private(set) var hasError = false
+    private(set) var receivedReady = false
+    private(set) var receivedFinish = false
+    private(set) var vaultGrantID = UUID()
+    private(set) var vaultServiceDisabled = false
+    private(set) var chatSyncGrantID = UUID()
+    @ObservationIgnored private var chatSyncLease = NativeMemoryVault.Lease()
+    private(set) var shareGrantID = UUID()
+    private(set) var shareServiceDisabled = false
+    @ObservationIgnored private var shareLease = NativeMemoryVault.Lease()
+    @ObservationIgnored private var shareGrant: NativeSessionGrant?
+    @ObservationIgnored private var vaultLease = NativeMemoryVault.Lease()
+    @ObservationIgnored private var grant: NativeSessionGrant?
+    @ObservationIgnored private let client: any NativeHostedHandshaking
+    @ObservationIgnored private let stream: any NativeHostedEventStreaming
+    @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private var operationID: UUID?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    init(grant: NativeSessionGrant,
+         client: any NativeHostedHandshaking = URLSessionNativeHostedHandshakeClient(),
+         stream: any NativeHostedEventStreaming = URLSessionNativeHostedEventClient(),
+         now: @escaping @Sendable () -> Date = { Date() }) {
+        self.grant = grant
+        credentialKey = grant.session.credentialKey
+        self.client = client; self.stream = stream; self.now = now
+    }
+
+    func update(_ grant: NativeSessionGrant) {
+        guard self.grant != nil, grant.session.credentialKey == credentialKey else { invalidate(); return }
+        cancel()
+        revokeVaultAccess()
+        revokeChatSyncAccess()
+        self.grant = grant
+    }
+
+    func invalidate() {
+        cancel()
+        revokeVaultAccess()
+        revokeChatSyncAccess()
+        revokeShareAccess()
+        grant = nil
+    }
+
+    var advertisesVaultSync: Bool {
+        !isBlocked && !vaultServiceDisabled && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains(NativeSession.vaultSyncCapability) == true
+    }
+
+    var advertisesChatSync: Bool {
+        !isBlocked && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains(NativeSession.chatSyncCapability) == true
+    }
+
+    var hasCurrentChatSyncConsent: Bool {
+        _ = chatSyncGrantID
+        return grant?.session.hasChatSyncConsent == true && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    var canRequestChatSyncConsent: Bool {
+        advertisesChatSync && !hasCurrentChatSyncConsent && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    func chatSyncClient(transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport()) -> NativeChatSyncClient? {
+        guard advertisesChatSync, hasCurrentChatSyncConsent, let grant else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(lease: chatSyncLease, deadline: grant.session.expiresAt, now: now)
+#if FUSION_QA_PROFILE
+        let transport = NativeChatSyncLoopbackQA.transport ?? transport
+#endif
+        return .init(grant: grant, transport: transport, authorize: { try publication.active {} },
+                     now: now, publication: publication)
+    }
+
+    private func revokeChatSyncAccess() {
+        chatSyncLease.revoke()
+        chatSyncLease = NativeMemoryVault.Lease()
+        chatSyncGrantID = UUID()
+    }
+
+    var hasCurrentVaultConsent: Bool {
+        _ = vaultGrantID
+        return grant?.session.hasVaultSyncConsent == true && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    var canRequestVaultSyncConsent: Bool {
+        advertisesVaultSync && !hasCurrentVaultConsent && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    func vaultAccess(transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
+                     verifySelection: @escaping @MainActor @Sendable () throws -> Void = {},
+                     selectionLease: NativeMemoryVault.Lease? = nil) -> VaultAccess? {
+        guard advertisesVaultSync, hasCurrentVaultConsent, let grant, let handshake else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(lease: vaultLease, deadline: grant.session.expiresAt, now: now)
+        return VaultAccess(key: credentialKey.account, generation: vaultGrantID, publication: publication,
+            client: NativeVaultSyncClient(grant: grant, handshake: handshake, handshakeIssuer: credentialKey.account.issuer,
+                transport: transport, now: now, verifySelection: verifySelection, authorize: {
+                    if let selectionLease { try selectionLease.active { try publication.active {} } }
+                    else { try publication.active {} }
+                }))
+    }
+
+    func disableVaultSync(_ accessID: UUID) {
+        guard accessID == vaultGrantID else { return }
+        vaultServiceDisabled = true
+        revokeVaultAccess()
+    }
+
+    private func revokeVaultAccess() {
+        vaultLease.revoke()
+        vaultLease = NativeMemoryVault.Lease()
+        vaultGrantID = UUID()
+    }
+
+    var advertisesSharing: Bool {
+        !isBlocked && !shareServiceDisabled && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains(NativeSession.shareCapability) == true
+    }
+
+    var hasCurrentShareConsent: Bool {
+        _ = shareGrantID
+        guard let shareGrant, let grant else { return false }
+        return min(shareGrant.session.expiresAt, grant.session.expiresAt) > now()
+    }
+
+    var canRequestShareConsent: Bool {
+        advertisesSharing && !hasCurrentShareConsent && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    func installShareConsent(_ candidate: NativeSessionGrant) -> Bool {
+        guard canRequestShareConsent, candidate.session.hasShareConsent, candidate.session.expiresAt > now(),
+              candidate.session.issuer == credentialKey.account.issuer,
+              candidate.session.account.ownerId.utf8.elementsEqual(credentialKey.account.ownerId.utf8),
+              candidate.session.sessionId != credentialKey.sessionId else { return false }
+        revokeShareAccess()
+        shareGrant = candidate
+        return true
+    }
+
+    func shareAccess(transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport()) -> ShareAccess? {
+        guard advertisesSharing, hasCurrentShareConsent, let shareGrant, let grant, let handshake else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(lease: shareLease,
+            deadline: min(shareGrant.session.expiresAt, grant.session.expiresAt), now: now)
+        return ShareAccess(generation: shareGrantID,
+            client: NativeShareClient(grant: shareGrant, handshake: handshake, handshakeIssuer: credentialKey.account.issuer,
+                transport: transport, now: now, authorize: { try publication.active {} }))
+    }
+
+    func disableSharing(_ accessID: UUID) {
+        guard accessID == shareGrantID else { return }
+        shareServiceDisabled = true
+        revokeShareAccess()
+    }
+
+    func expireSharing(_ accessID: UUID) {
+        guard accessID == shareGrantID else { return }
+        revokeShareAccess()
+    }
+
+    func presentShareError(_ error: Error, generation: UUID) -> String? {
+        guard !(error is CancellationError), generation == shareGrantID else { return nil }
+        let rejection = error as? NativeShareError ?? .unavailable
+        switch rejection {
+        case .serviceDisabled: disableSharing(generation)
+        case .consentRequired, .unauthorized, .forbidden: expireSharing(generation)
+        default: break
+        }
+        return rejection.localizedDescription
+    }
+
+    private func revokeShareAccess() {
+        shareLease.revoke()
+        shareLease = NativeMemoryVault.Lease()
+        shareGrantID = UUID()
+        shareGrant = nil
+    }
+
+    struct ShareAccess: Sendable {
+        let generation: UUID
+        let client: NativeShareClient
+    }
+
+    struct VaultAccess: Sendable {
+        let key: NativeAccountKey
+        let generation: UUID
+        let publication: NativeMemoryVault.ImportPublication
+        let client: NativeVaultSyncClient
+    }
+
+    func cancel() {
+        if isRunning { notice = "Hosted check cancelled." }
+        operationID = nil
+        task?.cancel()
+        task = nil
+        isRunning = false
+    }
+
+    /// The native bearer authorizes this event check only; it grants no hosted chat authority.
+    func checkConnection(checkEvents: Bool = true) {
+        guard !isRunning, !isBlocked else { return }
+        guard let grant, grant.session.expiresAt > now() else {
+            notice = NativeHostedError.sessionUnavailable.localizedDescription; hasError = true
+            return
+        }
+        let id = UUID()
+        operationID = id; isRunning = true
+        receivedReady = false; receivedFinish = false; hasError = false
+        notice = handshake == nil ? "Negotiating hosted protocol…" : "Checking hosted event stream…"
+        task = Task {
+            do {
+                if handshake == nil {
+                    let value = try await client.handshake(issuer: grant.session.issuer, accessToken: grant.accessToken)
+                    try check(id)
+                    handshake = value
+                    if let error = value.incompatibility { throw error }
+                }
+                guard let handshake, handshake.isCompatible else { throw NativeHostedError.updateRequired }
+                if checkEvents {
+                    guard handshake.capabilities.contains("hosted-events") else { throw NativeHostedError.invalidResponse }
+                    try check(id)
+                    notice = "Checking hosted event stream…"
+                    try await stream.events(issuer: grant.session.issuer, accessToken: grant.accessToken) { [weak self] event in
+                        try await self?.receive(event, operationID: id)
+                    }
+                    try check(id)
+                    guard receivedReady, receivedFinish else { throw NativeHostedError.invalidResponse }
+                }
+                notice = "Hosted protocol verified. Account access only."
+            } catch {
+                guard operationID == id else { return }
+                if (error as? NativeHostedError)?.requiresUpdate == true { isBlocked = true }
+                hasError = !(error is CancellationError)
+                notice = error is CancellationError ? "Hosted check cancelled." :
+                    (error as? NativeHostedStreamError)?.localizedDescription ??
+                    ((error as? NativeHostedError) ?? .unavailable).localizedDescription
+            }
+            guard operationID == id else { return }
+            operationID = nil; task = nil; isRunning = false
+        }
+    }
+
+    func waitForCurrentOperation() async { await task?.value }
+
+    private func check(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard operationID == id, let grant else { throw CancellationError() }
+        guard grant.session.expiresAt > now() else { throw NativeHostedError.sessionUnavailable }
+    }
+
+    private func receive(_ event: NativeHostedEvent, operationID id: UUID) throws {
+        try check(id)
+        switch event {
+        case .ready: receivedReady = true
+        case .finish: receivedFinish = true
+        }
+    }
+}

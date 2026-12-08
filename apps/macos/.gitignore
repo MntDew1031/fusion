@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+dist/
+.cache/
+*.log
+Support/SigningIdentity.local

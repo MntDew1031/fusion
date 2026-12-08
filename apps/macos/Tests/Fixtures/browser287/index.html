@@ -1,0 +1,5 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Fusion browser fixture</title>
+<h1>Fusion browser fixture</h1>
+<nav><a href="/link" id="same-tab">Same-tab link</a> <a href="/link" target="_blank" rel="noopener" id="new-tab">New-tab link</a> <a href="/form">Safe form</a> <a href="/popup">Popup</a> <a href="/download">Download</a> <a href="/permission">Permissions</a> <a href="/request-safe">Safe request</a> <a href="/fake-password">Fake password</a> <a href="/captcha">Visible CAPTCHA</a></nav>
+<p id="delayed">Waiting for delayed text</p><script>setTimeout(() => { document.getElementById('delayed').textContent = 'Delayed text ready'; }, 600);</script>
+<div style="height:1000px" aria-hidden="true"></div><p id="scroll-end">Scroll destination</p>

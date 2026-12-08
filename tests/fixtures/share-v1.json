@@ -1,0 +1,89 @@
+{
+  "createShareRequest": {
+    "confirmation": "CREATE SHARE LINK",
+    "threadId": "11111111-1111-4111-8111-111111111111",
+    "title": "A fictional garden plan",
+    "messages": [
+      {"role": "user", "text": "Suggest three herbs for a sunny windowsill."},
+      {"role": "assistant", "text": "Try basil, thyme, and rosemary."}
+    ],
+    "expiration": "week"
+  },
+  "createShareStatus": 201,
+  "createShareResponse": {
+    "share": {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "threadId": "11111111-1111-4111-8111-111111111111",
+      "title": "A fictional garden plan",
+      "createdAt": "2026-11-19T12:00:00.000Z",
+      "updatedAt": "2026-11-19T12:00:00.000Z",
+      "expiresAt": "2026-11-26T12:00:00.000Z",
+      "viewerPath": "/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "listSharesStatus": 200,
+  "listSharesResponse": {
+    "shares": [
+      {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "title": "A fictional garden plan",
+        "createdAt": "2026-11-19T12:00:00.000Z",
+        "updatedAt": "2026-11-19T12:00:00.000Z",
+        "expiresAt": "2026-11-26T12:00:00.000Z",
+        "viewerPath": "/share/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ]
+  },
+  "revokeShareRequest": {"id": "22222222-2222-4222-8222-222222222222"},
+  "revokeShareStatus": 204,
+  "retentionRequest": {"retentionDays": 7},
+  "cleanupExpiredRequest": {"scope": "expired"},
+  "cleanupAllRequest": {"scope": "all", "confirmation": "DELETE CITATION EVIDENCE"},
+  "storageStatus": 200,
+  "storageResponse": {
+    "storage": {
+      "retentionDays": 30,
+      "allowedRetentionDays": [7, 30, 90],
+      "recordCount": 2,
+      "sourceCount": 3,
+      "usedBytes": 1200,
+      "maxRecords": 500,
+      "maxBytes": 67108864,
+      "oldestAt": "2026-11-17T12:00:00.000Z",
+      "newestAt": "2026-11-18T12:00:00.000Z"
+    }
+  },
+  "storageChangeStatus": 200,
+  "storageChangeResponse": {
+    "storage": {
+      "retentionDays": 7,
+      "allowedRetentionDays": [7, 30, 90],
+      "recordCount": 1,
+      "sourceCount": 1,
+      "usedBytes": 400,
+      "maxRecords": 500,
+      "maxBytes": 67108864,
+      "oldestAt": "2026-11-18T12:00:00.000Z",
+      "newestAt": "2026-11-18T12:00:00.000Z"
+    },
+    "removedRecords": 1,
+    "removedBytes": 800
+  },
+  "conflictStatus": 409,
+  "conflictResponse": {
+    "protocolVersion": 1,
+    "error": {
+      "code": "share_conflict",
+      "message": "The share cannot be created because a link already exists or the active-link limit was reached.",
+      "retryable": false
+    }
+  },
+  "disabledStatus": 404,
+  "disabledResponse": {
+    "error": {
+      "code": "share_disabled",
+      "message": "Hosted sharing and citation controls are disabled."
+    }
+  }
+}

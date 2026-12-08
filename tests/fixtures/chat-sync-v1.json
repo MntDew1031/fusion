@@ -1,0 +1,254 @@
+{
+  "chat": {
+    "kind": "chat",
+    "chatId": "fixture-chat",
+    "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+    "title": "Synthetic sync chat",
+    "createdAt": 1795262400000,
+    "updatedAt": 1795262400000,
+    "pinned": false,
+    "archived": false
+  },
+  "message": {
+    "kind": "message",
+    "chatId": "fixture-chat",
+    "messageId": "fixture-message",
+    "createdAt": 1795262400001,
+    "role": "assistant",
+    "text": "Synthetic assistant response.",
+    "reasoningSummary": "A short approved summary.",
+    "citations": [
+      {
+        "label": "Example reference",
+        "url": "https://example.test/reference"
+      }
+    ],
+    "toolSummaries": [
+      "Inspected the synthetic fixture."
+    ],
+    "attachments": [
+      {
+        "fileName": "example.txt",
+        "size": 12
+      }
+    ]
+  },
+  "tombstone": {
+    "kind": "tombstone",
+    "chatId": "fixture-chat",
+    "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "deletedAt": 1795262400002
+  },
+  "batchRequest": {
+    "action": "batch",
+    "operationId": "1795262400000:00000000-0000-4000-8000-000000000001",
+    "changes": [
+      {
+        "kind": "write",
+        "expectedRevision": null,
+        "entry": {
+          "kind": "chat",
+          "chatId": "fixture-chat",
+          "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+          "title": "Synthetic sync chat",
+          "createdAt": 1795262400000,
+          "updatedAt": 1795262400000,
+          "pinned": false,
+          "archived": false
+        }
+      },
+      {
+        "kind": "write",
+        "expectedRevision": null,
+        "entry": {
+          "kind": "message",
+          "chatId": "fixture-chat",
+          "messageId": "fixture-message",
+          "createdAt": 1795262400001,
+          "role": "assistant",
+          "text": "Synthetic assistant response.",
+          "reasoningSummary": "A short approved summary.",
+          "citations": [
+            {
+              "label": "Example reference",
+              "url": "https://example.test/reference"
+            }
+          ],
+          "toolSummaries": [
+            "Inspected the synthetic fixture."
+          ],
+          "attachments": [
+            {
+              "fileName": "example.txt",
+              "size": 12
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "batchResponse": {
+    "results": [
+      {
+        "status": "applied",
+        "chatId": "fixture-chat",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "status": "applied",
+        "chatId": "fixture-chat",
+        "messageId": "fixture-message"
+      }
+    ]
+  },
+  "feedQuery": {
+    "limit": "50"
+  },
+  "feedResponse": {
+    "changes": [
+      {
+        "sequence": 1,
+        "entry": {
+          "kind": "chat",
+          "chatId": "fixture-chat",
+          "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+          "title": "Synthetic sync chat",
+          "createdAt": 1795262400000,
+          "updatedAt": 1795262400000,
+          "pinned": false,
+          "archived": false
+        }
+      },
+      {
+        "sequence": 2,
+        "entry": {
+          "kind": "message",
+          "chatId": "fixture-chat",
+          "messageId": "fixture-message",
+          "createdAt": 1795262400001,
+          "role": "assistant",
+          "text": "Synthetic assistant response.",
+          "reasoningSummary": "A short approved summary.",
+          "citations": [
+            {
+              "label": "Example reference",
+              "url": "https://example.test/reference"
+            }
+          ],
+          "toolSummaries": [
+            "Inspected the synthetic fixture."
+          ],
+          "attachments": [
+            {
+              "fileName": "example.txt",
+              "size": 12
+            }
+          ]
+        }
+      }
+    ],
+    "cursor": "00000000-0000-4000-8000-000000000003:2",
+    "hasMore": false
+  },
+  "snapshotQuery": {
+    "snapshot": "1",
+    "limit": "1"
+  },
+  "snapshotFirstPage": {
+    "snapshotId": "00000000-0000-4000-8000-000000000002",
+    "capturedAt": 1795262400000,
+    "expiresAt": 1795263300000,
+    "entries": [
+      {
+        "kind": "chat",
+        "chatId": "fixture-chat",
+        "revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "title": "Synthetic sync chat",
+        "createdAt": 1795262400000,
+        "updatedAt": 1795262400000,
+        "pinned": false,
+        "archived": false
+      }
+    ],
+    "hasMore": true,
+    "nextPageToken": "00000000-0000-4000-8000-000000000002:1",
+    "cursor": null
+  },
+  "snapshotFinalPage": {
+    "snapshotId": "00000000-0000-4000-8000-000000000002",
+    "capturedAt": 1795262400000,
+    "expiresAt": 1795263300000,
+    "entries": [
+      {
+        "kind": "message",
+        "chatId": "fixture-chat",
+        "messageId": "fixture-message",
+        "createdAt": 1795262400001,
+        "role": "assistant",
+        "text": "Synthetic assistant response.",
+        "reasoningSummary": "A short approved summary.",
+        "citations": [
+          {
+            "label": "Example reference",
+            "url": "https://example.test/reference"
+          }
+        ],
+        "toolSummaries": [
+          "Inspected the synthetic fixture."
+        ],
+        "attachments": [
+          {
+            "fileName": "example.txt",
+            "size": 12
+          }
+        ]
+      }
+    ],
+    "hasMore": false,
+    "nextPageToken": null,
+    "cursor": "00000000-0000-4000-8000-000000000003:2"
+  },
+  "operationQuery": {
+    "operationId": "1795262400000:00000000-0000-4000-8000-000000000001"
+  },
+  "operationResponse": {
+    "operationId": "1795262400000:00000000-0000-4000-8000-000000000001",
+    "status": "completed",
+    "httpStatus": 200,
+    "result": {
+      "results": [
+        {
+          "status": "applied",
+          "chatId": "fixture-chat",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "status": "applied",
+          "chatId": "fixture-chat",
+          "messageId": "fixture-message"
+        }
+      ]
+    }
+  },
+  "feedGap": {
+    "error": {
+      "code": "feed_gap",
+      "message": "Capture a full chat snapshot.",
+      "recovery": "full_resync"
+    }
+  },
+  "requestLimit": {
+    "error": {
+      "code": "request_limit",
+      "message": "The sync request exceeds 1 MB."
+    }
+  },
+  "nativeErrorResponse": {
+    "protocolVersion": 1,
+    "error": {
+      "code": "invalid_request",
+      "message": "The native authentication request is invalid.",
+      "retryable": false
+    }
+  }
+}

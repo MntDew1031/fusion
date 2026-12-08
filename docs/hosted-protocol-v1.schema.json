@@ -1,0 +1,411 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fusion:hosted-protocol:v1",
+  "title": "Fusion hosted protocol v1",
+  "oneOf": [
+    {"$ref": "#/$defs/handshake"},
+    {"$ref": "#/$defs/refusal"},
+    {"$ref": "#/$defs/event"}
+  ],
+  "$defs": {
+    "handshake": {
+      "type": "object",
+      "required": [
+        "serverVersion",
+        "protocolVersion",
+        "minClientProtocol",
+        "maxClientProtocol",
+        "capabilities"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "serverVersion": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(?:development|(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?)$"
+        },
+        "protocolVersion": {"const": 1},
+        "minClientProtocol": {"const": 1},
+        "maxClientProtocol": {"const": 1},
+        "capabilities": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"},
+          "uniqueItems": true,
+          "allOf": [
+            {"contains": {"const": "hosted-events"}},
+            {"contains": {"const": "typed-chat-events"}}
+          ]
+        }
+      }
+    },
+    "refusal": {
+      "type": "object",
+      "required": ["protocolVersion", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "protocolVersion": {"const": 1},
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "retryable"],
+          "additionalProperties": false,
+          "properties": {
+            "code": {"const": "unsupported_protocol"},
+            "message": {
+              "const": "This native protocol version is not supported."
+            },
+            "retryable": {"const": false}
+          }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["protocol", "type", "id", "seq", "payload"],
+      "additionalProperties": true,
+      "properties": {
+        "protocol": {"const": 1},
+        "type": {
+          "enum": [
+            "ready",
+            "start-step",
+            "finish-step",
+            "start",
+            "finish",
+            "abort",
+            "message-metadata",
+            "error",
+            "text-start",
+            "text-end",
+            "reasoning-start",
+            "reasoning-end",
+            "text-delta",
+            "reasoning-delta",
+            "tool-input-start",
+            "tool-input-delta",
+            "tool-input-available",
+            "tool-input-error",
+            "tool-approval-request",
+            "tool-output-available",
+            "tool-output-error",
+            "tool-output-denied",
+            "source-url",
+            "source-document",
+            "file",
+            "data",
+            "unsupported"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[1-9][0-9]*$"
+        },
+        "seq": {"type": "integer", "minimum": 1},
+        "payload": {"type": "object"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "type": {"enum": ["ready", "start-step", "finish-step"]},
+            "payload": {"type": "object", "additionalProperties": true}
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "start"},
+            "payload": {
+              "type": "object",
+              "properties": {
+                "messageId": {"type": "string"},
+                "messageMetadata": true
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "finish"},
+            "payload": {
+              "type": "object",
+              "properties": {
+                "finishReason": {
+                  "enum": ["stop", "length", "content-filter", "tool-calls", "error", "other"]
+                },
+                "messageMetadata": true
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "abort"},
+            "payload": {
+              "type": "object",
+              "properties": {"reason": {"type": "string"}},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "message-metadata"},
+            "payload": {
+              "type": "object",
+              "required": ["messageMetadata"],
+              "properties": {"messageMetadata": true},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "error"},
+            "payload": {
+              "type": "object",
+              "required": ["errorText"],
+              "properties": {"errorText": {"type": "string"}},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "text-start",
+                "text-end",
+                "reasoning-start",
+                "reasoning-end"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "required": ["id"],
+              "properties": {"id": {"type": "string"}},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"enum": ["text-delta", "reasoning-delta"]},
+            "payload": {
+              "type": "object",
+              "required": ["id", "delta"],
+              "properties": {"id": {"type": "string"}, "delta": {"type": "string"}},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-input-start"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "toolName"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "toolName": {"type": "string"},
+                "providerExecuted": {"type": "boolean"},
+                "dynamic": {"type": "boolean"},
+                "title": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-input-delta"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "inputTextDelta"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "inputTextDelta": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-input-available"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "toolName", "input"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "toolName": {"type": "string"},
+                "input": true,
+                "providerExecuted": {"type": "boolean"},
+                "dynamic": {"type": "boolean"},
+                "title": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-input-error"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "toolName", "input", "errorText"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "toolName": {"type": "string"},
+                "input": true,
+                "errorText": {"type": "string"},
+                "providerExecuted": {"type": "boolean"},
+                "dynamic": {"type": "boolean"},
+                "title": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-approval-request"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "approvalId"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "approvalId": {"type": "string"},
+                "signature": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-output-available"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "output"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "output": true,
+                "providerExecuted": {"type": "boolean"},
+                "dynamic": {"type": "boolean"},
+                "preliminary": {"type": "boolean"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-output-error"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId", "errorText"],
+              "properties": {
+                "toolCallId": {"type": "string"},
+                "errorText": {"type": "string"},
+                "providerExecuted": {"type": "boolean"},
+                "dynamic": {"type": "boolean"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "tool-output-denied"},
+            "payload": {
+              "type": "object",
+              "required": ["toolCallId"],
+              "properties": {"toolCallId": {"type": "string"}},
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "source-url"},
+            "payload": {
+              "type": "object",
+              "required": ["sourceId", "url"],
+              "properties": {
+                "sourceId": {"type": "string"},
+                "url": {"type": "string"},
+                "title": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "source-document"},
+            "payload": {
+              "type": "object",
+              "required": ["sourceId", "mediaType", "title"],
+              "properties": {
+                "sourceId": {"type": "string"},
+                "mediaType": {"type": "string"},
+                "title": {"type": "string"},
+                "filename": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "file"},
+            "payload": {
+              "type": "object",
+              "required": ["url", "mediaType"],
+              "properties": {
+                "url": {"type": "string"},
+                "mediaType": {"type": "string"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "data"},
+            "payload": {
+              "type": "object",
+              "required": ["partType", "data"],
+              "properties": {
+                "partType": {
+                  "type": "string",
+                  "pattern": "^data-[A-Za-z0-9._-]{1,115}$"
+                },
+                "data": true,
+                "id": {"type": "string"},
+                "transient": {"type": "boolean"}
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "type": {"const": "unsupported"},
+            "payload": {
+              "type": "object",
+              "required": ["originalType"],
+              "properties": {
+                "originalType": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]{1,120}$"
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        }
+      ]
+    }
+  }
+}

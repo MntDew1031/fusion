@@ -1,0 +1,732 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fusion:vault-sync:v1",
+  "title": "Fusion Memory Vault sync v1",
+  "oneOf": [
+    {"$ref":"#/$defs/noteQuery"},
+    {"$ref":"#/$defs/feedQuery"},
+    {"$ref":"#/$defs/snapshotQuery"},
+    {"$ref":"#/$defs/snapshotResponse"},
+    {"$ref":"#/$defs/archiveQuery"},
+    {"$ref":"#/$defs/archivePage"},
+    {"$ref":"#/$defs/operationQuery"},
+    {"$ref":"#/$defs/operationResponse"},
+    {"$ref":"#/$defs/operationCheckpointResponse"},
+    {"$ref":"#/$defs/settingsQuery"},
+    {"$ref":"#/$defs/authorityResponse"},
+    {"$ref":"#/$defs/setSourceOfTruthRequest"},
+    {"$ref":"#/$defs/noteResponse"},
+    {"$ref":"#/$defs/feedResponse"},
+    {"$ref":"#/$defs/batchRequest"},
+    {"$ref":"#/$defs/batchResponse"},
+    {"$ref":"#/$defs/migrationPreviewRequest"},
+    {"$ref":"#/$defs/migrationApplyRequest"},
+    {"$ref":"#/$defs/migrationUndoRequest"},
+    {"$ref":"#/$defs/migrationPreviewResponse"},
+    {"$ref":"#/$defs/migrationApplyResponse"},
+    {"$ref":"#/$defs/migrationUndoResponse"},
+    {"$ref":"#/$defs/errorResponse"}
+  ],
+  "$defs": {
+    "operationId": {
+      "type":"string",
+      "pattern":"^[1-9][0-9]{12}:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "description":"Owner-bound ID; seven-day replay window, at most five minutes in the future. Exact UTF-8 request bytes bind the receipt."
+    },
+    "sourceOfTruth": {"enum":["mac","hosted"]},
+    "preferredResolution": {"enum":["review_mac","keep_hosted"]},
+    "authorityPair": {
+      "dependentRequired":{"sourceOfTruth":["preferredResolution"],"preferredResolution":["sourceOfTruth"]},
+      "if":{"required":["sourceOfTruth"],"properties":{"sourceOfTruth":{"const":"mac"}}},
+      "then":{"properties":{"preferredResolution":{"const":"review_mac"}}},
+      "else":{"properties":{"preferredResolution":{"const":"keep_hosted"}}}
+    },
+    "settingsQuery": {
+      "type":"object",
+      "properties":{"settings":{"const":"1"}},
+      "required":["settings"],
+      "additionalProperties":false
+    },
+    "authorityResponse": {
+      "type":"object",
+      "properties":{"sourceOfTruth":{"$ref":"#/$defs/sourceOfTruth"},"preferredResolution":{"$ref":"#/$defs/preferredResolution"}},
+      "required":["sourceOfTruth","preferredResolution"],
+      "additionalProperties":false,
+      "allOf":[{"$ref":"#/$defs/authorityPair"}]
+    },
+    "setSourceOfTruthRequest": {
+      "type":"object",
+      "properties":{
+        "action":{"const":"setSourceOfTruth"},
+        "operationId":{"$ref":"#/$defs/operationId"},
+        "expectedSourceOfTruth":{"$ref":"#/$defs/sourceOfTruth"},
+        "sourceOfTruth":{"$ref":"#/$defs/sourceOfTruth"}
+      },
+      "required":["action","operationId","expectedSourceOfTruth","sourceOfTruth"],
+      "additionalProperties":false
+    },
+    "operationQuery": {
+      "type":"object",
+      "properties":{"operationId":{"$ref":"#/$defs/operationId"},"checkpoint":{"const":"1"}},
+      "required":["operationId"],
+      "additionalProperties":false
+    },
+    "operationResponse": {
+      "type":"object",
+      "properties":{
+        "operationId":{"$ref":"#/$defs/operationId"},
+        "status":{"const":"completed"},
+        "httpStatus":{"enum":[200,404,409]},
+        "result":{"oneOf":[
+          {"$ref":"#/$defs/batchResponse"},{"$ref":"#/$defs/migrationApplyResponse"},
+          {"$ref":"#/$defs/migrationUndoResponse"},{"$ref":"#/$defs/authorityResponse"},{"$ref":"#/$defs/errorResponse"}
+        ]}
+      },
+      "required":["operationId","status","httpStatus","result"],
+      "additionalProperties":false
+    },
+    "operationCheckpointResponse": {
+      "type":"object",
+      "properties":{"operationId":{"$ref":"#/$defs/operationId"},"checkpointId":{"$ref":"#/$defs/ownerCheckpoint"}},
+      "required":["operationId","checkpointId"],
+      "additionalProperties":false
+    },
+    "snapshotPageToken": {"type":"string","minLength":1,"maxLength":100},
+    "snapshotQuery": {
+      "type":"object",
+      "properties":{
+        "snapshot":{"const":"1"},
+        "pageToken":{"$ref":"#/$defs/snapshotPageToken"},
+        "limit":{"type":"integer","minimum":1,"maximum":100}
+      },
+      "required":["snapshot"],
+      "additionalProperties":false
+    },
+    "snapshotResponse": {
+      "type":"object",
+      "properties":{
+        "snapshotId":{"$ref":"#/$defs/ownerCheckpoint"},
+        "capturedAt":{"type":"integer","minimum":0},
+        "expiresAt":{"type":"integer","minimum":0},
+        "notes":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/noteResponse/properties/note"}},
+        "hasMore":{"type":"boolean"},
+        "nextPageToken":{"anyOf":[{"$ref":"#/$defs/snapshotPageToken"},{"type":"null"}]},
+        "cursor":{"anyOf":[{"$ref":"#/$defs/cursor"},{"type":"null"}]}
+      },
+      "required":["snapshotId","capturedAt","expiresAt","notes","hasMore","nextPageToken","cursor"],
+      "additionalProperties":false,
+      "allOf":[{
+        "if":{"properties":{"hasMore":{"const":true}}},
+        "then":{"properties":{"cursor":{"type":"null"},"nextPageToken":{"$ref":"#/$defs/snapshotPageToken"},"notes":{"minItems":1}}},
+        "else":{"properties":{"cursor":{"$ref":"#/$defs/cursor"},"nextPageToken":{"type":"null"}}}
+      }],
+      "description":"Immutable owner snapshot, 15-minute lease; cursor is available only on the final page. Serialized page is bounded to 1,000,000 bytes."
+    },
+    "archiveQuery": {
+      "type":"object",
+      "properties":{
+        "archive":{"const":"1"},
+        "pageToken":{"$ref":"#/$defs/snapshotPageToken"},
+        "limit":{"type":"integer","minimum":1,"maximum":100}
+      },
+      "required":["archive"],
+      "additionalProperties":false
+    },
+    "archivePage": {
+      "type":"object",
+      "properties":{
+        "snapshotId":{"$ref":"#/$defs/snapshotResponse/properties/snapshotId"},
+        "capturedAt":{"$ref":"#/$defs/snapshotResponse/properties/capturedAt"},
+        "expiresAt":{"$ref":"#/$defs/snapshotResponse/properties/expiresAt"},
+        "hasMore":{"type":"boolean"},
+        "nextPageToken":{"$ref":"#/$defs/snapshotResponse/properties/nextPageToken"},
+        "cursor":{"$ref":"#/$defs/snapshotResponse/properties/cursor"},
+        "archive":{"$ref":"#/$defs/portableArchivePage"}
+      },
+      "required":["snapshotId","capturedAt","expiresAt","hasMore","nextPageToken","cursor","archive"],
+      "additionalProperties":false,
+      "allOf":[{
+        "if":{"properties":{"hasMore":{"const":true}}},
+        "then":{"properties":{"cursor":{"type":"null"},"nextPageToken":{"$ref":"#/$defs/snapshotPageToken"}}},
+        "else":{"properties":{"cursor":{"$ref":"#/$defs/cursor"},"nextPageToken":{"type":"null"}}}
+      }],
+      "description":"An immutable page of a portable archive. Concatenate directories, documents and workspaceConfigs, and combine history groups by path. Stats are totals for the entire capture."
+    },
+    "portableArchivePage": {
+      "type":"object",
+      "properties":{
+        "kind":{"const":"fusion.memory-vault"},
+        "version":{"const":1},
+        "exportedAt":{"type":"string","format":"date-time"},
+        "directories":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/directoryPath"}},
+        "documents":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/portableArchive/properties/documents/items"}},
+        "workspaceConfigs":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/portableArchive/properties/workspaceConfigs/items"}},
+        "history":{"type":"array","maxItems":100,"items":{"$ref":"#/$defs/portableArchive/properties/history/items"}},
+        "stats":{
+          "type":"object",
+          "properties":{
+            "directories":{"type":"integer","minimum":0,"maximum":10000},
+            "documents":{"type":"integer","minimum":0,"maximum":10000},
+            "revisions":{"type":"integer","minimum":0,"maximum":40000},
+            "bytes":{"type":"integer","minimum":0,"maximum":256000000}
+          },
+          "required":["directories","documents","revisions","bytes"],
+          "additionalProperties":false
+        }
+      },
+      "required":["kind","version","exportedAt","directories","documents","workspaceConfigs","history","stats"],
+      "additionalProperties":false
+    },
+    "revision": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+    "nullableRevision": {"anyOf":[{"$ref":"#/$defs/revision"},{"type":"null"}]},
+    "ownerCheckpoint": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$"
+    },
+    "notePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^(?:(?:shared|handoffs)/[^/]+|workspaces/[a-zA-Z0-9_-]+/[^/]+)(?:/[^/]+)*\\.(?:[mM][dD]|[tT][xX][tT]|[jJ][sS][oO][nN]|[yY][aA]?[mM][lL])$"
+    },
+    "directoryPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 220
+    },
+    "workspaceKey": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,80}$"},
+    "content": {"type":"string","maxLength":100000},
+    "cursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "noteQuery": {
+      "type": "object",
+      "properties": {"path":{"$ref":"#/$defs/notePath"}},
+      "required": ["path"],
+      "additionalProperties": false
+    },
+    "feedQuery": {
+      "type": "object",
+      "properties": {
+        "recovery": {"const":"snapshot"},
+        "cursor": {"$ref":"#/$defs/cursor"},
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "noteResponse": {
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "object",
+          "properties": {
+            "path": {"$ref":"#/$defs/notePath"},
+            "size": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000
+            },
+            "updatedAt": {"type":"integer","minimum":0},
+            "content": {"$ref":"#/$defs/content"},
+            "revision": {"$ref":"#/$defs/revision"}
+          },
+          "required": ["path","size","updatedAt","content","revision"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["note"],
+      "additionalProperties": false
+    },
+    "feedChange": {
+      "type": "object",
+      "properties": {
+        "kind": {"enum":["create","update","rename","delete"]},
+        "path": {"$ref":"#/$defs/notePath"},
+        "revision": {"$ref":"#/$defs/nullableRevision"},
+        "previousRevision": {"$ref":"#/$defs/nullableRevision"},
+        "fromPath": {"$ref":"#/$defs/notePath"},
+        "sequence": {"type":"integer","minimum":1},
+        "occurredAt": {"type":"integer","minimum":0}
+      },
+      "required": ["kind","path","revision","previousRevision","sequence","occurredAt"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties":{"kind":{"const":"rename"}}},
+          "then": {"required":["fromPath"]},
+          "else": {"not":{"required":["fromPath"]}}
+        },
+        {
+          "if": {"properties":{"kind":{"const":"delete"}}},
+          "then": {"properties":{"revision":{"type":"null"}}},
+          "else": {"properties":{"revision":{"$ref":"#/$defs/revision"}}}
+        },
+        {
+          "if": {"properties":{"kind":{"const":"create"}}},
+          "then": {"properties":{"previousRevision":{"type":"null"}}},
+          "else": {"properties":{"previousRevision":{"$ref":"#/$defs/revision"}}}
+        }
+      ]
+    },
+    "feedResponse": {
+      "type": "object",
+      "properties": {
+        "changes": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/feedChange"},
+          "maxItems": 100
+        },
+        "cursor": {"$ref":"#/$defs/cursor"},
+        "hasMore": {"type":"boolean"}
+      },
+      "required": ["changes","cursor","hasMore"],
+      "additionalProperties": false
+    },
+    "revisionConflict": {
+      "type": "object",
+      "properties": {
+        "code": {"const":"revision_conflict"},
+        "path": {"$ref":"#/$defs/notePath"},
+        "expectedRevision": {"$ref":"#/$defs/nullableRevision"},
+        "currentRevision": {"$ref":"#/$defs/nullableRevision"},
+        "currentContent": {"anyOf":[{"$ref":"#/$defs/content"},{"type":"null"}]}
+      },
+      "required": ["code","path","expectedRevision","currentRevision"],
+      "additionalProperties": false
+    },
+    "batchChange": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const":"write"},
+            "path": {"$ref":"#/$defs/notePath"},
+            "expectedRevision": {"$ref":"#/$defs/nullableRevision"},
+            "content": {"$ref":"#/$defs/content"}
+          },
+          "required": ["kind","path","expectedRevision","content"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const":"delete"},
+            "path": {"$ref":"#/$defs/notePath"},
+            "expectedRevision": {"$ref":"#/$defs/revision"}
+          },
+          "required": ["kind","path","expectedRevision"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const":"rename"},
+            "path": {"$ref":"#/$defs/notePath"},
+            "toPath": {"$ref":"#/$defs/notePath"},
+            "expectedRevision": {"$ref":"#/$defs/revision"}
+          },
+          "required": ["kind","path","toPath","expectedRevision"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "batchRequest": {
+      "type": "object",
+      "properties": {
+        "action": {"const":"batch"},
+        "operationId": {"$ref":"#/$defs/operationId"},
+        "changes": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/batchChange"},
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "required": ["action","changes"],
+      "additionalProperties": false
+    },
+    "batchResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "index": {"type":"integer","minimum":0},
+            "status": {"const":"applied"},
+            "revision": {"$ref":"#/$defs/nullableRevision"}
+          },
+          "required": ["index","status","revision"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "index": {"type":"integer","minimum":0},
+            "status": {"const":"conflict"},
+            "conflict": {"$ref":"#/$defs/revisionConflict"}
+          },
+          "required": ["index","status","conflict"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "batchResponse": {
+      "type": "object",
+      "properties": {
+        "sourceOfTruth": {"$ref":"#/$defs/sourceOfTruth"},
+        "preferredResolution": {"$ref":"#/$defs/preferredResolution"},
+        "results": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/batchResult"},
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "required": ["results"],
+      "additionalProperties": false,
+      "allOf": [
+        {"$ref":"#/$defs/authorityPair"},
+        {
+          "if":{"required":["sourceOfTruth"]},
+          "then":{"properties":{"results":{"items":{"properties":{"conflict":{
+            "properties":{"currentContent":{"type":"null"}},"required":["currentContent"]
+          }}}}}}
+        }
+      ]
+    },
+    "workspaceMapping": {
+      "type": "object",
+      "properties": {
+        "sourceWorkspaceKey": {"$ref":"#/$defs/workspaceKey"},
+        "targetWorkspaceKey": {"$ref":"#/$defs/workspaceKey"}
+      },
+      "required": ["sourceWorkspaceKey","targetWorkspaceKey"],
+      "additionalProperties": false
+    },
+    "portableArchive": {
+      "type": "object",
+      "properties": {
+        "kind": {"const":"fusion.memory-vault"},
+        "version": {"const":1},
+        "exportedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "directories": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/directoryPath"},
+          "maxItems": 500
+        },
+        "documents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"$ref":"#/$defs/notePath"},
+              "size": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000
+              },
+              "updatedAt": {"type":"integer","minimum":0},
+              "content": {"$ref":"#/$defs/content"},
+              "hash": {"$ref":"#/$defs/revision"}
+            },
+            "required": ["path","size","updatedAt","content","hash"],
+            "additionalProperties": false
+          },
+          "maxItems": 500
+        },
+        "workspaceConfigs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "workspaceKey": {"$ref":"#/$defs/workspaceKey"},
+              "config": {"$ref":"#/$defs/portableConfig"}
+            },
+            "required": ["workspaceKey","config"],
+            "additionalProperties": false
+          },
+          "maxItems": 500
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"$ref":"#/$defs/notePath"},
+              "revisions": {
+                "type": "array",
+                "items": {"$ref":"#/$defs/portableRevision"},
+                "maxItems": 20
+              }
+            },
+            "required": ["path","revisions"],
+            "additionalProperties": false
+          },
+          "maxItems": 500
+        },
+        "stats": {
+          "type": "object",
+          "properties": {
+            "directories": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "documents": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "revisions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 12000000
+            }
+          },
+          "required": ["directories","documents","revisions","bytes"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["kind","version","exportedAt","directories","documents","workspaceConfigs","stats"],
+      "additionalProperties": false
+    },
+    "portableConfig": {
+      "type": "object",
+      "properties": {
+        "version": {"const":1},
+        "includeShared": {"type":"boolean"},
+        "selectedPaths": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/notePath"},
+          "maxItems": 16
+        },
+        "defaultWriteFolder": {"$ref":"#/$defs/directoryPath"},
+        "workspacePresentation": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "archived": {"type":"boolean"}
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": ["version","includeShared","selectedPaths"],
+      "additionalProperties": false
+    },
+    "portableRevision": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[0-9]+-[a-f0-9-]+$"
+        },
+        "path": {"$ref":"#/$defs/notePath"},
+        "createdAt": {"type":"integer","minimum":0},
+        "reason": {"enum":["overwrite","delete","restore"]},
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "hash": {"$ref":"#/$defs/revision"},
+        "content": {"$ref":"#/$defs/content"}
+      },
+      "required": ["id","path","createdAt","reason","size","hash","content"],
+      "additionalProperties": false
+    },
+    "migrationPreviewRequest": {
+      "type": "object",
+      "properties": {
+        "action": {"const":"previewMigration"},
+        "archive": {"$ref":"#/$defs/portableArchive"},
+        "workspaceMappings": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/workspaceMapping"},
+          "maxItems": 500
+        },
+        "expectedRevisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"$ref":"#/$defs/notePath"},
+              "revision": {"$ref":"#/$defs/revision"}
+            },
+            "required": ["path","revision"],
+            "additionalProperties": false
+          },
+          "maxItems": 500
+        },
+        "importWorkspaceConfigs": {"type":"boolean"},
+        "importHistory": {"type":"boolean"}
+      },
+      "required": ["action","archive","workspaceMappings"],
+      "additionalProperties": false
+    },
+    "migrationApplyRequest": {
+      "type": "object",
+      "properties": {
+        "action": {"const":"applyMigration"},
+        "operationId": {"$ref":"#/$defs/operationId"},
+        "archive": {"$ref":"#/$defs/portableArchive"},
+        "workspaceMappings": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/workspaceMapping"},
+          "maxItems": 500
+        },
+        "expectedRevisions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"$ref":"#/$defs/notePath"},
+              "revision": {"$ref":"#/$defs/revision"}
+            },
+            "required": ["path","revision"],
+            "additionalProperties": false
+          },
+          "maxItems": 500
+        },
+        "importWorkspaceConfigs": {"type":"boolean"},
+        "importHistory": {"type":"boolean"},
+        "planId": {"$ref":"#/$defs/revision"},
+        "selectedPaths": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/notePath"},
+          "maxItems": 500
+        }
+      },
+      "required": ["action","archive","workspaceMappings","planId","selectedPaths"],
+      "additionalProperties": false
+    },
+    "migrationUndoRequest": {
+      "type": "object",
+      "properties": {
+        "action": {"const":"undoMigration"},
+        "operationId": {"$ref":"#/$defs/operationId"},
+        "checkpointId": {"$ref":"#/$defs/ownerCheckpoint"}
+      },
+      "required": ["action","checkpointId"],
+      "additionalProperties": false
+    },
+    "migrationItem": {
+      "type": "object",
+      "properties": {
+        "sourcePath": {"$ref":"#/$defs/notePath"},
+        "targetPath": {"$ref":"#/$defs/notePath"},
+        "status": {"enum":["create","update","conflict","unchanged"]},
+        "expectedRevision": {"$ref":"#/$defs/nullableRevision"},
+        "currentRevision": {"$ref":"#/$defs/nullableRevision"},
+        "incomingRevision": {"$ref":"#/$defs/revision"},
+        "currentContent": {"$ref":"#/$defs/content"}
+      },
+      "required": ["sourcePath","targetPath","status","expectedRevision","currentRevision","incomingRevision"],
+      "additionalProperties": false
+    },
+    "migrationPreviewResponse": {
+      "type": "object",
+      "properties": {
+        "planId": {"$ref":"#/$defs/revision"},
+        "items": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/migrationItem"},
+          "maxItems": 500
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "create": {"type":"integer","minimum":0},
+            "update": {"type":"integer","minimum":0},
+            "conflict": {"type":"integer","minimum":0},
+            "unchanged": {"type":"integer","minimum":0}
+          },
+          "required": ["create","update","conflict","unchanged"],
+          "additionalProperties": false
+        },
+        "directoryConflicts": {
+          "type": "array",
+          "items": {"$ref":"#/$defs/directoryPath"},
+          "maxItems": 500
+        },
+        "directories": {"type":"integer","minimum":0},
+        "workspaceConfigs": {"type":"integer","minimum":0},
+        "revisions": {"type":"integer","minimum":0}
+      },
+      "required": ["planId","items","counts","directoryConflicts","directories","workspaceConfigs","revisions"],
+      "additionalProperties": false
+    },
+    "migrationApplyResponse": {
+      "type": "object",
+      "properties": {
+        "checkpointId": {"anyOf":[{"$ref":"#/$defs/ownerCheckpoint"},{"type":"null"}]},
+        "created": {"type":"integer","minimum":0},
+        "updated": {"type":"integer","minimum":0}
+      },
+      "required": ["checkpointId","created","updated"],
+      "additionalProperties": false
+    },
+    "migrationUndoResponse": {
+      "type": "object",
+      "properties": {"undone":{"const":true}},
+      "required": ["undone"],
+      "additionalProperties": false
+    },
+    "errorResponse": {
+      "type": "object",
+      "properties": {
+        "protocolVersion": {"const":1},
+        "sourceOfTruth": {"$ref":"#/$defs/sourceOfTruth"},
+        "preferredResolution": {"$ref":"#/$defs/preferredResolution"},
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
+            },
+            "retryable": {"type":"boolean"},
+            "recovery": {"const":"full_resync"}
+          },
+          "required": ["code","message"],
+          "additionalProperties": false,
+          "allOf":[{
+            "if":{"properties":{"code":{"const":"feed_gap"}}},
+            "then":{"required":["recovery"]},
+            "else":{"not":{"required":["recovery"]}}
+          }]
+        }
+      },
+      "required": ["error"],
+      "additionalProperties": false,
+      "allOf": [{"$ref":"#/$defs/authorityPair"}]
+    }
+  }
+}

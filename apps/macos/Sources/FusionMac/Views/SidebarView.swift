@@ -1,0 +1,676 @@
+import AppKit
+import FusionCore
+import SwiftUI
+
+enum SidebarChatDeletionCopy {
+    static let recoverable = "Move to Trash. You can undo this for 30 days."
+
+    static func singleMessage(title: String, recoverable: Bool) -> String {
+        recoverable ? Self.recoverable : "“\(title)” and its local messages will be permanently deleted."
+    }
+}
+
+struct SidebarView: View {
+    @Environment(NativeConnectionStore.self) private var connection
+    @Environment(NativeCodexSubscriptionStore.self) private var codex
+    @Environment(NativeClaudeSubscriptionStore.self) private var claude
+    @Environment(\.chatGPTConnections) private var chatGPTConnections
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.displayScale) private var displayScale
+    @Environment(NativeChatLibraryService.self) private var chats
+    @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
+    @Bindable var workspace: WorkspaceStore
+    var memoryVaultName: String? = nil
+    @State private var topPadding: CGFloat = 0
+
+    @State private var collapsedProjects: Set<String> = []
+    @State private var hoveredProject: String?
+    @State private var hoveredChat: UUID?
+    @State private var isSearching = false
+    @State private var portability: ChatPortabilityView.Request?
+    @State private var showingLocalChatTrash = false
+    @FocusState private var focusedProjectCompose: String?
+    @FocusState private var focusedChatAction: UUID?
+    @FocusState private var searchFocused: Bool
+
+    private var pinnedChats: [NativeChatThreadRecord] {
+        guard !workspace.showsArchivedChats else { return [] }
+        return workspace.recentChats.filter { chats.pinnedChatIDs.contains($0.id) }
+    }
+    private var unpinnedChats: [NativeChatThreadRecord] {
+        workspace.recentChats.filter { !chats.pinnedChatIDs.contains($0.id) }
+    }
+    private var projectGroups: [NativeChatProjectGroup] {
+        NativeChatProjectGroup.groups(threads: unpinnedChats, selected: workspace.selectedChatProject)
+    }
+    private var unassignedChats: [NativeChatThreadRecord] { unpinnedChats.filter { $0.project == nil } }
+    private var currentChatID: UUID? {
+        workspace.focusedChatThreadID ??
+            workspace.chatStore(for: workspace.layout.workPanel.primaryPaneID)?.selectedThreadID
+    }
+    private func selectionBinding(for threadID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { workspace.isChatSelected(threadID) },
+            set: { wantsSelection in
+                guard wantsSelection != workspace.isChatSelected(threadID) else { return }
+                workspace.toggleChatSelection(threadID: threadID)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func chatRowLabel(_ thread: NativeChatThreadRecord) -> some View {
+        let isCurrent = currentChatID == thread.id
+        HStack(spacing: 0) {
+            Text(thread.title)
+                .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
+                .font(.system(size: Spectrum.TypeSize.control))
+                .lineLimit(1)
+                .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatTitle:" + thread.id.uuidString: $0] }
+            Spacer(minLength: 0)
+            if chats.hasRunningResponse(threadID: thread.id) {
+                ProgressView().controlSize(.mini)
+                    .accessibilityLabel("Running: \(thread.title)")
+            }
+        }
+        .padding(.horizontal, Spectrum.Space.sm)
+        .frame(height: Spectrum.Metric.sidebarRow)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func chatListActions(_ thread: NativeChatThreadRecord) -> some View {
+        if chats.usesFolderStorage {
+            let pinned = chats.pinnedChatIDs.contains(thread.id)
+            let archived = chats.archivedChatIDs.contains(thread.id)
+            if !archived {
+                Button(pinned ? "Unpin chat" : "Pin chat") {
+                    workspace.setChatListFlag(.pinned, value: !pinned, threadID: thread.id)
+                }
+                .disabled(!chats.canChangeListFlags(threadID: thread.id))
+            }
+            Button(archived ? "Restore chat" : "Archive chat") {
+                workspace.setChatListFlag(.archived, value: !archived, threadID: thread.id)
+            }
+            .disabled(!chats.canChangeListFlags(threadID: thread.id))
+        }
+    }
+
+    @ViewBuilder
+    private func chatRow(_ thread: NativeChatThreadRecord) -> some View {
+        let lineage = ChatLineagePresentation(thread: thread,
+            parent: thread.lineage.flatMap { chats.thread(id: $0.parentThreadID) })
+        Group {
+            if workspace.isSelectingChats {
+                Toggle(isOn: selectionBinding(for: thread.id)) {
+                    chatRowLabel(thread)
+                }
+                .toggleStyle(.checkbox)
+                .accessibilityLabel("Select chat \(thread.title)")
+                .accessibilityValue(workspace.isChatSelected(thread.id) ? "Selected" : "Not selected")
+            } else {
+                HStack(spacing: 0) {
+                    Button { workspace.selectChat(threadID: thread.id) } label: {
+                        chatRowLabel(thread)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)")
+                    .accessibilityValue(currentChatID == thread.id ? "Current chat" : "")
+                    .contextMenu {
+                        chatListActions(thread)
+                        Button("Export chat…") { portability = .export(thread.id) }
+                        Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
+                            .disabled(!chats.canMutate)
+                        Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
+                            .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
+                    }
+                    Menu {
+                        chatListActions(thread)
+                        Button("Export chat…") { portability = .export(thread.id) }
+                        Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
+                            .disabled(!chats.canMutate)
+                        Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
+                            .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .focused($focusedChatAction, equals: thread.id)
+                    .accessibilityLabel("Actions for \(thread.title)")
+                    .opacity(hoveredChat == thread.id || focusedChatAction == thread.id ? 1 : 0)
+                }
+                .onHover { hovering in
+                    if hovering { hoveredChat = thread.id }
+                    else if hoveredChat == thread.id { hoveredChat = nil }
+                }
+            }
+        }
+        .background {
+            RoundedRectangle(cornerRadius: Spectrum.Radius.md)
+                .fill((currentChatID == thread.id || workspace.isChatSelected(thread.id))
+                    ? Spectrum.selection : Color.clear)
+                .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
+        }
+        .sidebarListRow()
+        .help(lineage?.text ?? thread.title)
+    }
+
+
+    private var accountStatus: SidebarAccountStatusPresentation {
+        let mergedState = chatGPTConnections?.mergedState
+        let codexFailed: Bool = if let mergedState { mergedState == .signInAgain }
+            else if case .failed = codex.state { true } else { false }
+        let claudeFailed: Bool = if case .failed = claude.state { true } else { false }
+        return .init(fusionAccountName: connection.connected?.account.displayName,
+              codexIsConnected: mergedState == nil ? codex.isConnected : chatGPTConnections?.activeMergedRegistrationID != nil,
+              codexIsConnecting: mergedState == nil ? codex.isConnecting : mergedState == .connecting || mergedState == .checking,
+              claudeIsConnected: claude.isConnected, claudeIsConnecting: claude.isConnecting,
+              fusionNeedsAttention: connection.hasError, codexHasFailed: codexFailed, claudeHasFailed: claudeFailed)
+    }
+
+    private var sidebarHeader: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: Spectrum.Space.sm) {
+                FusionWordmark()
+                Spacer(minLength: 0)
+                Button("New chat", systemImage: "square.and.pencil") { workspace.createChat() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                    .disabled(!workspace.canCreateChat)
+                    .help("New chat in the current project (Command-N)")
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["headerFirst": $0] }
+                Button("Search chats", systemImage: "magnifyingglass") { isSearching = true }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                    .foregroundStyle(workspace.chatSearchQuery.isEmpty ? Spectrum.secondary : Spectrum.accent)
+                    .disabled(!workspace.canUseChatLibrary)
+                    .popover(isPresented: $isSearching) {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Image(systemName: "magnifyingglass").foregroundStyle(Spectrum.secondary)
+                            TextField("Search chats", text: $workspace.chatSearchQuery)
+                                .textFieldStyle(.plain)
+                                .focused($searchFocused)
+                                .onSubmit { workspace.openUniqueChatSearchResult() }
+                            if !workspace.chatSearchQuery.isEmpty {
+                                Button("Clear search", systemImage: "xmark.circle.fill") { workspace.chatSearchQuery = "" }
+                                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                            }
+                        }
+                        .padding(Spectrum.Space.md)
+                        .frame(width: 260)
+                        .onAppear { searchFocused = true }
+                    }
+                    .help("Search recent chats")
+                Button("Select chats", systemImage: "checklist") { workspace.beginChatSelection() }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                    .disabled(!workspace.canSelectChats || workspace.isSelectingChats)
+                    .accessibilityLabel("Select chats")
+                    .help("Select chats")
+                Menu {
+                    if chats.usesFolderStorage {
+                        Button(workspace.showsArchivedChats ? "Show active chats" : "Show archived chats",
+                               systemImage: "archivebox") { workspace.toggleArchivedChats() }
+                            .disabled(!workspace.canShowArchivedChats)
+                    }
+                    Button(workspace.layout.isWorkPanelVisible ? "Hide work panel" : "Show work panel",
+                           systemImage: "sidebar.right") {
+                        workspace.setPanelCollapsed(workspace.layout.isWorkPanelVisible)
+                    }
+                    .disabled(workspace.layout.workTabs.isEmpty || !workspace.canInteractWithWorkPanel)
+                    .accessibilityIdentifier("workspace.toggleWorkPanel")
+                    Menu("Layout", systemImage: "rectangle.split.2x1") {
+                        ForEach(LayoutPreset.allCases, id: \.self) { preset in
+                            Button(preset.title) { workspace.requestPreset(preset) }
+                        }
+                    }
+                    .disabled(!workspace.canRequestLayoutPreset)
+                    .accessibilityIdentifier("workspace.layoutMenu")
+                    Menu("Add work tab", systemImage: "plus") {
+                        ForEach(WorkspaceWorkPanelTabBar.addableKinds, id: \.self) { kind in
+                            Button(WorkspaceWorkPanelTabBar.addMenuTitle(for: kind), systemImage: kind.symbol) {
+                                workspace.add(kind)
+                            }
+                        }
+                    }
+                    .disabled(!workspace.canAddPane)
+                    .accessibilityIdentifier("workspace.addPaneMenu")
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .accessibilityLabel("Workspace controls")
+                .help("Show or hide the work panel, change layout, or add a work tab")
+            }
+            .frame(height: Spectrum.Metric.sidebarHeaderHeight)
+            .padding(.horizontal, Spectrum.Space.lg)
+
+            Button { workspace.createChat() } label: {
+                Label("New chat", systemImage: "square.and.pencil")
+                    .font(.system(size: Spectrum.TypeSize.control))
+                    .padding(.horizontal, Spectrum.Space.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: Spectrum.Metric.sidebarRow)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, Spectrum.Space.sm)
+            .disabled(!workspace.canCreateChat)
+            .help("New chat in the current project (Command-N)")
+        }
+        .padding(.bottom, 1)
+    }
+
+    private func projectRow(_ group: NativeChatProjectGroup) -> some View {
+        let showCompose = hoveredProject == group.id || focusedProjectCompose == group.id
+        let expanded = !collapsedProjects.contains(group.id)
+        let isCurrent = workspace.selectedChatProject?.key == group.id
+        return HStack(spacing: Spectrum.Space.xs) {
+            Button {
+                if expanded { collapsedProjects.insert(group.id) } else { collapsedProjects.remove(group.id) }
+            } label: {
+                HStack(spacing: Spectrum.Space.sm) {
+                    HStack(spacing: Spectrum.Space.sm) {
+                        Image(systemName: ProjectFileOrigin.thisMac.icon)
+                            .frame(width: 14)
+                        Text(group.project.displayName)
+                    }
+                    .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
+                    .font(.system(size: Spectrum.TypeSize.control))
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: Spectrum.TypeSize.caption))
+                        .foregroundStyle(Spectrum.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Project: \(group.project.displayName), This Mac")
+            .accessibilityValue(isCurrent
+                ? (expanded ? "Current project, expanded" : "Current project, collapsed")
+                : (expanded ? "Expanded" : "Collapsed"))
+            .help(ProjectFileOrigin.thisMac.detail)
+            Button {
+                workspace.createChat(in: group.project)
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .foregroundStyle(Spectrum.secondary)
+                    .opacity(showCompose ? 1 : 0)
+                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .focused($focusedProjectCompose, equals: group.id)
+            .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
+            .accessibilityLabel("New chat in \(group.project.displayName)")
+            .help("New chat in \(group.project.displayName)")
+        }
+        .padding(.horizontal, Spectrum.Space.sm)
+        .frame(height: Spectrum.Metric.sidebarRow)
+        .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["project:" + group.id: $0] }
+        .background {
+            if isCurrent && currentChatID == nil {
+                RoundedRectangle(cornerRadius: Spectrum.Radius.md)
+                    .fill(Spectrum.selection)
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
+                        ["projectFill:" + group.id: $0]
+                    }
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering { hoveredProject = group.id }
+            else if hoveredProject == group.id { hoveredProject = nil }
+        }
+        .contextMenu {
+            Button("New chat in \(group.project.displayName)", systemImage: "square.and.pencil") {
+                workspace.createChat(in: group.project)
+            }
+            .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
+        }
+        .sidebarListRow()
+    }
+
+    private func sectionLabel(_ title: String) -> some View {
+        Text(title)
+            .foregroundStyle(Spectrum.tertiary)
+            .font(.system(size: Spectrum.TypeSize.control))
+            .padding(.leading, Spectrum.Space.sm)
+            .padding(.top, Spectrum.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Spectrum.Metric.sidebarSectionHeight)
+            .accessibilityAddTraits(.isHeader)
+            .sidebarListRow()
+    }
+
+    private func folderOrImportRow(_ title: String, symbol: String,
+                                   disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: Spectrum.TypeSize.control))
+                .padding(.horizontal, Spectrum.Space.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: Spectrum.Metric.sidebarRow)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .sidebarListRow()
+    }
+
+    private var selectionControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("\(workspace.selectedChatCount) selected").font(.headline)
+                Spacer(minLength: 8)
+                Button("Done") { workspace.endChatSelection() }
+                    .buttonStyle(.borderless)
+            }
+            HStack(spacing: 12) {
+                Button(workspace.chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "Select all" : "Select results") { workspace.selectAllVisibleChats() }
+                    .disabled(!workspace.canSelectChats || workspace.recentChats.isEmpty)
+                Button("Clear") { workspace.clearChatSelection() }
+                    .disabled(workspace.selectedChatCount == 0)
+            }
+            .buttonStyle(.borderless)
+            Button(role: .destructive) { workspace.requestBulkChatDelete() } label: {
+                Label(workspace.selectedChatCount == 0 ? "Select chats to delete" : "Delete selected…", systemImage: "trash")
+                    .frame(maxWidth: .infinity, minHeight: 28)
+            }
+            .disabled(!workspace.canRequestBulkChatDelete)
+            .accessibilityLabel("Delete \(workspace.selectedChatCount) selected chats")
+        }
+        .padding(12)
+        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 10))
+        .padding(12)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Chat selection")
+    }
+
+    private var iconRail: some View {
+        VStack(spacing: Spectrum.Space.sm) {
+            railButton("Home", symbol: "house", selected: workspace.destination == .code) {
+                workspace.select(.code)
+            }
+            .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
+            railButton("Chats", symbol: NavigationDestination.chat.symbol,
+                       selected: workspace.destination == .chat) { workspace.select(.chat) }
+            railButton("Search", symbol: "magnifyingglass", selected: isSearching) { isSearching = true }
+                .disabled(!workspace.canUseChatLibrary)
+            railButton("Memory Galaxy", symbol: NavigationDestination.memory.symbol,
+                       selected: workspace.destination == .memory) { workspace.select(.memory) }
+            Spacer(minLength: 0)
+            if let updates, let ready = updates.readyPresentation, ready.build > dismissedUpdateBuild {
+                NativeUpdateToolbarButton(updates: updates, ready: ready,
+                    dismiss: { dismissedUpdateBuild = ready.build })
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railUpdateReady": $0] }
+            }
+            Button { openWindow(id: FusionSettingsView.windowID) } label: {
+                Image(systemName: "gearshape")
+                    .frame(width: Spectrum.Metric.railControl, height: Spectrum.Metric.railControl)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Settings")
+            .help("Settings")
+            .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railSettings": $0] }
+            SidebarAccountStatusView(presentation: accountStatus, compact: true)
+                .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["footer": $0] }
+        }
+        .padding(.top, (Spectrum.Metric.sidebarHeaderHeight - Spectrum.Metric.railControl) / 2)
+        .padding(.bottom, Spectrum.Space.sm)
+        .frame(width: Spectrum.Metric.iconRailWidth)
+        .overlay(alignment: .top) {
+            NativeTitlebarProbe(appliedPadding: topPadding) { appliedPadding, offset in
+                guard abs(topPadding - appliedPadding) < 0.5 else { return }
+                let adjusted = min(max(appliedPadding + offset, 0), Spectrum.Metric.titlebar * 2)
+                if abs(topPadding - adjusted) > 0.5 { topPadding = adjusted }
+            }
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .padding(.top, topPadding)
+    }
+
+    private func railButton(_ title: String, symbol: String, selected: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 18))
+                .frame(width: Spectrum.Metric.railControl, height: Spectrum.Metric.railControl)
+                .background(selected ? Spectrum.selection : Color.clear,
+                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(title)
+    }
+
+    var body: some View {
+        let _ = chats.generation
+        let archivedSearchKey = workspace.archivedChatSearchKey
+        HStack(spacing: 0) {
+            iconRail
+            VStack(spacing: 0) {
+                sidebarHeader
+                    .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
+                        values, anchor in values["header"] = anchor
+                    }
+                List {
+                    if !pinnedChats.isEmpty {
+                        sectionLabel("Pinned")
+                        ForEach(pinnedChats) { thread in chatRow(thread) }
+                    }
+                    if !workspace.showsArchivedChats {
+                        sectionLabel("Projects")
+                        folderOrImportRow("Open folder…", symbol: "folder.badge.plus",
+                                          disabled: workspace.projects?.canChooseFolder != true) {
+                            workspace.openProject()
+                        }
+                        ForEach(projectGroups) { group in
+                            projectRow(group)
+                            if !collapsedProjects.contains(group.id) {
+                                ForEach(group.threads) { thread in
+                                    chatRow(thread)
+                                        .padding(.leading, 22)
+                                }
+                            }
+                        }
+                    }
+                    sectionLabel(workspace.showsArchivedChats ? "Archived" : "Chats")
+                    if workspace.isSearchingArchivedChats {
+                        Label("Searching archived messages…", systemImage: "magnifyingglass")
+                            .font(.caption).foregroundStyle(Spectrum.secondary)
+                            .sidebarListRow()
+                    }
+                    if let issue = workspace.archivedChatSearchIssue {
+                        Text("Archived message search is unavailable. \(issue)")
+                            .font(.caption).foregroundStyle(Spectrum.secondary)
+                            .sidebarListRow()
+                    }
+                    if workspace.canUseChatLibrary && !workspace.chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.recentChats.isEmpty && !workspace.isSearchingArchivedChats && workspace.archivedChatSearchIssue == nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("No matching chats").font(.callout.weight(.medium))
+                            Text("Try another search or clear the filter.")
+                                .font(.caption).foregroundStyle(Spectrum.secondary)
+                            Button("Clear search") { workspace.chatSearchQuery = "" }
+                                .buttonStyle(.borderless)
+                        }
+                        .padding(.vertical, Spectrum.Space.sm)
+                        .sidebarListRow()
+                    }
+                    if workspace.showsArchivedChats {
+                        ForEach(workspace.recentChats) { thread in chatRow(thread) }
+                        if workspace.recentChats.isEmpty && workspace.chatSearchQuery.isEmpty {
+                            Text("No archived chats").font(.caption).foregroundStyle(Spectrum.secondary)
+                                .sidebarListRow()
+                        }
+                    } else {
+                        ForEach(unassignedChats) { thread in chatRow(thread) }
+                        folderOrImportRow("Import chat…", symbol: "square.and.arrow.down",
+                                          disabled: !chats.canMutate) { portability = .restore }
+                    }
+                    if chats.usesFolderStorage {
+                        folderOrImportRow("Local Chat Trash…", symbol: "trash",
+                                          disabled: !chats.isReady) { showingLocalChatTrash = true }
+                            .accessibilityIdentifier("chat.localTrash.open")
+                    }
+                }
+                .listStyle(.plain)
+                .contentMargins(0, for: .scrollContent)
+                .scrollContentBackground(.hidden)
+                .background(Spectrum.sidebar)
+                .environment(\.defaultMinListRowHeight, Spectrum.Metric.sidebarRow)
+                .accessibilityLabel("Workspace navigation")
+                .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { values, anchor in values["list"] = anchor }
+                if workspace.isSelectingChats { selectionControls }
+            }
+            .background {
+                UnevenRoundedRectangle(topLeadingRadius: Spectrum.Radius.md)
+                    .fill(Spectrum.sidebar)
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["card": $0] }
+            }
+            .overlay(alignment: .leading) {
+                Spectrum.railSidebarSeparator
+                    .frame(width: 1 / displayScale)
+                    .padding(.top, Spectrum.Radius.md)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .padding(.top, topPadding)
+        }
+        .background(Spectrum.rail)
+        .sheet(item: $portability) { request in
+            ChatPortabilityView(request: request) { id in workspace.selectChat(threadID: id) }
+        }
+        .sheet(isPresented: $showingLocalChatTrash) {
+            NativeLocalChatTrashView(chats: chats)
+        }
+        .onChange(of: chats.generation) { _, _ in workspace.reconcileChatSelection() }
+        .task(id: archivedSearchKey) {
+            await workspace.searchArchivedChats(key: archivedSearchKey)
+        }
+        .alert("Rename Chat", isPresented: $workspace.isRenamingChat,
+               presenting: workspace.pendingChatRename) { intent in
+            TextField("Chat title", text: $workspace.chatRenameDraft)
+            Button("Rename") { workspace.confirmChatRename(intent.id) }
+            Button("Cancel", role: .cancel) { workspace.cancelChatRename(intent.id) }
+        } message: { intent in
+            Text("Rename “\(intent.title)”.")
+        }
+        .confirmationDialog(chats.deletesChatsToTrash ? "Move chat to Trash?" : "Delete chat?",
+                            isPresented: $workspace.isConfirmingChatDelete,
+                            titleVisibility: .visible, presenting: workspace.pendingChatDelete) { intent in
+            Button(chats.deletesChatsToTrash ? "Move to Trash" : "Delete Chat", role: .destructive) {
+                workspace.confirmChatDelete(intent.id)
+            }
+            Button("Cancel", role: .cancel) { workspace.cancelChatDelete(intent.id) }
+        } message: { intent in
+            Text(SidebarChatDeletionCopy.singleMessage(title: intent.title, recoverable: chats.deletesChatsToTrash))
+        }
+        .confirmationDialog(chats.deletesChatsToTrash ? "Move selected chats to Trash?" : "Delete selected chats?",
+                            isPresented: $workspace.isConfirmingBulkChatDelete,
+                            titleVisibility: .visible, presenting: workspace.pendingBulkChatDelete) { intent in
+            Button(chats.deletesChatsToTrash ? "Move to Trash" :
+                    "Delete \(intent.count) \(intent.count == 1 ? "Chat" : "Chats")", role: .destructive) {
+                workspace.confirmBulkChatDelete(intent.id)
+            }
+            Button("Cancel", role: .cancel) { workspace.cancelBulkChatDelete(intent.id) }
+        } message: { intent in
+            let noun = intent.count == 1 ? "chat" : "chats"
+            if chats.deletesChatsToTrash {
+                Text("\(SidebarChatDeletionCopy.recoverable) Any active responses in the selected chats will be stopped.")
+            } else {
+                Text("This permanently deletes \(intent.count) selected \(noun) and their local messages. Any active responses in those chats will be stopped. Projects, folders, and files will not be deleted. This can’t be undone.")
+            }
+        }
+    }
+}
+
+private extension View {
+    func sidebarListRow() -> some View {
+        // The plain List already reserves the sidebar's horizontal gutter.
+        listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
+            .listRowSeparator(.hidden)
+    }
+}
+
+struct NativeTitlebarProbe: NSViewRepresentable {
+    let appliedPadding: CGFloat
+    var includesFullscreenChrome = false
+    let onOffset: (CGFloat, CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.includesFullscreenChrome = includesFullscreenChrome
+        return view
+    }
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.appliedPadding = appliedPadding
+        view.onOffset = onOffset
+        view.schedule()
+    }
+    static func dismantleNSView(_ view: ProbeView, coordinator: ()) { view.stop() }
+
+    @MainActor final class ProbeView: NSView {
+        var appliedPadding: CGFloat = 0
+        var includesFullscreenChrome = false
+        var onOffset: ((CGFloat, CGFloat) -> Void)?
+        private var scheduled = false
+        private var observers: [NSObjectProtocol] = []
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            if let window {
+                var names = [NSWindow.didResizeNotification, NSWindow.didUpdateNotification]
+                if includesFullscreenChrome {
+                    names += [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification]
+                }
+                for name in names {
+                    observers.append(NotificationCenter.default.addObserver(forName: name, object: window,
+                        queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.schedule() }
+                    })
+                }
+            }
+            schedule()
+        }
+        override func layout() { super.layout(); schedule() }
+
+        func stop() {
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            observers.removeAll()
+        }
+
+        func schedule() {
+            guard !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.scheduled = false
+                guard let window = self.window else { return }
+                let probeTop = self.convert(self.bounds, to: nil).maxY
+                var boundary = window.contentLayoutRect.maxY
+                // AppKit can put the full-screen title bar in a separate window.
+                if self.includesFullscreenChrome, window.styleMask.contains(.fullScreen),
+                   let chrome = window.standardWindowButton(.closeButton)?.window,
+                   chrome !== window, chrome.isVisible {
+                    boundary = min(boundary, window.convertFromScreen(chrome.frame).minY)
+                }
+                self.onOffset?(self.appliedPadding, probeTop - boundary)
+            }
+        }
+    }
+}

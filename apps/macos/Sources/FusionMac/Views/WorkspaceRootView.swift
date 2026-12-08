@@ -1,0 +1,689 @@
+import AppKit
+import FusionCore
+import SwiftUI
+
+struct WorkspaceRootView: View {
+    @State private var workspace: WorkspaceStore
+    @Environment(\.openWindow) private var openWindow
+    @Environment(NativeProjectServices.self) private var projectServices
+    @Environment(NativeChatLibraryService.self) private var chatServices
+    @Environment(NativeModelConnectionStore.self) private var modelConnections
+    @Environment(NativeChatModelSelectionStore.self) private var chatModels
+    @Environment(NativeCodexSubscriptionStore.self) private var codex
+    @Environment(NativeClaudeSubscriptionStore.self) private var claude
+    @Environment(\.chatGPTConnections) private var chatGPTConnections
+    @Environment(NativeDeviceServices.self) private var deviceServices
+    @Environment(NativeQuitCoordinator.self) private var quitCoordinator
+    @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @State private var updatedVersion: String?
+    @Environment(\.agentRunStopCoordinator) private var agentRunStop
+    @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
+    private struct QuitRegistration {
+        let windowID: UUID
+        let id: UUID
+    }
+    @State private var quitRegistration: QuitRegistration?
+    @State private var stopRegistration: QuitRegistration?
+    @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
+    @State private var sidebarVisibilityBeforeFocus: NavigationSplitViewVisibility?
+    @SceneStorage("nativeWorkspaceFocusField") private var savedFocusField = false
+    @State private var contentTopInset: CGFloat = 0
+    @State private var memoryVaults = NativeMemoryGalaxyBookmarks.shared
+    @State private var memoryEditor = NativeMemoryVaultEditorState()
+    @State private var pendingMemoryDestination: NavigationDestination?
+    @State private var showingMemoryLeaveConfirmation = false
+    @State private var chatStorageIsLow = false
+    @State private var savedDraftDiscardConfirmation: WorkspaceSavedDraftDiscardConfirmation?
+
+    init(workspace: WorkspaceStore? = nil, memoryVaults: NativeMemoryGalaxyBookmarks? = nil) {
+        _workspace = State(initialValue: workspace ?? WorkspaceStore(agentApprovalSettings: .shared, chatApprovalPreferences: .shared))
+        _memoryVaults = State(initialValue: memoryVaults ?? .shared)
+    }
+
+    private var codePaneIDs: [UUID] { workspace.layout.panes.filter { $0.kind == .code }.map(\.id) }
+    private var localWorkerPaneIDs: [UUID] { workspace.layout.panes.filter { $0.kind == .localWorker }.map(\.id) }
+    private var presentedError: String? {
+        if let quitError = quitCoordinator.errorMessage { return quitError }
+        if projectServices.localProjectAdmissionSuspended { return workspace.errorMessage }
+        return projectServices.cleanupWarning ?? workspace.projects?.errorMessage ?? workspace.errorMessage
+    }
+
+    var body: some View {
+        let reviewAccess = workspace.agentAccess
+        let reviewID = reviewAccess.pendingReview?.id
+            ?? reviewAccess.pendingCommandReview?.id
+            ?? reviewAccess.pendingExternalActionReview?.id
+        NavigationSplitView(columnVisibility: $sidebarVisibility) {
+            SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) })
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(min: Spectrum.Metric.sidebarMinimum + Spectrum.Metric.iconRailWidth,
+                                                ideal: Spectrum.Metric.sidebarWidth + Spectrum.Metric.iconRailWidth,
+                                                max: Spectrum.Metric.sidebarMaximum + Spectrum.Metric.iconRailWidth)
+        } detail: {
+            WorkspaceDestinationStack {
+                if let updatedVersion {
+                    HStack {
+                        Label("Updated to \(updatedVersion)", systemImage: "checkmark.circle")
+                            .accessibilityIdentifier("fusion.update.installed")
+                        Spacer()
+                        Button("Dismiss update notice", systemImage: "xmark") { self.updatedVersion = nil }
+                            .labelStyle(.iconOnly)
+                            .frame(width: 24, height: 24)
+                            .accessibilityLabel("Dismiss")
+                    }
+                    .font(.callout)
+                    .padding(10)
+                }
+                presentationNoticeBanner
+                if chatStorageIsLow, workspace.destination == .chat {
+                    NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
+                    Label("Disk space is low. Free up space to keep saving chats.", systemImage: "externaldrive.badge.exclamationmark")
+                        .font(.callout).foregroundStyle(Spectrum.warning)
+                        .padding(10)
+                        .accessibilityIdentifier("fusion.chat.storage.lowDiskSpace")
+                    }
+                }
+                if let offer = workspace.savedDraftWindowOffer {
+                    HStack {
+                        Button("Open Saved Draft Window") {
+                            guard workspace.savedDraftWindowOffer == offer else { return }
+                            openWindow(id: "workspace", value: offer.sceneID)
+                        }
+                            .accessibilityIdentifier("workspace.savedDraft.open")
+                        Spacer()
+                        Button("Discard draft…") {
+                            savedDraftDiscardConfirmation = workspace.makeSavedDraftDiscardConfirmation(offer)
+                        }
+                        .disabled(!workspace.canDiscardSavedDraftWindow)
+                        .accessibilityIdentifier("workspace.savedDraft.discard")
+                        Button("Dismiss saved draft notice", systemImage: "xmark") { workspace.dismissSavedDraftWindow(offer) }
+                            .labelStyle(.iconOnly)
+                            .frame(width: 24, height: 24)
+                            .accessibilityLabel("Dismiss")
+                            .accessibilityIdentifier("workspace.savedDraft.dismiss")
+                    }
+                    .font(.callout)
+                    .padding(10)
+                    .disabled(quitCoordinator.isQuitting || workspace.isDiscardingSavedDraft)
+                }
+                if workspace.hasKeptEditorDrafts {
+                    HStack {
+                        NativeDismissibleNoticeStrip(identity: "keptEditorDrafts") {
+                        Text("Fusion kept unsaved editor drafts from the last session.")
+                        }
+                        Spacer()
+                        Button("Open Kept Drafts") { workspace.openKeptEditorDrafts() }
+                            .help("Fusion kept unsaved editor drafts from the last session. Open the kept drafts.")
+                            .accessibilityHint("Fusion kept unsaved editor drafts from the last session.")
+                    }
+                    .font(.callout)
+                    .padding(10)
+                    .disabled(quitCoordinator.isQuitting)
+                }
+                ProjectSourceSaveReviewBanner(workspace: workspace)
+                ProjectProfileRecoveryBanner(services: projectServices, workspace: workspace)
+                    .disabled(quitCoordinator.isQuitting)
+                workspaceErrorBanner
+                chatDeletionBanner
+
+            } content: {
+                destinationContent
+            }
+            .task(id: deviceServices.profileID) {
+                if let profileID = deviceServices.profileID { memoryVaults.load(profileID) }
+            }
+            .background(Spectrum.canvas, ignoresSafeAreaEdges: [])
+            .foregroundStyle(Spectrum.text)
+        }
+        .task {
+            if let version = updates?.takeUpdatedVersion() { updatedVersion = version }
+        }
+        .onAppear {
+            workspace.applyFocusFieldVisibility = { [visibility = $sidebarVisibility,
+                beforeFocus = $sidebarVisibilityBeforeFocus, saved = $savedFocusField] active in
+                if active {
+                    beforeFocus.wrappedValue = visibility.wrappedValue
+                    visibility.wrappedValue = .detailOnly
+                } else if let previous = beforeFocus.wrappedValue {
+                    beforeFocus.wrappedValue = nil
+                    visibility.wrappedValue = previous
+                }
+                saved.wrappedValue = active
+            }
+            workspace.setFocusFieldActive(savedFocusField)
+        }
+        .onDisappear { workspace.applyFocusFieldVisibility = nil }
+        .onChange(of: savedFocusField) { _, active in workspace.setFocusFieldActive(active) }
+        .onChange(of: sidebarVisibility) { _, visibility in
+            guard workspace.isFocusFieldActive, sidebarVisibilityBeforeFocus != nil,
+                  visibility != .detailOnly else { return }
+            sidebarVisibilityBeforeFocus = nil
+            workspace.setFocusFieldActive(false)
+        }
+        .background(Spectrum.rail, ignoresSafeAreaEdges: [])
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            deviceServices.chats?.modelUsage?.refreshCalendar()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            deviceServices.chats?.modelUsage?.refreshCalendar()
+        }
+        .environment(\.memoryCitationOwner, deviceServices.profileID)
+        .environment(\.openMemoryCitation, { request in
+            guard let profile = deviceServices.profileID, !memoryEditor.hasDraft,
+                  request.receipt.permits(request.path, vaultID: memoryVaults.record(profile)?.id) else { return }
+            workspace.select(.memory)
+            if workspace.destination == .memory { memoryEditor.citationRequest = request }
+        })
+        .overlay {
+            if workspace.quickOpen.isPresented {
+                QuickOpenPaletteView(store: workspace.quickOpen, workspace: workspace)
+            }
+        }
+        .clipped()
+        .padding(.top, contentTopInset)
+        .navigationTitle(workspaceContextTitle)
+        .modifier(WorkspaceWindowTitleVisibility())
+        .toolbar { workspaceToolbar }
+        .toolbarBackground(Spectrum.rail, for: .windowToolbar)
+        .modifier(VisibleFullScreenToolbar())
+        .sheet(isPresented: Binding(get: {
+            reviewAccess.pendingReview != nil || reviewAccess.pendingCommandReview != nil
+                || reviewAccess.pendingExternalActionReview != nil || workspace.browserTransferReviews.pending != nil
+        }, set: { shown in
+            if !shown {
+                if let reviewID { reviewAccess.resolveReview(id: reviewID, approved: false) }
+                workspace.browserTransferReviews.cancel()
+            }
+        })) {
+            if let review = reviewAccess.pendingReview {
+                NativeAgentMutationReviewView(review: review, decide: { approved in
+                    reviewAccess.resolveReview(id: review.id, approved: approved)
+                }, stop: { workspace.stopAgentReview(id: review.id) },
+                   isSavingDecision: reviewAccess.isSavingReviewDecision,
+                   hunkPlan: reviewAccess.pendingHunkPlan,
+                   onChooseHunks: { reviewAccess.resolveHunkReview(id: review.id, hunkIDs: $0) },
+                   onRejectHunks: { reviewAccess.resolveHunkReview(id: review.id, hunkIDs: nil) })
+            } else if let review = reviewAccess.pendingCommandReview {
+                NativeAgentCommandReviewView(review: review, resolve: { approved in
+                    guard reviewAccess.pendingCommandReview?.id == review.id else { return }
+                    reviewAccess.resolveReview(id: review.id, approved: approved)
+                }, stop: { workspace.stopAgentReview(id: review.id) },
+                   isSavingDecision: reviewAccess.isSavingReviewDecision)
+            } else if let review = reviewAccess.pendingExternalActionReview {
+                NativeAgentExternalActionReviewView(review: review, resolve: { approved in
+                    reviewAccess.resolveReview(id: review.id, approved: approved)
+                }, stop: { workspace.stopAgentReview(id: review.id) })
+            } else if let request = workspace.browserTransferReviews.pending {
+                NativeBrowserTransferReviewView(request: request, resolve: { approved in
+                    workspace.browserTransferReviews.resolve(id: request.id, approved: approved)
+                }, revokeAccess: {
+                    workspace.browserTransferReviews.cancel()
+                    workspace.browsers.stopAgentAccess()
+                })
+                .onChange(of: workspace.isCurrentBrowserTransfer(request), initial: true) { _, current in
+                    if !current { workspace.browserTransferReviews.resolve(id: request.id, approved: false) }
+                }
+                .onDisappear { workspace.browserTransferReviews.resolve(id: request.id, approved: false) }
+            }
+        }
+        .sheet(isPresented: Binding(get: {
+            settingsRouter?.isShowingFolderAccess(for: workspace) == true
+        }, set: { shown in
+            if !shown { settingsRouter?.dismissFolderAccess(for: workspace) }
+        })) {
+            FolderAccessSheet(workspace: workspace) {
+                settingsRouter?.dismissFolderAccess(for: workspace)
+            }
+        }
+        .sheet(isPresented: Binding(get: {
+            workspace.isRunLedgerPresented
+        }, set: { shown in
+            if !shown { workspace.dismissRunLedger() }
+        })) {
+            NativeAgentRunHistoryView(library: chatServices)
+                .frame(minWidth: 800, minHeight: 500)
+        }
+        .sheet(item: Binding(get: { workspace.deckChatExport }, set: { value in
+            if value == nil { workspace.dismissDeckChatExport() }
+        })) { request in
+            ChatPortabilityView(request: request) { workspace.selectChat(threadID: $0) }
+        }
+        .frame(minWidth: 760, minHeight: 540)
+        .focusedSceneValue(\.workspaceStore, workspace)
+        .focusedSceneValue(\.workspaceSidebarVisibility, $sidebarVisibility)
+        .background {
+            if let projects = workspace.projects {
+                ProjectPickerPresenter(projects: projects)
+                if let preview = projects.filePreview { ProjectFilePreviewPresenter(preview: preview) }
+                ProjectProfileRecoveryPresenter(services: projectServices, windowID: projects.windowID)
+            }
+            if let chatProject = workspace.focusedConcurrentChatProject {
+                ProjectPickerPresenter(projects: chatProject)
+                    .id(chatProject.windowID)
+            }
+            WorkspaceLossPresenter(workspace: workspace)
+            NativeProjectWindowLifecycle(ownerID: ObjectIdentifier(workspace), onShouldClose: { attachment in
+                workspace.requestNativeWindowClose(retry: attachment.retry, attachment: attachment)
+            }, onClose: {
+                workspace.browserTransferReviews.cancel()
+                settingsRouter?.unregister(workspace: workspace)
+                _ = workspace.finishNativeClose()
+                if let registration = stopRegistration {
+                    agentRunStop?.unregister(id: registration.windowID, registrationID: registration.id)
+                    stopRegistration = nil
+                }
+                if let registration = quitRegistration {
+                    quitRegistration = nil
+                    quitCoordinator.retainClosedWindow(id: registration.windowID, registrationID: registration.id, owner: workspace) {
+                        await workspace.finishClosedWindowCleanup()
+                    }
+                }
+            }, onAttachWindow: { window in
+                settingsRouter?.register(window: window, workspace: workspace)
+                workspace.attachSourceSaveWindow(window)
+                Self.configureWindowChrome(window)
+                WorkspaceSidebarAccessory.install(in: window, visibility: $sidebarVisibility,
+                    contentTopInset: $contentTopInset, minimumTitlebarHeight: Spectrum.Metric.titlebar)
+            }, onAttach: { attachment in
+                workspace.bindNativeWindowCloseAttachment(attachment)
+            }).frame(width: 0, height: 0)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { notification in
+            if let window = notification.object as? NSWindow,
+               workspace.browsers.sessions.values.contains(where: { $0.webView.window === window }) {
+                workspace.browserTransferReviews.cancel()
+                workspace.browsers.stopAgentAccess()
+            }
+        }
+        .task { await configureNativeWorkspace() }
+        .task {
+            while !Task.isCancelled {
+                let isLow = await deviceServices.chatStorageSpaceIsLow()
+                guard !Task.isCancelled else { return }
+                chatStorageIsLow = isLow
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+        .onChange(of: modelConnections.isLoaded, initial: true) { _, loaded in
+            // Loading is shared across windows. A surviving window must finish
+            // selection setup even if the window that began the read closed.
+            guard loaded, !workspace.isClosed else { return }
+            chatModels.load(local: modelConnections)
+            initializeChatChoices()
+        }
+        .onChange(of: admittedLegacyRegistration, initial: true) { _, id in
+            if let id { try? chatModels.promoteManagedCodexChoices(to: id) }
+        }
+        .onChange(of: chatServices.isReady, initial: true) { _, _ in initializeChatChoices() }
+        .onChange(of: codePaneIDs) { _, ids in
+            Task {
+                guard !workspace.isClosed, !Task.isCancelled else { return }
+                await workspace.projects?.syncPanes(ids)
+            }
+        }
+        .onChange(of: localWorkerPaneIDs) { _, ids in
+            guard !workspace.isClosed else { return }
+            workspace.projects?.syncLocalWorkerPanes(ids)
+        }
+        .onChange(of: workspace.destination) { old, next in
+            guard old == .memory, next != .memory, memoryEditor.hasDraft else { return }
+            pendingMemoryDestination = next
+            workspace.select(.memory)
+            showingMemoryLeaveConfirmation = true
+        }
+        .alert("Discard saved draft?", isPresented: Binding(
+            get: { savedDraftDiscardConfirmation != nil },
+            set: { if !$0 { savedDraftDiscardConfirmation = nil } }
+        ), presenting: savedDraftDiscardConfirmation) { confirmation in
+            Button("Cancel", role: .cancel) { savedDraftDiscardConfirmation = nil }
+                .keyboardShortcut(.defaultAction)
+            Button("Discard draft", role: .destructive) {
+                savedDraftDiscardConfirmation = nil
+                Task { await workspace.discardSavedDraftWindow(confirmation) }
+            }
+            .disabled(quitCoordinator.isQuitting)
+        } message: { confirmation in
+            let offer = confirmation.offer
+            let kinds = [
+                offer.composerDraftCount > 0 ? "saved chat drafts" : nil,
+                offer.editorDraftCount > 0 ? "kept editor drafts" : nil
+            ].compactMap { $0 }.joined(separator: " and ")
+            Text("Discard the \(kinds) from this saved window? This cannot be undone.")
+        }
+        .alert("Discard unsaved Memory Vault changes?", isPresented: $showingMemoryLeaveConfirmation) {
+            Button("Keep editing", role: .cancel) { pendingMemoryDestination = nil }
+            Button("Discard changes", role: .destructive) {
+                let next = pendingMemoryDestination
+                pendingMemoryDestination = nil
+                memoryEditor.clear()
+                if let next { workspace.select(next) }
+            }
+        } message: { Text("Your Markdown draft will be lost if you leave Memory Vault.") }
+    }
+
+    private var admittedLegacyRegistration: UUID? {
+        guard chatModels.isLoaded, let id = chatGPTConnections?.legacyMigrationRegistrationID,
+              chatGPTConnections?.activeMergedRegistrationID == id else { return nil }
+        return id
+    }
+
+    static func configureWindowChrome(_ window: NSWindow) {
+        window.styleMask.remove(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.backgroundColor = Spectrum.nativeRail
+    }
+
+    @MainActor
+    private func configureNativeWorkspace() async {
+        guard !workspace.isClosed, !Task.isCancelled else { return }
+        let acquireMutationLease: @MainActor (ProjectSelectionContext, NativeAgentMutationReview) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection, review in
+            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+            return try projectServices.acquireAgentMutation(selection: selection, review: review)
+        }
+        let acquireCommandLease: @MainActor (ProjectSelectionContext) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection in
+            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+            return try projectServices.acquireAgentCommand(selection: selection)
+        }
+        let commandEditors = NativeAgentCommandEditorControls(
+            blockers: { [weak projectServices] selection, scope in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                return try projectServices.agentCommandTabBlockers(selection: selection, scope: scope)
+            },
+            closeTabs: { [weak projectServices] selection, scope, tabs, isCurrent in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                try await projectServices.closeAgentCommandTabs(selection: selection, scope: scope,
+                    expected: tabs, isCurrent: isCurrent)
+            },
+            acquire: { [weak projectServices] selection, scope in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                return try projectServices.acquireChatAgentCommand(selection: selection, scope: scope)
+            })
+        workspace.configureAgentLeases(mutation: acquireMutationLease, command: acquireCommandLease, commandEditors: commandEditors)
+        workspace.bindChatModels(chatModels, local: modelConnections, codex: codex, claude: claude, chatGPT: chatGPTConnections)
+        if let id = admittedLegacyRegistration { try? chatModels.promoteManagedCodexChoices(to: id) }
+        // Local projects, history and native quit ownership must be ready before
+        // a model credential read can wait for macOS authorization.
+        workspace.bindChatLibrary(chatServices)
+        if workspace.projects == nil {
+            let projects = projectServices.makeWindow()
+            projects.reviewedFileCheckpoints = workspace.projectCheckpoints
+            workspace.projects = projects
+        }
+        if quitRegistration == nil, let projects = workspace.projects {
+            let registrationID = quitCoordinator.register(id: projects.windowID, owner: workspace,
+                refusalReason: { [weak workspace] in workspace?.nativeQuitRefusalReason },
+                updateRefusalReason: { [weak workspace] in workspace?.updateRestartRefusalReason },
+                prepare: { [weak workspace] in workspace?.prepareForNativeQuit() })
+            quitRegistration = QuitRegistration(windowID: projects.windowID, id: registrationID)
+            workspace.setTerminalQuitRegistration(registrationID, windowID: projects.windowID)
+        }
+        if stopRegistration == nil, let agentRunStop, let projects = workspace.projects {
+            let registrationID = agentRunStop.register(id: projects.windowID, owner: workspace,
+                isActive: { [weak workspace] in workspace?.hasActiveAgentRuns == true },
+                begin: { [weak workspace] in workspace?.beginAgentRunStop() },
+                drain: { [weak workspace] in await workspace?.drainAgentRunStop() ?? true },
+                end: { [weak workspace] in workspace?.endAgentRunStop() })
+            stopRegistration = QuitRegistration(windowID: projects.windowID, id: registrationID)
+        }
+        await workspace.projects?.syncPanes(codePaneIDs)
+        workspace.projects?.syncLocalWorkerPanes(localWorkerPaneIDs)
+        guard !workspace.isClosed, !Task.isCancelled else { return }
+        await workspace.projects?.loadRecents()
+        guard !workspace.isClosed, !Task.isCancelled else { return }
+        await modelConnections.load()
+    }
+
+    private func initializeChatChoices() {
+        guard chatModels.isLoaded, chatServices.isReady else { return }
+        do { try chatModels.initializeLibrary(chatServices) }
+        catch { workspace.errorMessage = "Chat model choices are unavailable. Review Models settings before sending." }
+    }
+
+    private var visibleToolbarPaneIDs: [UUID] {
+        let layout = workspace.layout
+        return ([layout.focusedPaneID, layout.workPanel.primaryPaneID] + layout.workTabs.map(\.id)).filter { id in
+            layout.poppedPanes[id] == nil && workspace.isPaneVisible(id)
+        }
+    }
+
+    private var toolbarChatPaneID: UUID? {
+        visibleToolbarPaneIDs.first { workspace.chatStore(for: $0) != nil }
+    }
+
+    private var workspaceContextTitle: String {
+        toolbarChatPaneID.flatMap { workspace.chatStore(for: $0)?.selectedThreadID }
+            .flatMap { chatServices.thread(id: $0)?.title }
+            ?? workspace.projects?.selection?.displayName
+            ?? "Workspace"
+    }
+
+    private var workspaceFolderName: String {
+        workspace.projects?.selection?.displayName ?? "No project"
+    }
+
+    private var workspaceNavigationTitle: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "folder")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .help(workspaceFolderName)
+            Text(workspaceContextTitle)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 320, alignment: .leading)
+        }
+        .accessibilityLabel("Workspace")
+        .accessibilityValue(workspaceContextTitle)
+        .accessibilityIdentifier("workspace.titlebar.context")
+    }
+
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        let paneID = toolbarChatPaneID
+        let chat = paneID.flatMap { workspace.chatStore(for: $0) }
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .navigation) { workspaceNavigationTitle }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .navigation) { workspaceNavigationTitle }
+        }
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            WorkspaceChatActions(workspace: workspace, paneID: paneID, chat: chat,
+                                 localWorker: deviceServices.localWorker, chatFirst: true) {
+                if workspace.isSummaryPanelCollapsed && ConversationSummaryCard.canShowInWorkPanel(workspace: workspace) {
+                    Button("Show Conversation Summary", systemImage: "text.alignleft") {
+                        workspace.setSummaryPanelCollapsed(false)
+                    }
+                    .disabled(!canUseToolbarTools)
+                }
+                Button("Previous Work Tab", systemImage: "chevron.left") { workspace.selectPreviousWorkTab() }
+                    .disabled(workspace.layout.workTabs.count < 2 || !canUseToolbarTools)
+                Button("Next Work Tab", systemImage: "chevron.right") { workspace.selectNextWorkTab() }
+                    .disabled(workspace.layout.workTabs.count < 2 || !canUseToolbarTools)
+                if let target = visibleToolbarPaneIDs.first,
+                   let pane = workspace.layout.panes.first(where: { $0.id == target }) {
+                    Divider()
+                    WorkspacePaneHeader.arrangementActions(workspace: workspace, pane: pane)
+                    Divider()
+                    Button("Close \(workspace.label(for: pane)) Pane", systemImage: "xmark") { workspace.requestClose(pane.id) }
+                        .disabled(workspace.layout.panes.count == 1)
+                }
+            } title: {
+                Label("More Workspace Actions", systemImage: "ellipsis").labelStyle(.iconOnly)
+            }
+            .accessibilityIdentifier("workspace.titlebar.more")
+            Button("Tools", systemImage: "sidebar.right", action: toggleTools)
+                .labelStyle(.iconOnly)
+                .disabled(!canUseToolbarTools)
+                .accessibilityLabel(toolsAreVisible ? "Hide Tools" : "Show Tools")
+                .help(toolsAreVisible ? "Hide Tools" : "Show Tools")
+                .accessibilityIdentifier("workspace.titlebar.tools")
+        }
+    }
+
+    private var canUseToolbarTools: Bool {
+        workspace.destination.paneKind != nil && workspace.maximizedPaneID == nil &&
+            workspace.canInteractWithWorkPanel
+    }
+
+    private var toolsAreVisible: Bool {
+        workspace.layout.isWorkPanelVisible || workspace.isNewTabPagePresented || workspace.isPanelGalaxyPresented ||
+            workspace.isPanelSideChatPresented ||
+            (!workspace.isSummaryPanelCollapsed && ConversationSummaryCard.canShowInWorkPanel(workspace: workspace))
+    }
+
+    private func toggleTools() {
+        guard canUseToolbarTools else { return }
+        if toolsAreVisible {
+            workspace.setNewTabPagePresented(false)
+            workspace.setPanelGalaxyPresented(false)
+            workspace.setPanelSideChatPresented(false)
+            if workspace.layout.workTabs.isEmpty {
+                workspace.setSummaryPanelCollapsed(true)
+            } else {
+                workspace.setPanelCollapsed(true)
+            }
+        } else if !workspace.layout.workTabs.isEmpty {
+            workspace.setPanelCollapsed(false)
+        } else if ConversationSummaryCard.canShowInWorkPanel(workspace: workspace) {
+            workspace.setSummaryPanelCollapsed(false)
+        } else {
+            workspace.requestNewWorkTab()
+        }
+    }
+
+    @ViewBuilder
+    private var presentationNoticeBanner: some View {
+        if let notice = workspace.presentationNotice {
+            HStack(alignment: .top) {
+                NativeDismissibleNoticeStrip(identity: "presentationSave:\(notice)") {
+                Label(notice, systemImage: "rectangle.3.group.bubble")
+                    .foregroundStyle(Spectrum.warning)
+                }
+                Spacer()
+                Button("Retry") { workspace.retryPresentationSave() }
+                    .disabled(!workspace.canRetryPresentationSave)
+                    .help(notice)
+                    .accessibilityHint(notice)
+                if workspace.canRetryPresentationSave {
+                    if !workspace.presentationSavingDisabled {
+                        Button("Continue Without Saving Layouts") { workspace.continueWithoutSavingPresentation() }
+                            .disabled(!workspace.canContinueWithoutSavingPresentation)
+                            .help(notice)
+                    }
+                }
+            }
+            .font(.callout)
+            .padding(10)
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceErrorBanner: some View {
+        if let error = presentedError {
+            NativeDismissibleNoticeStrip(identity: "workspaceError:\(error)", onDismiss: dismissWorkspaceError) {
+            HStack(alignment: .top) {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Spectrum.warning)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            .padding(12)
+            .background(Spectrum.raised)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chatDeletionBanner: some View {
+        if let progress = workspace.chatDeletionProgress {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(progress.statusText).lineLimit(1)
+                Spacer()
+                Text("Waiting for any active response to finish stopping.")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(Spectrum.raised)
+            .accessibilityIdentifier("workspace.chatDeletionProgress")
+        } else if let error = workspace.chatDeletionError {
+            NativeDismissibleNoticeStrip(identity: "chatDeletionError:\(error)", onDismiss: {
+                workspace.dismissChatDeletionError()
+            }) {
+            HStack(alignment: .top) {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Spectrum.warning)
+                    .textSelection(.enabled)
+                Spacer()
+            }
+            .padding(12)
+            .background(Spectrum.raised)
+            .accessibilityIdentifier("workspace.chatDeletionError")
+            }
+        }
+    }
+
+    private func dismissWorkspaceError() {
+        if quitCoordinator.errorMessage != nil {
+            quitCoordinator.dismissError()
+            return
+        }
+        if !projectServices.localProjectAdmissionSuspended {
+            projectServices.cleanupWarning = nil
+            workspace.projects?.errorMessage = nil
+        }
+        workspace.errorMessage = nil
+    }
+
+    private var galaxyContent: WorkspaceGalaxyContent {
+        guard !projectServices.localProjectAdmissionSuspended,
+              let profileID = deviceServices.profileID, let windowID = workspace.projects?.windowID else {
+            return .init(id: "memory-unavailable", makeView: {
+                AnyView(UnavailableFeatureView(title: "Memory Vault", symbol: NavigationDestination.memory.symbol,
+                    detail: "The local profile must finish loading before choosing a Memory vault.",
+                    phase: "Local Memory unavailable"))
+            })
+        }
+        return .init(id: "memory-\(profileID.rawValue)-\(windowID)", makeView: {
+            AnyView(NativeMemoryVaultDestinationView(profileID: profileID, windowID: windowID,
+                budget: projectServices.budget, bookmarks: memoryVaults, editorState: memoryEditor)
+                .environment(quitCoordinator))
+        })
+    }
+
+    private var destinationContent: some View {
+        WorkspaceCanvasView(workspace: workspace, localWorker: deviceServices.localWorker, galaxy: galaxyContent)
+            .environment(\.workspaceUsesChatToolbar, true)
+    }
+}
+
+private struct VisibleFullScreenToolbar: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.windowToolbarFullScreenVisibility(.visible)
+        } else {
+            content
+        }
+    }
+}
+
+private struct WorkspaceWindowTitleVisibility: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15, *) {
+            content.toolbar(removing: .title)
+        } else {
+            content
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var agentRunStopCoordinator: NativeAgentRunStopCoordinator? = nil
+}

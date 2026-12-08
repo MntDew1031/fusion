@@ -1,0 +1,269 @@
+{
+  "handshake": {
+    "serverVersion": "0.19.10",
+    "protocolVersion": 1,
+    "minClientProtocol": 1,
+    "maxClientProtocol": 1,
+    "capabilities": ["hosted-events", "typed-chat-events"]
+  },
+  "refusals": [
+    {
+      "requestedProtocol": 0,
+      "response": {
+        "protocolVersion": 1,
+        "error": {
+          "code": "unsupported_protocol",
+          "message": "This native protocol version is not supported.",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "requestedProtocol": 2,
+      "response": {
+        "protocolVersion": 1,
+        "error": {
+          "code": "unsupported_protocol",
+          "message": "This native protocol version is not supported.",
+          "retryable": false
+        }
+      }
+    }
+  ],
+  "events": [
+    {
+      "protocol": 1,
+      "type": "ready",
+      "id": "123e4567-e89b-42d3-a456-426614174000:1",
+      "seq": 1,
+      "payload": {}
+    },
+    {
+      "protocol": 1,
+      "type": "start",
+      "id": "123e4567-e89b-42d3-a456-426614174000:2",
+      "seq": 2,
+      "payload": {
+        "messageId": "msg-example",
+        "messageMetadata": {"status": "streaming"}
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "start-step",
+      "id": "123e4567-e89b-42d3-a456-426614174000:3",
+      "seq": 3,
+      "payload": {}
+    },
+    {
+      "protocol": 1,
+      "type": "text-start",
+      "id": "123e4567-e89b-42d3-a456-426614174000:4",
+      "seq": 4,
+      "payload": {"id": "text-example"}
+    },
+    {
+      "protocol": 1,
+      "type": "text-delta",
+      "id": "123e4567-e89b-42d3-a456-426614174000:5",
+      "seq": 5,
+      "payload": {"id": "text-example", "delta": "Hello"}
+    },
+    {
+      "protocol": 1,
+      "type": "text-end",
+      "id": "123e4567-e89b-42d3-a456-426614174000:6",
+      "seq": 6,
+      "payload": {"id": "text-example"}
+    },
+    {
+      "protocol": 1,
+      "type": "reasoning-start",
+      "id": "123e4567-e89b-42d3-a456-426614174000:7",
+      "seq": 7,
+      "payload": {"id": "reason-example"}
+    },
+    {
+      "protocol": 1,
+      "type": "reasoning-delta",
+      "id": "123e4567-e89b-42d3-a456-426614174000:8",
+      "seq": 8,
+      "payload": {"id": "reason-example", "delta": "Reviewing the example."}
+    },
+    {
+      "protocol": 1,
+      "type": "reasoning-end",
+      "id": "123e4567-e89b-42d3-a456-426614174000:9",
+      "seq": 9,
+      "payload": {"id": "reason-example"}
+    },
+    {
+      "protocol": 1,
+      "type": "message-metadata",
+      "id": "123e4567-e89b-42d3-a456-426614174000:10",
+      "seq": 10,
+      "payload": {"messageMetadata": {"status": "streaming"}}
+    },
+    {
+      "protocol": 1,
+      "type": "tool-input-start",
+      "id": "123e4567-e89b-42d3-a456-426614174000:11",
+      "seq": 11,
+      "payload": {
+        "toolCallId": "tool-example",
+        "toolName": "example",
+        "providerExecuted": false,
+        "dynamic": false,
+        "title": "Example tool"
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "tool-input-delta",
+      "id": "123e4567-e89b-42d3-a456-426614174000:12",
+      "seq": 12,
+      "payload": {"toolCallId": "tool-example", "inputTextDelta": "{}"}
+    },
+    {
+      "protocol": 1,
+      "type": "tool-input-available",
+      "id": "123e4567-e89b-42d3-a456-426614174000:13",
+      "seq": 13,
+      "payload": {
+        "toolCallId": "tool-example",
+        "toolName": "example",
+        "input": {}
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "tool-input-error",
+      "id": "123e4567-e89b-42d3-a456-426614174000:14",
+      "seq": 14,
+      "payload": {
+        "toolCallId": "tool-bad-input",
+        "toolName": "example",
+        "input": {},
+        "errorText": "Invalid example input."
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "tool-approval-request",
+      "id": "123e4567-e89b-42d3-a456-426614174000:15",
+      "seq": 15,
+      "payload": {
+        "toolCallId": "tool-example",
+        "approvalId": "approval-example",
+        "signature": "fixture-approval-signature"
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "tool-output-available",
+      "id": "123e4567-e89b-42d3-a456-426614174000:16",
+      "seq": 16,
+      "payload": {"toolCallId": "tool-example", "output": {"ok": true}}
+    },
+    {
+      "protocol": 1,
+      "type": "tool-output-error",
+      "id": "123e4567-e89b-42d3-a456-426614174000:17",
+      "seq": 17,
+      "payload": {
+        "toolCallId": "tool-error",
+        "errorText": "The example tool failed."
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "tool-output-denied",
+      "id": "123e4567-e89b-42d3-a456-426614174000:18",
+      "seq": 18,
+      "payload": {"toolCallId": "tool-denied"}
+    },
+    {
+      "protocol": 1,
+      "type": "source-url",
+      "id": "123e4567-e89b-42d3-a456-426614174000:19",
+      "seq": 19,
+      "payload": {
+        "sourceId": "source-example",
+        "url": "https://example.com/reference",
+        "title": "Example reference"
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "source-document",
+      "id": "123e4567-e89b-42d3-a456-426614174000:20",
+      "seq": 20,
+      "payload": {
+        "sourceId": "document-example",
+        "mediaType": "text/plain",
+        "title": "Example document",
+        "filename": "example.txt"
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "file",
+      "id": "123e4567-e89b-42d3-a456-426614174000:21",
+      "seq": 21,
+      "payload": {
+        "url": "https://example.com/example.txt",
+        "mediaType": "text/plain"
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "data",
+      "id": "123e4567-e89b-42d3-a456-426614174000:22",
+      "seq": 22,
+      "payload": {
+        "partType": "data-example",
+        "data": {"value": 1},
+        "id": "data-example",
+        "transient": true
+      }
+    },
+    {
+      "protocol": 1,
+      "type": "unsupported",
+      "id": "123e4567-e89b-42d3-a456-426614174000:23",
+      "seq": 23,
+      "payload": {"originalType": "future-example"}
+    },
+    {
+      "protocol": 1,
+      "type": "finish-step",
+      "id": "123e4567-e89b-42d3-a456-426614174000:24",
+      "seq": 24,
+      "payload": {}
+    },
+    {
+      "protocol": 1,
+      "type": "abort",
+      "id": "123e4567-e89b-42d3-a456-426614174000:25",
+      "seq": 25,
+      "payload": {"reason": "Example cancellation."}
+    },
+    {
+      "protocol": 1,
+      "type": "error",
+      "id": "123e4567-e89b-42d3-a456-426614174000:26",
+      "seq": 26,
+      "payload": {"errorText": "The example request failed."}
+    },
+    {
+      "protocol": 1,
+      "type": "finish",
+      "id": "123e4567-e89b-42d3-a456-426614174000:27",
+      "seq": 27,
+      "payload": {
+        "finishReason": "stop",
+        "messageMetadata": {"status": "complete"}
+      }
+    }
+  ]
+}

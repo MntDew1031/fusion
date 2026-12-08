@@ -1,0 +1,277 @@
+import { nativeReasoningResponse } from "./native-reasoning-response";
+import { nativeRecoverableResponse } from "./native-stream-recovery";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import type { RequestContext } from "@mastra/core/request-context";
+import { providerConfigSchema, type ProviderConfig } from "../lib/provider-config";
+import { createNativeAwayTransport, NativePreRequestConnectionError,
+  nativeAwayRecoveryTransport, type NativeModelRouteDiagnostic, type NativeNetworkRoute } from "./native-away-transport";
+import { validateNativeModelBaseUrl } from "./native-model-endpoint";
+import { prepareNativeProviderMessages, type NativeProviderMessagePreparation } from "./native-provider-message-preparation";
+import { NativeTurnOutputBudget, type NativeTurnOutputInvocation } from "./native-turn-output-budget";
+import { accountSerializedProviderBody, nativeWireEstimateRatio, snapshotAndValidatePolicy, type ContextBudgetPolicy } from "./native-context-budget";
+import { NativeContextError } from "./native-context-cycles";
+import { NativeProviderResponseScope } from "./native-provider-response-scope";
+import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "./native-critical-state-witness";
+export type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
+
+const sendHostedModelRequest: typeof fetch = (input, init) => {
+  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+  if (method !== "POST") return fetch(input, init);
+  if (typeof init?.body !== "string") throw new Error("Hosted model requests require a serialized body.");
+  const bytes = new TextEncoder().encode(init.body);
+  const headers = new Headers(init.headers);
+  headers.set("content-length", String(bytes.length));
+  // A reusable fetch body can be resent automatically after HTTP 421.
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(bytes); controller.close(); },
+  });
+  const request = { ...init, headers, body, duplex: "half" as const };
+  return fetch(input, request);
+};
+
+/** The native runtime never inherits ambient web-provider credentials or config. */
+export function nativeProviderModel<TContext>({ requestContext }: { requestContext: RequestContext<TContext> }) {
+  const prepare = requestContext.get("native-provider-message-preparation" as never);
+  const responseScope = requestContext.get("native-provider-response-scope" as never);
+  const turnBudget = requestContext.get("native-turn-output-budget" as never);
+  const omitResponseLimit = requestContext.get("native-omit-response-limit" as never) === true;
+  const reportLengthStop = requestContext.get("native-report-length-stop" as never);
+  const continuationInstruction = requestContext.get("native-continuation-instruction" as never);
+  const contextPolicy = requestContext.get("native-output-context-policy" as never);
+  const reportSummaryUsage = requestContext.get("native-summary-usage-report" as never);
+  const reportRoute = requestContext.get("native-route-diagnostic" as never);
+  const claimFirstRequest = requestContext.get("native-claim-first-provider-request" as never);
+  const criticalStateWitness = requestContext.get("native-critical-state-witness" as never);
+  if (prepare !== undefined && typeof prepare !== "function") {
+    throw new Error("Native provider message preparation is invalid.");
+  }
+  return createNativeProviderModel(requestContext.get("provider-config" as never) as ProviderConfig,
+    { networkRoute: requestContext.get("native-network-route" as never) as NativeNetworkRoute | undefined,
+      prepareMessages: prepare as NativeProviderMessagePreparation | undefined,
+      responseScope: responseScope as NativeProviderResponseScope | undefined,
+      turnBudget: turnBudget as NativeTurnOutputBudget | undefined,
+      omitResponseLimit,
+      reportLengthStop: reportLengthStop as ((needsContextMarker: boolean) => void) | undefined,
+      continuationInstruction: continuationInstruction as (() => string | undefined) | undefined,
+      contextPolicy: contextPolicy as ContextBudgetPolicy | undefined,
+      criticalStateWitness: criticalStateWitness as NativeCriticalStateWitness | undefined,
+      reportSummaryUsage: reportSummaryUsage as ((rawUsage: unknown) => void) | undefined,
+      reportRoute: reportRoute as ((decision: NativeModelRouteDiagnostic) => Promise<void>) | undefined,
+      claimFirstRequest: claimFirstRequest as (() => boolean) | undefined });
+}
+
+export function createNativeProviderModel(candidate: ProviderConfig,
+  options: { networkRoute?: NativeNetworkRoute; prepareMessages?: NativeProviderMessagePreparation; responseScope?: NativeProviderResponseScope;
+    transport?: typeof fetch;
+    turnBudget?: NativeTurnOutputBudget; contextPolicy?: ContextBudgetPolicy;
+    omitResponseLimit?: boolean;
+    reportLengthStop?: (needsContextMarker: boolean) => void;
+    continuationInstruction?: () => string | undefined;
+    criticalStateWitness?: NativeCriticalStateWitness;
+    reportSummaryUsage?: (rawUsage: unknown) => void;
+    reportRoute?: (decision: NativeModelRouteDiagnostic) => Promise<void>;
+    claimFirstRequest?: () => boolean } = {}) {
+  const prepareMessages = options.prepareMessages;
+  const responseScope = options.responseScope;
+  const turnBudget = options.turnBudget;
+  const reportSummaryUsage = options.reportSummaryUsage;
+  const criticalStateWitness = options.criticalStateWitness;
+  const reportLengthStop = options.reportLengthStop;
+  if (reportLengthStop !== undefined && typeof reportLengthStop !== "function") throw new Error("Native continuation policy is invalid.");
+  if (options.continuationInstruction !== undefined && (typeof options.continuationInstruction !== "function" || !options.omitResponseLimit)) {
+    throw new Error("Native continuation instruction is invalid.");
+  }
+  if (reportSummaryUsage !== undefined && typeof reportSummaryUsage !== "function") throw new Error("Native summary usage reporter is invalid.");
+  if (turnBudget !== undefined && !(turnBudget instanceof NativeTurnOutputBudget)) throw new Error("Native output allowance is invalid.");
+  const contextPolicy = options.contextPolicy === undefined ? undefined : snapshotAndValidatePolicy(options.contextPolicy);
+  if (responseScope !== undefined && !(responseScope instanceof NativeProviderResponseScope)) {
+    throw new Error("Native provider response limit is invalid.");
+  }
+  if (criticalStateWitness !== undefined && !(criticalStateWitness instanceof NativeCriticalStateWitness)) {
+    throw new NativeCriticalStateWitnessError();
+  }
+  if (prepareMessages !== undefined && typeof prepareMessages !== "function") {
+    throw new Error("Native provider message preparation is invalid.");
+  }
+  const config = providerConfigSchema.parse(candidate);
+  const estimateRatio = nativeWireEstimateRatio(config);
+  if (!/^[A-Za-z0-9._-]{1,80}$/.test(config.providerId)
+    || /[\p{Cc}\p{Cf}]/u.test(config.modelId)
+    || (config.apiKey !== undefined && !/^[\x21-\x7E]{1,1000}$/.test(config.apiKey))) {
+    throw new Error("Model configuration contains invalid characters.");
+  }
+  const baseURL = validateNativeModelBaseUrl(config.baseUrl, config.kind, options.networkRoute?.path);
+  // A .local name is resolved by multicast DNS, which anyone on the network can answer.
+  // It is used only on a checked home route, never on its own.
+  if (!options.networkRoute && new URL(baseURL).hostname.endsWith(".local")) {
+    throw new Error("Save your home network in Providers and models before using a .local address.");
+  }
+  const route = options.networkRoute;
+  if (route && options.transport) throw new Error("Model transport override is invalid with a network route.");
+  const usesPrivateTransport = !options.transport && ["litellm", "llamacpp", "ollama", "custom"].includes(config.kind);
+  // Private requests own the socket before posting and can retry only the connection.
+  const transport = options.transport ?? (usesPrivateTransport
+    ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined })
+    : sendHostedModelRequest);
+  const destination = `${baseURL}/chat/completions`;
+  const apiKey = config.apiKey;
+  const createModel = (invocation?: NativeTurnOutputInvocation) => createOpenAICompatible({
+    name: config.providerId,
+    baseURL,
+    ...(apiKey === undefined ? {} : { apiKey }),
+    supportsStructuredOutputs: true,
+    // Terminal usage releases the unused portion of a tool step's reservation.
+    includeUsage: config.kind === "litellm" || config.kind === "llamacpp",
+    // The native host validates and settles one tool call before the next.
+    // Express that contract to compatible servers instead of relying only on
+    // prompt instructions. Keep ordinary text requests unchanged.
+    transformRequestBody: body => ({
+      ...body,
+      ...(Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none"
+        ? { parallel_tool_calls: false } : {}),
+      ...(config.kind === "openrouter" ? { usage: { include: true } } : {}),
+    }),
+    fetch: async (input, init) => {
+      const target = input instanceof Request ? input.url : String(input);
+      if (target !== destination || (init?.method ?? (input instanceof Request ? input.method : "GET")) !== "POST") {
+        throw new Error("Model request destination is invalid.");
+      }
+      let body = init?.body;
+      if (prepareMessages || invocation) {
+        // Admission runs after preparation: it can consume this same budget in summaries.
+        if (typeof input !== "string" || typeof body !== "string") {
+          throw new Error("Native provider message preparation requires a serialized request.");
+        }
+        const signal = init?.signal ?? undefined;
+        if (prepareMessages) body = await prepareNativeProviderMessages(body, signal, prepareMessages);
+        signal?.throwIfAborted();
+        if (invocation) body = invocation.dispatch(body, contextPolicy, estimateRatio);
+      }
+      const instruction = options.continuationInstruction?.();
+      if (instruction !== undefined) {
+        if (typeof instruction !== "string" || instruction.length > 1024 || typeof body !== "string" || invocation) {
+          throw new Error("Native continuation instruction is invalid.");
+        }
+        // Add trusted control only after original context capture/projection.
+        // It is not assistant-authored history and must not enter summaries.
+        // The final serialized fit check below includes this exact overhead.
+        const prepared = JSON.parse(body);
+        const messages = [...prepared.messages];
+        const system = messages.findIndex(message => message.role === "system" && typeof message.content === "string");
+        if (system < 0) messages.unshift({ role: "system", content: instruction });
+        else messages[system] = { ...messages[system], content: `${messages[system].content}\n\n${instruction}` };
+        body = JSON.stringify({ ...prepared, messages });
+      }
+      if (contextPolicy && !invocation) {
+        if (typeof body !== "string") throw new Error("Native provider context request requires a serialized body.");
+        if (!accountSerializedProviderBody(body, contextPolicy, estimateRatio).isAdmitted) {
+          throw new NativeContextError("context-exceeded");
+        }
+      }
+      // Ordinary chat keeps an output reservation for input-fit accounting,
+      // but lets the selected model/server choose its response length. This
+      // runs only after the exact serialized input and reservation were checked.
+      if (options.omitResponseLimit) {
+        if (typeof body !== "string" || invocation) throw new Error("Native response policy is invalid.");
+        const prepared = JSON.parse(body);
+        delete prepared.max_tokens;
+        body = JSON.stringify(prepared);
+      }
+      const witnessInvocation = criticalStateWitness?.verify(String(body));
+      // Never follow a redirect with the selected file context, prompt, or key.
+      const requestInit: RequestInit = { ...init, body, redirect: "error" };
+      const first = options.claimFirstRequest?.() === true;
+      let response: Response;
+      try {
+        response = await (responseScope ? responseScope.fetch(input, requestInit, transport) : transport(input, requestInit));
+      } catch (error) {
+        if (first && error instanceof NativePreRequestConnectionError && !requestInit.signal?.aborted) {
+          throw new NativePreRequestConnectionError(true, error.reachabilityCode, error.localNetworkEndpoint);
+        }
+        throw error;
+      }
+      if (criticalStateWitness && witnessInvocation !== undefined) {
+        try { await criticalStateWitness.responded(witnessInvocation, init?.signal); }
+        catch {
+          try { await response.body?.cancel(); } catch { /* Preserve the fixed witness failure. */ }
+          throw new NativeCriticalStateWitnessError();
+        }
+      }
+      const readback = usesPrivateTransport ? nativeAwayRecoveryTransport(response) : transport;
+      const stream = responseScope || !readback ? response
+        : nativeRecoverableResponse(response, destination, readback, init?.headers, init?.signal);
+      return nativeReasoningResponse(stream, !responseScope);
+    },
+  }).chatModel(config.modelId);
+  const model = createModel();
+  if (!turnBudget && !reportLengthStop) return model;
+  return {
+    specificationVersion: model.specificationVersion,
+    provider: model.provider,
+    modelId: model.modelId,
+    supportedUrls: model.supportedUrls,
+    doGenerate: async (options: Parameters<typeof model.doGenerate>[0]) => {
+      const invocation = turnBudget?.invocation();
+      try {
+        const result = await createModel(invocation).doGenerate(options);
+        // Retain provider evidence even when admission rejects an overrun before onStepFinish.
+        reportSummaryUsage?.(result.usage.raw);
+        invocation?.observe(result.usage.raw);
+        if (!options.abortSignal?.aborted && ["stop", "length", "tool-calls"].includes(result.finishReason.unified)) {
+          invocation?.complete(result.usage.raw);
+        }
+        return result;
+      } finally { invocation?.close(); }
+    },
+    doStream: async (options: Parameters<typeof model.doStream>[0]) => {
+      const invocation = turnBudget?.invocation();
+      try {
+        const result = await createModel(invocation).doStream(options);
+        const reader = result.stream.getReader();
+        let terminalUsage: unknown;
+        let successfulTerminal = false;
+        let failed = false;
+        let answerContent = false;
+        let endedAtLength = false;
+        const stream = new ReadableStream<NonNullable<Awaited<ReturnType<typeof reader.read>>["value"]>>({
+          async pull(controller) {
+            try {
+              const next = await reader.read();
+              if (next.done) {
+                if (successfulTerminal && !failed && !options.abortSignal?.aborted) {
+                  invocation?.complete(terminalUsage);
+                  if (endedAtLength) reportLengthStop?.(!answerContent);
+                }
+                else invocation?.close();
+                controller.close();
+                return;
+              }
+              if (next.value.type === "error") failed = true;
+              if (next.value.type === "tool-call" || next.value.type === "text-delta" && next.value.delta.length > 0) answerContent = true;
+              if (next.value.type === "finish") {
+                invocation?.observe(next.value.usage.raw);
+                terminalUsage = next.value.usage.raw;
+                successfulTerminal = ["stop", "length", "tool-calls"].includes(next.value.finishReason.unified);
+                if (reportLengthStop && !failed && !options.abortSignal?.aborted && next.value.finishReason.unified === "length") {
+                  endedAtLength = true;
+                  // Mastra 1.85 otherwise turns a completed reasoning-only
+                  // length response into a synthetic error before its iteration
+                  // hook. Preserve that real terminal in the request-owned
+                  // callback and permit the hook to continue the same turn.
+                  if (!answerContent) next.value = { ...next.value, finishReason: { ...next.value.finishReason, unified: "stop" } };
+                }
+              }
+              controller.enqueue(next.value);
+            } catch (error) {
+              invocation?.close();
+              try { await reader.cancel(error); } catch { /* Preserve the original failure. */ }
+              controller.error(error);
+            }
+          },
+          async cancel(reason) { invocation?.close(); await reader.cancel(reason); },
+        });
+        return { ...result, stream };
+      } catch (error) { invocation?.close(); throw error; }
+    },
+  };
+}

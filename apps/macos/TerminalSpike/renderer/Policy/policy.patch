@@ -1,0 +1,627 @@
+diff --git a/Sources/SwiftTerm/TerminalControlPolicy.swift b/Sources/SwiftTerm/TerminalControlPolicy.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SwiftTerm/TerminalControlPolicy.swift
+@@ -0,0 +1,35 @@
++/// Host-selected policy. Escape sequences cannot change it; resets preserve it.
++public enum TerminalControlPolicy: Sendable {
++    case upstream
++    case embeddedText
++
++    static let maximumOSCBytes = 16 * 1024
++    static let maximumDCSBytes = 4 * 1024
++    static let maximumHeaderBytes = 256
++    static let maximumIntermediateBytes = 16
++    static let maximumExtendedGraphemes = 4_096
++    static let maximumExtendedGraphemeUTF8Bytes = 128
++
++    func permitsOSC(_ code: Int) -> Bool {
++        self == .upstream || [0, 1, 2, 4, 7, 8, 9, 10, 11, 12, 104, 112, 133].contains(code)
++    }
++}
++
++/// Every DCS put route uses this wrapper. Overflow cancels, never unhooks a prefix.
++final class BoundedDcsHandler: DcsHandler {
++    private var inner: DcsHandler?
++    private(set) var retainedBytes = 0
++    init(_ inner: DcsHandler) { self.inner = inner }
++    func hook(collect: cstring, parameters: [Int], flag: UInt8) {
++        inner?.hook(collect: collect, parameters: parameters, flag: flag)
++    }
++    func put(data: ArraySlice<UInt8>) {
++        guard let inner else { return }
++        guard data.count <= TerminalControlPolicy.maximumDCSBytes - retainedBytes else {
++            self.inner = nil; retainedBytes = 0; return
++        }
++        retainedBytes += data.count
++        inner.put(data: data)
++    }
++    func unhook() { inner?.unhook(); inner = nil; retainedBytes = 0 }
++}
+diff --git a/Sources/SwiftTerm/TerminalOptions.swift b/Sources/SwiftTerm/TerminalOptions.swift
+--- a/Sources/SwiftTerm/TerminalOptions.swift
++++ b/Sources/SwiftTerm/TerminalOptions.swift
+@@ -75,6 +75,7 @@
+ 
+ /// Configuration options for the terminal at startup, these values are only read at startup
+ public struct TerminalOptions {
++    public let controlPolicy: TerminalControlPolicy
+     /// Desired number of columns at startup (default 80)
+     public var cols: Int
+     /// Desired number of rows at startup (default 25)
+@@ -130,7 +131,9 @@
+               regionalIndicatorWidth: RegionalIndicatorWidth = Self.default.regionalIndicatorWidth,
+               initialBidiState: BidiPresentationState = Self.default.initialBidiState,
+               maximumBidiParagraphRows: Int = Self.default.maximumBidiParagraphRows,
+-              initialBidiArrowKeySwap: Bool = Self.default.initialBidiArrowKeySwap) {
++              initialBidiArrowKeySwap: Bool = Self.default.initialBidiArrowKeySwap,
++              controlPolicy: TerminalControlPolicy = .upstream) {
++        self.controlPolicy = controlPolicy
+         self.cols = cols
+         self.rows = rows
+         self.convertEol = convertEol
+diff --git a/Sources/SwiftTerm/Terminal.swift b/Sources/SwiftTerm/Terminal.swift
+--- a/Sources/SwiftTerm/Terminal.swift
++++ b/Sources/SwiftTerm/Terminal.swift
+@@ -770,7 +770,7 @@
+         currentBidiState = options.initialBidiState
+         bidiArrowKeySwap = options.initialBidiArrowKeySwap
+         // This duplicates the setup above, but
+-        parser = EscapeSequenceParser()
++        parser = EscapeSequenceParser(controlPolicy: options.controlPolicy)
+         normalBuffer = Buffer(cols: cols, rows: rows, tabStopWidth: tabStopWidth,
+                               scrollback: options.scrollback, bidiState: currentBidiState)
+         normalBuffer.fillViewportRows()
+@@ -1564,12 +1564,10 @@
+     {
+-        // A single BMP scalar is its own code. Checked directly because
++        // A single Unicode scalar is its own code. Checked directly because
+         // Character.asciiValue compares against the "\r\n" grapheme with a
+         // string comparison on every call.
+         let scalars = char.unicodeScalars
+         let first = scalars[scalars.startIndex].value
+         if scalars.index(after: scalars.startIndex) == scalars.endIndex {
+-            if first <= 0xFFFF {
+-                return Int32(first)
+-            }
++            return Int32(first)
+         } else if first == 0x0D, char == "\r\n" {
+             // Character.asciiValue maps the CR-LF grapheme to LF.
+@@ -1578,6 +1576,11 @@
+         if let existingIdx = charToIndexMap [char] {
+             return existingIdx
+         }
++        if options.controlPolicy == .embeddedText,
++           (charToIndexMap.count >= TerminalControlPolicy.maximumExtendedGraphemes ||
++            String(char).utf8.count > TerminalControlPolicy.maximumExtendedGraphemeUTF8Bytes) {
++            return 0xFFFD
++        }
+         let newIndex = lastCharIndex
+         charToIndexMap [char] = newIndex
+         indexToCharMap [newIndex] = char
+@@ -6159,6 +6162,7 @@
+     
+     func error (_ text: String)
+     {
++        guard options.controlPolicy != .embeddedText else { return }
+         if !silentLog {
+             print("Error: \(text)")
+         }
+@@ -6166,6 +6170,7 @@
+     
+     func log (_ text: String)
+     {
++        guard options.controlPolicy != .embeddedText else { return }
+         if !silentLog {
+             print("Info: \(text)")
+         }
+diff --git a/Sources/SwiftTerm/EscapeSequenceParser.swift b/Sources/SwiftTerm/EscapeSequenceParser.swift
+--- a/Sources/SwiftTerm/EscapeSequenceParser.swift
++++ b/Sources/SwiftTerm/EscapeSequenceParser.swift
+@@ -357,10 +357,42 @@
+     /// Sequences beyond this limit are dropped instead of growing parser state without bound.
+     static let maximumParameterCount = 24
+     let table: TransitionTable
+-    
+-    init (terminal: Terminal? = nil)
++    let controlPolicy: TerminalControlPolicy
++    private(set) var graphicsDispatchCount = 0
++    private var embeddedDiscard = false
++    private var embeddedStringBytes = 0
++    private var embeddedOSCCode = 0
++    private var embeddedOSCIdentifier = true
++    private var embeddedHeaderBytes = 0
++    var retainedControlBytes: Int {
++        _osc.count + _apc.count + _collect.count + ((activeDcsHandler as? BoundedDcsHandler)?.retainedBytes ?? 0)
++    }
++    private func resetEmbeddedSequence() {
++        embeddedDiscard = false; embeddedStringBytes = 0
++        embeddedOSCCode = 0; embeddedOSCIdentifier = true; embeddedHeaderBytes = 0
++    }
++    private func appendEmbeddedOSC(_ byte: UInt8) -> Bool {
++        guard !embeddedDiscard else { return false }
++        guard embeddedStringBytes < TerminalControlPolicy.maximumOSCBytes else {
++            embeddedDiscard = true; return false
++        }
++        embeddedStringBytes += 1
++        if byte < 0x20 { return true } // Ignored C0 bytes still consume the raw string budget.
++        if embeddedOSCIdentifier {
++            if byte == 59 {
++                embeddedOSCIdentifier = false
++                embeddedDiscard = !controlPolicy.permitsOSC(embeddedOSCCode)
++            } else if (48...57).contains(byte), embeddedStringBytes <= 6 {
++                embeddedOSCCode = embeddedOSCCode * 10 + Int(byte - 48)
++            } else { embeddedDiscard = true }
++        }
++        return !embeddedDiscard
++    }
++    
++    init (terminal: Terminal? = nil, controlPolicy: TerminalControlPolicy = .upstream)
+     {
+         self.terminal = terminal
++        self.controlPolicy = controlPolicy
+         table = EscapeSequenceParser.sharedVt500Table
+         _osc = []
+         _apc = []
+@@ -556,6 +588,13 @@
+     }
+ 
+     func dispatchOsc(code: Int, data: ArraySlice<UInt8>) {
++        guard controlPolicy.permitsOSC(code) else { return }
++        // Progress is the only admitted OSC9 form. Do not consult custom or
++        // fallback handlers for unsupported subcommands in embedded mode.
++        if controlPolicy == .embeddedText && code == 9 {
++            _ = terminal?.oscProgressReport(data)
++            return
++        }
+         // Check user-registered handlers first (allows override)
+         if let handler = oscHandlers[code] {
+             handler(data)
+@@ -587,20 +626,21 @@
+         case 112:  terminal.tdel?.setCursorColor(source: terminal, color: nil)
+         case 133:  terminal.oscSemanticPrompt(data)
+         case 777:  terminal.oscNotification(data)
+-        case 1337: terminal.osciTerm2(data)
++        case 1337: graphicsDispatchCount &+= 1; terminal.osciTerm2(data)
+         default:
+             oscHandlerFallback(code, data)
+         }
+     }
+ 
+     func dispatchApc(command: UInt8, content: ArraySlice<UInt8>) {
++        guard controlPolicy == .upstream else { return }
+         guard let terminal = terminal else {
+             apcHandlerFallback(command, content)
+             return
+         }
+ 
+         switch command {
+-        case 0x47: terminal.handleKittyGraphics(content)  // G
++        case 0x47: graphicsDispatchCount &+= 1; terminal.handleKittyGraphics(content)  // G
+         default:
+             apcHandlerFallback(command, content)
+         }
+@@ -611,8 +651,11 @@
+ 
+         // Match on collect + code
+         if collect == [0x24] && code == 0x71 {  // "$q"
+-            return Terminal.DECRQSS(terminal: terminal)
++            let handler = Terminal.DECRQSS(terminal: terminal)
++            return controlPolicy == .embeddedText ? BoundedDcsHandler(handler) : handler
+         } else if collect.isEmpty && code == 0x71 {  // "q"
++            guard controlPolicy == .upstream else { return nil }
++            graphicsDispatchCount &+= 1
+             return SixelDcsHandler(terminal: terminal)
+         }
+         return nil
+@@ -639,6 +682,7 @@
+     
+     func reset ()
+     {
++        resetEmbeddedSequence()
+         currentState = initialState
+         _osc = []
+         _apc = []
+@@ -716,6 +760,14 @@
+                 continue;
+             }
+             
++            if controlPolicy == .embeddedText {
++                switch currentState {
++                case .escape, .escapeIntermediate, .csiEntry, .csiParam, .csiIntermediate, .dcsEntry, .dcsParam, .dcsIntermediate:
++                    if embeddedHeaderBytes < TerminalControlPolicy.maximumHeaderBytes { embeddedHeaderBytes += 1 }
++                    else { parameterLimitExceeded = true }
++                default: break
++                }
++            }
+             // shortcut for CSI params
+             if currentState == .csiParam && (code > 0x2f && code < 0x3a) {
+                 if !parameterLimitExceeded {
+@@ -729,17 +781,32 @@
+             
+             // Normal transition and action loop
+             transition = tableData [(Int(currentState.rawValue) << 8) | Int (UInt8 ((code < 0xa0 ? code : EscapeSequenceParser.NonAsciiPrintable)))]
++            // In the embedded UTF-8 profile, non-ASCII string bytes have the
++            // same meaning at a feed boundary as in the bulk OSC/APC loop.
++            // Raw C1 terminators are deliberately not an admitted string grammar.
++            if controlPolicy == .embeddedText && code >= 0x80 &&
++               (currentState == .oscString || currentState == .apcString) {
++                transition = (ParserAction.oscPut.rawValue << 4) | currentState.rawValue
++            }
+             let action = ParserAction (rawValue: transition >> 4)!
+             switch action {
+             case .print:
+                 print = (~print != 0) ? print : i
+             case .execute:
++                if controlPolicy == .embeddedText && (code == ControlCodes.CAN || code == ControlCodes.SUB) {
++                    dcsHandler = nil; dcs = -1; osc = []; apc = []; collect = []
++                    resetEmbeddedSequence()
++                }
+                 if ~print != 0 {
+                     printHandler (data [print..<i])
+                     print = -1
+                 }
+                 dispatchExecute(code: code)
+             case .ignore:
++                if controlPolicy == .embeddedText && currentState == .oscString {
++                    _ = appendEmbeddedOSC(code)
++                    if embeddedDiscard { osc.removeAll(keepingCapacity: false) }
++                }
+                 // handle leftover print or dcs chars
+                 if ~print != 0 {
+                     printHandler (data [print..<i])
+@@ -783,6 +850,7 @@
+                     state.collect = collect
+                     let inject = errorHandler (state)
+                     if inject.abort {
++                        if controlPolicy == .embeddedText { reset() }
+                         return;
+                     }
+                     error = false;
+@@ -806,10 +874,13 @@
+                         to: pars [pars.count - 1])
+                 }
+             case .escDispatch:
+-                dispatchEsc(collect: collect, code: code)
++                if controlPolicy == .upstream || !parameterLimitExceeded { dispatchEsc(collect: collect, code: code) }
+             case .collect:
+-                collect.append (code)
++                if controlPolicy == .upstream { collect.append(code) }
++                else if !parameterLimitExceeded && collect.count < TerminalControlPolicy.maximumIntermediateBytes { collect.append(code) }
++                else { parameterLimitExceeded = true }
+             case .clear:
++                if controlPolicy == .embeddedText { resetEmbeddedSequence(); dcsHandler = nil }
+                 if ~print != 0 {
+                     printHandler (data [print..<i])
+                     print = -1
+@@ -834,7 +905,10 @@
+                 if let d = dcsHandler {
+                     if ~dcs != 0 {
+                         d.put (data: data[dcs..<i])
+-                        d.unhook ()
++                        if controlPolicy == .upstream { d.unhook(); dcsHandler = nil }
++                    }
++                    if controlPolicy == .embeddedText {
++                        if code != ControlCodes.CAN && code != ControlCodes.SUB { d.unhook() }
+                         dcsHandler = nil
+                     }
+                 }
+@@ -850,6 +924,7 @@
+                 dcs = -1
+                 printStateReset()
+             case .oscStart:
++                if controlPolicy == .embeddedText { resetEmbeddedSequence(); dcsHandler = nil; osc = []; apc = [] }
+                 if ~print != 0 {
+                     printHandler (data[print..<i])
+                     print = -1
+@@ -857,6 +932,7 @@
+                 let nextState = ParserState (rawValue: transition & 15)!
+                 if nextState == .apcString {
+                     apc = []
++                    if controlPolicy == .embeddedText { embeddedDiscard = true }
+                 } else {
+                     osc = []
+                 }
+@@ -864,14 +940,15 @@
+                 var j = i
+                 while j < end {
+                     let c = data [j]
+-                    if c == ControlCodes.BEL || c == ControlCodes.CAN || c == ControlCodes.ESC {
++                    if c == ControlCodes.BEL || c == ControlCodes.CAN || c == ControlCodes.ESC ||
++                       (controlPolicy == .embeddedText && c == ControlCodes.SUB) {
+                         break
+-                    } else if c >= 0x20 {
++                    } else if c >= 0x20 || controlPolicy == .embeddedText {
+                         if currentState == .apcString {
+-                            apc.append (c)
+-                        } else {
+-                            osc.append (c)
+-                        }
++                            if controlPolicy == .upstream { apc.append(c) }
++                        } else if controlPolicy == .upstream || appendEmbeddedOSC(c) {
++                            if c >= 0x20 { osc.append(c) }
++                        } else if embeddedDiscard { osc.removeAll(keepingCapacity: false) }
+                     }
+                     j += 1
+                 }
+@@ -884,7 +961,8 @@
+                         dispatchApc(command: command, content: content)
+                     }
+                 } else {
+-                    if osc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB {
++                    if osc.count != 0 && code != ControlCodes.CAN && code != ControlCodes.SUB &&
++                       (controlPolicy == .upstream || !embeddedDiscard) {
+                         let oscCode: Int?
+                         var content: ArraySlice<UInt8>
+                         let semiColonAscii = 59 // ';'
+diff --git a/Tests/SwiftTermTests/FusionEmbeddedPolicyTests.swift b/Tests/SwiftTermTests/FusionEmbeddedPolicyTests.swift
+new file mode 100644
+--- /dev/null
++++ b/Tests/SwiftTermTests/FusionEmbeddedPolicyTests.swift
+@@ -0,0 +1,195 @@
++import Foundation
++import Darwin
++import XCTest
++@testable import SwiftTerm
++
++@_silgen_name("shm_open")
++private func fixtureShmOpen(_ name: UnsafePointer<CChar>, _ flags: Int32, _ mode: mode_t) -> Int32
++
++final class Sink: TerminalDelegate {
++    var titles: [String] = []
++    var sent: [UInt8] = []
++    var clipboard = 0
++    var images = 0
++    var progress = 0
++    func send(source: Terminal, data: ArraySlice<UInt8>) { sent += data }
++    func setTerminalTitle(source: Terminal, title: String) { titles.append(title) }
++    func clipboardCopy(source: Terminal, content: Data) { clipboard += 1 }
++    func clipboardRead(source: Terminal) -> Data? { clipboard += 1; return Data("secret".utf8) }
++    func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) { images += 1 }
++    func createImage(source: Terminal, data: Data, width: ImageSizeRequest, height: ImageSizeRequest, preserveAspectRatio: Bool) { images += 1 }
++    func progressReport(source: Terminal, report: Terminal.ProgressReport) { progress += 1 }
++}
++
++final class PolicyTests: XCTestCase {
++    func make(_ policy: TerminalControlPolicy = .embeddedText) -> (Terminal, Sink) {
++        let sink = Sink()
++        return (Terminal(delegate: sink, options: TerminalOptions(cols: 40, rows: 6, scrollback: 20, controlPolicy: policy)), sink)
++    }
++    func feed(_ terminal: Terminal, _ text: String) { terminal.feed(byteArray: Array(text.utf8)) }
++    func lines(_ terminal: Terminal) -> [String] {
++        (0..<terminal.rows).map { terminal.buffer.lines[$0].translateToString(trimRight: true, characterProvider: { terminal.getCharacter(for: $0) }) }
++    }
++    func testAllFragmentSplitsPreserveANSIUTF8AndControlReplies() {
++        let bytes = Array("A😀中é\u{1b}[31mB\u{1b}[38:2:1:2:3mC\u{1b}[0m\r\nD\u{1b}[2;3HE\u{1b}[6n".utf8)
++        let (baseline, sink) = make(.upstream); baseline.feed(byteArray: bytes)
++        for split in 0...bytes.count {
++            let (t, d) = make(); t.feed(byteArray: Array(bytes[..<split])); t.feed(byteArray: Array(bytes[split...]))
++            XCTAssertEqual(lines(t), lines(baseline)); XCTAssertEqual(d.sent, sink.sent)
++            for col in 0..<10 { XCTAssertEqual(t.getCharData(col: col, row: 0)?.attribute, baseline.getCharData(col: col, row: 0)?.attribute) }
++        }
++        let (t,d) = make(); for byte in bytes { t.feed(byteArray: [byte]) }
++        XCTAssertEqual(lines(t), lines(baseline)); XCTAssertEqual(d.sent, sink.sent)
++    }
++    func testOSCWholeByteLimitAndRecovery() {
++        for count in [16381,16382,16383] { // Includes the two identifier bytes "0;".
++            let (t,d) = make(); feed(t,"\u{1b}]0;")
++            for _ in 0..<count { t.feed(byteArray: [65]) }
++            XCTAssertLessThanOrEqual(t.parser.retainedControlBytes,16384)
++            feed(t,"\u{7}AFTER")
++            XCTAssertEqual(d.titles.count,count <= 16382 ? 1 : 0)
++            XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++        }
++    }
++    func testLargeFragmentedOSCAndAPCHaveBoundedState() {
++        for opener in ["\u{1b}]0;", "\u{1b}_G", "\u{1b}]1337;File="] {
++            let (t,_) = make(); feed(t,opener)
++            for _ in 0..<1024 {
++                t.feed(byteArray: [UInt8](repeating:65,count:1024))
++                XCTAssertLessThanOrEqual(t.parser.retainedControlBytes,16384)
++            }
++            feed(t,"\u{1b}\\AFTER")
++            XCTAssertEqual(t.parser.retainedControlBytes,0)
++            XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++            XCTAssertEqual(t.parser.graphicsDispatchCount,0)
++        }
++    }
++    func testDeniedOSCPrecedesCustomAndFallbackHandlers() {
++        let (t,d) = make(); var custom=0; var fallback=0
++        for code in [6,52,777,1337,999] { t.registerOscHandler(code:code) { _ in custom += 1 } }
++        t.parser.oscHandlerFallback = { _,_ in fallback += 1 }
++        for code in [6,52,777,1337,999] { feed(t,"\u{1b}]\(code);c;?\u{7}") }
++        XCTAssertEqual(custom,0); XCTAssertEqual(fallback,0); XCTAssertEqual(d.clipboard,0)
++    }
++    func testOSC9PreservesProgressButRejectsUnsupportedWithoutAnyFallback() {
++        let (t,d) = make(); var custom=0; var fallback=0
++        t.registerOscHandler(code:9) { _ in custom += 1 }; t.parser.oscHandlerFallback = { _,_ in fallback += 1 }
++        feed(t,"\u{1b}]9;notify;UNTRUSTED\u{7}\u{1b}]9;4;1;50\u{7}")
++        XCTAssertEqual(d.progress,1); XCTAssertEqual(custom,0); XCTAssertEqual(fallback,0)
++    }
++    func testGraphicsFileAndSharedMemoryPathsNeverDispatch() throws {
++        let root=FileManager.default.temporaryDirectory.appendingPathComponent("tty-graphics-protocol-policy-\(UUID())")
++        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
++        defer { try? FileManager.default.removeItem(at:root) }
++        let file=root.appendingPathComponent("pixel");let canary=Data([1,2,3,4]);try canary.write(to:file)
++        let path=Data(file.path.utf8).base64EncodedString()
++        let memoryName="/fusion-pol-"+UUID().uuidString.prefix(12)
++        let fd=memoryName.withCString { fixtureShmOpen($0,O_CREAT|O_EXCL|O_RDWR,0o600) }
++        XCTAssertGreaterThanOrEqual(fd,0)
++        guard fd >= 0 else { return }
++        defer { close(fd);shm_unlink(memoryName) }
++        XCTAssertEqual(ftruncate(fd,4),0)
++        for mode in ["d","f","t","s"] {
++            let (t,d)=make();let payload=mode == "d" ? canary.base64EncodedString() : (mode == "s" ? Data(memoryName.utf8).base64EncodedString() : path)
++            let bytes=Array("\u{1b}_Ga=T,t=\(mode),f=32,s=1,v=1;\(payload)\u{1b}\\".utf8)
++            for b in bytes { t.feed(byteArray:[b]) }
++            XCTAssertEqual(t.parser.graphicsDispatchCount,0);XCTAssertEqual(d.images,0)
++            XCTAssertEqual(try Data(contentsOf:file),canary)
++            let remaining=memoryName.withCString { fixtureShmOpen($0,O_RDONLY,0) }
++            XCTAssertGreaterThanOrEqual(remaining,0)
++            if remaining >= 0 { close(remaining) }
++        }
++        let (t,d)=make();feed(t,"\u{1b}Pq#0;2;100;0;0~\u{1b}\\\u{1b}]1337;File=inline=1:AQIDBA==\u{7}")
++        XCTAssertEqual(t.parser.graphicsDispatchCount,0);XCTAssertEqual(d.images,0)
++    }
++    func testDCSValidSplitAndOverflowDoNotDispatchPrefix() {
++        let bytes=Array("\u{1b}P$qm\u{1b}\\".utf8)
++        let (base,b)=make();base.feed(byteArray:bytes);XCTAssertFalse(b.sent.isEmpty)
++        for split in 0...bytes.count {
++            let (t,d)=make();t.feed(byteArray:Array(bytes[..<split]));t.feed(byteArray:Array(bytes[split...]));XCTAssertEqual(d.sent,b.sent)
++        }
++        let (t,d)=make();feed(t,"\u{1b}P$q")
++        for _ in 0..<5 { t.feed(byteArray:[UInt8](repeating:109,count:1024));XCTAssertLessThanOrEqual(t.parser.retainedControlBytes,4096 + 16) }
++        feed(t,"\u{1b}\\AFTER");XCTAssertTrue(d.sent.isEmpty);XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++    }
++    func testCancelAndResetDoNotDispatchStaleDCSOrRelaxPolicy() {
++        for ending in ["\u{18}","\u{1a}"] {
++            let (t,d)=make();feed(t,"\u{1b}P$qm");feed(t,ending);feed(t,"AFTER")
++            XCTAssertTrue(d.sent.isEmpty);XCTAssertEqual(t.parser.controlPolicy,.embeddedText)
++            feed(t,"\u{1b}_Gf=32,s=1,v=1;AQIDBA==\u{1b}\\")
++            XCTAssertEqual(t.parser.graphicsDispatchCount,0)
++        }
++    }
++    func testHeaderAndIntermediateFloodRemainBounded() {
++        for opener in ["\u{1b}[","\u{1b}P","\u{1b}"] {
++            let (t,_)=make();feed(t,opener)
++            for _ in 0..<1024 { t.feed(byteArray:[UInt8](repeating:32,count:1024));XCTAssertLessThanOrEqual(t.parser.retainedControlBytes,16) }
++            feed(t, opener == "\u{1b}P" ? "z\u{1b}\\AFTER" : "zAFTER");XCTAssertTrue(lines(t)[0].hasSuffix("AFTER"))
++        }
++    }
++    func testUTF8TitleWithC1ContinuationAndSUBCancellationAreFragmentInvariant() {
++        let bytes=Array("\u{1b}]0;Ü😀\u{7}AFTER".utf8)
++        for split in 0...bytes.count {
++            let (t,d)=make();t.feed(byteArray:Array(bytes[..<split]));t.feed(byteArray:Array(bytes[split...]))
++            XCTAssertEqual(d.titles,["Ü😀"]);XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++        }
++        let (t,d)=make();feed(t,"\u{1b}]0;discard\u{1a}AFTER");XCTAssertTrue(d.titles.isEmpty);XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++    }
++    func testResetAndSoftResetKeepPolicyAfterDiscard() {
++        let (t,d)=make();feed(t,"\u{1b}]0;")
++        t.feed(byteArray:[UInt8](repeating:65,count:17000));feed(t,"\u{1b}c")
++        t.softReset();XCTAssertEqual(t.parser.controlPolicy,.embeddedText)
++        feed(t,"\u{1b}]52;c;?\u{7}AFTER")
++        XCTAssertEqual(d.clipboard,0);XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++    }
++    func testPaletteAlternateScreenAndInputModesMatchUpstream() {
++        let sequence="MAIN\u{1b}[?1049hALT\u{1b}[?1049l\u{1b}[?2004h\u{1b}[?1h\u{1b}[?1004h\u{1b}[?1000h\u{1b}[>1u\u{1b}[?u\u{1b}]4;1;rgb:aa/bb/cc\u{7}\u{1b}]4;1;?\u{7}"
++        let (t,d)=make();let (base,b)=make(.upstream)
++        feed(t,sequence);feed(base,sequence)
++        XCTAssertEqual(lines(t),lines(base));XCTAssertEqual(d.sent,b.sent)
++        XCTAssertTrue(t.bracketedPasteMode);XCTAssertTrue(t.applicationCursor)
++        XCTAssertEqual(t.mouseMode,base.mouseMode)
++        feed(t,"\u{1b}[?2004l\u{1b}[?1l");XCTAssertFalse(t.bracketedPasteMode);XCTAssertFalse(t.applicationCursor)
++    }
++    func testUpstreamControlShowsDeniedDelegatesWouldOtherwiseRun() {
++        let (t,d)=make(.upstream);feed(t,"\u{1b}]52;c;?\u{7}")
++        XCTAssertEqual(d.clipboard,1);XCTAssertFalse(d.sent.isEmpty)
++        let (embedded,e)=make();feed(embedded,"\u{1b}]52;c;?\u{7}")
++        XCTAssertEqual(e.clipboard,0);XCTAssertTrue(e.sent.isEmpty)
++    }
++    func testRawC1VariantsAndIncompleteCloseStayBoundedAndNeverDispatchGraphics() {
++        let prefixes:[[UInt8]]=[[0x9f,0x47],[0x1b,0x5f,0x47],[0x1b,0x5d,0x31,0x33,0x33,0x37,0x3b]]
++        for prefix in prefixes {
++            let (t,_)=make();t.feed(byteArray:prefix)
++            for _ in 0..<64 {t.feed(byteArray:[UInt8](repeating:0x9c,count:1024));XCTAssertLessThanOrEqual(t.parser.retainedControlBytes,16384)}
++            XCTAssertEqual(t.parser.graphicsDispatchCount,0)
++            t.parser.reset();XCTAssertEqual(t.parser.retainedControlBytes,0)
++        }
++    }
++
++    func testBoundedDCSExactThresholdAndCancelledPrefixNeverFinishes() {
++        final class Spy: DcsHandler {
++            var bytes=0;var endings=0
++            func hook(collect:cstring,parameters:[Int],flag:UInt8) {}
++            func put(data:ArraySlice<UInt8>){bytes += data.count}
++            func unhook(){endings += 1}
++        }
++        for length in [4095,4096,4097] {
++            let spy=Spy()
++            let bounded=BoundedDcsHandler(spy)
++            bounded.hook(collect:[],parameters:[],flag:113)
++            for _ in 0..<length {bounded.put(data:[109][...])}
++            bounded.unhook()
++            XCTAssertEqual(spy.endings,length <= 4096 ? 1 : 0)
++            XCTAssertLessThanOrEqual(spy.bytes,4096)
++            XCTAssertEqual(bounded.retainedBytes,0)
++        }
++    }
++    func testIgnoredC0StillConsumesCumulativeStringBudget() {
++        let (t,d)=make();feed(t,"\u{1b}]0;")
++        for _ in 0..<17 {t.feed(byteArray:[UInt8](repeating:0,count:1024))}
++        feed(t,"ignored\u{7}AFTER");XCTAssertTrue(d.titles.isEmpty)
++        XCTAssertTrue(lines(t)[0].hasPrefix("AFTER"))
++    }
++
++}
+diff --git a/Sources/SwiftTerm/Apple/AppleTerminalView.swift b/Sources/SwiftTerm/Apple/AppleTerminalView.swift
+index 5f8a684..1a8be9f 100644
+--- a/Sources/SwiftTerm/Apple/AppleTerminalView.swift
++++ b/Sources/SwiftTerm/Apple/AppleTerminalView.swift
+@@ -487,2 +487,9 @@ extension TerminalView {
+
++    private func ansiPaletteIndex(_ code: UInt8, bold: Bool, bright: Bool) -> Int {
++        if bright {
++            return Int(code) + (code < 7 && bold ? 8 : 0)
++        }
++        return Int(code) - (code > 7 ? 8 : 0)
++    }
++
+     func mapColor (color: Attribute.Color, isFg: Bool, isBold: Bool, useBrightColors: Bool = true) -> TTColor
+@@ -514,10 +521,3 @@ extension TerminalView {
+         case .ansi256(let ansi):
+-            var midx: Int
+-            // if high - bright colors are enabled we will represent bold text by using more intense colors
+-            // otherwise we will reduce colors but use bold fonts
+-            if useBrightColors {
+-                midx = ansi < 7 ? (Int (ansi) + (isBold ? 8 : 0)) : Int (ansi)
+-            } else {
+-                midx = ansi > 7 ? (Int (ansi) - 8) : Int(ansi)
+-            }
++            let midx = ansiPaletteIndex(ansi, bold: isBold, bright: useBrightColors)
+             if let c = colors [midx] {
+@@ -901,4 +901,20 @@ extension TerminalView {
+         let bgColor = mapColor (color: bg, isFg: false, isBold: false)
+-        // Apply dim/faint attribute (SGR 2)
+-        if flags.contains (.dim) {
++        let faint = flags.contains (.dim)
++        var readableForeground: TTColor?
++#if os(macOS)
++        if bg == .defaultColor, !terminal.reverseColors, let resolve = defaultBackgroundForeground {
++            let ansiIndex: Int?
++            if case .ansi256(let code) = fg, code < 16 {
++                ansiIndex = ansiPaletteIndex(code, bold: isBold, bright: useBrightColors)
++            } else {
++                ansiIndex = nil
++            }
++            if ansiIndex.map({ terminal.ansiColors[$0] == terminal.defaultAnsiColors[$0] }) ?? true {
++                readableForeground = resolve(fgColor, bgColor, ansiIndex, faint)
++            }
++        }
++#endif
++        if let readableForeground {
++            fgColor = readableForeground
++        } else if faint {
+             fgColor = fgColor.dimmedColor (towards: bgColor)
+diff --git a/Sources/SwiftTerm/Mac/MacTerminalView.swift b/Sources/SwiftTerm/Mac/MacTerminalView.swift
+index 112fd4d..97a8324 100644
+--- a/Sources/SwiftTerm/Mac/MacTerminalView.swift
++++ b/Sources/SwiftTerm/Mac/MacTerminalView.swift
+@@ -918,2 +918,7 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations,
+     var settingFg = false, settingBg = false
++    /// An embedded host may choose readable foregrounds for the default background.
++    public var defaultBackgroundForeground: ((NSColor, NSColor, Int?, Bool) -> NSColor?)? {
++        didSet { colorsChanged() }
++    }
++
+     /**
+@@ -1312,3 +1317,3 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations,
+     //
+-    public override func becomeFirstResponder() -> Bool {
++    open override func becomeFirstResponder() -> Bool {
+         let response = super.becomeFirstResponder()
+@@ -1566,3 +1571,3 @@ open class TerminalView: NSView, NSTextInputClient, NSUserInterfaceValidations,
+     //
+-    public override func keyDown(with event: NSEvent) {
++    open override func keyDown(with event: NSEvent) {
+         selection.active = false

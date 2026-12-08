@@ -1,0 +1,13 @@
+{
+  "version": "1.5.0",
+  "artifacts": {
+    "amd64": {
+      "bytes": 3887228,
+      "sha256": "728f8a1a6f3be904db699c97335541db0bad1d78cee67d0818646e6dab1c0d39"
+    },
+    "arm64": {
+      "bytes": 3670140,
+      "sha256": "63abcbaa11789672641d429e0cad35a87353b16a08fb5221e27e6cfa770d8ae3"
+    }
+  }
+}

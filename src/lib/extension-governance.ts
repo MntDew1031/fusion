@@ -1,0 +1,19 @@
+import "server-only";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { z } from "zod";
+export const extensionKindSchema = z.enum(["skill", "workflow", "mcp"]);
+export const extensionProvenanceSchema = z.object({ source: z.enum(["user", "imported", "marketplace"]).default("user"), publisher: z.string().trim().min(1).max(120).default("current-user"), version: z.string().trim().min(1).max(64).default("1.0.0"), digest: z.string().regex(/^[a-f0-9]{64}$/), installedAt: z.string().datetime() });
+const revocationSchema = z.object({ kind: extensionKindSchema, extensionId: z.string().uuid(), reason: z.string().trim().min(1).max(300), revokedAt: z.string().datetime() });
+const recordSchema = z.object({ version: z.literal(1), ownerId: z.string().min(1).max(320), revoked: z.array(revocationSchema).max(256) });
+export function extensionDigest(value: unknown) { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
+export function userExtensionProvenance(value: unknown, installedAt = new Date().toISOString()) { return extensionProvenanceSchema.parse({ source: "user", publisher: "current-user", version: "1.0.0", digest: extensionDigest(value), installedAt }); }
+function root() { return path.resolve(/* turbopackIgnore: true */ process.env.FUSION_EXTENSION_GOVERNANCE_DATA_ROOT ?? (process.env.NODE_ENV === "production" ? "/data/extension-governance" : path.join(process.cwd(), ".fusion-data/extension-governance"))); }
+function ownerPath(ownerId: string) { return path.join(root(), `${createHash("sha256").update(ownerId).digest("hex")}.json`); }
+async function read(ownerId: string) { try { const record = recordSchema.parse(JSON.parse(await readFile(ownerPath(ownerId), "utf8"))); if (record.ownerId !== ownerId) throw new Error("Extension governance ownership could not be verified."); return record; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return recordSchema.parse({ version: 1, ownerId, revoked: [] }); throw error; } }
+async function write(ownerId: string, record: z.infer<typeof recordSchema>) { const target = ownerPath(ownerId); await mkdir(path.dirname(target), { recursive: true, mode: 0o700 }); const temporary = `${target}.${randomUUID()}.tmp`; await writeFile(temporary, JSON.stringify(record), { encoding: "utf8", mode: 0o600 }); await rename(temporary, target); }
+export async function revokeExtension(ownerId: string, kindInput: string, extensionIdInput: string, reason: string) { const kind = extensionKindSchema.parse(kindInput); const extensionId = z.string().uuid().parse(extensionIdInput); const record = await read(ownerId); const revoked = revocationSchema.parse({ kind, extensionId, reason, revokedAt: new Date().toISOString() }); await write(ownerId, recordSchema.parse({ ...record, revoked: [revoked, ...record.revoked.filter((item) => item.kind !== kind || item.extensionId !== extensionId)].slice(0, 256) })); return revoked; }
+export async function restoreExtension(ownerId: string, kindInput: string, extensionIdInput: string) { const kind = extensionKindSchema.parse(kindInput); const extensionId = z.string().uuid().parse(extensionIdInput); const record = await read(ownerId); await write(ownerId, recordSchema.parse({ ...record, revoked: record.revoked.filter((item) => item.kind !== kind || item.extensionId !== extensionId) })); return { restored: true }; }
+export async function extensionRevocation(ownerId: string, kind: z.infer<typeof extensionKindSchema>, extensionId: string) { return (await read(ownerId)).revoked.find((item) => item.kind === kind && item.extensionId === extensionId) ?? null; }
+export async function listExtensionRevocations(ownerId: string) { return (await read(ownerId)).revoked; }

@@ -1,0 +1,16 @@
+services:
+  fusion:
+    build:
+      context: ..
+    ports:
+      - "127.0.0.1:3000:3000"
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      FUSION_PUBLIC_URL: ${FUSION_PUBLIC_URL:-http://localhost:3000}
+    volumes:
+      - fusion-data:/data
+
+volumes:
+  fusion-data:

@@ -1,0 +1,32 @@
+.preference {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spectrum-space-md);
+}
+
+.preference label {
+  font-size: var(--spectrum-type-control);
+}
+
+.preference select {
+  min-height: var(--spectrum-metric-control);
+  padding-inline: var(--spectrum-space-sm);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--spectrum-radius-sm);
+  background: var(--surface-field);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: var(--spectrum-type-control);
+}
+
+.preference select:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .preference select {
+    min-height: 44px;
+  }
+}

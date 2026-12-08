@@ -1,0 +1,728 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fusion:chat-sync:v1",
+  "title": "Fusion chat sync v1",
+  "description": "JSON shape contract. UTF-8 byte limits, exact request hashing, owner authorization, revisions and lease timing are enforced by the server. Query values are URL strings.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/batchRequest"
+    },
+    {
+      "$ref": "#/$defs/batchResponse"
+    },
+    {
+      "$ref": "#/$defs/feedQuery"
+    },
+    {
+      "$ref": "#/$defs/feedResponse"
+    },
+    {
+      "$ref": "#/$defs/snapshotQuery"
+    },
+    {
+      "$ref": "#/$defs/snapshotResponse"
+    },
+    {
+      "$ref": "#/$defs/operationQuery"
+    },
+    {
+      "$ref": "#/$defs/operationResponse"
+    },
+    {
+      "$ref": "#/$defs/errorResponse"
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "cursor": {
+      "type": "string",
+      "maxLength": 55,
+      "pattern": "^[0-9a-f-]{36}:(0|[1-9][0-9]{0,15})$",
+      "description": "Opaque owner-bound generation/sequence or snapshot/position token. Do not construct or edit it."
+    },
+    "operationId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{12}:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text",
+        "throughMessageId",
+        "createdAt"
+      ],
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Valid UTF-8, at most 65536 UTF-8 bytes (enforced by the application)."
+        },
+        "throughMessageId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "chat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "chatId",
+        "revision",
+        "title",
+        "createdAt",
+        "updatedAt",
+        "pinned",
+        "archived"
+      ],
+      "properties": {
+        "kind": {
+          "const": "chat"
+        },
+        "chatId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Valid UTF-8, at most 1024 UTF-8 bytes (enforced by the application)."
+        },
+        "createdAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      }
+    },
+    "citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label"
+      ],
+      "properties": {
+        "label": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "Valid UTF-8, at most 1024 UTF-8 bytes (enforced by the application)."
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "The application parses HTTP(S) URLs and rejects invalid URLs, userinfo, query strings and fragments. JSON Schema does not reproduce URL parser normalization."
+        }
+      }
+    },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fileName",
+        "size"
+      ],
+      "properties": {
+        "fileName": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Valid UTF-8, at most 255 UTF-8 bytes (enforced by the application).",
+          "minLength": 1,
+          "pattern": "^[^/\\\\\\u0000-\\u001f\\u007f]+$",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          }
+        },
+        "size": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "chatId",
+        "messageId",
+        "createdAt",
+        "role",
+        "text"
+      ],
+      "properties": {
+        "kind": {
+          "const": "message"
+        },
+        "chatId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "messageId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "role": {
+          "enum": [
+            "user",
+            "assistant"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 262144,
+          "description": "Valid UTF-8, at most 262144 UTF-8 bytes (enforced by the application)."
+        },
+        "status": {
+          "enum": ["completed", "failed", "partial"],
+          "description": "Omission means completed; active streaming messages are excluded."
+        },
+        "reasoningSummary": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Valid UTF-8, at most 65536 UTF-8 bytes (enforced by the application)."
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/citation"
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "toolSummaries": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Valid UTF-8, at most 1024 UTF-8 bytes (enforced by the application)."
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "attachmentDetailsUnavailable": {
+          "const": true,
+          "description": "An attachment was included, but legacy filename and size metadata is unavailable."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/attachment"
+          },
+          "minItems": 0,
+          "maxItems": 32
+        }
+      },
+      "description": "The entire serialized message entry must fit in 262144 UTF-8 bytes, including JSON overhead."
+    },
+    "tombstone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "chatId",
+        "revision",
+        "deletedAt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "tombstone"
+        },
+        "chatId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "revision": {
+          "$ref": "#/$defs/revision"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "entry": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/chat"
+        },
+        {
+          "$ref": "#/$defs/message"
+        },
+        {
+          "$ref": "#/$defs/tombstone"
+        }
+      ]
+    },
+    "change": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "expectedRevision",
+            "entry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "write"
+            },
+            "expectedRevision": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/revision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "entry": {
+              "$ref": "#/$defs/chat"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "expectedRevision",
+            "entry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "write"
+            },
+            "expectedRevision": {
+              "type": "null"
+            },
+            "entry": {
+              "$ref": "#/$defs/message"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "chatId",
+            "expectedRevision"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "delete",
+                "undo"
+              ]
+            },
+            "chatId": {
+              "$ref": "#/$defs/identifier"
+            },
+            "expectedRevision": {
+              "$ref": "#/$defs/revision"
+            }
+          }
+        }
+      ]
+    },
+    "batchRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "operationId",
+        "changes"
+      ],
+      "properties": {
+        "action": {
+          "const": "batch"
+        },
+        "operationId": {
+          "$ref": "#/$defs/operationId"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/change"
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      }
+    },
+    "applyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "chatId"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "applied",
+            "unchanged",
+            "conflict"
+          ]
+        },
+        "chatId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "messageId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "currentRevision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/revision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "batchResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "results"
+      ],
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/applyResult"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        }
+      }
+    },
+    "feedQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "cursor": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "recovery": {
+          "const": "snapshot"
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]?|100)$"
+        }
+      }
+    },
+    "feedResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "changes",
+        "cursor",
+        "hasMore"
+      ],
+      "properties": {
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "sequence",
+              "entry"
+            ],
+            "properties": {
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "entry": {
+                "$ref": "#/$defs/entry"
+              }
+            }
+          },
+          "minItems": 0,
+          "maxItems": 100
+        },
+        "cursor": {
+          "$ref": "#/$defs/cursor"
+        },
+        "hasMore": {
+          "type": "boolean"
+        }
+      }
+    },
+    "snapshotQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshot"
+      ],
+      "properties": {
+        "snapshot": {
+          "const": "1"
+        },
+        "pageToken": {
+          "$ref": "#/$defs/cursor"
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^(?:[1-9][0-9]?|100)$"
+        }
+      }
+    },
+    "snapshotResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "snapshotId",
+        "capturedAt",
+        "expiresAt",
+        "entries",
+        "hasMore",
+        "nextPageToken",
+        "cursor"
+      ],
+      "properties": {
+        "snapshotId": {
+          "type": "string",
+          "pattern": "^[0-9a-f-]{36}$"
+        },
+        "capturedAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/entry"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextPageToken": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "hasMore": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "cursor": {
+                "type": "null"
+              },
+              "nextPageToken": {
+                "$ref": "#/$defs/cursor"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "cursor": {
+                "$ref": "#/$defs/cursor"
+              },
+              "nextPageToken": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "operationQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId"
+      ],
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/operationId"
+        }
+      }
+    },
+    "operationResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "status",
+        "httpStatus",
+        "result"
+      ],
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/operationId"
+        },
+        "status": {
+          "const": "completed"
+        },
+        "httpStatus": {
+          "enum": [
+            200,
+            409
+          ]
+        },
+        "result": {
+          "$ref": "#/$defs/batchResponse"
+        }
+      }
+    },
+    "errorResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/syncErrorResponse"
+        },
+        {
+          "$ref": "#/$defs/nativeErrorResponse"
+        }
+      ]
+    },
+    "syncErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "error"
+      ],
+      "properties": {
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryAfter": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "recovery": {
+              "const": "full_resync"
+            }
+          }
+        }
+      }
+    },
+    "nativeErrorResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocolVersion",
+        "error"
+      ],
+      "properties": {
+        "protocolVersion": {
+          "const": 1
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message",
+            "retryable"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    }
+  }
+}

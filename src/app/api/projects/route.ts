@@ -1,0 +1,14 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { loadOwnedPortableConversation } from "@/lib/conversation-source";
+import { addSharedProjectComment, addSharedProjectMember, addSharedProjectSnapshot, createSharedProject, getSharedProject, listSharedProjects } from "@/lib/shared-projects";
+import { readBoundedJson, safetyErrorResponse } from "@/lib/http-safety";
+import { getServerPrincipal } from "@/lib/server-identity";
+const schema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("create"), name: z.string().min(1).max(100), description: z.string().max(600).default("") }),
+  z.object({ action: z.literal("member"), projectId: z.string().uuid(), memberOwnerId: z.string().min(1).max(200), role: z.enum(["editor", "viewer"]) }),
+  z.object({ action: z.literal("snapshot"), projectId: z.string().uuid(), threadId: z.string().min(1).max(160) }),
+  z.object({ action: z.literal("comment"), projectId: z.string().uuid(), body: z.string().min(1).max(2_000) }),
+]);
+export async function GET(request: Request) { try { const principal = await getServerPrincipal(); const id = new URL(request.url).searchParams.get("id"); return NextResponse.json(id ? { project: await getSharedProject(principal.ownerId, id) } : { projects: await listSharedProjects(principal.ownerId) }); } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Projects failed." }, { status: 403 }); } }
+export async function POST(request: Request) { let body: unknown; try { body = await readBoundedJson(request, 600_000); } catch (error) { return safetyErrorResponse(error) ?? NextResponse.json({ error: "Invalid project request." }, { status: 400 }); } const parsed = schema.safeParse(body); if (!parsed.success) return NextResponse.json({ error: "Choose a valid project action." }, { status: 400 }); try { const principal = await getServerPrincipal(); if (parsed.data.action === "create") return NextResponse.json({ project: await createSharedProject(principal.ownerId, { ...parsed.data, organizationId: principal.organizationId }) }); if (parsed.data.action === "member") return NextResponse.json({ project: await addSharedProjectMember(principal.ownerId, parsed.data.projectId, parsed.data.memberOwnerId, parsed.data.role) }); if (parsed.data.action === "snapshot") { const conversation = await loadOwnedPortableConversation(principal.ownerId, parsed.data.threadId); return NextResponse.json({ snapshot: await addSharedProjectSnapshot(principal.ownerId, parsed.data.projectId, { threadId: conversation.threadId, title: conversation.title, conversation }) }); } return NextResponse.json({ comment: await addSharedProjectComment(principal.ownerId, parsed.data.projectId, parsed.data.body) }); } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Project action failed." }, { status: 403 }); } }

@@ -1,0 +1,682 @@
+{
+  "noteQuery": {"path":"shared/migration/review.md"},
+  "feedQuery": {"cursor":"00000000-0000-4000-8000-000000000001:1","limit":50},
+  "noteResponse": {
+    "note": {
+      "path": "shared/migration/review.md",
+      "size": 10,
+      "updatedAt": 1795046400000,
+      "revision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+      "content": "Mac update"
+    }
+  },
+  "feedResponse": {
+    "changes": [
+      {
+        "sequence": 2,
+        "kind": "create",
+        "path": "shared/add.md",
+        "revision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+        "previousRevision": null,
+        "occurredAt": 1795046400000
+      },
+      {
+        "sequence": 3,
+        "kind": "update",
+        "path": "shared/add.md",
+        "revision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "previousRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+        "occurredAt": 1795046400001
+      },
+      {
+        "sequence": 4,
+        "kind": "rename",
+        "fromPath": "shared/add.md",
+        "path": "handoffs/moved.md",
+        "revision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "previousRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "occurredAt": 1795046400002
+      },
+      {
+        "sequence": 5,
+        "kind": "delete",
+        "path": "handoffs/moved.md",
+        "revision": null,
+        "previousRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "occurredAt": 1795046400003
+      }
+    ],
+    "cursor": "00000000-0000-4000-8000-000000000001:5",
+    "hasMore": false
+  },
+  "batchRequest": {
+    "action": "batch",
+    "changes": [
+      {
+        "kind": "write",
+        "path": "shared/migration/review.md",
+        "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+        "content": "Mac later"
+      },
+      {
+        "kind": "rename",
+        "path": "workspaces/mac-project/import/main.md",
+        "toPath": "shared/moved.md",
+        "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+      },
+      {
+        "kind": "delete",
+        "path": "handoffs/keep/for-review.md",
+        "expectedRevision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44"
+      }
+    ]
+  },
+  "batchResponse": {
+    "results": [
+      {
+        "index": 0,
+        "status": "conflict",
+        "conflict": {
+          "code": "revision_conflict",
+          "path": "shared/migration/review.md",
+          "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+          "currentRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+          "currentContent": "Mac update"
+        }
+      },
+      {"index":1,"status":"applied","revision":"0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"},
+      {"index":2,"status":"applied","revision":null}
+    ]
+  },
+  "migrationPreviewRequest": {
+    "action": "previewMigration",
+    "archive": {
+      "kind": "fusion.memory-vault",
+      "version": 1,
+      "exportedAt": "2026-11-18T00:00:00.000Z",
+      "directories": ["shared/migration","workspaces/mac-project/import","handoffs/keep"],
+      "documents": [
+        {
+          "path": "shared/migration/review.md",
+          "size": 10,
+          "updatedAt": 1795046400000,
+          "hash": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+          "content": "Mac update"
+        },
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+          "content": "Mac draft"
+        },
+        {
+          "path": "handoffs/keep/for-review.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "25fed882ffb8e08ad3e26c95b82020750c5a3aee46a0999f97e7bc518491c9f1",
+          "content": "Mac later"
+        },
+        {
+          "path": "shared/migration/same.md",
+          "size": 16,
+          "updatedAt": 1795046400000,
+          "hash": "18aa020bb1303826feb3302a2d4eb2a11f49230d3f50b19bd30ff6797ace5de2",
+          "content": "Original archive"
+        }
+      ],
+      "workspaceConfigs": [
+        {
+          "workspaceKey": "mac-project",
+          "config": {
+            "version": 1,
+            "includeShared": false,
+            "selectedPaths": ["workspaces/mac-project/import/main.md"],
+            "defaultWriteFolder": "workspaces/mac-project/import"
+          }
+        }
+      ],
+      "history": [
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "revisions": [
+            {
+              "id": "1795046400000-00000000-0000-4000-8000-000000000003",
+              "path": "workspaces/mac-project/import/main.md",
+              "createdAt": 1795046400000,
+              "reason": "overwrite",
+              "size": 15,
+              "hash": "1b2bc78176a928b9874c3a31fbdb05e2769cbcf9cba63907a8b43cb4df3d603a",
+              "content": "old Mac version"
+            }
+          ]
+        }
+      ],
+      "stats": {"directories":3,"documents":4,"revisions":1,"bytes":59}
+    },
+    "workspaceMappings": [{"sourceWorkspaceKey":"mac-project","targetWorkspaceKey":"hosted-project"}],
+    "expectedRevisions": [{"path":"shared/migration/review.md","revision":"12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44"}],
+    "importWorkspaceConfigs": true,
+    "importHistory": true
+  },
+  "migrationPreviewResponse": {
+    "planId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "items": [
+      {
+        "sourcePath": "shared/migration/review.md",
+        "targetPath": "shared/migration/review.md",
+        "status": "update",
+        "expectedRevision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44",
+        "currentRevision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44",
+        "incomingRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "currentContent": "Hosted draft"
+      },
+      {
+        "sourcePath": "workspaces/mac-project/import/main.md",
+        "targetPath": "workspaces/hosted-project/import/main.md",
+        "status": "create",
+        "expectedRevision": null,
+        "currentRevision": null,
+        "incomingRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+      },
+      {
+        "sourcePath": "handoffs/keep/for-review.md",
+        "targetPath": "handoffs/keep/for-review.md",
+        "status": "conflict",
+        "expectedRevision": null,
+        "currentRevision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44",
+        "incomingRevision": "25fed882ffb8e08ad3e26c95b82020750c5a3aee46a0999f97e7bc518491c9f1",
+        "currentContent": "Hosted draft"
+      },
+      {
+        "sourcePath": "shared/migration/same.md",
+        "targetPath": "shared/migration/same.md",
+        "status": "unchanged",
+        "expectedRevision": null,
+        "currentRevision": "18aa020bb1303826feb3302a2d4eb2a11f49230d3f50b19bd30ff6797ace5de2",
+        "incomingRevision": "18aa020bb1303826feb3302a2d4eb2a11f49230d3f50b19bd30ff6797ace5de2"
+      }
+    ],
+    "counts": {"create":1,"update":1,"conflict":1,"unchanged":1},
+    "directoryConflicts": [],
+    "directories": 3,
+    "workspaceConfigs": 1,
+    "revisions": 1
+  },
+  "migrationUndoRequest": {"action":"undoMigration","checkpointId":"00000000-0000-4000-8000-000000000002"},
+  "migrationApplyResponse": {"checkpointId":"00000000-0000-4000-8000-000000000002","created":1,"updated":1},
+  "migrationUndoResponse": {"undone":true},
+  "errorResponse": {"error":{"code":"cursor_invalid","message":"Restart the feed from its first page."}},
+  "migrationApplyRequest": {
+    "archive": {
+      "kind": "fusion.memory-vault",
+      "version": 1,
+      "exportedAt": "2026-11-18T00:00:00.000Z",
+      "directories": ["shared/migration","workspaces/mac-project/import","handoffs/keep"],
+      "documents": [
+        {
+          "path": "shared/migration/review.md",
+          "size": 10,
+          "updatedAt": 1795046400000,
+          "hash": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+          "content": "Mac update"
+        },
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+          "content": "Mac draft"
+        },
+        {
+          "path": "handoffs/keep/for-review.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "25fed882ffb8e08ad3e26c95b82020750c5a3aee46a0999f97e7bc518491c9f1",
+          "content": "Mac later"
+        },
+        {
+          "path": "shared/migration/same.md",
+          "size": 16,
+          "updatedAt": 1795046400000,
+          "hash": "18aa020bb1303826feb3302a2d4eb2a11f49230d3f50b19bd30ff6797ace5de2",
+          "content": "Original archive"
+        }
+      ],
+      "workspaceConfigs": [
+        {
+          "workspaceKey": "mac-project",
+          "config": {
+            "version": 1,
+            "includeShared": false,
+            "selectedPaths": ["workspaces/mac-project/import/main.md"],
+            "defaultWriteFolder": "workspaces/mac-project/import"
+          }
+        }
+      ],
+      "history": [
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "revisions": [
+            {
+              "id": "1795046400000-00000000-0000-4000-8000-000000000003",
+              "path": "workspaces/mac-project/import/main.md",
+              "createdAt": 1795046400000,
+              "reason": "overwrite",
+              "size": 15,
+              "hash": "1b2bc78176a928b9874c3a31fbdb05e2769cbcf9cba63907a8b43cb4df3d603a",
+              "content": "old Mac version"
+            }
+          ]
+        }
+      ],
+      "stats": {"directories":3,"documents":4,"revisions":1,"bytes":59}
+    },
+    "workspaceMappings": [{"sourceWorkspaceKey":"mac-project","targetWorkspaceKey":"hosted-project"}],
+    "expectedRevisions": [{"path":"shared/migration/review.md","revision":"12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44"}],
+    "importWorkspaceConfigs": true,
+    "importHistory": true,
+    "action": "applyMigration",
+    "planId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "selectedPaths": ["shared/migration/review.md","workspaces/hosted-project/import/main.md"]
+  },
+  "recoveryFeedQuery": {
+    "cursor": "00000000-0000-4000-8000-000000000001:1",
+    "limit": 50,
+    "recovery": "snapshot"
+  },
+  "snapshotQuery": {
+    "snapshot": "1",
+    "limit": 1
+  },
+  "snapshotNextQuery": {
+    "snapshot": "1",
+    "pageToken": "00000000-0000-4000-8000-000000000006:1",
+    "limit": 1
+  },
+  "snapshotFirstResponse": {
+    "snapshotId": "00000000-0000-4000-8000-000000000006",
+    "capturedAt": 1795046400000,
+    "expiresAt": 1795047300000,
+    "notes": [
+      {
+        "path": "shared/migration/review.md",
+        "size": 10,
+        "updatedAt": 1795046400000,
+        "revision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+        "content": "Mac update"
+      }
+    ],
+    "hasMore": true,
+    "nextPageToken": "00000000-0000-4000-8000-000000000006:1",
+    "cursor": null
+  },
+  "snapshotFinalResponse": {
+    "snapshotId": "00000000-0000-4000-8000-000000000006",
+    "capturedAt": 1795046400000,
+    "expiresAt": 1795047300000,
+    "notes": [
+      {
+        "path": "shared/second.md",
+        "content": "Mac draft",
+        "size": 9,
+        "updatedAt": 1795046400000,
+        "revision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+      }
+    ],
+    "hasMore": false,
+    "nextPageToken": null,
+    "cursor": "00000000-0000-4000-8000-000000000001:5"
+  },
+  "feedGapResponse": {
+    "error": {
+      "code": "feed_gap",
+      "message": "The Vault feed is incomplete. Capture a full snapshot.",
+      "recovery": "full_resync"
+    }
+  },
+  "snapshotInvalidResponse": {
+    "error": {
+      "code": "snapshot_invalid",
+      "message": "The snapshot is unavailable. Capture a new snapshot."
+    }
+  },
+  "snapshotLimitResponse": {
+    "error": {
+      "code": "snapshot_limit",
+      "message": "The Vault is too large for a full snapshot."
+    }
+  },
+  "trackedBatchRequest": {
+    "action": "batch",
+    "changes": [
+      {
+        "kind": "write",
+        "path": "shared/migration/review.md",
+        "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+        "content": "Mac later"
+      },
+      {
+        "kind": "rename",
+        "path": "workspaces/mac-project/import/main.md",
+        "toPath": "shared/moved.md",
+        "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+      },
+      {
+        "kind": "delete",
+        "path": "handoffs/keep/for-review.md",
+        "expectedRevision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44"
+      }
+    ],
+    "operationId": "1795046400000:00000000-0000-4000-8000-000000000004"
+  },
+  "trackedBatchResponse": {
+    "results": [
+      {
+        "index": 0,
+        "status": "conflict",
+        "conflict": {
+          "code": "revision_conflict",
+          "path": "shared/migration/review.md",
+          "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+          "currentRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+          "currentContent": null
+        }
+      },
+      {
+        "index": 1,
+        "status": "applied",
+        "revision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+      },
+      {
+        "index": 2,
+        "status": "applied",
+        "revision": null
+      }
+    ],
+    "sourceOfTruth": "mac",
+    "preferredResolution": "review_mac"
+  },
+  "operationQuery": {
+    "operationId": "1795046400000:00000000-0000-4000-8000-000000000004"
+  },
+  "operationResponse": {
+    "operationId": "1795046400000:00000000-0000-4000-8000-000000000004",
+    "status": "completed",
+    "httpStatus": 200,
+    "result": {
+      "results": [
+        {
+          "index": 0,
+          "status": "conflict",
+          "conflict": {
+            "code": "revision_conflict",
+            "path": "shared/migration/review.md",
+            "expectedRevision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+            "currentRevision": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+            "currentContent": null
+          }
+        },
+        {
+          "index": 1,
+          "status": "applied",
+          "revision": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8"
+        },
+        {
+          "index": 2,
+          "status": "applied",
+          "revision": null
+        }
+      ],
+      "sourceOfTruth": "mac",
+      "preferredResolution": "review_mac"
+    }
+  },
+  "trackedMigrationApplyRequest": {
+    "archive": {
+      "kind": "fusion.memory-vault",
+      "version": 1,
+      "exportedAt": "2026-11-18T00:00:00.000Z",
+      "directories": [
+        "shared/migration",
+        "workspaces/mac-project/import",
+        "handoffs/keep"
+      ],
+      "documents": [
+        {
+          "path": "shared/migration/review.md",
+          "size": 10,
+          "updatedAt": 1795046400000,
+          "hash": "57a19b4c01984b30397d45c0c9599bd8f1e5d81b9ffeca6a022c69306a2899e9",
+          "content": "Mac update"
+        },
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "0c31428ba1110c9f9126783f7ebb3dca08f45df3071303b81bfca348a35a3ea8",
+          "content": "Mac draft"
+        },
+        {
+          "path": "handoffs/keep/for-review.md",
+          "size": 9,
+          "updatedAt": 1795046400000,
+          "hash": "25fed882ffb8e08ad3e26c95b82020750c5a3aee46a0999f97e7bc518491c9f1",
+          "content": "Mac later"
+        },
+        {
+          "path": "shared/migration/same.md",
+          "size": 16,
+          "updatedAt": 1795046400000,
+          "hash": "18aa020bb1303826feb3302a2d4eb2a11f49230d3f50b19bd30ff6797ace5de2",
+          "content": "Original archive"
+        }
+      ],
+      "workspaceConfigs": [
+        {
+          "workspaceKey": "mac-project",
+          "config": {
+            "version": 1,
+            "includeShared": false,
+            "selectedPaths": [
+              "workspaces/mac-project/import/main.md"
+            ],
+            "defaultWriteFolder": "workspaces/mac-project/import"
+          }
+        }
+      ],
+      "history": [
+        {
+          "path": "workspaces/mac-project/import/main.md",
+          "revisions": [
+            {
+              "id": "1795046400000-00000000-0000-4000-8000-000000000003",
+              "path": "workspaces/mac-project/import/main.md",
+              "createdAt": 1795046400000,
+              "reason": "overwrite",
+              "size": 15,
+              "hash": "1b2bc78176a928b9874c3a31fbdb05e2769cbcf9cba63907a8b43cb4df3d603a",
+              "content": "old Mac version"
+            }
+          ]
+        }
+      ],
+      "stats": {
+        "directories": 3,
+        "documents": 4,
+        "revisions": 1,
+        "bytes": 59
+      }
+    },
+    "workspaceMappings": [
+      {
+        "sourceWorkspaceKey": "mac-project",
+        "targetWorkspaceKey": "hosted-project"
+      }
+    ],
+    "expectedRevisions": [
+      {
+        "path": "shared/migration/review.md",
+        "revision": "12c71913cfbfc8deadef6a1399a94cfdc619dbcf6a797c0f82c9d4a1914a5f44"
+      }
+    ],
+    "importWorkspaceConfigs": true,
+    "importHistory": true,
+    "action": "applyMigration",
+    "planId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "selectedPaths": [
+      "shared/migration/review.md",
+      "workspaces/hosted-project/import/main.md"
+    ],
+    "operationId": "1795046400001:00000000-0000-4000-8000-000000000005"
+  },
+  "trackedMigrationUndoRequest": {
+    "action": "undoMigration",
+    "checkpointId": "00000000-0000-4000-8000-000000000002",
+    "operationId": "1795046400002:00000000-0000-4000-8000-000000000007"
+  },
+  "migrationOperationResponse": {
+    "operationId": "1795046400001:00000000-0000-4000-8000-000000000005",
+    "status": "completed",
+    "httpStatus": 200,
+    "result": {
+      "checkpointId": "00000000-0000-4000-8000-000000000002",
+      "created": 1,
+      "updated": 1
+    }
+  },
+  "operationCheckpointQuery": {
+    "operationId": "1795046400001:00000000-0000-4000-8000-000000000005",
+    "checkpoint": "1"
+  },
+  "operationCheckpointResponse": {
+    "operationId": "1795046400001:00000000-0000-4000-8000-000000000005",
+    "checkpointId": "00000000-0000-4000-8000-000000000002"
+  },
+  "operationMissingResponse": {
+    "error": {
+      "code": "operation_not_found",
+      "message": "No completed receipt was found for this operation."
+    }
+  },
+  "operationExpiredResponse": {
+    "error": {
+      "code": "operation_expired",
+      "message": "The operation ID is outside its replay window."
+    }
+  },
+  "operationConflictResponse": {
+    "error": {
+      "code": "operation_id_conflict",
+      "message": "This operation ID already belongs to a different request."
+    }
+  },
+  "operationCapacityResponse": {
+    "error": {
+      "code": "operation_capacity",
+      "message": "The Vault retained-operation limit is full. Retry when a receipt expires."
+    }
+  },
+  "settingsQuery": {
+    "settings": "1"
+  },
+  "defaultAuthorityResponse": {
+    "sourceOfTruth": "mac",
+    "preferredResolution": "review_mac"
+  },
+  "setSourceOfTruthRequest": {
+    "action": "setSourceOfTruth",
+    "operationId": "1795046400003:00000000-0000-4000-8000-000000000008",
+    "expectedSourceOfTruth": "mac",
+    "sourceOfTruth": "hosted"
+  },
+  "hostedAuthorityResponse": {
+    "sourceOfTruth": "hosted",
+    "preferredResolution": "keep_hosted"
+  },
+  "authorityConflictResponse": {
+    "error": {
+      "code": "authority_conflict",
+      "message": "The Vault source of truth changed. Read the current setting before retrying."
+    },
+    "sourceOfTruth": "hosted",
+    "preferredResolution": "keep_hosted"
+  },
+  "archiveQuery": {
+    "archive": "1",
+    "limit": 50
+  },
+  "archiveFirstPage": {
+    "snapshotId": "00000000-0000-4000-8000-000000000010",
+    "capturedAt": 1795046400000,
+    "expiresAt": 1795047300000,
+    "hasMore": true,
+    "nextPageToken": "fixture-owner-bound-archive-page",
+    "cursor": null,
+    "archive": {
+      "kind": "fusion.memory-vault",
+      "version": 1,
+      "exportedAt": "2026-11-19T00:00:00.000Z",
+      "directories": ["shared/empty"],
+      "documents": [{
+        "path": "shared/review.md",
+        "size": 3,
+        "updatedAt": 1795046400000,
+        "hash": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "content": "abc"
+      }],
+      "workspaceConfigs": [],
+      "history": [],
+      "stats": {"directories": 1, "documents": 1, "revisions": 1, "bytes": 6}
+    }
+  },
+  "archiveFinalPage": {
+    "snapshotId": "00000000-0000-4000-8000-000000000010",
+    "capturedAt": 1795046400000,
+    "expiresAt": 1795047300000,
+    "hasMore": false,
+    "nextPageToken": null,
+    "cursor": "00000000-0000-4000-8000-000000000009:5",
+    "archive": {
+      "kind": "fusion.memory-vault",
+      "version": 1,
+      "exportedAt": "2026-11-19T00:00:00.000Z",
+      "directories": [],
+      "documents": [],
+      "workspaceConfigs": [{
+        "workspaceKey": "browser-browser",
+        "config": {"version": 1, "includeShared": true, "selectedPaths": ["shared/review.md"]}
+      }],
+      "history": [{
+        "path": "shared/review.md",
+        "revisions": [{
+          "id": "1795046399000-00000000-0000-4000-8000-000000000011",
+          "path": "shared/review.md",
+          "createdAt": 1795046399000,
+          "reason": "overwrite",
+          "size": 3,
+          "hash": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "content": "abc"
+        }]
+      }],
+      "stats": {"directories": 1, "documents": 1, "revisions": 1, "bytes": 6}
+    }
+  },
+  "archiveInvalidResponse": {
+    "error": {"code":"archive_invalid","message":"The archive is unavailable. Capture a new archive."}
+  },
+  "archiveLimitResponse": {
+    "error": {"code":"archive_limit","message":"The Vault is too large for a full archive."}
+  },
+  "archiveUnavailableResponse": {
+    "error": {"code":"archive_unavailable","message":"The complete Vault archive could not be read."}
+  },
+  "trackedMigrationConflictResponse": {
+    "error": {
+      "code": "migration_conflict",
+      "message": "The vault changed or the reviewed migration cannot be applied."
+    },
+    "sourceOfTruth": "hosted",
+    "preferredResolution": "keep_hosted"
+  }
+}

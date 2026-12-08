@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:fusion:share:v1",
+  "title": "Fusion native sharing and citation storage v1",
+  "oneOf": [
+    {"$ref":"#/$defs/createShareRequest"},
+    {"$ref":"#/$defs/revokeShareRequest"},
+    {"$ref":"#/$defs/shareResponse"},
+    {"$ref":"#/$defs/sharesResponse"},
+    {"$ref":"#/$defs/retentionRequest"},
+    {"$ref":"#/$defs/cleanupExpiredRequest"},
+    {"$ref":"#/$defs/cleanupAllRequest"},
+    {"$ref":"#/$defs/storageResponse"},
+    {"$ref":"#/$defs/storageChangeResponse"},
+    {"$ref":"#/$defs/errorResponse"},
+    {"$ref":"#/$defs/disabledResponse"}
+  ],
+  "$defs": {
+    "uuid": {"type":"string","format":"uuid"},
+    "timestamp": {"type":"string","format":"date-time"},
+    "message": {
+      "type":"object",
+      "properties":{"role":{"enum":["user","assistant"]},"text":{"type":"string","minLength":1,"maxLength":512000}},
+      "required":["role","text"],"additionalProperties":false
+    },
+    "createShareRequest": {
+      "type":"object",
+      "properties":{
+        "confirmation":{"const":"CREATE SHARE LINK"},
+        "threadId":{"$ref":"#/$defs/uuid"},
+        "title":{"type":"string","minLength":1,"maxLength":160},
+        "messages":{"type":"array","minItems":1,"maxItems":2000,"items":{"$ref":"#/$defs/message"}},
+        "expiration":{"enum":["hour","day","week","month"]}
+      },
+      "required":["confirmation","threadId","title","messages"],"additionalProperties":false
+    },
+    "revokeShareRequest": {
+      "type":"object","properties":{"id":{"$ref":"#/$defs/uuid"}},
+      "required":["id"],"additionalProperties":false
+    },
+    "share": {
+      "type":"object",
+      "properties":{
+        "id":{"$ref":"#/$defs/uuid"},"threadId":{"$ref":"#/$defs/uuid"},
+        "title":{"type":"string"},"createdAt":{"$ref":"#/$defs/timestamp"},
+        "updatedAt":{"$ref":"#/$defs/timestamp"},"expiresAt":{"$ref":"#/$defs/timestamp"},
+        "viewerPath":{"type":"string","pattern":"^/share/[A-Za-z0-9_-]{43}$"}
+      },
+      "required":["id","threadId","title","createdAt","updatedAt","expiresAt","viewerPath"],
+      "additionalProperties":false
+    },
+    "shareResponse": {
+      "type":"object","properties":{"share":{"$ref":"#/$defs/share"}},
+      "required":["share"],"additionalProperties":false
+    },
+    "sharesResponse": {
+      "type":"object","properties":{"shares":{"type":"array","items":{"$ref":"#/$defs/share"}}},
+      "required":["shares"],"additionalProperties":false
+    },
+    "storage": {
+      "type":"object",
+      "properties":{
+        "retentionDays":{"enum":[7,30,90]},"allowedRetentionDays":{"type":"array","items":{"enum":[7,30,90]}},
+        "recordCount":{"type":"integer","minimum":0},"sourceCount":{"type":"integer","minimum":0},
+        "usedBytes":{"type":"integer","minimum":0},"maxRecords":{"type":"integer","minimum":0},
+        "maxBytes":{"type":"integer","minimum":0},
+        "oldestAt":{"anyOf":[{"$ref":"#/$defs/timestamp"},{"type":"null"}]},
+        "newestAt":{"anyOf":[{"$ref":"#/$defs/timestamp"},{"type":"null"}]}
+      },
+      "required":["retentionDays","allowedRetentionDays","recordCount","sourceCount","usedBytes","maxRecords","maxBytes","oldestAt","newestAt"],
+      "additionalProperties":false
+    },
+    "retentionRequest": {
+      "type":"object","properties":{"retentionDays":{"enum":[7,30,90]}},
+      "required":["retentionDays"],"additionalProperties":false
+    },
+    "cleanupExpiredRequest": {
+      "type":"object","properties":{"scope":{"const":"expired"}},
+      "required":["scope"],"additionalProperties":false
+    },
+    "cleanupAllRequest": {
+      "type":"object","properties":{"scope":{"const":"all"},"confirmation":{"const":"DELETE CITATION EVIDENCE"}},
+      "required":["scope","confirmation"],"additionalProperties":false
+    },
+    "storageResponse": {
+      "type":"object","properties":{"storage":{"$ref":"#/$defs/storage"}},
+      "required":["storage"],"additionalProperties":false
+    },
+    "storageChangeResponse": {
+      "type":"object",
+      "properties":{"storage":{"$ref":"#/$defs/storage"},"removedRecords":{"type":"integer","minimum":0},"removedBytes":{"type":"integer","minimum":0}},
+      "required":["storage","removedRecords","removedBytes"],"additionalProperties":false
+    },
+    "errorResponse": {
+      "type":"object",
+      "properties":{
+        "protocolVersion":{"const":1},
+        "error":{
+          "type":"object",
+          "properties":{"code":{"type":"string"},"message":{"type":"string"},"retryable":{"type":"boolean"}},
+          "required":["code","message","retryable"],"additionalProperties":false
+        }
+      },
+      "required":["protocolVersion","error"],"additionalProperties":false
+    },
+    "disabledResponse": {
+      "type":"object",
+      "properties":{
+        "error":{
+          "type":"object",
+          "properties":{"code":{"const":"share_disabled"},"message":{"type":"string"}},
+          "required":["code","message"],"additionalProperties":false
+        }
+      },
+      "required":["error"],"additionalProperties":false
+    }
+  }
+}

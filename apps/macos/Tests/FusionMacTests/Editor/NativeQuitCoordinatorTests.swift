@@ -1,0 +1,650 @@
+import AppKit
+import FusionCore
+import XCTest
+@testable import FusionMac
+
+@MainActor
+final class NativeQuitCoordinatorTests: XCTestCase {
+    func testCommitCloseWaitsForEveryOwnerAndNeverRunsAfterRefusal() async {
+        for success in [false, true] {
+            let first = QuitOwner(), second = QuitOwner(), replies = QuitReplies()
+            let coordinator = NativeQuitCoordinator { _, _ in XCTFail("No review expected") }
+            var stage: [String] = []
+            coordinator.register(id: id(1), owner: first, prepare: {
+                NativeQuitPreparation(hasUnsavedChanges: false, isCurrent: { true },
+                    freeze: { true }, cancel: {}, drain: { stage.append("first"); return true },
+                    commitClose: { stage.append("commit") })
+            })
+            coordinator.register(id: id(2), owner: second, prepare: {
+                NativeQuitPreparation(hasUnsavedChanges: false, isCurrent: { true },
+                    freeze: { true }, cancel: {}, drain: { stage.append("second"); return success })
+            })
+            XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateLater)
+            await assertReply(replies, equals: success)
+            XCTAssertEqual(stage, success ? ["first", "second", "commit"] : ["first", "second"])
+        }
+    }
+
+    func testReadOnlyRecoveryCopyAllowsDiscardAndPreservesDurableKeptBytes() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation")
+        let storage = WorkspacePresentationFileStorage(rootURL: root)
+        let owner = LocalProfileID(), layout = WorkspaceLayout(preset: .chatCode)
+        let codeID = try XCTUnwrap(layout.panes.first(where: { $0.kind == .code })?.id)
+        let draft = try WorkspaceRetainedEditorDraft(id: UUID(), paneID: codeID, name: "Draft.txt",
+            bytes: Data("kept before".utf8), format: .utf8)
+        let scene = try WorkspaceScenePresentation(sceneID: UUID(), revision: 1, layout: layout,
+            chatSelections: [.init(paneID: layout.panes[0].id, threadID: nil)], retainedEditorDrafts: [draft])
+        let document = try WorkspacePresentationDocument(profileID: owner, revision: 1,
+            preferredSceneID: scene.sceneID, scenes: [scene])
+        _ = try await storage.replace(document, expecting: nil)
+        let shadow = root.appendingPathComponent("workspace-drafts.json")
+        try Data("corrupt recovery copy".utf8).write(to: shadow)
+        let presentations = WorkspacePresentationCoordinator(ownerID: owner, storage: storage)
+        await presentations.load()
+        XCTAssertTrue(presentations.isReadOnly)
+        let harness = RecoveryHarness()
+        let workspace = WorkspaceStore(presentationSession: presentations.claim(sceneID: nil))
+        workspace.projects = harness.services.makeWindow()
+        workspace.nativeCloseIsProtected = { true }
+        workspace.openKeptEditorDrafts()
+        XCTAssertEqual(workspace.projects?.editors.pane(paneID: codeID)?.selectedBuffer?.id, draft.id)
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let quit = NativeQuitCoordinator(present: prompt.present)
+        quit.register(id: id(1), owner: workspace, prepare: workspace.prepareForNativeQuit)
+        XCTAssertEqual(quit.requestTermination(reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation()
+        prompt.callbacks[0](.dontSave)
+        await assertReply(replies, equals: true)
+        let persisted = try await storage.load()
+        XCTAssertEqual(persisted?.scenes.first?.retainedEditorDrafts, [draft])
+    }
+
+    func testRefusalReasonIsCapturedBeforeEarlierPreparationCancellationChangesIt() {
+        let first = QuitOwner(), blocked = QuitOwner()
+        var reason = "Command cleanup has not been verified. Keep Fusion open."
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refusal must not present") }
+        coordinator.register(id: id(1), owner: first, prepare: {
+            NativeQuitPreparation(hasUnsavedChanges: false, isCurrent: { true }, freeze: { true },
+                cancel: { reason = "changed by cancellation" }, drain: { true })
+        })
+        coordinator.register(id: id(2), owner: blocked, refusalReason: { reason }, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination { _ in XCTFail("Refusal must be synchronous") }, .terminateCancel)
+        XCTAssertEqual(reason, "changed by cancellation")
+        XCTAssertEqual(coordinator.errorMessage, "Command cleanup has not been verified. Keep Fusion open.")
+    }
+
+    func testUnknownParticipantRefusalDoesNotInventTextComposition() {
+        let owner = QuitOwner(), coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refusal must not present") }
+        coordinator.register(id: id(1), owner: owner, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination { _ in XCTFail("Refusal must be synchronous") }, .terminateCancel)
+        XCTAssertTrue(coordinator.errorMessage?.contains("could not prepare to quit") == true)
+        XCTAssertFalse(coordinator.errorMessage?.contains("composition") == true)
+    }
+
+    func testWorkspaceRefusalSeparatesProjectConsentAndComposition() throws {
+        let h = RecoveryHarness(), projects = h.services.makeWindow(), workspace = WorkspaceStore()
+        workspace.projects = projects
+        workspace.nativeCloseIsProtected = { false }
+        XCTAssertNil(workspace.prepareForNativeQuit())
+        XCTAssertTrue(workspace.nativeQuitRefusalReason?.contains("cannot safely prepare to close") == true)
+        XCTAssertFalse(workspace.nativeQuitRefusalReason?.contains("opening") == true)
+        workspace.nativeCloseIsProtected = { true }
+        let request = try XCTUnwrap(projects.chooseFolder())
+        XCTAssertNil(workspace.prepareForNativeQuit())
+        XCTAssertTrue(workspace.nativeQuitRefusalReason?.contains("Project selection") == true)
+        projects.pickerCancelled(request: request)
+        workspace.nativeCompositionIsClear = { false }
+        XCTAssertNil(workspace.prepareForNativeQuit())
+        XCTAssertTrue(workspace.nativeQuitRefusalReason?.contains("Text composition is active") == true)
+        workspace.nativeCompositionIsClear = { true }
+        let quit = try XCTUnwrap(workspace.prepareForNativeQuit())
+        XCTAssertNil(workspace.nativeQuitRefusalReason)
+        quit.cancel()
+    }
+
+    func testUnloadedChatLibraryRefusalNamesChatHistoryInsteadOfComposition() throws {
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        let delegate = NativeApplicationDelegate()
+        delegate.bindChatLibrary(library)
+        XCTAssertEqual(delegate.quitCoordinator.requestTermination { _ in XCTFail("Refusal must be synchronous") }, .terminateCancel)
+        XCTAssertEqual(delegate.quitCoordinator.errorMessage,
+            "Chat history is still loading. Wait for it to finish, then try Quit again.")
+        XCTAssertEqual(library.state, .loading)
+    }
+
+    func testCancelPreservesAllWindowsWithoutFreezeDrainOrDisposal() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner()
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation()
+        XCTAssertEqual(first.text, "unsaved"); XCTAssertEqual(second.text, "unsaved")
+        prompt.answer(false)
+        await assertReply(replies, equals: false)
+        for owner in [first, second] {
+            XCTAssertEqual(owner.freezeCount, 0); XCTAssertEqual(owner.drainCount, 0)
+            XCTAssertEqual(owner.finishCount, 0); XCTAssertEqual(owner.text, "unsaved")
+            XCTAssertEqual(owner.undoCount, 3); XCTAssertFalse(owner.frozen)
+        }
+        XCTAssertEqual(coordinator.state, .idle)
+    }
+
+    func testAllOwnersFreezeBeforeAnyDrainAndFinishOnlyAtRealTermination() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner()
+        first.gate = gate
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await gate.waitUntilEntered()
+        XCTAssertTrue(first.frozen); XCTAssertTrue(second.frozen)
+        XCTAssertTrue(replies.values.isEmpty)
+        coordinator.applicationWillTerminate() // Not accepted; must do nothing.
+        XCTAssertEqual(first.finishCount, 0); XCTAssertEqual(second.finishCount, 0)
+        gate.release()
+        await assertReply(replies, equals: true)
+        XCTAssertEqual(first.finishCount, 0); XCTAssertEqual(second.finishCount, 0)
+        XCTAssertTrue(coordinator.isQuitting)
+        coordinator.applicationWillTerminate(); coordinator.applicationWillTerminate()
+        XCTAssertEqual(first.finishCount, 1); XCTAssertEqual(second.finishCount, 1)
+        XCTAssertEqual(replies.values, [true])
+    }
+
+    func testExistingDialogOrCompositionBlocksBeforePresenterAndBeforeReplyContract() {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); owner.canPrepare = false
+        register(owner, number: 1, with: coordinator)
+        XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateCancel)
+        XCTAssertTrue(prompt.callbacks.isEmpty); XCTAssertTrue(replies.values.isEmpty)
+        XCTAssertEqual(owner.freezeCount, 0); XCTAssertNotNil(coordinator.errorMessage)
+    }
+
+    func testDismissingQuitErrorDoesNotAlterPreparationOrResolveAnotherAttempt() {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); owner.canPrepare = false
+        register(owner, number: 1, with: coordinator)
+        XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateCancel)
+        XCTAssertNotNil(coordinator.errorMessage)
+        coordinator.dismissError()
+        XCTAssertNil(coordinator.errorMessage)
+        XCTAssertEqual(coordinator.state, .idle)
+        XCTAssertEqual(owner.freezeCount, 0); XCTAssertEqual(owner.finishCount, 0)
+        XCTAssertTrue(replies.values.isEmpty)
+    }
+
+    func testCleanParticipantMutationDuringReviewInvalidatesDirtyQuit() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let dirty = QuitOwner(), clean = QuitOwner(); clean.dirty = false
+        register(dirty, number: 1, with: coordinator); register(clean, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation()
+        clean.revision += 1
+        prompt.answer(true)
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(dirty.freezeCount, 0); XCTAssertEqual(clean.freezeCount, 0)
+        XCTAssertEqual(dirty.finishCount, 0); XCTAssertEqual(clean.finishCount, 0)
+    }
+
+    func testMutationBeforeDeferredPresenterNeverMovesFocusWithObsoletePrompt() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); register(owner, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        owner.revision += 1 // No suspension between the request and newer input.
+        await assertReply(replies, equals: false)
+        XCTAssertTrue(prompt.callbacks.isEmpty)
+        XCTAssertEqual(owner.freezeCount, 0); XCTAssertEqual(owner.finishCount, 0)
+    }
+
+    func testPartialFreezeFailureThawsEveryCapturedOwnerWithoutStartingDrains() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), failed = QuitOwner(), last = QuitOwner()
+        failed.freezeResult = false
+        register(first, number: 1, with: coordinator); register(failed, number: 2, with: coordinator)
+        register(last, number: 3, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await assertReply(replies, equals: false)
+        for owner in [first, failed, last] {
+            XCTAssertEqual(owner.cancelCount, 1); XCTAssertFalse(owner.frozen)
+            XCTAssertEqual(owner.drainCount, 0); XCTAssertEqual(owner.finishCount, 0)
+        }
+    }
+
+    func testLaterFreezeCannotInvalidateEarlierOwnerAndStillBeginDraining() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner()
+        second.onFreeze = { first.revision += 1 }
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(first.drainCount, 0); XCTAssertEqual(second.drainCount, 0)
+        XCTAssertFalse(first.frozen); XCTAssertFalse(second.frozen)
+    }
+
+    func testNewWindowDuringReviewInvalidatesCapturedSet() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), added = QuitOwner()
+        register(first, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation()
+        register(added, number: 2, with: coordinator)
+        prompt.answer(true)
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(first.freezeCount, 0); XCTAssertEqual(added.freezeCount, 0)
+    }
+
+    func testRegistryChangeDuringDrainWaitsForEveryDrainThenCancels() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner(), added = QuitOwner()
+        first.gate = gate
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true); await gate.waitUntilEntered()
+        register(added, number: 3, with: coordinator)
+        XCTAssertTrue(replies.values.isEmpty)
+        gate.release()
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(first.drainCount, 1); XCTAssertEqual(second.drainCount, 1)
+        XCTAssertFalse(first.frozen); XCTAssertFalse(second.frozen)
+        XCTAssertEqual(added.drainCount, 0)
+    }
+
+    func testFailedDrainDoesNotSkipOtherOwnersAndDoesNotDisposeAny() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner(); first.drainResult = false
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await assertReply(replies, equals: false)
+        for owner in [first, second] {
+            XCTAssertEqual(owner.drainCount, 1); XCTAssertEqual(owner.finishCount, 0)
+            XCTAssertEqual(owner.text, "unsaved"); XCTAssertFalse(owner.frozen)
+        }
+    }
+
+    func testDuplicateQuitAndOldPromptCallbackCannotReplaceNewAttemptOrReplyTwice() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), duplicate = QuitReplies(), next = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); register(owner, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation()
+        XCTAssertEqual(coordinator.requestTermination(reply: duplicate.receive), .terminateLater)
+        XCTAssertEqual(prompt.callbacks.count, 1)
+        let stale = prompt.callbacks[0]
+        stale(.cancel)
+        await assertReply(replies, equals: false)
+        _ = coordinator.requestTermination(reply: next.receive)
+        await prompt.waitForPresentation(count: 2)
+        stale(.dontSave); stale(.cancel)
+        XCTAssertTrue(next.values.isEmpty); XCTAssertTrue(duplicate.values.isEmpty)
+        prompt.answer(false, index: 1)
+        await assertReply(next, equals: false)
+        XCTAssertEqual(replies.values, [false]); XCTAssertEqual(next.values, [false])
+    }
+
+    func testStaleUnregisterCannotRemoveNewerRegistrationWithSameWindowID() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let old = QuitOwner(), current = QuitOwner()
+        let oldToken = register(old, number: 1, with: coordinator)
+        register(current, number: 1, with: coordinator)
+        coordinator.unregister(id: id(1), registrationID: oldToken)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await assertReply(replies, equals: true)
+        XCTAssertEqual(old.freezeCount, 0); XCTAssertEqual(current.freezeCount, 1)
+        coordinator.applicationWillTerminate()
+    }
+
+    func testWeakRegistrationDoesNotOwnWorkspaceButActiveAttemptDoes() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        var owner: QuitOwner? = QuitOwner(); owner?.gate = gate
+        let weakOwner = QuitWeakOwner(owner)
+        register(owner!, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation()
+        owner = nil
+        XCTAssertNotNil(weakOwner.value, "Attempt owns its exact participants even when SwiftUI detaches")
+        prompt.answer(true); await gate.waitUntilEntered()
+        XCTAssertNotNil(weakOwner.value)
+        gate.release()
+        await assertReply(replies, equals: true)
+        XCTAssertNotNil(weakOwner.value, "Accepted preparations survive until real termination")
+        coordinator.applicationWillTerminate()
+    }
+
+    func testExpiredWeakRegistrationIsNotCalledDuringFreshQuit() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        var owner: QuitOwner? = QuitOwner()
+        let weakOwner = QuitWeakOwner(owner)
+        coordinator.register(id: id(1), owner: owner!) { XCTFail("Dead owner must not prepare"); return nil }
+        owner = nil
+        XCTAssertNil(weakOwner.value)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await assertReply(replies, equals: true)
+        XCTAssertTrue(prompt.callbacks.isEmpty)
+        coordinator.applicationWillTerminate()
+    }
+
+    func testCleanWindowsSkipPromptButStillWaitForActualCleanup() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); owner.dirty = false; owner.gate = gate
+        register(owner, number: 1, with: coordinator)
+        XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateLater)
+        await gate.waitUntilEntered()
+        XCTAssertTrue(prompt.callbacks.isEmpty); XCTAssertTrue(replies.values.isEmpty)
+        XCTAssertTrue(owner.frozen)
+        gate.release()
+        await assertReply(replies, equals: true)
+        coordinator.applicationWillTerminate()
+    }
+
+    func testRegistrationMutationWhilePreparingCancelsBeforeShowingDialog() {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), added = QuitOwner()
+        coordinator.register(id: id(1), owner: first) { [weak first] in
+            self.register(added, number: 2, with: coordinator)
+            return first?.prepare()
+        }
+        XCTAssertEqual(coordinator.requestTermination(reply: replies.receive), .terminateCancel)
+        XCTAssertTrue(prompt.callbacks.isEmpty); XCTAssertTrue(replies.values.isEmpty)
+        XCTAssertEqual(first.freezeCount, 0)
+    }
+
+    func testEveryAsyncHoldFinishesBeforeAnyDestructiveDrain() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let firstGate = QuitGate(), secondGate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner()
+        first.quiesceGate = firstGate; second.quiesceGate = secondGate
+        first.onDrain = { XCTAssertTrue(second.quiesceCompleted) }
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await firstGate.waitUntilEntered()
+        XCTAssertTrue(first.frozen); XCTAssertTrue(second.frozen)
+        XCTAssertEqual(first.drainCount, 0); XCTAssertEqual(second.quiesceCount, 0)
+        firstGate.release(); await secondGate.waitUntilEntered()
+        XCTAssertTrue(first.held); XCTAssertTrue(second.held)
+        XCTAssertEqual(first.drainCount, 0); XCTAssertEqual(second.drainCount, 0)
+        secondGate.release(); await assertReply(replies, equals: true)
+        XCTAssertEqual(first.drainCount, 1); XCTAssertEqual(second.drainCount, 1)
+        XCTAssertEqual(first.rollbackCount, 0); XCTAssertEqual(second.rollbackCount, 0)
+        coordinator.applicationWillTerminate()
+    }
+
+    func testFailedLaterAsyncHoldRollsBackEveryOwnerBeforeReopeningInput() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), rollbackGate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), failed = QuitOwner(), last = QuitOwner()
+        failed.quiesceResult = false; first.rollbackGate = rollbackGate
+        register(first, number: 1, with: coordinator); register(failed, number: 2, with: coordinator)
+        register(last, number: 3, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        await rollbackGate.waitUntilEntered()
+        if case .cancelling = coordinator.state {} else { XCTFail("rollback must retain attempt") }
+        XCTAssertTrue(replies.values.isEmpty)
+        for owner in [first, failed, last] {
+            XCTAssertTrue(owner.frozen); XCTAssertEqual(owner.cancelCount, 0)
+            XCTAssertEqual(owner.drainCount, 0); XCTAssertEqual(owner.finishCount, 0)
+        }
+        XCTAssertTrue(first.held); XCTAssertTrue(failed.held)
+        XCTAssertEqual(last.quiesceCount, 0)
+        rollbackGate.release(); await assertReply(replies, equals: false)
+        for owner in [first, failed, last] {
+            XCTAssertEqual(owner.rollbackCount, 1); XCTAssertEqual(owner.cancelCount, 1)
+            XCTAssertFalse(owner.held); XCTAssertFalse(owner.frozen)
+        }
+    }
+
+    func testMutationWhileAsyncHoldIsAwaitedRejectsBeforeAnyDrain() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), second = QuitOwner()
+        first.quiesceGate = gate
+        register(first, number: 1, with: coordinator); register(second, number: 2, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true); await gate.waitUntilEntered()
+        second.revision += 1
+        gate.release(); await assertReply(replies, equals: false)
+        XCTAssertEqual(first.drainCount, 0); XCTAssertEqual(second.drainCount, 0)
+        XCTAssertEqual(second.quiesceCount, 0)
+        XCTAssertFalse(first.held); XCTAssertFalse(first.frozen)
+    }
+
+    func testMutationBeforeDeferredQuiescenceAcquiresNoActorHold() async {
+        let prompt = QuitPrompt(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner(); register(owner, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true)
+        owner.revision += 1 // No await between synchronous freeze and mutation.
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(owner.quiesceCount, 0); XCTAssertEqual(owner.rollbackCount, 0)
+        XCTAssertEqual(owner.drainCount, 0); XCTAssertFalse(owner.frozen)
+    }
+
+    func testNewWindowDuringQuiescenceRollsBackOnlyCapturedSet() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let first = QuitOwner(), added = QuitOwner(); first.quiesceGate = gate
+        register(first, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); prompt.answer(true); await gate.waitUntilEntered()
+        register(added, number: 2, with: coordinator)
+        gate.release(); await assertReply(replies, equals: false)
+        XCTAssertEqual(first.drainCount, 0); XCTAssertFalse(first.held)
+        XCTAssertEqual(added.freezeCount, 0); XCTAssertEqual(added.quiesceCount, 0)
+        XCTAssertEqual(added.rollbackCount, 0); XCTAssertEqual(added.cancelCount, 0)
+    }
+
+    func testDuplicateQuitDuringAwaitedRollbackCannotOverlapNextAttempt() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), duplicate = QuitReplies(), next = QuitReplies()
+        let gate = QuitGate(), owner = QuitOwner()
+        owner.quiesceResult = false; owner.rollbackGate = gate
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        register(owner, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation(); let stale = prompt.callbacks[0]; prompt.answer(true)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(coordinator.requestTermination(reply: duplicate.receive), .terminateLater)
+        XCTAssertEqual(prompt.callbacks.count, 1); XCTAssertTrue(duplicate.values.isEmpty)
+        stale(.cancel); stale(.dontSave)
+        XCTAssertTrue(replies.values.isEmpty)
+        gate.release(); await assertReply(replies, equals: false)
+        owner.quiesceResult = true; owner.rollbackGate = nil
+        _ = coordinator.requestTermination(reply: next.receive)
+        await prompt.waitForPresentation(count: 2)
+        stale(.cancel); XCTAssertTrue(next.values.isEmpty)
+        prompt.answer(true, index: 1); await assertReply(next, equals: true)
+        coordinator.applicationWillTerminate()
+        XCTAssertEqual(replies.values, [false]); XCTAssertEqual(next.values, [true])
+    }
+
+    func testSaveCompletesForAllParticipantsBeforeAnyFreezeAndFailureCancelsQuit() async {
+        for succeeds in [false, true] {
+            let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+            let coordinator = NativeQuitCoordinator(present: prompt.present)
+            let first = QuitOwner(), second = QuitOwner()
+            first.saveGate = gate
+            second.saveResult = succeeds
+            first.onFreeze = { XCTAssertEqual(second.saveCount, 1) }
+            register(first, number: 1, with: coordinator)
+            register(second, number: 2, with: coordinator)
+            _ = coordinator.requestTermination(reply: replies.receive)
+            await prompt.waitForPresentation()
+            prompt.callbacks[0](.save)
+            await gate.waitUntilEntered()
+            XCTAssertEqual(first.freezeCount, 0)
+            XCTAssertEqual(second.freezeCount, 0)
+            XCTAssertEqual(first.drainCount, 0)
+            gate.release()
+            await assertReply(replies, equals: succeeds)
+            XCTAssertEqual(first.saveCount, 1)
+            XCTAssertEqual(second.saveCount, 1)
+            if succeeds { coordinator.applicationWillTerminate() }
+            else {
+                XCTAssertEqual(first.freezeCount, 0)
+                XCTAssertEqual(second.freezeCount, 0)
+                XCTAssertEqual(first.finishCount, 0)
+                XCTAssertEqual(second.finishCount, 0)
+                XCTAssertFalse(first.frozen)
+            }
+        }
+    }
+
+    func testEditDuringAwaitedSaveRejectsQuitBeforeFreeze() async {
+        let prompt = QuitPrompt(), replies = QuitReplies(), gate = QuitGate()
+        let coordinator = NativeQuitCoordinator(present: prompt.present)
+        let owner = QuitOwner()
+        owner.saveGate = gate
+        register(owner, number: 1, with: coordinator)
+        _ = coordinator.requestTermination(reply: replies.receive)
+        await prompt.waitForPresentation()
+        prompt.callbacks[0](.save)
+        await gate.waitUntilEntered()
+        owner.revision += 1
+        gate.release()
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(owner.freezeCount, 0)
+        XCTAssertEqual(owner.drainCount, 0)
+        XCTAssertEqual(owner.finishCount, 0)
+    }
+
+    private func assertReply(_ replies: QuitReplies, equals expected: Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        let value = await replies.value()
+        XCTAssertEqual(value, expected, file: file, line: line)
+    }
+
+    @discardableResult
+    private func register(_ owner: QuitOwner, number: Int, with coordinator: NativeQuitCoordinator) -> UUID {
+        coordinator.register(id: id(number), owner: owner) { [weak owner] in owner?.prepare() }
+    }
+    private func id(_ number: Int) -> UUID {
+        UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", number))!
+    }
+}
+
+@MainActor
+private final class QuitOwner {
+    var text = "unsaved", undoCount = 3, revision = 1
+    var dirty = true, canPrepare = true, freezeResult = true, drainResult = true, frozen = false
+    var freezeCount = 0, cancelCount = 0, drainCount = 0, finishCount = 0
+    var onFreeze: (() -> Void)?
+    var onDrain: (() -> Void)?
+    var saveCount = 0, saveResult = true
+    var saveGate: QuitGate?
+    var gate: QuitGate?
+    var quiesceGate: QuitGate?, rollbackGate: QuitGate?
+    var quiesceCount = 0, rollbackCount = 0
+    var quiesceResult = true, quiesceCompleted = false, held = false
+
+    func prepare() -> NativeQuitPreparation? {
+        guard canPrepare else { return nil }
+        let expectedRevision = revision
+        return NativeQuitPreparation(hasUnsavedChanges: dirty,
+            isCurrent: { [weak self] in self?.revision == expectedRevision },
+            freeze: { [weak self] in
+                guard let self else { return false }
+                freezeCount += 1; frozen = true; onFreeze?(); return freezeResult
+            }, cancel: { [weak self] in self?.cancelCount += 1; self?.frozen = false },
+            drain: { [weak self] in
+                guard let self else { return false }
+                drainCount += 1; onDrain?()
+                if let gate { await gate.enter() }
+                return drainResult
+            }, finish: { [weak self] in self?.finishCount += 1 },
+            quiesce: { [weak self] in
+                guard let self else { return false }
+                quiesceCount += 1; held = true
+                if let quiesceGate { await quiesceGate.enter() }
+                quiesceCompleted = quiesceResult
+                return quiesceResult
+            }, cancelQuiescence: { [weak self] in
+                guard let self else { return }
+                rollbackCount += 1
+                if let rollbackGate { await rollbackGate.enter() }
+                held = false
+            }, save: { [weak self] in
+                guard let self else { return false }
+                saveCount += 1
+                if let saveGate { await saveGate.enter() }
+                return saveResult
+            })
+    }
+}
+
+@MainActor
+private final class QuitWeakOwner {
+    weak var value: QuitOwner?
+    init(_ value: QuitOwner?) { self.value = value }
+}
+
+@MainActor
+private final class QuitPrompt {
+    var callbacks: [@MainActor (NativeQuitDecision) -> Void] = []
+    private var waits: [(Int, CheckedContinuation<Void, Never>)] = []
+    func present(_ id: UUID, completion: @escaping @MainActor (NativeQuitDecision) -> Void) {
+        callbacks.append(completion)
+        let ready = waits.filter { callbacks.count >= $0.0 }
+        waits.removeAll { callbacks.count >= $0.0 }
+        ready.forEach { $0.1.resume() }
+    }
+    func waitForPresentation(count: Int = 1) async {
+        if callbacks.count >= count { return }
+        await withCheckedContinuation { waits.append((count, $0)) }
+    }
+    func answer(_ answer: Bool, index: Int = 0) { callbacks[index](answer ? .dontSave : .cancel) }
+}
+
+@MainActor
+private final class QuitReplies {
+    var values: [Bool] = []
+    private var waits: [CheckedContinuation<Bool, Never>] = []
+    func receive(_ value: Bool) {
+        values.append(value)
+        let pending = waits; waits.removeAll()
+        pending.forEach { $0.resume(returning: value) }
+    }
+    func value() async -> Bool {
+        if let first = values.first { return first }
+        return await withCheckedContinuation { waits.append($0) }
+    }
+}
+
+@MainActor
+private final class QuitGate {
+    private var entered = false, released = false
+    private var waits: [CheckedContinuation<Void, Never>] = []
+    private var operation: CheckedContinuation<Void, Never>?
+    func enter() async {
+        entered = true
+        let pending = waits; waits.removeAll(); pending.forEach { $0.resume() }
+        if !released { await withCheckedContinuation { operation = $0 } }
+    }
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { waits.append($0) }
+    }
+    func release() { released = true; operation?.resume(); operation = nil }
+}

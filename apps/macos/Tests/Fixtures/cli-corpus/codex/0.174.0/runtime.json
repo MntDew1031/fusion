@@ -1,0 +1,340 @@
+{
+  "version": "0.174.0",
+  "provenance": "74W offline public-package generated JSON Schema; synthetic replay only",
+  "sources": {
+    "v1/InitializeResponse.json": "62ad689c2cb6379913c1d72749cfd8de5089d35760214123518eb92eef11acc9",
+    "v2/ThreadStartResponse.json": "bc791064b062580ff80cb00869facf10390ff469d581da294736498394585241",
+    "v2/TurnStartResponse.json": "24b1d4daface084baa8260025726b11d97676a4b1c6f005f571e3a5ba931d224",
+    "v2/ThreadSettingsUpdatedNotification.json": "110695cd34ab107b29ccbcc97ead5e87417d31918d2f6c6b61f075a962c97850",
+    "v2/ItemStartedNotification.json": "b7881c2e2d14b3ad841cf0876fc54e4da9dcd03b405bcfc6d569c40c36af7c35",
+    "v2/ItemCompletedNotification.json": "d64dda5d5a555bff60decbb047161f541d1291939ed8c98667e5f0f1c525f04b",
+    "DynamicToolCallParams.json": "493dde1b1ebc8f87de27050b3e4d9cf1accca07ec6e7c6e25a88a48ff6e03237",
+    "v2/AgentMessageDeltaNotification.json": "996e6c0ea65e57bed5a00f410b94381fe5ebf804333e5d00c2b6e6d47e5c55f6",
+    "v2/TurnStartedNotification.json": "a751c4304cb19265bf3327f8e0dbe6b1bdd6597403da5227f8f657b8864cdbfa",
+    "v2/TurnCompletedNotification.json": "a6af9794f1dd015d4a0c82d87e3e7a1c414d4f6fe62315936cd14e8d9961b049",
+    "v2/TurnPlanUpdatedNotification.json": "2522f743be0a1e9666dec5ad4f18d8ecba3c4f16e66d510b1491d4117d1dd0ba",
+    "v2/ThreadUnsubscribeResponse.json": "9cad5e71a589c3c20e0980ce34a894a29e2898a075b10b1493bc87f32500081a"
+  },
+  "shapes": {
+    "initialize": {
+      "keys": [
+        "codexHome",
+        "platformFamily",
+        "platformOs",
+        "userAgent"
+      ],
+      "required": [
+        "codexHome",
+        "platformFamily",
+        "platformOs",
+        "userAgent"
+      ]
+    },
+    "thread_response": {
+      "keys": [
+        "activePermissionProfile",
+        "approvalPolicy",
+        "approvalsReviewer",
+        "cwd",
+        "disabledPluginIds",
+        "instructionSources",
+        "model",
+        "modelProvider",
+        "multiAgentMode",
+        "reasoningEffort",
+        "runtimeWorkspaceRoots",
+        "sandbox",
+        "serviceTier",
+        "thread"
+      ],
+      "required": [
+        "approvalPolicy",
+        "approvalsReviewer",
+        "cwd",
+        "model",
+        "modelProvider",
+        "sandbox",
+        "thread"
+      ]
+    },
+    "thread": {
+      "keys": [
+        "agentNickname",
+        "agentRole",
+        "attachedToThreadId",
+        "canAcceptDirectInput",
+        "cliVersion",
+        "createdAt",
+        "cwd",
+        "daybreakEnabled",
+        "daybreakProgramPropagationEnrolled",
+        "environments",
+        "ephemeral",
+        "extra",
+        "forkedFromId",
+        "gitInfo",
+        "historyMode",
+        "id",
+        "model",
+        "modelProvider",
+        "name",
+        "originator",
+        "parentThreadId",
+        "path",
+        "preview",
+        "projectId",
+        "reasoningEffort",
+        "recencyAt",
+        "section",
+        "sectionEnteredAt",
+        "sessionId",
+        "source",
+        "status",
+        "threadSource",
+        "turns",
+        "updatedAt"
+      ],
+      "required": [
+        "cliVersion",
+        "createdAt",
+        "cwd",
+        "ephemeral",
+        "id",
+        "modelProvider",
+        "preview",
+        "projectId",
+        "sessionId",
+        "source",
+        "status",
+        "turns",
+        "updatedAt"
+      ]
+    },
+    "turn_response": {
+      "keys": [
+        "turn"
+      ],
+      "required": [
+        "turn"
+      ]
+    },
+    "turn": {
+      "keys": [
+        "completedAt",
+        "durationMs",
+        "error",
+        "id",
+        "items",
+        "itemsView",
+        "rootTurnId",
+        "startedAt",
+        "status"
+      ],
+      "required": [
+        "id",
+        "items",
+        "status"
+      ]
+    },
+    "settings_params": {
+      "keys": [
+        "threadId",
+        "threadSettings"
+      ],
+      "required": [
+        "threadId",
+        "threadSettings"
+      ]
+    },
+    "settings": {
+      "keys": [
+        "activePermissionProfile",
+        "approvalPolicy",
+        "approvalsReviewer",
+        "collaborationMode",
+        "cwd",
+        "disabledPluginIds",
+        "effort",
+        "environments",
+        "model",
+        "modelProvider",
+        "multiAgentMode",
+        "personality",
+        "sandboxPolicy",
+        "serviceTier",
+        "summary"
+      ],
+      "required": [
+        "approvalPolicy",
+        "approvalsReviewer",
+        "collaborationMode",
+        "cwd",
+        "model",
+        "modelProvider",
+        "sandboxPolicy"
+      ]
+    },
+    "collaboration": {
+      "keys": [
+        "mode",
+        "settings"
+      ],
+      "required": [
+        "mode",
+        "settings"
+      ]
+    },
+    "collaboration_settings": {
+      "keys": [
+        "developer_instructions",
+        "model",
+        "reasoning_effort"
+      ],
+      "required": [
+        "model"
+      ]
+    },
+    "item_started": {
+      "keys": [
+        "item",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "item",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ]
+    },
+    "item_completed": {
+      "keys": [
+        "completedAtMs",
+        "contentTokenCount",
+        "item",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "completedAtMs",
+        "item",
+        "threadId",
+        "turnId"
+      ]
+    },
+    "agent_item": {
+      "keys": [
+        "delivery",
+        "id",
+        "memoryCitation",
+        "moderation",
+        "phase",
+        "questions",
+        "text",
+        "type"
+      ],
+      "required": [
+        "id",
+        "text",
+        "type"
+      ]
+    },
+    "tool_item": {
+      "keys": [
+        "arguments",
+        "contentItems",
+        "durationMs",
+        "id",
+        "namespace",
+        "status",
+        "success",
+        "tool",
+        "type"
+      ],
+      "required": [
+        "arguments",
+        "id",
+        "status",
+        "tool",
+        "type"
+      ]
+    },
+    "tool_request": {
+      "keys": [
+        "arguments",
+        "callId",
+        "namespace",
+        "supportedResultFormat",
+        "threadId",
+        "tool",
+        "turnId"
+      ],
+      "required": [
+        "arguments",
+        "callId",
+        "threadId",
+        "tool",
+        "turnId"
+      ]
+    },
+    "delta": {
+      "keys": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "delta",
+        "itemId",
+        "threadId",
+        "turnId"
+      ]
+    },
+    "turn_started": {
+      "keys": [
+        "threadId",
+        "turn"
+      ],
+      "required": [
+        "threadId",
+        "turn"
+      ]
+    },
+    "turn_completed": {
+      "keys": [
+        "threadId",
+        "turn"
+      ],
+      "required": [
+        "threadId",
+        "turn"
+      ]
+    },
+    "plan": {
+      "keys": [
+        "explanation",
+        "plan",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "plan",
+        "threadId",
+        "turnId"
+      ]
+    },
+    "unsubscribe": {
+      "keys": [
+        "status"
+      ],
+      "required": [
+        "status"
+      ]
+    }
+  },
+  "supported_result_format": [
+    "structuredContent"
+  ]
+}

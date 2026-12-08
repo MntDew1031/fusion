@@ -1,0 +1,36 @@
+{
+  "root_keys": [
+    "data",
+    "nextCursor"
+  ],
+  "model_keys": [
+    "additionalSpeedTiers",
+    "availabilityNux",
+    "availableAccessPrograms",
+    "defaultReasoningEffort",
+    "defaultServiceTier",
+    "description",
+    "displayName",
+    "hidden",
+    "id",
+    "inputModalities",
+    "isDefault",
+    "model",
+    "modelSpecialty",
+    "multiAgentVersion",
+    "serviceTiers",
+    "supportedReasoningEfforts",
+    "supportsPersonality",
+    "upgrade",
+    "upgradeInfo"
+  ],
+  "effort_keys": [
+    "description",
+    "reasoningEffort"
+  ],
+  "tier_keys": [
+    "description",
+    "id",
+    "name"
+  ]
+}

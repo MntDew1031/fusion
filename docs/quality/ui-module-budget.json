@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "lineBudget": 600,
+  "roots": ["src/components", "src/hooks"],
+  "exceptions": {}
+}

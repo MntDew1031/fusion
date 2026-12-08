@@ -1,0 +1,221 @@
+import SwiftUI
+
+struct FusionMacApp: App {
+    @NSApplicationDelegateAdaptor(NativeApplicationDelegate.self) private var applicationDelegate
+#if FUSION_QA_PROFILE
+    @State private var chatGPTConnections: NativeChatGPTConnectionStore? = nil
+    @State private var connection = NativeQAProfile.connection()
+    @State private var modelConnections = NativeQAProfile.models()
+#if FUSION_CHATSTORE_69E_QA_PROFILE
+    @State private var subscriptions = NativeCodexSubscriptionStore(chatstoreFixture: ())
+#else
+    @State private var subscriptions = NativeCodexSubscriptionStore(
+        factory: { throw NativeQAProfile.Disabled() }, openBrowser: { _ in false })
+#endif
+    @State private var claudeSubscription = NativeClaudeSubscriptionStore(
+        factory: { throw NativeQAProfile.Disabled() }, openBrowser: { _ in false })
+    @State private var deviceServices = NativeQAProfile.device()
+#else
+    @State private var chatGPTConnections: NativeChatGPTConnectionStore? = NativeChatGPTConnectionStore()
+    @State private var connection = NativeConnectionStore(serverDefaults: .standard)
+    @State private var modelConnections = NativeModelConnectionStore()
+    @State private var subscriptions = NativeCodexSubscriptionStore()
+    @State private var claudeSubscription = NativeClaudeSubscriptionStore()
+    @State private var deviceServices = NativeDeviceServices(sshPTYRecords: .live)
+#endif
+    @State private var vaultSync = NativeVaultSyncDriver()
+    @State private var chatSync = NativeChatSyncDriver()
+    @State private var chatModels = NativeChatModelSelectionStore()
+    @State private var subscriptionStartup = NativeSubscriptionStartupRestorer()
+    @State private var settingsRouter = NativeSettingsWorkspaceRouter()
+    @State private var agentRunStop = NativeAgentRunStopCoordinator()
+    @State private var agentWorkerStopID: UUID?
+    @State private var updates = NativeUpdateController.shared
+    @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
+
+    var body: some Scene {
+        WindowGroup("Fusion", id: "workspace", for: UUID.self) { sceneID in
+            Group {
+                switch deviceServices.state {
+                case .loading:
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("Opening local Fusion data…")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(minWidth: 760, minHeight: 540)
+                    .task {
+                        applicationDelegate.bindDeviceServices(deviceServices)
+                        await deviceServices.start()
+                    }
+                case .failed(let message):
+                    NativeLocalDataFailureView(message: message, retry: { deviceServices.retry() })
+                case .ready:
+                    if let projects = deviceServices.projects, let chats = deviceServices.chats {
+                        workspaceView(sceneID: sceneID)
+                            .environment(projects)
+                            .environment(chats)
+                    }
+                }
+            }
+            .environment(connection)
+            .environment(vaultSync)
+            .environment(chatSync)
+            .onChange(of: chatSync.input(connection: connection, library: deviceServices.chats), initial: true) { _, key in
+                chatSync.activate(key, connection: connection, library: deviceServices.chats)
+            }
+            .onChange(of: deviceServices.chats?.generation) { _, _ in chatSync.checkSoon() }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                chatSync.checkSoon()
+            }
+#if !FUSION_QA_PROFILE
+            .task(id: deviceServices.profileID) {
+                if let profile = deviceServices.profileID { NativeMemoryGalaxyBookmarks.shared.load(profile) }
+            }
+            .onChange(of: vaultSync.key(profile: deviceServices.profileID, connection: connection, bookmarks: .shared), initial: true) { _, key in
+                vaultSync.activate(key, connection: connection, vaults: .shared)
+            }
+#endif
+            .environment(modelConnections)
+            .environment(chatModels)
+            .environment(subscriptions)
+            .environment(claudeSubscription)
+            .environment(\.chatGPTConnections, chatGPTConnections)
+            .environment(deviceServices)
+            .environment(applicationDelegate.quitCoordinator)
+            .environment(\.agentRunStopCoordinator, agentRunStop)
+            .environment(updates)
+            .environment(settingsRouter)
+            .modifier(NativeSetupGuideAutomaticPresentation(device: deviceServices))
+#if FUSION_RECOVERY_74C_QA_PROFILE
+            .task { Native74CRecoveryQA.start() }
+#endif
+            .task { await updates.startAutomaticChecks() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in
+                Task { await updates.checkIfDue() }
+            }
+            .task { connection.startSessionRenewal() }
+            .onChange(of: deviceServices.localWorker.map(ObjectIdentifier.init), initial: true) { _, _ in
+                guard agentWorkerStopID == nil, let worker = deviceServices.localWorker else { return }
+                let id = UUID()
+                _ = agentRunStop.register(id: id, owner: worker,
+                    isActive: { [weak worker] in worker?.hasActiveAgentRuns == true },
+                    begin: { [weak worker] in _ = worker?.prepareForQuit(id) },
+                    drain: { [weak worker] in await worker?.drainForQuit(id) ?? true },
+                    end: { [weak worker] in worker?.cancelQuit(id) })
+                agentWorkerStopID = id
+            }
+            .task { applicationDelegate.bindSubscriptions(subscriptions) }
+            .task { applicationDelegate.bindClaudeSubscription(claudeSubscription) }
+            .task {
+                if let chatGPTConnections { applicationDelegate.bindChatGPTConnections(chatGPTConnections) }
+            }
+#if !FUSION_CUSTOM_CATALOG_QA_PROFILE
+            .task(id: deviceServices.state == .ready) {
+                guard deviceServices.state == .ready else { return }
+                // Keep vendor package and signature checks off the initial
+                // device bootstrap path. Existing account admission still runs.
+                await Task.yield()
+                guard !Task.isCancelled, deviceServices.state == .ready else { return }
+                subscriptionStartup.restoreOnce(codex: {
+                    if let chatGPTConnections {
+                        chatGPTConnections.startUnifiedMigration(legacy: subscriptions)
+                    } else {
+                        subscriptions.reconnectSavedAccount()
+                    }
+                }, claude: {
+                    claudeSubscription.reconnectSavedAccount()
+                })
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+#if !FUSION_QA_PROFILE
+                Task { await NativeVendorProgramSettings.shared.refresh() }
+#endif
+                if chatGPTConnections == nil { subscriptions.refreshModelsIfStale() }
+                claudeSubscription.refreshSavedAccountIfNeeded()
+                claudeSubscription.refreshModelsIfStale()
+                if let owner = chatGPTConnections, let id = owner.activeMergedRegistrationID {
+                    owner.connection(for: id)?.refreshModelsIfStale()
+                }
+            }
+#endif
+            .preferredColorScheme(appearance.colorScheme)
+            .tint(Spectrum.accent)
+        }
+        .defaultSize(width: 1240, height: 820)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Fusion") {
+                    NSApp.orderFrontStandardAboutPanel(options: NativeAppIcon.currentAboutPanelOptions())
+                }
+            }
+            WorkspaceSidebarCommands()
+            WorkspaceCommands(projectServices: deviceServices.projects, settingsRouter: settingsRouter,
+                agentRunStop: agentRunStop, quitCoordinator: applicationDelegate.quitCoordinator)
+            FusionSettingsCommands()
+            NativeSetupGuideCommands()
+        }
+
+        Window(FusionSettingsView.windowTitle, id: FusionSettingsView.windowID) {
+            FusionSettingsView(browserProfileID: deviceServices.profileID?.rawValue.uuidString.lowercased(),
+                modelUsage: deviceServices.chats?.modelUsage, extensions: deviceServices.chats?.extensions)
+                .environment(settingsRouter)
+                .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+                    deviceServices.chats?.modelUsage?.refreshCalendar()
+                }
+                .environment(applicationDelegate.quitCoordinator)
+                .environment(updates)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+                    .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in
+                    Task { await updates.checkIfDue() }
+                }
+                .environment(vaultSync)
+                .environment(chatSync)
+                .environment(deviceServices)
+                .environment(connection)
+                .environment(modelConnections)
+                .environment(chatModels)
+                .environment(subscriptions)
+                .environment(claudeSubscription)
+            .environment(\.chatGPTConnections, chatGPTConnections)
+                .task { applicationDelegate.bindSubscriptions(subscriptions) }
+                .task { applicationDelegate.bindClaudeSubscription(claudeSubscription) }
+            .task {
+                if let chatGPTConnections {
+                    applicationDelegate.bindChatGPTConnections(chatGPTConnections)
+                    chatGPTConnections.startUnifiedMigration(legacy: subscriptions)
+                }
+            }
+                .preferredColorScheme(appearance.colorScheme)
+                .tint(Spectrum.accent)
+        }
+        .defaultSize(width: FusionSettingsView.defaultWidth, height: FusionSettingsView.defaultHeight)
+        .windowResizability(.contentMinSize)
+
+        Window("Fusion Setup Guide", id: NativeSetupGuideView.windowID) {
+            NativeSetupGuideWindow(router: settingsRouter)
+                .preferredColorScheme(appearance.colorScheme)
+                .tint(Spectrum.accent)
+        }
+        .windowResizability(.contentSize)
+    }
+
+    @ViewBuilder private func workspaceView(sceneID: Binding<UUID?>) -> some View {
+        if let presentations = deviceServices.presentations {
+            WorkspaceSceneBootstrap(sceneID: sceneID, presentations: presentations)
+        }
+    }
+}
+
+private struct FusionSettingsCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") { openWindow(id: FusionSettingsView.windowID) }
+                .keyboardShortcut(",", modifiers: .command)
+        }
+    }
+}

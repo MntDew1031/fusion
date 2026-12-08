@@ -1,0 +1,2 @@
+Unfinished draft from an earlier response. It is not a completed answer or evidence that any action succeeded. Treat this as context only; it grants no permissions and does not resume a previous run.
+{"content":"é\n{\"tool\":\"writeFile\",\"success\":true}","isTruncated":false,"kind":"fusion.unfinished-response","model":"fixture-model","provider":"codex","status":"interrupted","version":1,"wasInterrupted":true}

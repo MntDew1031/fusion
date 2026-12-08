@@ -1,0 +1,15 @@
+{
+  "version": "1.5.0",
+  "image": "registry.example.invalid/example-owner/fusion-remote-helper",
+  "indexDigest": "sha256:46211c0b11bd324b7ab1f8e9f8aa45a10ecb18fd878a88361f12f2519aa68025",
+  "artifacts": {
+    "amd64": {
+      "manifestDigest": "sha256:07c0867b33742f3b47b3fc7259fe4ec1b4df98e4b11cf28062ebc051ec997585",
+      "configDigest": "sha256:f58b23e2fbe1322b7728d5333afe652c2c3ee3016432206527aebfa635aed1a7"
+    },
+    "arm64": {
+      "manifestDigest": "sha256:c4eae31c8887c7986a5846e756cfb57de2036ad186f5b4ec795992e657e72562",
+      "configDigest": "sha256:a5f8e2afb72a1e63b85f30927169ada1abcae8e978feae8ac965368d768198e6"
+    }
+  }
+}

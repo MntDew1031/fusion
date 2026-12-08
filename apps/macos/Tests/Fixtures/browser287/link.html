@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Linked page</title>
+<h1 id="linked">Linked page reached</h1><a href="/">Home</a>
+<button id="alert" onclick="alert('Harmless alert')">Alert</button>
+<button id="confirm" onclick="document.getElementById('dialog-result').textContent = confirm('Harmless confirmation') ? 'Confirmed' : 'Denied'">Confirm</button>
+<button id="prompt" onclick="document.getElementById('dialog-result').textContent = prompt('Harmless prompt') === null ? 'Cancelled' : 'Prompt returned'">Prompt</button>
+<p id="dialog-result" aria-live="polite">No dialog result</p>
+<div id="hover" tabindex="0" style="padding:20px;border:1px solid" onmouseenter="this.textContent='Hovered'" onmouseleave="this.textContent='Hover target'">Hover target</div>
+<div id="drag-source" draggable="true" style="padding:20px;border:1px solid">Drag source</div>
+<div id="drop-target" style="padding:20px;border:1px solid" ondragover="event.preventDefault()" ondrop="event.preventDefault();this.textContent='Dropped'">Drop target</div>

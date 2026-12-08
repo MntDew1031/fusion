@@ -1,0 +1,233 @@
+{
+  "version": "0.174.0",
+  "provenance": "74W public-package generated offline schemas; keys/types only",
+  "sources": {
+    "PermissionsRequestApprovalParams.json": "c11fbe632472ab0923aba5c0a53da3d6d86929bcd5c78e7c13c51c6b2db508ff",
+    "CommandExecutionRequestApprovalParams.json": "799abbf1875b3e774d6da16f277032025a03d6717cba0e67fdd89446666d0610",
+    "v2/TurnInterruptParams.json": "6dff382dae73d1dbc58406ed045605f647e7a49660e2540fbd2c6c24d60c5f2b",
+    "v2/TurnInterruptResponse.json": "531de6be06fe979b5963f249bab82498a175e614bf65ac12fb2e849dfe60bcf1",
+    "v2/ErrorNotification.json": "a6534b0a6ca87f5eed1f5da4ab20a0139066712dd38ccaaa4c1309c5d4600bca",
+    "ServerRequest.json": "d7f70f6a36d41cc0212735bb9638d92215cabc7d24211b84073ae0055af918fd"
+  },
+  "methods": {
+    "permissions_request": "item/permissions/requestApproval",
+    "command_approval_request": "item/commandExecution/requestApproval"
+  },
+  "shapes": {
+    "permissions_request": {
+      "keys": [
+        "cwd",
+        "environmentId",
+        "itemId",
+        "permissions",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "cwd",
+        "itemId",
+        "permissions",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "types": {
+        "cwd": [
+          "string"
+        ],
+        "environmentId": [
+          "null",
+          "string"
+        ],
+        "itemId": [
+          "string"
+        ],
+        "permissions": [
+          "object"
+        ],
+        "reason": [
+          "null",
+          "string"
+        ],
+        "startedAtMs": [
+          "integer"
+        ],
+        "threadId": [
+          "string"
+        ],
+        "turnId": [
+          "string"
+        ]
+      }
+    },
+    "command_approval_request": {
+      "keys": [
+        "additionalPermissions",
+        "approvalId",
+        "availableDecisions",
+        "command",
+        "commandActions",
+        "cwd",
+        "environmentId",
+        "itemId",
+        "kind",
+        "networkApprovalContext",
+        "proposedExecpolicyAmendment",
+        "proposedNetworkPolicyAmendments",
+        "reason",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "itemId",
+        "startedAtMs",
+        "threadId",
+        "turnId"
+      ],
+      "types": {
+        "additionalPermissions": [
+          "null",
+          "object"
+        ],
+        "approvalId": [
+          "null",
+          "string"
+        ],
+        "availableDecisions": [
+          "array",
+          "null"
+        ],
+        "command": [
+          "null",
+          "string"
+        ],
+        "commandActions": [
+          "array",
+          "null"
+        ],
+        "cwd": [
+          "null",
+          "string"
+        ],
+        "environmentId": [
+          "null",
+          "string"
+        ],
+        "itemId": [
+          "string"
+        ],
+        "kind": [
+          "string"
+        ],
+        "networkApprovalContext": [
+          "null",
+          "object"
+        ],
+        "proposedExecpolicyAmendment": [
+          "array",
+          "null"
+        ],
+        "proposedNetworkPolicyAmendments": [
+          "array",
+          "null"
+        ],
+        "reason": [
+          "null",
+          "string"
+        ],
+        "startedAtMs": [
+          "integer"
+        ],
+        "threadId": [
+          "string"
+        ],
+        "turnId": [
+          "string"
+        ]
+      }
+    },
+    "interrupt_request": {
+      "keys": [
+        "threadId",
+        "turnId"
+      ],
+      "required": [
+        "threadId",
+        "turnId"
+      ],
+      "types": {
+        "threadId": [
+          "string"
+        ],
+        "turnId": [
+          "string"
+        ]
+      }
+    },
+    "interrupt_response": {
+      "keys": [],
+      "required": [],
+      "types": {}
+    },
+    "error_notification": {
+      "keys": [
+        "error",
+        "threadId",
+        "turnId",
+        "willRetry"
+      ],
+      "required": [
+        "error",
+        "threadId",
+        "turnId",
+        "willRetry"
+      ],
+      "types": {
+        "error": [
+          "object"
+        ],
+        "threadId": [
+          "string"
+        ],
+        "turnId": [
+          "string"
+        ],
+        "willRetry": [
+          "boolean"
+        ]
+      }
+    },
+    "turn_error": {
+      "keys": [
+        "additionalDetails",
+        "codexErrorInfo",
+        "message",
+        "misalignment"
+      ],
+      "required": [
+        "message"
+      ],
+      "types": {
+        "additionalDetails": [
+          "null",
+          "string"
+        ],
+        "codexErrorInfo": [
+          "null",
+          "object",
+          "string"
+        ],
+        "message": [
+          "string"
+        ],
+        "misalignment": [
+          "null",
+          "object"
+        ]
+      }
+    }
+  }
+}

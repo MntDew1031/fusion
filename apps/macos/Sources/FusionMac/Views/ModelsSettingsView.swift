@@ -1,0 +1,776 @@
+import CryptoKit
+import SwiftUI
+
+/// Transient editing state only. Credentials are never encoded or read back
+/// into the form; an empty secure field preserves the saved endpoint-bound key.
+struct NativeModelSettingsDraft {
+    var kind: NativeLocalProviderKind = .ollama
+    var baseURL = ""
+    var modelID = ""
+    var apiKey = ""
+    var removeSavedKey = false
+    var customContextLimit: Int? = nil
+    var advertisedContextLimit: Int? = nil
+    var contextLimitText = ""
+    var modelIDWasEnteredManually = false
+
+    var apiKeyUpdate: NativeModelAPIKeyUpdate {
+        if removeSavedKey { return .remove }
+        return apiKey.isEmpty ? .unchanged : .replace(apiKey)
+    }
+    var usesPlainHTTP: Bool { URLComponents(string: baseURL)?.scheme?.lowercased() == "http" }
+
+    var contextLimitPrompt: String {
+        if let advertised = advertisedContextLimit {
+            return "Automatic (\(advertised.formatted()) tokens advertised)"
+        }
+        return "Automatic (\(NativeModelEndpoint.defaultFallbackContextLimit.formatted()) tokens fallback)"
+    }
+
+    mutating func updateModelID(_ value: String) {
+        guard modelID != value else { return }
+        modelID = value
+        modelIDWasEnteredManually = true
+        customContextLimit = nil
+        advertisedContextLimit = nil
+        contextLimitText = ""
+    }
+
+    mutating func changeKind(_ nextKind: NativeLocalProviderKind, connections: [NativeModelConnection] = []) {
+        guard kind != nextKind else { return }
+        load(kind: nextKind, connections: connections)
+    }
+
+    mutating func changeEndpoint(_ value: String) {
+        guard baseURL != value else { return }
+        baseURL = value
+        apiKey = ""
+        removeSavedKey = false
+        advertisedContextLimit = nil
+    }
+
+    mutating func selectDiscoveredModel(_ model: NativeDiscoveredModel) {
+        let changed = modelID != model.id
+        modelID = model.id
+        modelIDWasEnteredManually = false
+        advertisedContextLimit = model.contextLimit
+        if changed {
+            customContextLimit = nil
+            contextLimitText = ""
+        }
+    }
+
+    mutating func load(kind: NativeLocalProviderKind, connections: [NativeModelConnection]) {
+        self.kind = kind
+        let saved = connections.first { $0.kind == kind }
+        baseURL = kind.publicAPIEndpoint ?? saved?.baseURL ?? (kind == .litellm ? "http://127.0.0.1:4000/v1" : "")
+        modelID = saved?.modelID ?? ""
+        modelIDWasEnteredManually = false
+        customContextLimit = saved?.customContextLimit
+        advertisedContextLimit = saved?.advertisedContextLimit
+        contextLimitText = saved?.customContextLimit.map { String($0) } ?? ""
+        apiKey = ""
+        removeSavedKey = false
+    }
+
+    func parseCustomContextLimit() throws -> Int? {
+        let trimmed = contextLimitText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        guard let value = Int(trimmed), NativeModelEndpoint.validContextLimit(value) else {
+            throw NativeModelConnectionError.invalidContextLimit
+        }
+        return value
+    }
+}
+
+/// Transient result of an explicit catalog request. It stores only a digest of
+/// a replacement key, never a second copy of the key or a durable credential.
+struct NativeModelSettingsConnectionTest {
+    enum Outcome { case listed([String]), unsupportedListing }
+    private enum KeyIntent: Equatable {
+        case unchanged, remove, replace([UInt8])
+
+        init(_ draft: NativeModelSettingsDraft) {
+            if draft.removeSavedKey { self = .remove }
+            else if draft.apiKey.isEmpty { self = .unchanged }
+            else { self = .replace(Array(SHA256.hash(data: Data(draft.apiKey.utf8)))) }
+        }
+    }
+
+    private let kind: NativeLocalProviderKind
+    private let baseURL: String
+    private let modelID: String
+    private let keyIntent: KeyIntent
+    private let outcome: Outcome
+
+    init(draft: NativeModelSettingsDraft, outcome: Outcome) {
+        kind = draft.kind; baseURL = draft.baseURL; modelID = draft.modelID
+        keyIntent = KeyIntent(draft); self.outcome = outcome
+    }
+
+    func admits(_ draft: NativeModelSettingsDraft) -> Bool {
+        guard kind == draft.kind, baseURL == draft.baseURL,
+              keyIntent == KeyIntent(draft) else { return false }
+        return switch outcome {
+        case .listed(let ids): ids.contains { $0.utf8.elementsEqual(draft.modelID.utf8) }
+        case .unsupportedListing: modelID.utf8.elementsEqual(draft.modelID.utf8) &&
+            draft.modelIDWasEnteredManually && NativeModelEndpoint.validModelID(draft.modelID)
+        }
+    }
+}
+
+struct NativeModelSettingsTestRequiredNotice: View {
+    static let message = "Test this exact connection with Load Models before saving. If model listing is unsupported, enter the exact model ID manually."
+
+    var body: some View {
+        Text(Self.message)
+            .font(.caption).foregroundStyle(Spectrum.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("models.connection.testRequired")
+    }
+}
+
+enum NativeModelSettingsSaveDecision {
+    static func allowsSave(draft: NativeModelSettingsDraft,
+                           savedConnection: NativeModelConnection?,
+                           tested: NativeModelSettingsConnectionTest? = nil) -> Bool {
+        guard !draft.baseURL.isEmpty, !draft.modelID.isEmpty else { return false }
+        if let savedConnection, savedConnection.kind == draft.kind,
+           savedConnection.baseURL == draft.baseURL,
+           !draft.removeSavedKey, draft.apiKey.isEmpty { return true }
+        return tested?.admits(draft) == true
+    }
+}
+
+/// Presentation-only state for the explicit Qwen capacity check. The probe keeps
+/// its own guards; this makes its prerequisites visible without granting any new
+/// capacity authority from saved configuration alone.
+enum NativeQwenCapacityVerificationControlState: Equatable {
+    case hidden
+    case needsConfiguration
+    case ready
+
+    init(
+        kind: NativeLocalProviderKind?,
+        modelID: String?,
+        customContextLimit: Int?,
+        advertisedContextLimit: Int?
+    ) {
+        guard kind == .litellm,
+              NativeQwenContextNegotiation.supportsModel(modelID ?? "") else {
+            self = .hidden
+            return
+        }
+        if NativeQwenContextNegotiation.supportsLocalWorkerProbeTarget(customContextLimit) ||
+            NativeQwenContextNegotiation.supportsLocalWorkerProbeTarget(advertisedContextLimit) {
+            self = .ready
+        } else {
+            self = .needsConfiguration
+        }
+    }
+
+    var displaysControl: Bool { self != .hidden }
+    var enablesVerification: Bool { self == .ready }
+
+    var prerequisiteText: String? {
+        switch self {
+        case .hidden, .ready:
+            nil
+        case .needsConfiguration:
+            "Enter a context limit of at least 16384 such as 32768, or load models that advertise capacity, then save before verifying."
+        }
+    }
+}
+
+struct ModelsSettingsView: View {
+    var showsSubscriptionAccounts = true
+    private let vendorPrograms = NativeVendorProgramSettings.shared
+    @Environment(NativeModelConnectionStore.self) private var connections
+    @Environment(NativeChatModelSelectionStore.self) private var modelSelection: NativeChatModelSelectionStore?
+    @Environment(NativeClaudeSubscriptionStore.self) private var claudeSubscription
+    @Environment(\.chatGPTConnections) private var chatGPTConnections
+    @State private var initializedDraft = false
+    @State private var draft = NativeModelSettingsDraft()
+    @State private var tailscaleAddress = ""
+    @State private var awayMode = NativeAwayMode.ask
+    @State private var homeLabel = "Home"
+    @State private var showsSaveHome = false
+    @State private var homeSaveError: String?
+    @State private var models: [String] = []
+    @State private var discoveredModelsList: [NativeDiscoveredModel] = []
+    @State private var modelContextOverrideText = ""
+    @State private var modelReplyOverrideText = ""
+    @State private var search = ""
+    @State private var catalogWasLoaded = false
+    @State private var testedConnection: NativeModelSettingsConnectionTest?
+    @State private var showsCatalog = false
+    @State private var showsKeyDetails = false
+    @State private var isWorking = false
+    @State private var isSaving = false
+    @State private var operationDescription = "Connecting and loading models…"
+    @State private var status: String?
+    @State private var failed = false
+    @State private var operationID = UUID()
+    @State private var operation: Task<Void, Never>?
+
+    private var filteredModels: [String] {
+        search.isEmpty ? models : models.filter { $0.localizedCaseInsensitiveContains(search) }
+    }
+
+    private var selectedDiscoveredModel: NativeDiscoveredModel? {
+        discoveredModelsList.first { $0.id.utf8.elementsEqual(draft.modelID.utf8) }
+    }
+
+    private var canSaveModelLimits: Bool {
+        !isWorking && modelSelection?.isLoaded == true && NativeModelEndpoint.validModelID(draft.modelID) &&
+            connections.connections.contains { $0.kind == draft.kind && $0.baseURL == draft.baseURL }
+    }
+
+    private func loadModelLimits() {
+        let value = modelSelection?.modelLimitOverride(kind: draft.kind,
+            endpoint: draft.baseURL, modelID: draft.modelID)
+        modelContextOverrideText = value?.contextLimit.map(String.init) ?? ""
+        modelReplyOverrideText = value?.requestedReplyLimitTokens.map(String.init) ?? ""
+    }
+
+    private func saveModelLimits() {
+        guard let modelSelection else { return }
+        do {
+            try modelSelection.setModelLimitOverride(kind: draft.kind, endpoint: draft.baseURL,
+                modelID: draft.modelID, contextLimitText: modelContextOverrideText,
+                requestedReplyLimitText: modelReplyOverrideText)
+            status = "Model limits saved for this exact connection and model."
+            failed = false
+        } catch {
+            status = (error as? NativeModelConnectionError)?.localizedDescription ?? "Model limits could not be saved."
+            failed = true
+        }
+    }
+
+    private var keyPrompt: String {
+#if FUSION_CUSTOM_CATALOG_QA_PROFILE
+        if connections.pendingCredentials.contains(draft.kind) { return "Checking the session key…" }
+        if connections.keyFailures.contains(draft.kind) { return "Session key unavailable" }
+        return connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL)
+            ? "Held in memory for this session" : "Leave blank if not required"
+#else
+        if connections.pendingCredentials.contains(draft.kind) { return "Checking Keychain…" }
+        if connections.keyFailures.contains(draft.kind) { return "Keychain unavailable" }
+        return connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL)
+            ? "Saved in Keychain" : "Leave blank if not required"
+#endif
+    }
+
+    private var keyWaitingText: String {
+#if FUSION_CUSTOM_CATALOG_QA_PROFILE
+        "Checking the key held in memory for this session."
+#else
+        "Waiting for Keychain access. Subscription accounts and other provider choices remain available."
+#endif
+    }
+
+    private var keyStorageText: String {
+#if FUSION_CUSTOM_CATALOG_QA_PROFILE
+        "The key is held in memory for this session. Leave the field blank to keep it until Fusion quits."
+#else
+        "Keys stay in this Mac’s Keychain. Leave the field blank to keep a saved key. Changing the endpoint does not reuse its saved key."
+#endif
+    }
+
+    private var savedPrivateConnection: NativeModelConnection? {
+        connections.connections.first { $0.kind == draft.kind && NativeAwayRouting.isHomeAddress($0.baseURL) }
+    }
+
+    private var awayRouteLabel: String {
+        switch connections.awayDecision(for: draft.kind).route {
+        case .home: "Home"
+        case .tailscale: "Tailscale"
+        case .ask, .unavailable: "Unavailable"
+        case .tailscaleDown: "Tailscale isn't connected"
+        }
+    }
+
+    /// Capacity verification must operate on the saved connection, never on
+    /// unsaved form text that could differ from the runtime route or key.
+    private var savedQwenWorkerRoute: NativeModelConnection? {
+        connections.connections.first {
+            $0.kind == .litellm &&
+                NativeQwenContextNegotiation.supportsModel($0.modelID)
+        }
+    }
+
+    private var qwenCapacityVerificationState: NativeQwenCapacityVerificationControlState {
+        .init(
+            kind: savedQwenWorkerRoute?.kind,
+            modelID: savedQwenWorkerRoute?.modelID,
+            customContextLimit: savedQwenWorkerRoute?.customContextLimit,
+            advertisedContextLimit: savedQwenWorkerRoute?.advertisedContextLimit
+        )
+    }
+
+    /// The action may remain visible while the saved route refreshes its
+    /// process-local metadata, but the probe retains its existing readiness
+    /// guard through this property.
+    private var savedQwenWorkerConnection: NativeModelConnection? {
+        guard qwenCapacityVerificationState.enablesVerification else { return nil }
+        return savedQwenWorkerRoute
+    }
+
+    var body: some View {
+        Form {
+            if showsSubscriptionAccounts {
+                if let chatGPTConnections {
+                    NativeChatGPTSettingsSection(connections: chatGPTConnections)
+                } else {
+                    Section("Codex") {
+                        NativeVendorProgramStatusView(vendor: .codex, status: vendorPrograms.codexStatus,
+                                                      isChecking: vendorPrograms.isChecking) {
+                            Task { await vendorPrograms.refresh() }
+                        }
+                    }
+                }
+                NativeClaudeSubscriptionSettingsSection(subscription: claudeSubscription)
+            }
+            Section("Local & API models") {
+                #if FUSION_CUSTOM_CATALOG_QA_PROFILE
+                LabeledContent("Connection", value: NativeLocalProviderKind.custom.connectionPickerName)
+                #else
+                Text("Connect Ollama, LiteLLM or an OpenAI-compatible server for chat and project tools.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker("Connection", selection: Binding(get: { draft.kind }, set: changeKind)) {
+                    ForEach(NativeLocalProviderKind.localCases, id: \.self) { kind in
+                        Text(kind.connectionPickerName).tag(kind)
+                    }
+                }
+                .disabled(isWorking)
+                #endif
+                if let endpoint = draft.kind.publicAPIEndpoint {
+                    LabeledContent("API endpoint", value: endpoint)
+                    Text("Community tested").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    TextField("Home address", text: Binding(get: { draft.baseURL }, set: { draft.changeEndpoint($0); clearCatalog() }), prompt: Text("Enter the server URL"))
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        .disabled(isWorking)
+                }
+                if draft.usesPlainHTTP {
+                    Label("HTTP sends prompts and any API key unencrypted on your network.", systemImage: "lock.open")
+                        .font(.caption).foregroundStyle(Spectrum.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                SecureField("API key (optional)", text: Binding(get: { draft.apiKey }, set: { draft.apiKey = $0; clearCatalog() }),
+                    prompt: Text(keyPrompt))
+                    .disabled(isWorking || draft.removeSavedKey)
+                if connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL) {
+                    Toggle("Remove saved API key", isOn: Binding(get: { draft.removeSavedKey }, set: { draft.removeSavedKey = $0; clearCatalog() }))
+                        .disabled(isWorking)
+                }
+                if connections.pendingCredentials.contains(draft.kind) {
+                    Text(keyWaitingText)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                DisclosureGroup("API key storage", isExpanded: $showsKeyDetails) {
+                    Text(keyStorageText)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if savedPrivateConnection != nil {
+                    LabeledContent("Current path", value: awayRouteLabel)
+                        .accessibilityIdentifier("models.away.currentPath")
+                    if connections.awayDecision(for: draft.kind).route == .unavailable {
+                        Text("Away from home")
+                            .font(.caption).foregroundStyle(Spectrum.warning)
+                    }
+                    if connections.awayDecision(for: draft.kind).route == .tailscaleDown {
+                        Text("Away from home. Turn on Tailscale on this Mac to use this provider. Nothing is sent until it is connected.")
+                            .font(.caption).foregroundStyle(Spectrum.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("models.away.tailscaleDown")
+                    }
+                    TextField("Tailscale address (optional)", text: $tailscaleAddress, prompt: Text("100.64.0.1 or host.ts.net"))
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        .disabled(isWorking)
+                        .accessibilityIdentifier("models.away.tailscaleAddress")
+                    Text("A Tailscale IP or .ts.net host. Leave port and path blank to use the home address’s values.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Picker("When away from home", selection: $awayMode) {
+                        Text("Off").tag(NativeAwayMode.off)
+                        Text("Ask me").tag(NativeAwayMode.ask)
+                        Text("Switch automatically").tag(NativeAwayMode.automatic)
+                    }
+                    .disabled(isWorking)
+                    .accessibilityIdentifier("models.away.mode")
+                    Button("Save away settings", action: saveAwaySettings)
+                        .disabled(isWorking || draft.baseURL != savedPrivateConnection?.baseURL)
+                        .accessibilityIdentifier("models.away.save")
+                    if draft.baseURL != savedPrivateConnection?.baseURL {
+                        Text("Save the changed home address before editing its away route.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if connections.homeNetworks.isEmpty {
+                        NativeDismissibleNoticeStrip(identity: "awayHomeNeedsNetwork") {
+                            Text("Press ‘This is my home network’ below while at home so Fusion can tell when this provider is away.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .accessibilityIdentifier("models.away.homeHint")
+                    }
+                }
+            }
+            Section("Home networks") {
+                Button("This is my home network") {
+                    homeLabel = "Home"
+                    showsSaveHome = true
+                }
+                .disabled(!connections.isLoaded)
+                .accessibilityIdentifier("models.away.saveCurrentHome")
+                Text(connections.homeNetworkStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("models.away.homeStatus")
+                Text("Use this while connected to your home network. Fusion identifies it by its router and saves only the label shown here.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(connections.homeNetworks) { home in
+                    HStack {
+                        Text(home.label)
+                        Spacer()
+                        Button("Remove", systemImage: "trash", role: .destructive) { connections.removeHome(id: home.id) }
+                            .labelStyle(.iconOnly)
+                            .accessibilityLabel("Remove \(home.label)")
+                    }
+                }
+            }
+            Section("Model") {
+                TextField("Exact model ID", text: Binding(get: { draft.modelID }, set: { draft.updateModelID($0) }), prompt: Text("Enter an ID or choose a discovered model"))
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .disabled(isWorking)
+
+                TextField("Context limit (tokens)", text: $draft.contextLimitText, prompt: Text(draft.contextLimitPrompt))
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .disabled(isWorking)
+                    .accessibilityLabel("Context limit in tokens")
+
+                VStack(alignment: .leading, spacing: 4) {
+                    if let advertised = draft.advertisedContextLimit {
+                        Text("Advertised context capacity: \(advertised.formatted()) tokens (reported by server).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("Leave blank for automatic capacity. A manual value overrides advertised metadata and controls future context planning without altering the model server.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if modelSelection != nil {
+                    GroupBox("Per-model request limits") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Use these fallbacks when the provider does not report a limit for this model. They apply to this exact connection address and model ID. A chat or connection manual context takes precedence.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            TextField("Context window override (tokens)", text: $modelContextOverrideText,
+                                      prompt: Text("Provider reported or Fusion default"))
+                                .font(.system(.body, design: .monospaced))
+                                .accessibilityIdentifier("models.modelContextOverride")
+                            Text(selectedDiscoveredModel?.contextLimit.map { "Provider reports \($0.formatted()) context tokens; that report takes precedence when trusted for this route." }
+                                ?? "Blank uses provider metadata when available, then Fusion’s labeled fallback.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            TextField("Requested reply limit override (tokens)", text: $modelReplyOverrideText,
+                                      prompt: Text("Provider reported or Fusion default"))
+                                .font(.system(.body, design: .monospaced))
+                                .accessibilityIdentifier("models.modelReplyOverride")
+                            Text(selectedDiscoveredModel?.maxOutputTokens.map { "Provider reports \($0.formatted()) output tokens; its cap takes precedence." }
+                                ?? "Blank uses provider metadata when available, then Fusion’s default. Enter 64–32,768 tokens; this is a per-request reply limit, separate from the chat’s total generation allowance.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Save model limits", action: saveModelLimits)
+                                .disabled(!canSaveModelLimits)
+                                .accessibilityIdentifier("models.saveModelLimits")
+                        }
+                    }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        modelActions
+                        Spacer(minLength: 0)
+                    }
+                    VStack(alignment: .leading, spacing: 8) { modelActions }
+                }
+                if isWorking {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(operationDescription)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !isSaving { Button("Cancel", action: cancelOperation) }
+                    }
+                }
+                if let status {
+                    Label(status, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                        .foregroundStyle(failed ? Spectrum.warning : Spectrum.success)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Text("Save stores this provider’s connection and model. Choose the provider in chat. A running response keeps its original model.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if catalogWasLoaded {
+                    if models.isEmpty {
+                        Text("The server returned no models. Save is unavailable until a successful test lists the model.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        DisclosureGroup("Discovered models (\(models.count))", isExpanded: $showsCatalog) {
+                            TextField("Filter discovered models", text: $search)
+                            if filteredModels.isEmpty {
+                                Text("No matching models. Clear the filter or choose a listed model.")
+                                    .foregroundStyle(.secondary)
+                            }
+                            // Inline native buttons keep every full ID accessible in
+                            // the form's scrolling content, without a clipped popover.
+                            ForEach(filteredModels, id: \.self) { model in
+                                Button {
+                                    if let discovered = discoveredModelsList.first(where: { $0.id == model }) {
+                                        draft.selectDiscoveredModel(discovered)
+                                    } else {
+                                        draft.selectDiscoveredModel(NativeDiscoveredModel(id: model, contextLimit: nil))
+                                    }
+                                    status = "Connected. This model is listed and the draft can be saved."
+                                    failed = false
+                                } label: {
+                                    HStack(alignment: .firstTextBaseline) {
+                                        Text(model).font(.system(.body, design: .monospaced))
+                                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                        if let discovered = discoveredModelsList.first(where: { $0.id.utf8.elementsEqual(model.utf8) }) {
+                                            let badges = nativeModelCapabilityBadges(tools: discovered.supportsFunctionCalling,
+                                                images: discovered.supportsVision, reasoning: discovered.supportsReasoning)
+                                            if let limit = discovered.contextLimit {
+                                                Text("(\(limit.formatted()) tokens)").font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            if !badges.isEmpty {
+                                                Text(badges.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        if draft.modelID == model { Image(systemName: "checkmark").foregroundStyle(Spectrum.accent) }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(model)
+                                .accessibilityAddTraits(draft.modelID == model ? .isSelected : [])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            connections.refreshHomeNetworkStatus()
+            await connections.load()
+        }
+        .onChange(of: connections.isLoaded, initial: true) { _, loaded in
+            guard loaded, !initializedDraft else { return }
+            initializedDraft = true
+            draft.load(kind: connections.selectedKind, connections: connections.connections)
+            loadModelLimits()
+            loadAwaySettings(for: draft.kind)
+            if let error = connections.errorMessage { status = error; failed = true }
+        }
+        .onChange(of: modelSelection?.isLoaded) { _, loaded in
+            if loaded == true { loadModelLimits() }
+        }
+        .onChange(of: draft.kind) { _, _ in loadModelLimits() }
+        .onChange(of: draft.baseURL) { _, _ in loadModelLimits() }
+        .onChange(of: draft.modelID) { _, _ in loadModelLimits() }
+        .alert("Save current home network", isPresented: $showsSaveHome) {
+            TextField("Short label", text: $homeLabel)
+            Button("Save") { saveCurrentHome() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(connections.homeNetworkStatus + "\nSave only while you are at home.")
+        }
+        .alert("Home network could not be saved", isPresented: Binding(
+            get: { homeSaveError != nil }, set: { if !$0 { homeSaveError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(homeSaveError ?? "")
+        }
+        .onDisappear { cancelOperation(); draft.apiKey = ""; testedConnection = nil }
+    }
+
+    @ViewBuilder private var modelActions: some View {
+        Button("Save Connection", action: save)
+            .buttonStyle(.borderedProminent)
+            .disabled(isWorking || !NativeModelSettingsSaveDecision.allowsSave(
+                draft: draft, savedConnection: connections.connections.first { $0.kind == draft.kind },
+                tested: testedConnection) ||
+                !connections.isLoaded || connections.pendingCredentials.contains(draft.kind))
+        Button("Load Models", systemImage: "arrow.clockwise", action: loadModels)
+            .disabled(isWorking || draft.baseURL.isEmpty || connections.pendingCredentials.contains(draft.kind))
+            .help("Test this endpoint and discover the model IDs it advertises.")
+        if !draft.baseURL.isEmpty && !draft.modelID.isEmpty && !NativeModelSettingsSaveDecision.allowsSave(
+            draft: draft, savedConnection: connections.connections.first { $0.kind == draft.kind },
+            tested: testedConnection) {
+            NativeModelSettingsTestRequiredNotice()
+        }
+        if qwenCapacityVerificationState.displaysControl {
+            Button("Verify Context Capacity", systemImage: "checkmark.seal", action: verifyQwenWorkerCapacity)
+                .disabled(isWorking || !connections.isLoaded || !qwenCapacityVerificationState.enablesVerification)
+                .help("Verifies capacity for chat and Local Worker on the saved LiteLLM Qwen route. Sends only synthetic text and can occupy the node for several minutes; no project text, tools, browser state, or account content is sent.")
+        }
+        if let prerequisiteText = qwenCapacityVerificationState.prerequisiteText {
+            Text(prerequisiteText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func changeKind(_ kind: NativeLocalProviderKind) {
+        cancelOperation()
+        draft.changeKind(kind, connections: connections.connections)
+        loadAwaySettings(for: kind)
+        clearCatalog()
+    }
+    private func loadAwaySettings(for kind: NativeLocalProviderKind) {
+        let saved = connections.awaySettings(for: kind)
+        tailscaleAddress = saved.tailscaleAddress ?? ""
+        awayMode = saved.mode
+    }
+    private func saveAwaySettings() {
+        do {
+            try connections.saveAwaySettings(for: draft.kind, address: tailscaleAddress, mode: awayMode)
+            loadAwaySettings(for: draft.kind)
+            status = "Away settings saved."
+            failed = false
+        } catch {
+            status = (error as? LocalizedError)?.errorDescription ?? "Check the Tailscale address and try again."
+            failed = true
+        }
+    }
+    private func saveCurrentHome() {
+        do {
+            try connections.saveCurrentHome(label: homeLabel)
+            status = "Home network saved."
+            failed = false
+        } catch {
+            homeSaveError = (error as? LocalizedError)?.errorDescription ?? "Fusion could not save this home network."
+            status = homeSaveError
+            failed = true
+        }
+    }
+    private func clearCatalog() {
+        models = []; discoveredModelsList = []; search = ""; catalogWasLoaded = false; showsCatalog = false
+        testedConnection = nil; status = nil
+    }
+    private func cancelOperation() {
+        operationID = UUID()
+        // Discovery is cancellable. An accepted Save finishes its store
+        // transaction even if this view disappears; only presentation retires.
+        if !isSaving { operation?.cancel() }
+        operation = nil; isWorking = false; isSaving = false
+        operationDescription = "Connecting and loading models…"
+    }
+    private func loadModels() {
+        cancelOperation()
+        let id = operationID, snapshot = draft
+        testedConnection = nil
+        isWorking = true; isSaving = false; operationDescription = "Connecting and loading models…"; status = nil; failed = false
+        operation = Task {
+            do {
+                let result = try await connections.discoveredModels(kind: snapshot.kind, baseURL: snapshot.baseURL,
+                    apiKeyUpdate: snapshot.apiKeyUpdate, detailModelID: snapshot.modelID)
+                guard !Task.isCancelled, operationID == id else { return }
+                discoveredModelsList = result
+                models = result.map(\.id)
+                catalogWasLoaded = true; showsCatalog = true
+                testedConnection = NativeModelSettingsConnectionTest(draft: snapshot,
+                    outcome: .listed(result.map(\.id)))
+                status = result.isEmpty ? "Connected. No models were advertised; this draft cannot be saved." :
+                    models.contains(snapshot.modelID) ? "Connected. This model is listed and the draft can be saved." :
+                    "Connected. This model was not listed. Choose a listed model to save."
+                failed = false
+            } catch {
+                guard !Task.isCancelled, operationID == id else { return }
+                discoveredModelsList = []; models = []; catalogWasLoaded = false
+                if (error as? NativeModelConnectionError) == .unsupportedDiscovery {
+                    testedConnection = NativeModelSettingsConnectionTest(draft: snapshot,
+                        outcome: .unsupportedListing)
+                    status = snapshot.modelIDWasEnteredManually
+                        ? "Connected, but this server does not support model listing. The manually entered exact model ID can be saved."
+                        : "Connected, but this server does not support model listing. Enter the exact model ID manually, then test again."
+                    failed = false
+                } else {
+                    testedConnection = nil
+                    status = (error as? NativeModelConnectionError)?.errorDescription ?? "The model server could not be reached. Check the connection and try again."
+                    failed = true
+                }
+            }
+            guard operationID == id else { return }
+            isWorking = false; isSaving = false; operation = nil
+        }
+    }
+    private func save() {
+        cancelOperation()
+        let id = operationID, snapshot = draft
+        guard NativeModelSettingsSaveDecision.allowsSave(
+            draft: snapshot, savedConnection: connections.connections.first { $0.kind == snapshot.kind },
+            tested: testedConnection) else {
+            status = "Test this exact connection successfully before saving it."
+            failed = true
+            return
+        }
+        isWorking = true; isSaving = true; operationDescription = "Saving connection…"; status = nil; failed = false
+        operation = Task {
+            do {
+                let customLimit = try snapshot.parseCustomContextLimit()
+                try await connections.save(
+                    kind: snapshot.kind,
+                    baseURL: snapshot.baseURL,
+                    modelID: snapshot.modelID,
+                    customContextLimit: customLimit,
+                    advertisedContextLimit: snapshot.advertisedContextLimit,
+                    apiKeyUpdate: snapshot.apiKeyUpdate
+                )
+                guard !Task.isCancelled, operationID == id else { return }
+                draft.load(kind: snapshot.kind, connections: connections.connections)
+                testedConnection = nil
+                status = "Connection saved and selected."; failed = false
+            } catch {
+                guard !Task.isCancelled, operationID == id else { return }
+                status = (error as? NativeModelConnectionError)?.errorDescription ?? "The connection could not be saved. Try again."
+                failed = true
+            }
+            guard operationID == id else { return }
+            isWorking = false; isSaving = false; operation = nil
+        }
+    }
+
+    private func verifyQwenWorkerCapacity() {
+        guard savedQwenWorkerConnection != nil else { return }
+        cancelOperation()
+        let id = operationID
+        isWorking = true; isSaving = false; operationDescription = "Verifying Context Capacity…"; status = nil; failed = false
+        operation = Task {
+            do {
+                let proof = try await connections.measureQwenWorkerContext()
+                guard !Task.isCancelled, operationID == id else { return }
+                let policy = try NativeChatContextBudgetPolicy.resolve(
+                    connections.chatConfiguration(for: .litellm).contextCapacity, purpose: .conversation)
+                status = "Verified Context Capacity: \(proof.provenContextLimit.formatted()) total tokens; chat can plan about \(policy.budget.maximumEstimatedInputTokens.formatted()) input tokens. Verification is saved across restarts and route selection until this route changes or the provider rejects its context."
+                failed = false
+            } catch {
+                guard !Task.isCancelled, operationID == id else { return }
+                status = (error as? LocalizedError)?.errorDescription ?? "Fusion could not verify this Qwen route. Chat and Local Worker kept their conservative planning budgets."
+                failed = true
+            }
+            guard operationID == id else { return }
+            isWorking = false; isSaving = false; operation = nil
+        }
+    }
+}

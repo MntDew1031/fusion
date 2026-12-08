@@ -1,0 +1,11 @@
+.git
+.next
+node_modules
+npm-debug.log*
+mastra.db*
+.env*
+Dockerfile*
+README.md
+apps/macos/.build
+apps/macos/dist
+apps/macos/TerminalSpike/renderer/.build-deps

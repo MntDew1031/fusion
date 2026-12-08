@@ -1,0 +1,56 @@
+{
+  "kind": "fusion.memory-vault",
+  "version": 1,
+  "exportedAt": "2026-11-14T12:34:56.000Z",
+  "directories": [
+    "workspaces/source/Folder"
+  ],
+  "documents": [
+    {
+      "path": "workspaces/source/Folder/Note.md",
+      "size": 9,
+      "updatedAt": 1700000000000,
+      "hash": "e7a5c698a1bd4d62ac292587af36ea7a31dd82455a2c5828e316054dc7b8fd6a",
+      "content": "Web note\n"
+    }
+  ],
+  "workspaceConfigs": [
+    {
+      "workspaceKey": "source",
+      "config": {
+        "version": 1,
+        "includeShared": true,
+        "selectedPaths": [
+          "workspaces/source/Folder/Note.md"
+        ],
+        "defaultWriteFolder": "workspaces/source/Folder",
+        "workspacePresentation": {
+          "label": "Source",
+          "archived": false
+        }
+      }
+    }
+  ],
+  "history": [
+    {
+      "path": "workspaces/source/Folder/Note.md",
+      "revisions": [
+        {
+          "id": "1700000000000-aabbccdd",
+          "path": "workspaces/source/Folder/Note.md",
+          "createdAt": 1700000000000,
+          "reason": "overwrite",
+          "size": 13,
+          "hash": "970b3d88dd5cdb4981312e154e647e8721f1401bf36791c3a5c9953622a6f1cd",
+          "content": "Earlier note\n"
+        }
+      ]
+    }
+  ],
+  "stats": {
+    "directories": 1,
+    "documents": 1,
+    "revisions": 1,
+    "bytes": 22
+  }
+}

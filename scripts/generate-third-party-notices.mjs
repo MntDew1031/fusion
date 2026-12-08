@@ -1,0 +1,314 @@
+#!/usr/bin/env node
+// Inventory the exact native payload; never infer bundled dependencies from package.json.
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { basename, join, resolve, relative } from "node:path";
+
+const repo = resolve(import.meta.dirname, "..");
+const args = process.argv.slice(2);
+let bundle, lockRevision, lockFile, output = join(repo, "THIRD-PARTY-NOTICES.md"), check = false;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--bundle") bundle = resolve(args[++i]);
+  else if (args[i] === "--lock-revision") lockRevision = args[++i];
+  else if (args[i] === "--lock-file") lockFile = resolve(args[++i]);
+  else if (args[i] === "--output") output = resolve(args[++i]);
+  else if (args[i] === "--check") check = true;
+  else throw new Error(`Unknown argument: ${args[i]}`);
+}
+if (!bundle || Boolean(lockRevision) === Boolean(lockFile)) throw new Error("Usage: node scripts/generate-third-party-notices.mjs --bundle <Fusion.app> (--lock-revision <commit> | --lock-file <package-lock.json>) [--output <file>] [--check]");
+
+const blockers = [];
+const text = path => readFileSync(path, "utf8");
+const json = path => JSON.parse(text(path));
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const fileHash = path => digest(readFileSync(path));
+const code = value => `\`${String(value).replaceAll("`", "'")}\``;
+const line = value => String(value).replaceAll("|", "\\|").replaceAll("\n", " ");
+const excerptCopyright = value => [...new Set(value.split(/\r?\n/).map(s => s.trim().replace(/^\*\s*/, "")).filter(s => /^(?:#\s*)?(?:copyright\s*(?:\(c\)|©)?|©)/i.test(s) && !/copyright (?:notice|holder|license|owner|statement|\[|and permission|in it|is)/i.test(s)))].slice(0, 12);
+function addBlocker(message) { blockers.push(message); }
+function requireFile(path) { if (!existsSync(path)) { addBlocker(`Missing payload/source: ${path}`); return false; } return true; }
+function licenseLabel(value, name) {
+  if (!value || typeof value !== "string") { addBlocker(`${name}: missing installed license metadata`); return "UNKNOWN"; }
+  if (/\b(?:AGPL|GPL)(?:-|\b)/i.test(value)) addBlocker(`${name}: GPL/AGPL license ${value}`);
+  if (/UNKNOWN|UNLICENSED|SEE LICENSE IN/i.test(value)) addBlocker(`${name}: unresolved license ${value}`);
+  return value;
+}
+function section(title, body) { return `\n### ${title}\n\n${body.trimEnd()}\n`; }
+function verbatim(value) {
+  let length = 3;
+  for (const match of value.matchAll(/^\s*(~{3,})/gm)) length = Math.max(length, match[1].length + 1);
+  const fence = "~".repeat(length);
+  return `\n${fence}text\n${value}${value.endsWith("\n") ? "" : "\n"}${fence}\n`;
+}
+function filesUnder(root) {
+  const results = [];
+  const visit = dir => { for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isSymbolicLink()) { addBlocker(`Symlink in shipped payload: ${relative(bundle, full)}`); continue; }
+    if (entry.isDirectory()) visit(full);
+    else if (entry.isFile()) results.push(relative(bundle, full));
+  } };
+  visit(root);
+  return results.sort();
+}
+
+const contents = join(bundle, "Contents");
+const resources = join(contents, "Resources");
+const runtime = join(resources, "fusion-native-runtime.cjs");
+const node = join(resources, "Updater/fusion-node");
+const nodeLicense = join(resources, "Updater/node-LICENSE");
+const swiftLicense = join(resources, "Licenses/SwiftTerm-LICENSE.txt");
+const goLicense = join(resources, "RemoteHelper/go-LICENSE");
+const xsysLicense = join(resources, "RemoteHelper/x-sys-LICENSE");
+const metaPath = join(repo, "apps/macos/Runtime/dist/fusion-native-runtime.meta.json");
+const builtRuntime = join(repo, "apps/macos/Runtime/dist/fusion-native-runtime.cjs");
+for (const path of [runtime, node, nodeLicense, swiftLicense, goLicense, xsysLicense, metaPath, builtRuntime]) requireFile(path);
+if (blockers.length) throw new Error(blockers.join("\n"));
+if (fileHash(runtime) !== fileHash(builtRuntime)) addBlocker("Shipped runtime differs from metafile build output");
+const meta = json(metaPath);
+const out = meta.outputs?.["apps/macos/Runtime/dist/fusion-native-runtime.cjs"];
+if (!out || out.bytes !== readFileSync(runtime).length) addBlocker("esbuild metafile does not match shipped runtime length");
+if (!out?.inputs) throw new Error("esbuild metafile lacks the runtime output input inventory");
+const lockBytes = lockRevision
+  ? execFileSync("git", ["show", `${lockRevision}:package-lock.json`], { cwd: repo })
+  : readFileSync(lockFile);
+const lockSha = digest(lockBytes);
+const lock = JSON.parse(lockBytes).packages;
+const swiftPin = json(join(repo, "apps/macos/TerminalSpike/renderer/Policy/UPSTREAM.json"));
+const swiftSource = join(repo, "apps/macos/TerminalSpike/renderer/Policy/LICENSE");
+if (fileHash(swiftLicense) !== fileHash(swiftSource) || fileHash(swiftSource) !== swiftPin.licenseSHA256) addBlocker("SwiftTerm license differs from the pinned policy source");
+const buildOnlySwiftPackages = new Set(["swift-argument-parser", "swift-docc-plugin", "swift-docc-symbolkit"]);
+const swiftResolutions = ["apps/macos/Package.resolved", "apps/macos/TerminalSpike/renderer/Package.resolved"].map(path => {
+  const bytes = readFileSync(join(repo, path));
+  const pins = JSON.parse(bytes).pins;
+  for (const { identity } of pins) {
+    if (!buildOnlySwiftPackages.has(identity)) addBlocker(`Unclassified SwiftPM pin in ${path}: ${identity}`);
+  }
+  const versions = pins.map(({ identity, state }) => code(`${identity} ${state.version ?? state.revision}`));
+  return `- ${code(path)} (SHA-256 ${code(digest(bytes))}) pins ${versions.join(", ")}.`;
+});
+const packaging = text(join(repo, "apps/macos/Support/Packaging.conf"));
+const version = packaging.match(/^FUSION_EXPECTED_VERSION="([^"]+)"$/m)?.[1];
+const build = packaging.match(/^FUSION_EXPECTED_BUILD="([0-9]+)"$/m)?.[1];
+const licensor = text(join(repo, "LICENSE")).match(/^Licensor: (.+)$/m)?.[1];
+if (!version || !build || !licensor) throw new Error("Missing Fusion release or license metadata");
+const fusionAttribution = `Fusion ${version} (${build}), Apache-2.0 with Commons Clause v1.0. Copyright © ${licensor}.`;
+const nodeVersion = execFileSync(node, ["--version"], { encoding: "utf8" }).trim();
+if (!/^v\d+\.\d+\.\d+$/.test(nodeVersion)) addBlocker(`Unrecognized shipped Node version: ${nodeVersion}`);
+
+// esbuild uses a physical path (often a shared node_modules symlink). Preserve
+// nested node_modules segments so lockfile lookup identifies the actual package.
+const npmPaths = new Map();
+for (const [input, contribution] of Object.entries(out.inputs)) {
+  if (!Number.isInteger(contribution.bytesInOutput) || contribution.bytesInOutput < 0) throw new Error(`Invalid esbuild byte count: ${input}`);
+  if (contribution.bytesInOutput === 0) continue;
+  const first = input.indexOf("node_modules/");
+  if (first < 0) continue;
+  const suffix = input.slice(first);
+  const segments = suffix.split("/");
+  const firstName = segments[1].startsWith("@") ? 2 : 1;
+  let count = firstName + 1;
+  while (segments[count] === "node_modules") count += segments[count + 1]?.startsWith("@") ? 3 : 2;
+  const key = segments.slice(0, count).join("/");
+  const physical = resolve(repo, input.slice(0, first) + key);
+  npmPaths.set(key, physical);
+}
+const npmRecords = [];
+const licenseTexts = new Map();
+const noticeTexts = new Map();
+const reviewedDirectory = join(repo, "apps/macos/Support/ThirdPartyNotices");
+const reviewedSources = json(join(reviewedDirectory, "npm-sources.json"));
+const licenseName = /^(?:LICENSE|LICENCE|COPYING)(?:[._-][a-z0-9]+)*$/i;
+const noticeName = /^NOTICE(?:[._-][a-z0-9]+)*$/i;
+const codeExtension = /\.(?:[cm]?[jt]s|map)$/i;
+const rootLicensePointer = /see the license file in the root of this repository/i;
+
+function readPackageDocuments(directory, pattern, identity) {
+  const documents = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (!pattern.test(entry.name) || codeExtension.test(entry.name)) continue;
+    if (!entry.isFile()) {
+      addBlocker(`${identity}: ${entry.name} is not a regular file`);
+      continue;
+    }
+    documents.push({ name: entry.name, body: text(join(directory, entry.name)) });
+  }
+  return documents.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function samePublishedFiles(documents, expected) {
+  return documents.length === Object.keys(expected).length &&
+    documents.every(({ name, body }) => expected[name] === digest(body));
+}
+
+function publishedAuthor(author) {
+  return typeof author === "string" ? author.split(/[<(]/, 1)[0].trim() : author?.name ?? null;
+}
+
+function reviewedSource(installed, locked, licenses, notices, identity) {
+  const source = reviewedSources.packages[identity];
+  if (!source) return undefined;
+  if (source.integrity !== locked?.integrity || source.url !== locked?.resolved ||
+      source.spdx !== installed.license || source.author !== publishedAuthor(installed.author) ||
+      !samePublishedFiles(licenses, source.rootLicenses) || !samePublishedFiles(notices, source.rootNotices)) {
+    addBlocker(`${identity}: installed metadata or legal files differ from the reviewed npm archive`);
+    return undefined;
+  }
+  return source;
+}
+
+function reviewedText(entry) {
+  if (basename(entry.file) !== entry.file) throw new Error("Invalid reviewed notice filename");
+  const path = join(reviewedDirectory, entry.file);
+  if (!lstatSync(path).isFile()) throw new Error(`Reviewed notice is not a regular file: ${entry.file}`);
+  const bytes = readFileSync(path);
+  if (digest(bytes) !== entry.sha256) throw new Error(`Reviewed notice bytes changed: ${entry.file}`);
+  return bytes.toString("utf8");
+}
+
+function recordText(collection, body, origin) {
+  const hash = digest(body);
+  if (!collection.has(hash)) collection.set(hash, { body, origins: new Set() });
+  collection.get(hash).origins.add(origin);
+  return code(hash.slice(0, 12));
+}
+
+function textSections(collection, kind) {
+  return [...collection].sort(([a], [b]) => a.localeCompare(b)).map(([hash, { body, origins }]) =>
+    section(`npm ${kind} SHA-256 ${hash}`,
+      [...origins].sort().map(origin => `- ${origin}`).join("\n") + "\n" + verbatim(body)));
+}
+
+for (const [key, physical] of [...npmPaths].sort(([a], [b]) => a.localeCompare(b))) {
+  const manifestPath = join(physical, "package.json");
+  if (!requireFile(manifestPath)) continue;
+  const installed = json(manifestPath);
+  const locked = lock[key];
+  if (!locked) addBlocker(`${installed.name}@${installed.version}: absent from package-lock.json (${key})`);
+  else if (locked.version !== installed.version) addBlocker(`${installed.name}: lock ${locked.version}, bundled source ${installed.version} (${key})`);
+  const identity = `${installed.name}@${installed.version}`;
+  const license = licenseLabel(installed.license, installed.name);
+  const licenses = readPackageDocuments(physical, licenseName, identity);
+  const notices = readPackageDocuments(physical, noticeName, identity);
+  const reviewed = reviewedSource(installed, locked, licenses, notices, identity);
+  const fullLicenses = licenses.filter(({ body }) => body.trim() && !rootLicensePointer.test(body));
+  const licenseRefs = fullLicenses.map(({ name, body }) =>
+    recordText(licenseTexts, body, `${code(identity)} published ${code(name)}`));
+  const noticeRefs = notices.map(({ name, body }) =>
+    recordText(noticeTexts, body, `${code(identity)} published ${code(name)}`));
+  if (!licenseRefs.length) {
+    const standard = reviewed?.useDeclaredSPDX && reviewedSources.standardLicenses[reviewed.spdx];
+    if (standard) {
+      licenseRefs.push(recordText(licenseTexts, reviewedText(standard),
+        `${code(identity)} declared ${code(reviewed.spdx)} in its published ${code("package.json")}. The standard text comes from ${code(standard.url)}.`));
+      for (const { name, body } of licenses) {
+        noticeRefs.push(recordText(noticeTexts, body, `${code(identity)} published repository license pointer ${code(name)}`));
+      }
+    } else {
+      addBlocker(`${identity}: no full license text from the package or a verified SPDX source`);
+    }
+  }
+  for (const component of reviewed?.componentNotices ?? []) {
+    noticeRefs.push(recordText(noticeTexts, reviewedText(component),
+      `${code(identity)} component notice from published ${code(component.member)}`));
+  }
+  const copyrights = [...new Set([...fullLicenses, ...notices].flatMap(({ body }) => excerptCopyright(body)))];
+  if (!copyrights.length && !reviewed) addBlocker(`${identity}: package copyright attribution needs source review`);
+  const attribution = copyrights.join(" · ") || (reviewed?.author
+    ? `${reviewed.author} (author in published package.json)`
+    : reviewed ? "Published manifest and legal files omit package-level copyright and author" : "UNKNOWN");
+  npmRecords.push({ name: installed.name, version: installed.version, license, key, attribution, licenseRefs, noticeRefs });
+}
+const external = [...new Set(out?.imports?.filter(entry => entry.external && !entry.path.startsWith("node:") && !["assert", "async_hooks", "buffer", "child_process", "crypto", "dns", "events", "fs", "fs/promises", "http", "https", "module", "net", "os", "path", "process", "stream", "stream/web", "tls", "url", "util", "zlib"].includes(entry.path)).map(entry => entry.path) ?? [])].sort();
+
+const goMod = text(join(repo, "remote-helper/go.mod"));
+const goVersion = goMod.match(/^go (\S+)/m)?.[1];
+const xsysVersion = goMod.match(/golang\.org\/x\/sys (\S+)/)?.[1];
+for (const arch of ["amd64", "arm64"]) {
+  const helper = join(resources, `RemoteHelper/fusion-remote-helper-${arch}`);
+  if (!requireFile(helper)) continue;
+  try {
+    const build = execFileSync("go", ["version", "-m", helper], { encoding: "utf8" });
+    if (!build.includes(`go${goVersion}`) || !build.includes(`golang.org/x/sys\t${xsysVersion}`) || !build.includes(`GOARCH=${arch}`)) addBlocker(`Remote helper ${arch}: embedded Go modules differ from go.mod`);
+  } catch { addBlocker(`Remote helper ${arch}: could not verify embedded Go build info`); }
+}
+for (const [name, source] of [["go-LICENSE", "go-LICENSE"], ["go-PATENTS", "go-PATENTS"], ["x-sys-LICENSE", "x-sys-LICENSE"], ["x-sys-PATENTS", "x-sys-PATENTS"]]) {
+  const shipped = join(resources, "RemoteHelper", name);
+  const local = join(repo, "remote-helper/licenses", source);
+  if (!requireFile(shipped) || fileHash(shipped) !== fileHash(local)) addBlocker(`Remote helper ${name} does not match pinned source notice`);
+}
+const payload = filesUnder(contents);
+const legalCopies = new Set([
+  "Contents/Resources/THIRD-PARTY-NOTICES.md",
+  "Contents/Resources/Licenses/THIRD-PARTY-NOTICES.md",
+  "Contents/Resources/Licenses/Fusion-LICENSE.txt",
+]);
+const auditedPayload = payload.filter(path => !legalCopies.has(path));
+const fusionLicenseCopy = join(resources, "Licenses/Fusion-LICENSE.txt");
+if (existsSync(fusionLicenseCopy) && fileHash(fusionLicenseCopy) !== fileHash(join(repo, "LICENSE"))) addBlocker("Bundled Fusion-LICENSE.txt differs from repository LICENSE");
+const known = /^(?:Contents\/(?:CodeResources|_CodeSignature\/CodeResources|Info\.plist|MacOS\/FusionMac|Helpers\/(?:FusionTerminalBootstrap|FusionLanguageServiceHelper)|Resources\/(?:Assets\.car|Fusion(?:Drops|Galaxy)(?:Dark|Light)\.png|Fusion\.icns|fusion-native-runtime\.cjs|THIRD-PARTY-NOTICES\.md|SwiftTerm_SwiftTerm\.bundle\/(?:Shaders\.metal|default\.metallib)|Licenses\/(?:SwiftTerm-LICENSE\.txt|Fusion-LICENSE\.txt|THIRD-PARTY-NOTICES\.md)|Updater\/(?:fusion-node|atomic-publication|update-helper|node-LICENSE|script\/(?:packaging_common|update_candidate|install_candidate)\.sh|Support\/Packaging\.conf)|RemoteHelper\/(?:fusion-remote-helper-(?:amd64|arm64)|(?:go|x-sys)-(?:LICENSE|PATENTS)|(?:container-)?pins\.json))))$/;
+for (const path of payload) if (!known.test(path)) addBlocker(`Unclassified shipped payload: ${path}`);
+const fontPayload = payload.filter(path => /\.(?:ttf|otf|woff2?)$/i.test(path));
+if (fontPayload.length) addBlocker(`Font payload requires attribution: ${fontPayload.join(", ")}`);
+
+const rows = npmRecords.map(p => `| ${line(p.name)} | ${line(p.version)} | ${line(p.license)} | ${line(p.attribution)} | ${code(p.key)} | ${p.licenseRefs.join(", ") || "UNKNOWN"} | ${p.noticeRefs.join(", ") || "—"} |`).join("\n");
+const contentsText = [
+  "# Third-party notices for Fusion macOS",
+  "",
+  "Generated from the app payload and its matching esbuild metafile. The unresolved entries below block distribution.",
+  "",
+  `The ${code(basename(bundle))} inventory covers ${auditedPayload.length} regular payload files. Runtime SHA-256 ${code(fileHash(runtime))}. Lockfile SHA-256 ${code(lockSha)}${lockRevision ? ` (Git ${code(lockRevision + ":package-lock.json")})` : ""}.`,
+  "",
+  "## Release blockers",
+  "",
+  ...(blockers.length ? blockers.map(value => `- ${value}`) : ["None detected by this inventory."]),
+  "",
+  "## Shipped components",
+  "",
+  `- **SwiftTerm ${swiftPin.tag}** (${swiftPin.revision}), MIT. Copyright: ${excerptCopyright(text(swiftLicense)).join("; ")}. The bundled license follows below.`,
+  `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms. ${excerptCopyright(text(nodeLicense)).slice(0, 2).join(" ")} The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.`,
+  `- **Go ${goVersion} runtime/standard library** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. Copyright: ${excerptCopyright(text(goLicense)).join("; ")}. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.`,
+  `- **Fusion updater helper and atomic publication tool**, ${fusionAttribution}`,
+  `- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, ${fusionAttribution} SwiftTerm's shader is covered by its MIT license above.`,
+  "",
+  "The app and its helpers link the first-party targets and the pinned SwiftTerm renderer. The resolver also records the build and documentation packages below.",
+  "",
+  ...swiftResolutions,
+  "",
+  "## App payload inventory",
+  "",
+  "The bundle also carries copies of this notice and the Fusion project license.",
+  "",
+  ...auditedPayload.map(path => `- ${code(path)}`),
+  "",
+  "## Bundled JavaScript packages",
+  "",
+  "Package rows come from positive-byte esbuild inputs in the matched runtime. The generator checks installed versions against the lockfile and lists the available published attribution. It groups full license and notice texts by SHA-256.",
+  "",
+  "| Package | Installed version | License metadata | Published attribution | esbuild package path | License SHA-256 prefix | Notice SHA-256 prefix |",
+  "| --- | --- | --- | --- | --- | --- | --- |",
+  rows,
+  "",
+  `esbuild records ${external.length ? external.map(code).join(", ") + " as external imports" : "zero external imports"}.`,
+  "",
+  "## Full license and notice texts",
+  section("SwiftTerm", verbatim(text(swiftLicense))),
+  section("Node.js and its bundled components", verbatim(text(nodeLicense))),
+  section("Go runtime", verbatim(text(goLicense))),
+  section("Go patents", verbatim(text(join(resources, "RemoteHelper/go-PATENTS")))),
+  section("golang.org/x/sys", verbatim(text(xsysLicense))),
+  section("golang.org/x/sys patents", verbatim(text(join(resources, "RemoteHelper/x-sys-PATENTS")))),
+  ...textSections(licenseTexts, "license"),
+  ...textSections(noticeTexts, "notice"),
+].join("\n") + "\n";
+
+if (check) {
+  if (!existsSync(output) || text(output) !== contentsText) throw new Error(`Notice file is stale: ${output}`);
+  const shippedNotice = join(resources, "THIRD-PARTY-NOTICES.md");
+  if (!existsSync(shippedNotice) || text(shippedNotice) !== contentsText) {
+    throw new Error("Bundled third-party notice differs from the generated text");
+  }
+} else writeFileSync(output, contentsText);
+console.log(`${npmRecords.length} bundled npm package paths; ${auditedPayload.length} audited payload files; ${blockers.length} blockers; ${output}`);
+if (blockers.length) process.exitCode = 2;

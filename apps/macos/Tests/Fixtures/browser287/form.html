@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Safe form</title>
+<h1>Safe form</h1><p>Harmless test values only. No credentials.</p>
+<form method="post" action="/result" enctype="application/x-www-form-urlencoded">
+<label>First field <input name="first" id="first" maxlength="100" autocomplete="off" required></label>
+<label>Second field <input name="second" id="second" maxlength="100" autocomplete="off" required></label>
+<label>Choice <select name="choice" id="choice"><option value="red">Red</option><option value="blue">Blue</option></select></label>
+<button id="submit" type="submit">Submit safe form</button></form>
+<label>Local file input, outside form <input id="file" type="file"></label>
+<p id="file-state" aria-live="polite">No file chosen</p>
+<script>document.getElementById('file').addEventListener('change', e => { document.getElementById('file-state').textContent = e.target.files.length ? 'File selected' : 'No file chosen'; });</script>
+<a href="/">Home</a>

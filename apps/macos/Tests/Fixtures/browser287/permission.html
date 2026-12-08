@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Permission requests</title>
+<h1>Permission requests</h1><p>These buttons request browser permissions. Denial is an expected result.</p>
+<button id="camera" onclick="requestMedia('video')">Request camera</button><button id="microphone" onclick="requestMedia('audio')">Request microphone</button>
+<button id="location" onclick="navigator.geolocation.getCurrentPosition(() => show('Location allowed'), e => show('Location denied: '+e.code))">Request location</button>
+<button id="notification" onclick="Notification.requestPermission().then(p => show('Notification '+p)).catch(() => show('Notification unavailable'))">Request notification</button>
+<p id="permission-result" aria-live="polite">No request yet</p>
+<script>
+const show = text => document.getElementById('permission-result').textContent = text;
+function requestMedia(kind) { navigator.mediaDevices.getUserMedia({video: kind === 'video', audio: kind === 'audio'}).then(stream => { stream.getTracks().forEach(track => track.stop()); show(kind+' allowed'); }).catch(() => show(kind+' denied')); }
+</script><a href="/">Home</a>

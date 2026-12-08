@@ -1,0 +1,486 @@
+import Foundation
+import FusionCore
+import Network
+import XCTest
+@testable import FusionMac
+
+@MainActor
+final class Native75CSendSettlementTests: XCTestCase {
+    func test75MRetryImmediatelyAfterStopQueuesExactlyOnceOnItsChat() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "Retry this exact question"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually { server.prompts.count == 1 && pane.isRunning }
+        workspace.stopFocusedChat()
+        XCTAssertTrue(pane.canRetryLastResponse)
+        workspace.retryFocusedChat()
+        workspace.retryFocusedChat()
+        XCTAssertEqual(server.prompts.count, 1)
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Retry") == true)
+        runtime.releaseCleanup()
+        try await eventually { server.prompts.count == 2 }
+        try await eventually { !pane.isRunning && library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(server.prompts, ["Retry this exact question", "Retry this exact question"])
+        XCTAssertEqual(library.threads.map(\.id), [threadID])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func test75MQueuedRetryRechecksProjectAdmission() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "Question with revoked access"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually { server.prompts.count == 1 && pane.isRunning }
+        workspace.stopFocusedChat()
+        workspace.retryFocusedChat()
+        pane.projectSendBlock = { "Project permission changed" }
+        runtime.releaseCleanup()
+        try await eventually { !pane.isRunning && library.canStartRun(threadID: threadID) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(server.prompts.count, 1)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testSingleSendAtAllOffsetsAfterNormalToolAndStopSettlement() async throws {
+        for previous in SettlementRuntime.Previous.allCases {
+            for offset in [0, 50, 200, 1000] {
+                let fixture = try await makeFixture(previous: previous)
+                let (workspace, pane, library, runtime, server, threadID) = fixture
+                defer { server.stop(); runtime.releaseCleanup() }
+                pane.draft = "First turn"
+                workspace.sendChat(from: pane.paneID)
+                try await eventually { server.prompts.count == 1 }
+                if previous == .stopped {
+                    try await eventually { pane.isRunning }
+                    workspace.stopFocusedChat()
+                }
+                try await eventually { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+                if offset > 0 { try await Task.sleep(for: .milliseconds(offset)) }
+                let raw = "  Follow-up \(previous.rawValue) at \(offset) ms\n"
+                pane.draft = raw
+                workspace.sendChat(from: pane.paneID) // one deliberate Send while cleanup is pending
+                XCTAssertEqual(pane.draft, raw, "The queue must not consume the composer before admission")
+                runtime.releaseCleanup()
+                try await eventually(timeout: .seconds(2)) { server.prompts.count == 2 }
+                try await eventually { !pane.isRunning && library.canStartRun(threadID: threadID) }
+                XCTAssertEqual(server.prompts, ["First turn", raw.trimmingCharacters(in: .whitespacesAndNewlines)])
+                XCTAssertEqual(library.threads.map(\.id), [threadID])
+                XCTAssertTrue(pane.draft.isEmpty)
+                _ = await workspace.finishNativeClose()?.value
+            }
+        }
+    }
+
+    func testTwoLoopbackChatsRemainRunningThroughNavigationAndBothComplete() async throws {
+        let (workspace, firstPane, library, runtime, server, firstID) = try await makeFixture(previous: .normal,
+            holdingFirstRequests: 2)
+        defer { server.stop(); runtime.releaseCleanup(); runtime.releaseHeldResponses() }
+        firstPane.draft = "Background one"; workspace.sendChat(from: firstPane.paneID)
+        try await eventually("first loopback response held") { runtime.heldResponseCount == 1 && firstPane.isRunning }
+        workspace.createChat()
+        try await eventually("new chat selected") { workspace.chatStore(for: firstPane.paneID)?.selectedThreadID != firstID }
+        let secondPane = try XCTUnwrap(workspace.chatStore(for: firstPane.paneID))
+        let secondID = try XCTUnwrap(secondPane.selectedThreadID)
+        secondPane.draft = "Background two"; workspace.sendChat(from: secondPane.paneID)
+        try await eventually("both loopback responses held") { runtime.heldResponseCount == 2 }
+        XCTAssertEqual(server.prompts, ["Background one", "Background two"])
+        workspace.select(.memory)
+        workspace.selectChat(threadID: firstID)
+        XCTAssertTrue(library.hasRunningResponse(threadID: firstID))
+        XCTAssertTrue(library.hasRunningResponse(threadID: secondID))
+        XCTAssertTrue(workspace.chatStore(for: firstPane.paneID)?.isRunning == true)
+        runtime.releaseHeldResponses(); runtime.releaseCleanup()
+        try await eventually("both exact chat producers completed") {
+            library.canStartRun(threadID: firstID) && library.canStartRun(threadID: secondID)
+        }
+        XCTAssertEqual(library.thread(id: firstID)?.executions.last?.status, .complete)
+        XCTAssertEqual(library.thread(id: secondID)?.executions.last?.status, .complete)
+        XCTAssertEqual(library.thread(id: firstID)?.messages.last?.content, "Loopback answer")
+        XCTAssertEqual(library.thread(id: secondID)?.messages.last?.content, "Loopback answer")
+        XCTAssertEqual(server.prompts.count, 2)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func test75ETwoLoopbackProjectChatsKeepIndependentLiveGrants() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/Fusion75E-" + UUID().uuidString, isDirectory: true)
+        let x = root.appendingPathComponent("Project X"), y = root.appendingPathComponent("Project Y")
+        for project in [x, y] {
+            try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+            try Data(project.lastPathComponent.utf8).write(to: project.appendingPathComponent("value.txt"))
+        }
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+
+        let profile = SettlementProfile()
+        let library = NativeChatLibraryService(ownerID: profile.owner, profile: profile,
+                                               storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let xReference = try XCTUnwrap(NativeChatProjectReference.forFolder(x, displayName: x.lastPathComponent))
+        let yReference = try XCTUnwrap(NativeChatProjectReference.forFolder(y, displayName: y.lastPathComponent))
+        let a = try await library.createThread(project: xReference)
+        let b = try await library.createThread(project: yReference)
+        let server = try await SettlementServer()
+        let runtime = SettlementRuntime(url: server.url, previous: .normal, holdingFirstRequests: 2)
+        defer { server.stop(); runtime.releaseCleanup(); runtime.releaseHeldResponses() }
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        let budget = ProjectResourceBudget()
+        let services = NativeProjectServices(profileID: profile.owner, budget: budget,
+            projectStorage: ProjectGrantStorage(rootURL: root.appendingPathComponent("grants"), budget: budget))
+        let owner = services.makeWindow()
+        workspace.projects = owner
+        await owner.cancelProjectRestoration()
+        for project in [y, x] {
+            let picker = try XCTUnwrap(owner.chooseFolder())
+            owner.pickerCompleted(.success([project]), request: picker)
+            owner.confirmConsent()
+            await owner.waitForOpening()
+            try await eventually("authorized fixture folder published") {
+                workspace.selectedChatProject?.displayName == project.lastPathComponent && owner.phase == .idle
+            }
+        }
+
+        workspace.selectChat(threadID: a.id)
+        let paneID = workspace.layout.workPanel.primaryPaneID
+        try await eventually("chat A selected with its project grant") {
+            workspace.focusedChatThreadID == a.id && workspace.hasChatProjectReadAccess(paneID: paneID)
+        }
+        let first = try XCTUnwrap(workspace.chatStore(for: paneID))
+        first.draft = "Read only Project X"; workspace.sendChat(from: paneID)
+        try await eventually("project X model response held") { runtime.heldResponseCount == 1 }
+        workspace.selectChat(threadID: b.id)
+        try await eventually("chat B selected with project Y") { workspace.focusedChatThreadID == b.id }
+        let second = try XCTUnwrap(workspace.chatStore(for: paneID))
+        second.draft = "Read only Project Y"
+        try await eventually("project Y has its own ready grant") {
+            workspace.hasChatProjectReadAccess(paneID: paneID) && workspace.canSubmitChat(from: paneID)
+        }
+        workspace.sendChat(from: paneID)
+        try await eventually("both project responses held") { runtime.heldResponseCount == 2 }
+        XCTAssertTrue(first.isRunning)
+        XCTAssertTrue(second.isRunning)
+        let firstGrant = try XCTUnwrap(runtime.workspaceGrant(for: "Read only Project X"))
+        let secondGrant = try XCTUnwrap(runtime.workspaceGrant(for: "Read only Project Y"))
+        XCTAssertNotEqual(firstGrant, secondGrant)
+        let firstRead = try await runtime.readProject(for: "Read only Project X", grantID: firstGrant)
+        let secondRead = try await runtime.readProject(for: "Read only Project Y", grantID: secondGrant)
+        XCTAssertTrue(firstRead.success && firstRead.output.contains("Project X"))
+        XCTAssertFalse(firstRead.output.contains("Project Y"))
+        XCTAssertTrue(secondRead.success && secondRead.output.contains("Project Y"))
+        XCTAssertFalse(secondRead.output.contains("Project X"))
+        let crossed = try await runtime.readProject(for: "Read only Project Y", grantID: firstGrant)
+        XCTAssertFalse(crossed.success)
+        runtime.releaseHeldResponses(); runtime.releaseCleanup()
+        try await eventually("both project turns committed") {
+            library.canStartRun(threadID: a.id) && library.canStartRun(threadID: b.id)
+        }
+        XCTAssertEqual(library.thread(id: a.id)?.executions.last?.status, .complete)
+        XCTAssertEqual(library.thread(id: b.id)?.executions.last?.status, .complete)
+        XCTAssertEqual(server.prompts, ["Read only Project X", "Read only Project Y"])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testSendImmediatelyAfterStopQueuesBeforeCancellationSettles() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually("first stopped turn entered loopback") { server.prompts.count == 1 && pane.isRunning }
+        workspace.stopFocusedChat()
+        pane.draft = "Immediate follow-up"
+        workspace.sendChat(from: pane.paneID) // deliberately no suspension after Stop
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Queued") == true)
+        runtime.releaseCleanup()
+        try await eventually("immediate follow-up delivered once") { server.prompts.count == 2 && library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(server.prompts, ["First turn", "Immediate follow-up"])
+        XCTAssertTrue(pane.draft.isEmpty)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testQueuedSendCancelsOnDraftEditAndSelectionChange() async throws {
+        for changeSelection in [false, true] {
+            let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal)
+            defer { server.stop(); runtime.releaseCleanup() }
+            pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+            try await eventually { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+            pane.draft = "Must stay unsent"; workspace.sendChat(from: pane.paneID)
+            if changeSelection {
+                let other = try await library.createThread()
+                workspace.selectChat(threadID: other.id)
+            } else { pane.draft = "Edited draft" }
+            runtime.releaseCleanup()
+            try await eventually { library.canStartRun(threadID: threadID) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(server.prompts, ["First turn"])
+            if !changeSelection { XCTAssertEqual(pane.draft, "Edited draft") }
+            _ = await workspace.finishNativeClose()?.value
+        }
+    }
+
+    func testQueuedSendIsConsumedOnlyOnceEvenWithRepeatedClicks() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+        pane.draft = "Exactly once"
+        workspace.sendChat(from: pane.paneID); workspace.sendChat(from: pane.paneID); workspace.sendChat(from: pane.paneID)
+        XCTAssertTrue(workspace.hasActiveAgentRuns, "The queued explicit Send belongs to Stop All")
+        runtime.releaseCleanup()
+        try await eventually { server.prompts.count == 2 && library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(server.prompts, ["First turn", "Exactly once"])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testStopAllSynchronouslyRevokesQueuedSendEvenWhenStopFlagEndsBeforeCleanup() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+        pane.draft = "Canceled by Stop All"; workspace.sendChat(from: pane.paneID)
+        workspace.beginAgentRunStop()
+        workspace.endAgentRunStop() // no suspension: a polling-only fence would miss this transition
+        runtime.releaseCleanup()
+        try await eventually { library.runtimeCleanupState(threadID: threadID) == nil }
+        workspace.endAgentRunStop()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(server.prompts, ["First turn"])
+        XCTAssertEqual(pane.draft, "Canceled by Stop All")
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Stop All") == true)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testQueuedSendCancelsOnRouteOrAccessRevocationAndNeverQueuesUnknownOwnership() async throws {
+        for change in ["route", "access", "unknown"] {
+            var configuration = NativeModelConfiguration(provider: .developerDefault)
+            let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal,
+                configuration: { configuration })
+            defer { server.stop(); runtime.releaseCleanup() }
+            pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+            try await eventually("\(change): initial terminal cleanup") { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+            pane.draft = "Must not move to new authority"
+            if change == "unknown" {
+                runtime.setCleanupState(.ownershipUnknown)
+                try await eventually("unknown: ownership refusal became visible") { library.runtimeCleanupState(threadID: threadID) == .ownershipUnknown }
+            }
+            workspace.sendChat(from: pane.paneID)
+            if change == "route" {
+                configuration = .init(provider: .init(kind: .custom, providerId: "changed", modelId: "changed", baseUrl: server.url.absoluteString))
+            } else if change == "access" { workspace.agentAccess.disconnect() }
+            try await Task.sleep(for: .milliseconds(50))
+            runtime.releaseCleanup()
+            if change == "unknown" {
+                let drained = await library.drain(threadID: threadID)
+                XCTAssertFalse(drained, "Unknown ownership stays terminally unknown even if the adapter later claims release")
+                XCTAssertEqual(library.runtimeCleanupState(threadID: threadID), .ownershipUnknown)
+                XCTAssertFalse(workspace.canSubmitChat(from: pane.paneID))
+            } else {
+                try await eventually("\(change): original cleanup released") { await library.drain(threadID: threadID) }
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(server.prompts, ["First turn"], change)
+            XCTAssertEqual(pane.draft, "Must not move to new authority")
+            if change != "unknown" { _ = await workspace.finishNativeClose()?.value }
+        }
+    }
+
+    func testQueueConfigurationRefusalExplainsKeptDraftAndSelectionClearsOldStatus() async throws {
+        var refuse = false
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal,
+            configuration: {
+                if refuse { throw NativeModelConnectionError.notConfigured }
+                return .init(provider: .developerDefault)
+            })
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually { !pane.isRunning && library.runtimeCleanupState(threadID: threadID) == .pending }
+        refuse = true
+        pane.draft = "Kept prompt"; workspace.sendChat(from: pane.paneID)
+        XCTAssertTrue(workspace.chatSendUnavailableReason(from: pane.paneID)?.contains("nothing was queued") == true)
+        XCTAssertEqual(pane.draft, "Kept prompt")
+        let other = try await library.createThread()
+        workspace.selectChat(threadID: other.id)
+        XCTAssertNil(workspace.chatStore(for: pane.paneID)?.queuedSendMessage)
+        runtime.releaseCleanup()
+        try await eventually { library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(server.prompts, ["First turn"])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    private func makeFixture(previous: SettlementRuntime.Previous, holdingFirstRequests: Int = 0,
+        configuration: (@MainActor () throws -> NativeModelConfiguration)? = nil) async throws
+        -> (WorkspaceStore, NativeChatPaneStore, NativeChatLibraryService, SettlementRuntime, SettlementServer, UUID) {
+        let profile = SettlementProfile()
+        let library = NativeChatLibraryService(ownerID: profile.owner, profile: profile,
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let server = try await SettlementServer()
+        let runtime = SettlementRuntime(url: server.url, previous: previous, holdingFirstRequests: holdingFirstRequests)
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatConfiguration: configuration)
+        workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library); workspace.selectChat(threadID: thread.id)
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        return (workspace, try XCTUnwrap(workspace.chatStore(for: paneID)), library, runtime, server, thread.id)
+    }
+
+    private func eventually(_ label: String = "condition", timeout: Duration = .seconds(3),
+                            file: StaticString = #filePath, line: UInt = #line,
+                            _ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !(await condition()) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for \(label)", file: file, line: line)
+                throw NativeRuntimeError.timedOut
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+private actor SettlementProfile: NativeDeviceProfileProviding {
+    nonisolated let owner = LocalProfileID()
+    private var sequence: UInt64 = 0
+    func bootstrap() -> LocalProfileID { owner }
+    func mintChatMutationID(for ownerID: LocalProfileID) throws -> NativeChatMutationID {
+        guard ownerID == owner else { throw NativeDeviceProfileError.ownerConflict }
+        sequence += 1; return try .init(sequence: sequence)
+    }
+}
+
+/// Product WorkspaceStore/PaneStore with a prepared fake that makes real loopback
+/// POSTs. Only cleanup timing and prior tool/Stop events are synthetic.
+private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
+    enum Previous: String, CaseIterable { case normal, tool, stopped }
+    private let lock = NSLock()
+    private let url: URL
+    private let previous: Previous
+    private let holdingFirstRequests: Int
+    private var heldResponses: [String: (AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation, String)] = [:]
+    var heldResponseCount: Int { lock.withLock { heldResponses.count } }
+    private var sequence = 0
+    private var projectRequests: [String: (String, NativeWorkspaceToolHandler)] = [:]
+    private var cleanupState: NativeRuntimeCleanupState = .pending
+    private var streams: [String: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation] = [:]
+    init(url: URL, previous: Previous, holdingFirstRequests: Int = 0) {
+        self.url = url; self.previous = previous; self.holdingFirstRequests = holdingFirstRequests
+    }
+    func releaseHeldResponses() {
+        let responses = lock.withLock { let values = Array(heldResponses.values); heldResponses.removeAll(); return values }
+        for (stream, text) in responses {
+            stream.yield(.completed(text: text, finishReason: "stop", usage: nil)); stream.finish()
+        }
+    }
+    func workspaceGrant(for prompt: String) -> String? { lock.withLock { projectRequests[prompt]?.0 } }
+    func readProject(for prompt: String, grantID: String) async throws -> NativeWorkspaceToolResult {
+        guard let handle = lock.withLock({ projectRequests[prompt]?.1 }) else { throw NativeRuntimeError.unsafeCapabilities }
+        return await handle(.init(callID: UUID().uuidString.lowercased(), grantID: grantID,
+                                  toolName: "readFile", arguments: .init(path: "value.txt")), .unmanaged)
+    }
+    func releaseCleanup() { setCleanupState(.settled) }
+    func setCleanupState(_ state: NativeRuntimeCleanupState) { lock.withLock { cleanupState = state } }
+    func supportsPreparedRuns(for request: NativeRuntimeGenerateRequest) -> Bool { true }
+    func prepareRun(for request: NativeRuntimeGenerateRequest, toolHandler: NativeWorkspaceToolHandler?,
+                    subscriptionBinding: NativeSubscriptionRunBinding?, workspaceBinding: NativeWorkspaceRunBinding?) throws -> NativePreparedRuntimeRun {
+        let number = lock.withLock {
+            if let grant = request.workspace?.grantId, let toolHandler {
+                projectRequests[request.prompt] = (grant, toolHandler)
+            }
+            sequence += 1
+            return sequence
+        }
+        let first = number == 1
+        return NativePreparedRuntimeRun(requestID: request.requestID,
+            start: { [self] in stream(request, first: first, hold: number <= holdingFirstRequests) },
+            cancel: { [self] in lock.withLock { streams.removeValue(forKey: request.requestID) }?.finish(throwing: NativeRuntimeError.cancelled) },
+            cleanup: { [self] _ in lock.withLock { !first ? .settled : cleanupState } },
+            acknowledge: { [self] in lock.withLock { !first || cleanupState == .settled } })
+    }
+    private func stream(_ request: NativeRuntimeGenerateRequest, first: Bool, hold: Bool) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
+        AsyncThrowingStream { continuation in
+            lock.withLock { streams[request.requestID] = continuation }
+            Task {
+                do {
+                    continuation.yield(.accepted)
+                    var post = URLRequest(url: url)
+                    post.httpMethod = "POST"
+                    post.httpBody = try JSONSerialization.data(withJSONObject: ["prompt": request.prompt])
+                    post.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    let (bytes, _) = try await URLSession.shared.data(for: post)
+                    if hold {
+                        lock.withLock { heldResponses[request.requestID] = (continuation, String(decoding: bytes, as: UTF8.self)) }
+                        continuation.yield(.delta("Partial loopback answer"))
+                        return
+                    }
+                    if first && previous == .tool { continuation.yield(.workspaceToolActivity(toolName: "readFile", path: "fixture.txt", usedCalls: 1, remainingCalls: 9)) }
+                    if first && previous == .stopped { continuation.yield(.delta("Partial")); return }
+                    continuation.yield(.completed(text: String(decoding: bytes, as: UTF8.self), finishReason: "stop", usage: nil))
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+        }
+    }
+    func events(for request: NativeRuntimeGenerateRequest) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.unsafeCapabilities) }
+    }
+    func cancel(requestID: String) async { lock.withLock { streams.removeValue(forKey: requestID) }?.finish(throwing: NativeRuntimeError.cancelled) }
+}
+
+/// Adapted from RuntimeLocatorLoopbackServer; binds only IPv4 loopback and
+/// records parsed POST bodies, not accepted TCP sockets.
+private final class SettlementServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let lock = NSLock()
+    private var captured: [String] = []
+    private var port: UInt16 = 0
+    var url: URL { URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")! }
+    var prompts: [String] { lock.withLock { captured } }
+    init() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        let listener = listener
+        listener.newConnectionHandler = { [weak self] connection in
+            connection.start(queue: DispatchQueue(label: "fusion.tests.settlement.connection"))
+            self?.read(connection, accumulated: Data())
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let ready = SettlementServerReady(continuation)
+            listener.stateUpdateHandler = { state in
+                if case .ready = state, let port = listener.port?.rawValue { ready.finish(.success(port)) }
+                if case .failed(let error) = state { ready.finish(.failure(error)) }
+            }
+            listener.start(queue: DispatchQueue(label: "fusion.tests.settlement.listener"))
+        }
+        self.port = port
+    }
+    func stop() { listener.cancel() }
+    private func read(_ connection: NWConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, complete, error in
+            guard let self else { connection.cancel(); return }
+            var bytes = accumulated; if let chunk { bytes.append(chunk) }
+            guard error == nil, bytes.count <= 131_072 else { connection.cancel(); return }
+            guard let end = bytes.range(of: Data("\r\n\r\n".utf8)) else {
+                if complete { connection.cancel() } else { self.read(connection, accumulated: bytes) }; return
+            }
+            let head = String(decoding: bytes[..<end.lowerBound], as: UTF8.self)
+            let length = head.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("content-length:") }
+                .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
+            guard bytes.count - end.upperBound >= length else { self.read(connection, accumulated: bytes); return }
+            guard head.hasPrefix("POST /v1/chat/completions "),
+                  let body = try? JSONSerialization.jsonObject(with: bytes[end.upperBound..<(end.upperBound + length)]) as? [String: String],
+                  let prompt = body["prompt"] else { connection.cancel(); return }
+            self.lock.withLock { self.captured.append(prompt) }
+            let reply = "Loopback answer"
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n" + reply
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+}
+private final class SettlementServerReady: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<UInt16, Error>?
+    init(_ continuation: CheckedContinuation<UInt16, Error>) { self.continuation = continuation }
+    func finish(_ result: Result<UInt16, Error>) {
+        lock.withLock { let value = continuation; continuation = nil; return value }?.resume(with: result)
+    }
+}

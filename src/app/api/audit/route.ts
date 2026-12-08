@@ -1,0 +1,7 @@
+import { NextResponse } from "next/server";
+import { deleteGovernanceAudit, governanceAuditLimits, listGovernanceAudit } from "@/lib/governance-audit";
+import { readBoundedJson, safetyErrorResponse } from "@/lib/http-safety";
+import { getServerResourceId, serverWorkspaceAccessAllowed } from "@/lib/server-identity";
+async function owner() { if (!(await serverWorkspaceAccessAllowed())) throw new Error("Audit access is not authorized."); return getServerResourceId(); }
+export async function GET(request: Request) { try { const url = new URL(request.url); return NextResponse.json({ events: await listGovernanceAudit(await owner(), { category: url.searchParams.get("category"), limit: Number(url.searchParams.get("limit") ?? 200) }), limits: governanceAuditLimits() }, { headers: { "Cache-Control": "no-store" } }); } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Audit history failed." }, { status: 400 }); } }
+export async function DELETE(request: Request) { let body: unknown; try { body = await readBoundedJson(request, 2_000); } catch (error) { return safetyErrorResponse(error) ?? NextResponse.json({ error: "Invalid audit request." }, { status: 400 }); } try { const confirmation = body && typeof body === "object" && "confirmation" in body ? String(body.confirmation) : ""; return NextResponse.json(await deleteGovernanceAudit(await owner(), confirmation)); } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Audit history could not be cleared." }, { status: 400 }); } }

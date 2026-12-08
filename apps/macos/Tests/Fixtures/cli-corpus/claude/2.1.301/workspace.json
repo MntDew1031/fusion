@@ -1,0 +1,436 @@
+{
+  "frames": [
+    {
+      "type": "control_request",
+      "top_keys": [
+        "request",
+        "request_id",
+        "type"
+      ],
+      "top_kinds": {
+        "request": "object",
+        "request_id": "string",
+        "type": "string"
+      }
+    },
+    {
+      "type": "control_response",
+      "top_keys": [
+        "response",
+        "type"
+      ],
+      "top_kinds": {
+        "response": "object",
+        "type": "string"
+      }
+    },
+    {
+      "type": "system",
+      "top_keys": [
+        "additional_directories",
+        "agents",
+        "analytics_disabled",
+        "apiKeySource",
+        "capabilities",
+        "claude_code_version",
+        "cwd",
+        "fast_mode_disabled_reason",
+        "fast_mode_state",
+        "mcp_servers",
+        "model",
+        "original_cwd",
+        "output_style",
+        "per_turn_effort_active",
+        "permissionMode",
+        "plugins",
+        "product_feedback_disabled",
+        "session_id",
+        "skills",
+        "slash_commands",
+        "subtype",
+        "tools",
+        "type",
+        "uuid",
+        "view_mode"
+      ],
+      "top_kinds": {
+        "additional_directories": "array",
+        "agents": "array",
+        "analytics_disabled": "boolean",
+        "apiKeySource": "string",
+        "capabilities": "array",
+        "claude_code_version": "string",
+        "cwd": "string",
+        "fast_mode_disabled_reason": "string",
+        "fast_mode_state": "string",
+        "mcp_servers": "array",
+        "model": "string",
+        "original_cwd": "string",
+        "output_style": "string",
+        "per_turn_effort_active": "boolean",
+        "permissionMode": "string",
+        "plugins": "array",
+        "product_feedback_disabled": "boolean",
+        "session_id": "string",
+        "skills": "array",
+        "slash_commands": "array",
+        "subtype": "string",
+        "tools": "array",
+        "type": "string",
+        "uuid": "string",
+        "view_mode": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "thinking_display",
+        "ttft_ms",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "thinking_display": "string",
+        "ttft_ms": "number",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "message_start",
+      "event_keys": [
+        "message",
+        "type"
+      ],
+      "event_kinds": {
+        "message": "object",
+        "type": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "thinking_display",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "thinking_display": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "content_block_start",
+      "event_keys": [
+        "content_block",
+        "index",
+        "type"
+      ],
+      "event_kinds": {
+        "content_block": "object",
+        "index": "number",
+        "type": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "thinking_display",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "thinking_display": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "content_block_delta",
+      "event_keys": [
+        "delta",
+        "index",
+        "type"
+      ],
+      "event_kinds": {
+        "delta": "object",
+        "index": "number",
+        "type": "string"
+      },
+      "delta_type": "thinking_delta",
+      "delta_keys": [
+        "thinking",
+        "type"
+      ],
+      "delta_kinds": {
+        "thinking": "string",
+        "type": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "content_block_delta",
+      "event_keys": [
+        "delta",
+        "index",
+        "type"
+      ],
+      "event_kinds": {
+        "delta": "object",
+        "index": "number",
+        "type": "string"
+      },
+      "delta_type": "signature_delta",
+      "delta_keys": [
+        "signature",
+        "type"
+      ],
+      "delta_kinds": {
+        "signature": "string",
+        "type": "string"
+      }
+    },
+    {
+      "type": "assistant",
+      "top_keys": [
+        "message",
+        "parent_tool_use_id",
+        "session_id",
+        "thinking_display",
+        "thinking_duration_ms",
+        "timestamp",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "message": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "thinking_display": "string",
+        "thinking_duration_ms": "number",
+        "timestamp": "string",
+        "type": "string",
+        "uuid": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "content_block_stop",
+      "event_keys": [
+        "index",
+        "type"
+      ],
+      "event_kinds": {
+        "index": "number",
+        "type": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "content_block_delta",
+      "event_keys": [
+        "delta",
+        "index",
+        "type"
+      ],
+      "event_kinds": {
+        "delta": "object",
+        "index": "number",
+        "type": "string"
+      },
+      "delta_type": "text_delta",
+      "delta_keys": [
+        "text",
+        "type"
+      ],
+      "delta_kinds": {
+        "text": "string",
+        "type": "string"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "message_delta",
+      "event_keys": [
+        "context_management",
+        "delta",
+        "type",
+        "usage"
+      ],
+      "event_kinds": {
+        "context_management": "null",
+        "delta": "object",
+        "type": "string",
+        "usage": "object"
+      }
+    },
+    {
+      "type": "stream_event",
+      "top_keys": [
+        "api_message_id",
+        "event",
+        "parent_tool_use_id",
+        "session_id",
+        "type",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_message_id": "string",
+        "event": "object",
+        "parent_tool_use_id": "null",
+        "session_id": "string",
+        "type": "string",
+        "uuid": "string"
+      },
+      "event_type": "message_stop",
+      "event_keys": [
+        "type"
+      ],
+      "event_kinds": {
+        "type": "string"
+      }
+    },
+    {
+      "type": "result",
+      "top_keys": [
+        "api_error_status",
+        "duration_api_ms",
+        "duration_ms",
+        "fast_mode_disabled_reason",
+        "fast_mode_state",
+        "first_content_frame_ms",
+        "is_error",
+        "modelUsage",
+        "num_turns",
+        "permission_denials",
+        "queued_turn_count",
+        "result",
+        "result_index",
+        "safety_stops",
+        "session_id",
+        "stop_reason",
+        "subagent_stats",
+        "subtype",
+        "terminal_reason",
+        "time_to_request_ms",
+        "total_cost_usd",
+        "ttft_ms",
+        "ttft_stream_ms",
+        "type",
+        "usage",
+        "uuid"
+      ],
+      "top_kinds": {
+        "api_error_status": "null",
+        "duration_api_ms": "number",
+        "duration_ms": "number",
+        "fast_mode_disabled_reason": "string",
+        "fast_mode_state": "string",
+        "first_content_frame_ms": "number",
+        "is_error": "boolean",
+        "modelUsage": "object",
+        "num_turns": "number",
+        "permission_denials": "array",
+        "queued_turn_count": "number",
+        "result": "string",
+        "result_index": "number",
+        "safety_stops": "number",
+        "session_id": "string",
+        "stop_reason": "string",
+        "subagent_stats": "object",
+        "subtype": "string",
+        "terminal_reason": "string",
+        "time_to_request_ms": "number",
+        "total_cost_usd": "number",
+        "ttft_ms": "number",
+        "ttft_stream_ms": "number",
+        "type": "string",
+        "usage": "object",
+        "uuid": "string"
+      }
+    }
+  ]
+}

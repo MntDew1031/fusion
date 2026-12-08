@@ -1,0 +1,3 @@
+import { NextResponse } from "next/server";
+import { getServerPrincipal } from "@/lib/server-identity";
+export async function GET() { try { const principal = await getServerPrincipal(); return NextResponse.json({ organizationId: principal.organizationId, role: principal.role, roles: principal.roles, permissions: principal.permissions, canMutateWorkspace: principal.role !== "viewer", canManageGovernance: principal.role === "admin" }, { headers: { "Cache-Control": "no-store" } }); } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Organization status failed." }, { status: 403 }); } }

@@ -1,0 +1,553 @@
+import Foundation
+import FusionCore
+
+enum NativeBrowserToolLimits {
+    static let names = NativeChatBrowserToolHistory.toolNames
+    static let maximumCalls = 48
+    static let maximumResultBytes = NativeChatBrowserToolHistory.maximumOutputBytes
+    static let maximumResultBytesPerTurn = NativeChatBrowserToolHistory.maximumOutputBytesPerExecution
+}
+
+struct NativeBrowserConfiguration: Encodable, Equatable, Sendable {
+    let version = 1
+    let grantId: String
+    let origin: String
+    let tools: [String]
+
+    init(grantID: String, origin: String, tools: [String] = NativeBrowserToolLimits.names) throws {
+        guard NativeWorkspaceToolLimits.validID(grantID),
+              let url = URL(string: origin), NativeBrowserAuthority.origin(of: url) == origin,
+              url.path.isEmpty, url.query == nil, url.fragment == nil,
+              origin.utf8.count <= 4096, !tools.isEmpty,
+              Set(tools).count == tools.count, tools.allSatisfy(NativeBrowserToolLimits.names.contains) else {
+            throw NativeRuntimeError.unsafeCapabilities
+        }
+        self.grantId = grantID; self.origin = origin; self.tools = tools
+    }
+}
+
+struct NativeBrowserFormField: Decodable, Equatable, Sendable {
+    let ref: String
+    let text: String
+    init(ref: String, text: String) { self.ref = ref; self.text = text }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: BrowserCodingKey.self)
+        guard Set(values.allKeys.map(\.stringValue)) == ["ref", "text"] else { throw NativeRuntimeError.malformedResponse }
+        ref = try values.decode(String.self, forKey: BrowserCodingKey(stringValue: "ref")!)
+        text = try values.decode(String.self, forKey: BrowserCodingKey(stringValue: "text")!)
+    }
+}
+
+struct NativeBrowserToolArguments: Decodable, Equatable, Sendable {
+    let documentId: String?
+    let ref: String?
+    let text: String?
+    let optionRef: String?
+    let url: String?
+    let deltaX: Int?
+    let deltaY: Int?
+    let timeoutMs: Int?
+    let targetRef: String?
+    let fields: [NativeBrowserFormField]?
+    let key: String?
+    let submit: Bool?
+    let mode: String?
+    let width: Int?
+    let height: Int?
+    let action: String?
+    let tabId: String?
+    let dialogId: String?
+    let accept: Bool?
+    private enum CodingKeys: String, CodingKey, CaseIterable {
+        case documentId, ref, text, optionRef, url, deltaX, deltaY, timeoutMs
+        case targetRef, fields, key, submit, mode, width, height, action, tabId, dialogId, accept
+    }
+    init(documentId: String? = nil, ref: String? = nil, text: String? = nil, optionRef: String? = nil,
+         url: String? = nil, deltaX: Int? = nil, deltaY: Int? = nil, timeoutMs: Int? = nil,
+         targetRef: String? = nil, fields: [NativeBrowserFormField]? = nil, key: String? = nil,
+         submit: Bool? = nil, mode: String? = nil, width: Int? = nil, height: Int? = nil, action: String? = nil,
+         tabId: String? = nil, dialogId: String? = nil, accept: Bool? = nil) {
+        self.documentId = documentId; self.ref = ref; self.text = text; self.optionRef = optionRef
+        self.url = url; self.deltaX = deltaX; self.deltaY = deltaY; self.timeoutMs = timeoutMs
+        self.targetRef = targetRef; self.fields = fields; self.key = key; self.submit = submit; self.mode = mode
+        self.width = width; self.height = height; self.action = action; self.tabId = tabId
+        self.dialogId = dialogId; self.accept = accept
+    }
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.container(keyedBy: BrowserCodingKey.self)
+        guard Set(raw.allKeys.map(\.stringValue)).isSubset(of: Set(CodingKeys.allCases.map(\.rawValue))),
+              try raw.allKeys.allSatisfy({ try !raw.decodeNil(forKey: $0) }) else { throw NativeRuntimeError.malformedResponse }
+        let v = try decoder.container(keyedBy: CodingKeys.self)
+        documentId = try v.decodeIfPresent(String.self, forKey: .documentId)
+        ref = try v.decodeIfPresent(String.self, forKey: .ref)
+        text = try v.decodeIfPresent(String.self, forKey: .text)
+        optionRef = try v.decodeIfPresent(String.self, forKey: .optionRef)
+        url = try v.decodeIfPresent(String.self, forKey: .url)
+        deltaX = try v.decodeIfPresent(Int.self, forKey: .deltaX)
+        deltaY = try v.decodeIfPresent(Int.self, forKey: .deltaY)
+        timeoutMs = try v.decodeIfPresent(Int.self, forKey: .timeoutMs)
+        targetRef = try v.decodeIfPresent(String.self, forKey: .targetRef)
+        fields = try v.decodeIfPresent([NativeBrowserFormField].self, forKey: .fields)
+        key = try v.decodeIfPresent(String.self, forKey: .key)
+        submit = try v.decodeIfPresent(Bool.self, forKey: .submit)
+        mode = try v.decodeIfPresent(String.self, forKey: .mode)
+        width = try v.decodeIfPresent(Int.self, forKey: .width)
+        height = try v.decodeIfPresent(Int.self, forKey: .height)
+        action = try v.decodeIfPresent(String.self, forKey: .action)
+        tabId = try v.decodeIfPresent(String.self, forKey: .tabId)
+        dialogId = try v.decodeIfPresent(String.self, forKey: .dialogId)
+        accept = try v.decodeIfPresent(Bool.self, forKey: .accept)
+    }
+    private var present: Set<String> {
+        let values: [(String, Bool)] = [("documentId",documentId != nil),("ref",ref != nil),("text",text != nil),
+            ("optionRef",optionRef != nil),("url",url != nil),("deltaX",deltaX != nil),("deltaY",deltaY != nil),
+            ("timeoutMs",timeoutMs != nil),("targetRef",targetRef != nil),("fields",fields != nil),
+            ("key",key != nil),("submit",submit != nil),("mode",mode != nil),("width",width != nil),("height",height != nil),
+            ("action",action != nil),("tabId",tabId != nil),("dialogId",dialogId != nil),("accept",accept != nil)]
+        return Set(values.filter(\.1).map(\.0))
+    }
+    static func validRef(_ value: String) -> Bool {
+        value.hasPrefix("br_") && NativeWorkspaceToolLimits.validID(String(value.dropFirst(3)))
+    }
+    private static func validText(_ value: String, limit: Int = 8192) -> Bool {
+        value.utf8.count <= limit && !value.contains("\0")
+    }
+    private static func validURL(_ value: String) -> Bool {
+        guard value.utf8.count <= 4096, !value.contains("\\"),
+              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }),
+              let parsed = URL(string: value), parsed.baseURL == nil,
+              case .success = LocalPreviewURLPolicy.validate(parsed) else { return false }
+        return true
+    }
+    func validate(tool: String) throws {
+        func require(_ condition: Bool) throws { if !condition { throw NativeRuntimeError.malformedResponse } }
+        if tool == "browser_snapshot" { try require(present.isEmpty); return }
+        try require(documentId.map(NativeWorkspaceToolLimits.validID) == true)
+        let p = present.subtracting(["documentId"])
+        switch tool {
+        case "browser_navigate_back", "browser_navigate_forward", "browser_reload", "browser_take_screenshot":
+            try require(p.isEmpty)
+        case "browser_wait", "browser_wait_for":
+            try require(p == ["text","timeoutMs"] && text.map({ !$0.isEmpty && Self.validText($0, limit: 256) }) == true && timeoutMs.map({ (250...30_000).contains($0) }) == true)
+        case "browser_find":
+            try require(p == ["text"] && text.map({ !$0.isEmpty && Self.validText($0, limit: 256) }) == true)
+        case "browser_scroll", "browser_mouse_wheel":
+            try require(p == ["deltaX","deltaY"] && deltaX.map({ (-4000...4000).contains($0) }) == true && deltaY.map({ (-4000...4000).contains($0) }) == true && (deltaX != 0 || deltaY != 0))
+        case "browser_navigate":
+            try require(p == ["url"] && url.map(Self.validURL) == true)
+        case "browser_click", "browser_hover", "browser_upload":
+            try require(p == ["ref"] && ref.map(Self.validRef) == true)
+        case "browser_fill":
+            try require(p == ["ref","text"] && ref.map(Self.validRef) == true && text.map({ Self.validText($0) }) == true)
+        case "browser_type":
+            try require(p.isSubset(of: ["ref","text","submit","mode"]) && (mode == nil || mode == "replace" || mode == "append") && ref.map(Self.validRef) == true && text.map({ Self.validText($0) }) == true)
+        case "browser_select_option":
+            try require(p == ["ref","optionRef"] && ref.map(Self.validRef) == true && optionRef.map({ $0.hasPrefix("bo_") && NativeWorkspaceToolLimits.validID(String($0.dropFirst(3))) }) == true)
+        case "browser_drag":
+            try require(p == ["ref","targetRef"] && ref.map(Self.validRef) == true && targetRef.map(Self.validRef) == true && ref != targetRef)
+        case "browser_fill_form":
+            guard p == ["fields"], let fields, (1...16).contains(fields.count), Set(fields.map(\.ref)).count == fields.count,
+                  fields.allSatisfy({ Self.validRef($0.ref) && Self.validText($0.text) }),
+                  fields.reduce(0, { $0 + $1.text.utf8.count }) <= 32_768 else { throw NativeRuntimeError.malformedResponse }
+        case "browser_press_key":
+            try require(p == ["ref","key"] && ref.map(Self.validRef) == true && key.map({ ["Enter","Tab","Escape","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown","Backspace","Delete"].contains($0) }) == true)
+        case "browser_resize":
+            try require(p == ["width","height"] && width.map({ (240...1920).contains($0) }) == true && height.map({ (160...1440).contains($0) }) == true)
+        case "browser_tabs":
+            switch action {
+            case "list": try require(p == ["action"])
+            case "new": try require(p == ["action","url"] && url.map(Self.validURL) == true)
+            case "select", "close": try require(p == ["action","tabId"] && tabId.map(NativeWorkspaceToolLimits.validID) == true)
+            default: throw NativeRuntimeError.malformedResponse
+            }
+        case "browser_handle_dialog":
+            try require(p.isSubset(of: ["dialogId","accept","text"]) && dialogId.map(NativeWorkspaceToolLimits.validID) == true && accept != nil && (text.map({ Self.validText($0) }) ?? true))
+        default: throw NativeRuntimeError.malformedResponse
+        }
+    }
+}
+
+private struct BrowserCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int? = nil
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+
+struct NativeBrowserToolCall: Equatable, Sendable {
+    let callID: String
+    let grantID: String
+    let toolName: String
+    let arguments: NativeBrowserToolArguments
+    func validate(configuration: NativeBrowserConfiguration) throws {
+        guard NativeWorkspaceToolLimits.validID(callID), grantID == configuration.grantId,
+              configuration.tools.contains(toolName) else { throw NativeRuntimeError.unsafeCapabilities }
+        try arguments.validate(tool: toolName)
+    }
+}
+
+/// The encoded tool receipt carries only metadata derived by the native host.
+struct NativeBrowserScreenshotReceipt: Codable {
+    let mimeType: String
+    let documentId: String
+    let width: Int
+    let height: Int
+    let sha256: String
+    let capturedAtMilliseconds: Int64
+
+    static func validate(_ output: Data, for call: NativeBrowserToolCall) throws {
+        let keys = Set(try NativeSubscriptionStrictJSON.objectFields(output, maximumBytes: 512).keys)
+        let allowed = ["mimeType", "documentId", "width", "height", "sha256", "capturedAtMilliseconds"]
+        guard keys == Set(allowed.map { Data($0.utf8) }) else { throw NativeRuntimeError.malformedResponse }
+        let receipt = try JSONDecoder().decode(Self.self, from: output)
+        guard receipt.mimeType == "image/jpeg",
+              receipt.documentId == call.arguments.documentId,
+              (1...1_920).contains(receipt.width), (1...1_440).contains(receipt.height),
+              receipt.sha256.utf8.count == 64,
+              receipt.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              receipt.capturedAtMilliseconds >= 0 else { throw NativeRuntimeError.malformedResponse }
+    }
+}
+
+struct NativeBrowserTabAction: Sendable {
+    let output: String
+    let afterDelivery: (@MainActor @Sendable () async -> Void)?
+    init(output: String, afterDelivery: (@MainActor @Sendable () async -> Void)? = nil) {
+        self.output = output; self.afterDelivery = afterDelivery
+    }
+}
+
+struct NativeBrowserToolResult: Sendable {
+    let success: Bool
+    let output: String
+    let permit: NativeBrowserPublicationPermit
+    let outcomeStatus: NativeChatToolOutcomeStatus
+    let afterDelivery: (@MainActor @Sendable () async -> Void)?
+    init(success: Bool, output: String, permit: NativeBrowserPublicationPermit,
+         afterDelivery: (@MainActor @Sendable () async -> Void)? = nil,
+         outcomeStatus: NativeChatToolOutcomeStatus? = nil) {
+        self.success = success; self.output = output; self.permit = permit
+        self.outcomeStatus = outcomeStatus ?? (success ? .completed : .failed)
+        self.afterDelivery = afterDelivery
+    }
+}
+
+/// Native review lifecycle only; this grants no browser or transfer authority.
+struct NativeBrowserTransferReviewContext: Sendable {
+    let begin: @Sendable (BrowserTransferRequest, Duration) async throws -> Void
+    let end: @Sendable (BrowserTransferRequest) async throws -> Void
+}
+
+/// Immutable target selected at the user's Send, before memory preparation or
+/// durable branch creation may suspend. It holds no executable run permission.
+@MainActor
+final class NativeBrowserSendTarget {
+    private let session: LocalPreviewSession
+    private let grant: NativeBrowserAuthority.Grant
+    private let documentID: UUID
+    private let transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner?
+
+    init(session: LocalPreviewSession, transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner? = nil) throws {
+        guard session.isBrowserAgentVisible(), session.canAllowBrowserAgent, let grant = session.browserAuthority.grant,
+              let documentID = session.browserAuthority.documentID else {
+            throw NativeRuntimeError.invalidRequest("Wait for the browser page to finish loading, then send again.")
+        }
+        self.session = session; self.grant = grant; self.documentID = documentID
+        self.transferApprovalOwner = transferApprovalOwner
+    }
+
+    func bind() throws -> NativeBrowserRunBinding {
+        guard session.isBrowserAgentVisible(), session.browserAuthority.grant == grant,
+              session.browserAuthority.documentID == documentID else {
+            throw NativeRuntimeError.invalidRequest("The browser page or its access changed while preparing this message. Check the page and send again.")
+        }
+        return try NativeBrowserRunBinding(session: session, transferApprovalOwner: transferApprovalOwner)
+    }
+}
+
+/// Exact native session/run captured at Send. Only its value configuration is
+/// encoded to the child; this object and its publication fence stay native.
+final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
+    let configuration: NativeBrowserConfiguration
+    private let permit: NativeBrowserPublicationPermit
+    private let lifetime: NativeBrowserRunLifetime
+    let chatHistoryBridge: NativeBrowserChatHistoryBridge?
+    private let attachRendererHistory: @MainActor @Sendable (NativeBrowserChatHistoryBridge) -> Void
+    private let executeBody: @MainActor @Sendable (NativeBrowserToolCall, NativeBrowserTransferReviewContext?) async throws -> NativeBrowserToolResult
+    static func == (lhs: NativeBrowserRunBinding, rhs: NativeBrowserRunBinding) -> Bool { lhs === rhs }
+
+    @MainActor init(session: LocalPreviewSession, transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner? = nil) throws {
+        let run = try session.beginBrowserAgentRun(transferApprovalOwner: transferApprovalOwner)
+        let config = try NativeBrowserConfiguration(grantID: run.grant.id.uuidString.lowercased(), origin: run.grant.origin)
+        let runPermit = try session.browserAuthority.runLifetimePermit(for: run)
+        configuration = config
+        permit = runPermit
+        lifetime = NativeBrowserRunLifetime(permit: runPermit) { [weak session] in
+            session?.cancelBrowserAgentRun(run)
+        }
+        chatHistoryBridge = nil
+        attachRendererHistory = { history in
+            session.observeRendererTermination(for: run, history.recordRendererTermination)
+        }
+        let executeAction: @MainActor @Sendable (NativeBrowserToolCall) async throws -> NativeBrowserToolResult = { call in
+            guard session.isBrowserAgentVisible() else { session.stopBrowserAgentAccess(); throw NativeRuntimeError.cancelled }
+            guard runPermit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+            do {
+                try session.browserAuthority.requireAgentControl()
+                if call.toolName == "browser_snapshot" {
+                    let value = try await session.browserSnapshot(for: run)
+                    // Wire IDs always belong to the native admission owner.
+                    let snapshot = NativeBrowserDOMSnapshot(documentID: value.documentID.uuidString.lowercased(),
+                        origin: value.page.origin, url: value.page.url, title: value.page.title,
+                        text: value.page.text, controls: value.page.controls, dialog: value.page.dialog)
+                    let data = try JSONEncoder().encode(snapshot)
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: value.publicationPermit)
+                }
+                guard let rawID = call.arguments.documentId, let documentID = UUID(uuidString: rawID) else { throw NativeRuntimeError.malformedResponse }
+                if call.toolName == "browser_scroll" {
+                    guard let deltaX = call.arguments.deltaX, let deltaY = call.arguments.deltaY else { throw NativeRuntimeError.malformedResponse }
+                    let permit = try await session.browserScroll(deltaX: deltaX, deltaY: deltaY, documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(ActionReceipt(documentId: rawID))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                }
+                if call.toolName == "browser_navigate_back" {
+                    let permit = try await session.browserNavigateBack(documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(ActionReceipt(documentId: rawID))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                }
+                if call.toolName == "browser_navigate_forward" {
+                    let permit = try await session.browserNavigateForward(documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(ActionReceipt(documentId: rawID))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                }
+                if call.toolName == "browser_reload" {
+                    let permit = try await session.browserReload(documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(ActionReceipt(documentId: rawID))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                }
+                if call.toolName == "browser_wait" || call.toolName == "browser_wait_for" {
+                    guard let text = call.arguments.text, let timeoutMs = call.arguments.timeoutMs else {
+                        throw NativeRuntimeError.malformedResponse
+                    }
+                    let value = try await session.browserWaitForText(
+                        text, timeoutMs: timeoutMs, documentID: documentID, for: run
+                    )
+                    let data = try JSONEncoder().encode(WaitReceipt(
+                        status: value.matched ? "matched" : "timedOut", documentId: rawID
+                    ))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: value.publicationPermit)
+                }
+                if call.toolName == "browser_navigate" {
+                    guard let rawURL = call.arguments.url, let url = URL(string: rawURL) else { throw NativeRuntimeError.malformedResponse }
+                    let permit = try await session.browserNavigate(to: url, documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(NavigationReceipt(documentId: rawID, url: rawURL))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                }
+                if ["browser_drag", "browser_fill_form", "browser_find", "browser_handle_dialog", "browser_hover",
+                    "browser_press_key", "browser_resize", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_mouse_wheel"].contains(call.toolName) {
+                    return try await session.browserGovernedTool(call, documentID: documentID, for: run)
+                }
+                guard let ref = call.arguments.ref else { throw NativeRuntimeError.malformedResponse }
+                let value: LocalPreviewSession.BrowserClickReceipt
+                if call.toolName == "browser_upload" {
+                    let permit = try await session.browserUpload(ref: ref, documentID: documentID, for: run)
+                    let data = try JSONEncoder().encode(UploadReceipt(documentId: rawID, ref: ref))
+                    return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: permit)
+                } else if call.toolName == "browser_fill", let text = call.arguments.text {
+                    value = try await session.browserFill(ref: ref, text: text, documentID: documentID, for: run)
+                } else if call.toolName == "browser_select_option", let optionRef = call.arguments.optionRef {
+                    value = try await session.browserSelectOption(ref: ref, optionRef: optionRef, documentID: documentID, for: run)
+                } else {
+                    value = try await session.browserClick(ref: ref, documentID: documentID, for: run)
+                }
+                let data = try JSONEncoder().encode(ClickReceipt(documentId: rawID, ref: ref))
+                return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: value.publicationPermit)
+            } catch {
+                guard runPermit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                // Bounded native diagnostics contain no renderer/page/provider error text.
+                let message: String
+                var outcomeStatus = NativeChatToolOutcomeStatus.failed
+                switch error {
+                case NativeBrowserAuthority.Failure.userHasControl:
+                    let data = try JSONSerialization.data(withJSONObject: ["status": "userHasControl",
+                        "message": "User has control. Wait for handback before taking a fresh snapshot."], options: [.sortedKeys])
+                    return NativeBrowserToolResult(success: false, output: String(decoding: data, as: UTF8.self), permit: runPermit)
+                case NativeBrowserDOMEngineError.dialogPending:
+                    let data = try JSONSerialization.data(withJSONObject: ["status": "dialogPending",
+                        "message": "A page dialog is blocking this operation. Completion is unconfirmed. Use browser_snapshot and browser_handle_dialog; do not repeat the original action."], options: [.sortedKeys])
+                    return NativeBrowserToolResult(success: false, output: String(decoding: data, as: UTF8.self), permit: runPermit,
+                        outcomeStatus: .unknown)
+                case NativeBrowserDOMEngineError.needsUser:
+                    session.noteBrowserNeedsUser()
+                    let data = try JSONSerialization.data(withJSONObject: ["status":"needsUser",
+                        "message": NativeBrowserDOMEngineError.needsUser.localizedDescription], options: [.sortedKeys])
+                    return NativeBrowserToolResult(success: false, output: String(decoding: data, as: UTF8.self), permit: runPermit)
+                case NativeBrowserDOMEngineError.partialAction:
+                    outcomeStatus = .unknown
+                    message = NativeBrowserDOMEngineError.partialAction.localizedDescription
+                case NativeBrowserAuthority.Failure.staleDocument,
+                     NativeBrowserDOMEngineError.staleDocument,
+                     NativeBrowserDOMEngineError.staleReference,
+                     NativeBrowserDOMEngineError.changedControl:
+                    message = "Stale page: the page or control changed. Inspect the current page again before another action."
+                case NativeBrowserDOMEngineError.disabledControl:
+                    message = "This control is disabled. No action was submitted."
+                case NativeBrowserDOMEngineError.missingOption:
+                    message = "The requested option is not an exact current option. No selection was submitted."
+                case NativeBrowserDOMEngineError.disabledOption:
+                    message = "The requested option is disabled. No selection was submitted."
+                case NativeBrowserDOMEngineError.unsupportedControl:
+                    if call.toolName == "browser_drag" {
+                        message = "This control does not support semantic HTML drag events. A trusted pointer drag requires the user."
+                    } else if call.toolName == "browser_hover" {
+                        message = "This control cannot receive semantic hover events. Native pointer-only effects require the user."
+                    } else if call.toolName == "browser_press_key" {
+                        message = "This control and key combination is unsupported. No system shortcut or arbitrary key event was sent."
+                    } else if call.toolName == "browser_resize" {
+                        message = "The visible browser viewport could not be resized to those dimensions. Resize the work panel manually."
+                    } else if call.toolName == "browser_tabs" {
+                        message = "That browser tab operation is unavailable for this visible session. No tab change was queued."
+                    } else if call.toolName == "browser_handle_dialog" {
+                        message = "This dialog needs the user. No dialog decision was submitted."
+                    } else if call.toolName == "browser_select_option" {
+                        message = "This control is not a supported HTML select. No selection was submitted."
+                    } else if call.toolName == "browser_click" {
+                        message = "This control cannot be activated safely. Unsupported controls, another origin, or actions requiring a trusted user gesture need manual interaction."
+                    } else {
+                        message = "This field cannot be filled by the agent. Password, file, credential/payment, read-only and unsupported controls require manual interaction."
+                    }
+                case NativeBrowserDOMEngineError.uploadToolRequired:
+                    message = "File inputs require browser_upload. No file was selected."
+                case LocalPreviewSession.BrowserUploadFailure.notApproved:
+                    message = "The file was not approved or the chooser was cancelled. Nothing was selected."
+                case LocalPreviewSession.BrowserUploadFailure.chooserUnavailable:
+                    message = "The visible file input did not open a chooser. No file was selected."
+                case NativeBrowserDOMEngineError.changedValue:
+                    message = call.toolName == "browser_select_option"
+                        ? "The selection changed since inspection. Inspect the current page before selecting an option."
+                        : "The field changed since inspection. Inspect the current page before replacing its value."
+                case NativeBrowserDOMEngineError.invalidText:
+                    message = call.toolName == "browser_select_option"
+                        ? "The option reference is invalid. No selection was submitted."
+                        : "The text cannot be entered unchanged or exceeds the field limit. No replacement was submitted."
+                case NativeBrowserDOMEngineError.noHistory:
+                    message = call.toolName == "browser_navigate_forward"
+                        ? "There is no later page in this browser tab. No navigation was submitted."
+                        : "There is no earlier page in this browser tab. No navigation was submitted."
+                case NativeBrowserAuthority.Failure.accessRequired:
+                    message = "Navigation to another site needs browser access. Open that destination in the browser and allow agent access, then send again."
+                default:
+                    outcomeStatus = .unknown
+                    message = "The browser operation could not be confirmed. Inspect the page; do not automatically repeat an action."
+                }
+                return NativeBrowserToolResult(success: false, output: message, permit: runPermit, outcomeStatus: outcomeStatus)
+            }
+        }
+        executeBody = { call, reviewContext in
+            guard session.isBrowserAgentVisible() else { session.stopBrowserAgentAccess(); throw NativeRuntimeError.cancelled }
+            try call.validate(configuration: config)
+            func rendererReport(interrupted: Bool) async throws -> NativeBrowserToolResult? {
+                guard let report = try await session.nextRendererRecoveryReport(for: run) else { return nil }
+                guard runPermit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                let data = try JSONSerialization.data(withJSONObject: ["status": report.rawValue,
+                    "message": report.message], options: [.sortedKeys])
+                return NativeBrowserToolResult(success: false, output: String(decoding: data, as: UTF8.self),
+                    permit: runPermit, outcomeStatus: interrupted ? .unknown : .failed)
+            }
+            if let report = try await rendererReport(interrupted: false) { return report }
+            let contextID = try session.installBrowserTransferReviewContext(reviewContext, for: run)
+            defer { session.removeBrowserTransferReviewContext(contextID) }
+            let previousRequestID = session.agentTransferSource?.requestID
+            do {
+                let result = try await executeAction(call)
+                if let report = try await rendererReport(interrupted: true) { return report }
+                if let source = session.agentTransferSource, source.requestID != previousRequestID {
+                    do { try await session.waitForBrowserAgentTransfer(source) }
+                    catch NativeBrowserAuthority.Failure.userHasControl {
+                        let data = try JSONSerialization.data(withJSONObject: ["status": "userHasControl",
+                            "message": "User has control. Wait for handback before taking a fresh snapshot."], options: [.sortedKeys])
+                        return NativeBrowserToolResult(success: false, output: String(decoding: data, as: UTF8.self), permit: runPermit)
+                    }
+                }
+                if let report = try await rendererReport(interrupted: true) { return report }
+                return result
+            } catch {
+                if let report = try await rendererReport(interrupted: true) { return report }
+                throw error
+            }
+        }
+    }
+
+    func execute(_ call: NativeBrowserToolCall, transferReview: NativeBrowserTransferReviewContext? = nil) async throws -> NativeBrowserToolResult {
+        guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+        return try await executeBody(call, transferReview)
+    }
+    /// Synchronous revocation precedes task cancellation/renderer callback join.
+    func cancel() { lifetime.cancel() }
+    @MainActor private init(copying original: NativeBrowserRunBinding, history: NativeBrowserChatHistoryBridge) {
+        configuration = original.configuration; permit = original.permit; lifetime = original.lifetime
+        executeBody = original.executeBody; chatHistoryBridge = history
+        attachRendererHistory = original.attachRendererHistory
+        attachRendererHistory(history)
+    }
+
+    @MainActor func withChatHistoryBridge(_ history: NativeBrowserChatHistoryBridge) -> NativeBrowserRunBinding {
+        NativeBrowserRunBinding(copying: self, history: history)
+    }
+
+    private struct ActionReceipt: Encodable {
+        let status = "submitted"
+        let documentId: String
+        let inspectAgain = true
+    }
+
+    private struct NavigationReceipt: Encodable {
+        let status = "submitted"
+        let documentId: String
+        let url: String
+        let navigationMayFollow = true
+    }
+
+    private struct UploadReceipt: Encodable {
+        let status = "fileSelected"
+        let documentId: String
+        let ref: String
+    }
+
+    private struct ClickReceipt: Encodable {
+        let status = "submitted"
+        let documentId: String
+        let ref: String
+        let navigationMayFollow = true
+    }
+
+    private struct WaitReceipt: Encodable {
+        let status: String
+        let documentId: String
+        let inspectAgain = true
+    }
+}
+
+private final class NativeBrowserRunLifetime: @unchecked Sendable {
+    let permit: NativeBrowserPublicationPermit
+    private let lock = NSLock()
+    private var cancelled = false
+    private let cleanup: @MainActor @Sendable () -> Void
+    init(permit: NativeBrowserPublicationPermit, cleanup: @escaping @MainActor @Sendable () -> Void) {
+        self.permit = permit; self.cleanup = cleanup
+    }
+    func cancel() {
+        // Fence immediately on any executor; the native owner dismisses its
+        // exact run's dialog on MainActor so WebKit can then unwind and drain.
+        permit.revoke()
+        let first = lock.withLock {
+            guard !cancelled else { return false }
+            cancelled = true
+            return true
+        }
+        guard first else { return }
+        let cleanup = cleanup
+        Task { @MainActor in cleanup() }
+    }
+    deinit { cancel() }
+}

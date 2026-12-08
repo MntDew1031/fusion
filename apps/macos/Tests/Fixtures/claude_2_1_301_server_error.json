@@ -1,0 +1,48 @@
+{
+  "type": "assistant",
+  "message": {
+    "diagnostics": null,
+    "id": "8A8C41F0-1A3C-4BF3-AB7B-177CD08E63E8",
+    "container": null,
+    "model": "<synthetic>",
+    "role": "assistant",
+    "stop_details": null,
+    "stop_reason": "stop_sequence",
+    "stop_sequence": "",
+    "type": "message",
+    "usage": {
+      "output_tokens_details": null,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "server_tool_use": {
+        "web_search_requests": 0,
+        "web_fetch_requests": 0
+      },
+      "service_tier": null,
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 0,
+        "ephemeral_5m_input_tokens": 0
+      },
+      "inference_geo": null,
+      "iterations": null,
+      "speed": null,
+      "fallback_credit": null
+    },
+    "content": [
+      {
+        "type": "text",
+        "text": "Synthetic server failure text; must never become an answer."
+      }
+    ],
+    "context_management": null
+  },
+  "parent_tool_use_id": null,
+  "session_id": "E57E01A0-A645-44B5-959A-590706CDA613",
+  "uuid": "8423E6FC-F3D9-4110-89C9-3C1D73992F25",
+  "timestamp": "2026-10-18T04:13:12.543Z",
+  "error": "server_error",
+  "is_api_error_message": true,
+  "api_error_status": 503
+}

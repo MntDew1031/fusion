@@ -1,0 +1,117 @@
+import { NextResponse } from "next/server";
+import { z } from "zod";
+import { readBoundedJson, safetyErrorResponse } from "@/lib/http-safety";
+import { getServerResourceId, serverWorkspaceAccessAllowed } from "@/lib/server-identity";
+import {
+  createUserSkill,
+  deleteUserSkill,
+  listUserSkills,
+  updateUserSkill,
+  UserSkillStoreError,
+  userSkillCreateSchema,
+  userSkillUpdateSchema,
+} from "@/lib/user-skills";
+
+export const runtime = "nodejs";
+
+const deleteSchema = z.object({ id: z.string().uuid() });
+const workspaceKeySchema = z.string().trim().min(1).max(120).regex(/^[a-z0-9-]+$/);
+
+function noStoreJson(payload: unknown, status = 200) {
+  return NextResponse.json(payload, {
+    status,
+    headers: { "Cache-Control": "no-store" },
+  });
+}
+
+async function authorize() {
+  if (!(await serverWorkspaceAccessAllowed())) {
+    throw new UserSkillStoreError("Skill access requires a signed-in Fusion identity.", 403);
+  }
+  return getServerResourceId();
+}
+
+function skillEnvelope(skills: Awaited<ReturnType<typeof listUserSkills>>, workspaceKey: string) {
+  return {
+    workspaceKey,
+    skills: skills.map((skill) => ({
+      ...skill,
+      enabled: skill.enabledWorkspaceKeys.includes(workspaceKey),
+    })),
+  };
+}
+
+function errorResponse(error: unknown, fallback: string) {
+  if (error instanceof UserSkillStoreError) return noStoreJson({ error: error.message }, error.status);
+  if (error instanceof z.ZodError) return noStoreJson({ error: fallback, issues: error.issues }, 400);
+  return noStoreJson({ error: fallback }, 500);
+}
+
+export async function GET(request: Request) {
+  try {
+    const workspaceKey = workspaceKeySchema.parse(new URL(request.url).searchParams.get("workspaceKey"));
+    const ownerId = await authorize();
+    return noStoreJson(skillEnvelope(await listUserSkills(ownerId), workspaceKey));
+  } catch (error) {
+    return errorResponse(error, "Skills could not be loaded.");
+  }
+}
+
+export async function POST(request: Request) {
+  let body: unknown;
+  try {
+    body = await readBoundedJson(request, 24_000);
+  } catch (error) {
+    return safetyErrorResponse(error) ?? noStoreJson({ error: "Invalid skill." }, 400);
+  }
+  const parsed = userSkillCreateSchema.safeParse(body);
+  if (!parsed.success) return noStoreJson({ error: "Invalid skill.", issues: parsed.error.issues }, 400);
+  try {
+    const ownerId = await authorize();
+    const skill = await createUserSkill(ownerId, parsed.data);
+    return noStoreJson({ skill: { ...skill, enabled: parsed.data.enabled } }, 201);
+  } catch (error) {
+    return errorResponse(error, "The skill could not be created.");
+  }
+}
+
+export async function PATCH(request: Request) {
+  let body: unknown;
+  try {
+    body = await readBoundedJson(request, 24_000);
+  } catch (error) {
+    return safetyErrorResponse(error) ?? noStoreJson({ error: "Invalid skill update." }, 400);
+  }
+  const parsed = userSkillUpdateSchema.safeParse(body);
+  if (!parsed.success) return noStoreJson({ error: "Invalid skill update.", issues: parsed.error.issues }, 400);
+  try {
+    const ownerId = await authorize();
+    const skill = await updateUserSkill(ownerId, parsed.data);
+    return noStoreJson({
+      skill: {
+        ...skill,
+        enabled: parsed.data.workspaceKey ? skill.enabledWorkspaceKeys.includes(parsed.data.workspaceKey) : undefined,
+      },
+    });
+  } catch (error) {
+    return errorResponse(error, "The skill could not be saved.");
+  }
+}
+
+export async function DELETE(request: Request) {
+  let body: unknown;
+  try {
+    body = await readBoundedJson(request, 2_000);
+  } catch (error) {
+    return safetyErrorResponse(error) ?? noStoreJson({ error: "Invalid skill deletion." }, 400);
+  }
+  const parsed = deleteSchema.safeParse(body);
+  if (!parsed.success) return noStoreJson({ error: "Invalid skill deletion." }, 400);
+  try {
+    const ownerId = await authorize();
+    await deleteUserSkill(ownerId, parsed.data.id);
+    return noStoreJson({ deleted: true });
+  } catch (error) {
+    return errorResponse(error, "The skill could not be deleted.");
+  }
+}

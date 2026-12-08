@@ -1,0 +1,170 @@
+.body {
+  color: var(--text-soft);
+  font-size: var(--spectrum-type-control);
+}
+
+.rows {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  list-style: none;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  padding: 12px;
+}
+
+.row + .row {
+  border-top: 1px solid var(--border-soft);
+}
+
+.summary {
+  display: flex;
+  flex: 1 1 145px;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.summary svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.summary strong,
+.default > span {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.summary strong,
+.summary p,
+.editor p {
+  overflow-wrap: anywhere;
+}
+
+.summary p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: var(--spectrum-type-small);
+  line-height: 1.4;
+}
+
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--spectrum-type-small);
+}
+
+.actions,
+.editor,
+.footer,
+.default {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.button,
+.body input,
+.body select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+}
+
+.button:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+
+.button:disabled,
+.body select:disabled {
+  opacity: .65;
+}
+
+.editor {
+  flex: 1 0 100%;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.editor label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.editor p {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+}
+
+.pairing {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.pairing > button { justify-self: start; }
+.pairing > form { grid-column: 1; }
+
+.pairForm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pairForm label { display: grid; gap: 4px; }
+
+.pairActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pairActions button { display: inline-flex; align-items: center; gap: 6px; }
+
+.footer {
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.default {
+  min-width: 0;
+}
+
+.default select {
+  max-width: min(240px, 100%);
+}
+
+.message {
+  margin: 0 0 12px;
+}
+
+.notice:not(:empty) {
+  margin-top: 12px;
+}
+
+@media (max-width: 600px) {
+  .actions { flex-basis: 100%; }
+  .pairing input { font-size: 16px; }
+  .button, .body input, .body select { min-height: 44px; }
+}
