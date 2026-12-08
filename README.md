@@ -15,9 +15,9 @@ A local-first agent for local models.
 - Grant access to a project folder and approve tool calls and terminal commands as needed.
 - Optionally connect Codex or Claude Code through your own account.
 
-| Tool approval | Model settings | Side Chat |
-| --- | --- | --- |
-| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="290"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="290"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Fusion project chat next to a Side Chat" width="290"> |
+| Tool approval | Model settings |
+| --- | --- |
+| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="430"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="430"> |
 
 ## Downloads
 
