@@ -1,6 +1,6 @@
-# Self-host the web companion
+# Self-host Fusion Web Early Preview
 
-Fusion Web Beta runs on infrastructure you control. The [Docker Compose example](../deploy/README.md) builds Fusion from source and exposes it on loopback. Bring a model server and configure authentication for shared use.
+Fusion Web Early Preview runs on infrastructure you control. There is no public hosted instance. The [Docker Compose example](../deploy/README.md) builds Fusion from source and exposes it on loopback. Bring a model server and configure authentication for shared use.
 
 ## Start locally
 

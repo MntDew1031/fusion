@@ -1,14 +1,34 @@
-# Fusion
+<h1><img src="public/icons/fusion-192.png" alt="" width="48" height="48" align="absmiddle"> Fusion</h1>
 
-Fusion is a local-first agent for local models. Chat about a project, edit code, and run approved tools from the Mac app. Connect Ollama, llama.cpp, LiteLLM, or another OpenAI-compatible server that you control. The web companion and headless Node runtime can run on your own infrastructure.
+A local-first agent for local models.
 
-**Public beta.** See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/fusion-mac-hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/fusion-mac-hero-light.png">
+  <img src="docs/images/fusion-mac-hero-light.png" alt="Fusion on Mac with expanded tool steps and the proposed edit" width="880">
+</picture>
 
-## Download
+## What it does
 
-- **Mac — 1.0 Beta 1 (macOS 14+).** Download the DMG from [GitHub Releases](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-466). Updates are available in the app.
-- **Windows — Early Preview (x64).** Download the installer from the [Windows Preview prerelease](https://github.com/MntDew1031/fusion/releases/tag/windows-preview-latest). Windows shows an “unknown publisher” warning because the build has no public signing certificate yet. Click **More info → Run anyway**. Updates are available in the app.
-- **Linux — Early Preview (x86_64).** Download the AppImage or `.deb` from [GitHub Releases](https://github.com/MntDew1031/fusion/releases). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds.
+- Connect to Ollama, llama.cpp, LiteLLM, or another OpenAI-compatible model server you control.
+- Ask about a project and review proposed file edits in a diff before applying them.
+- Grant access to a project folder and approve tool calls and terminal commands as needed.
+- Optionally connect Codex or Claude Code through your own account.
+
+| Tool approval | Model settings | Side Chat |
+| --- | --- | --- |
+| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="880"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="880"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Fusion project chat next to a Side Chat" width="880"> |
+
+## Downloads
+
+| Platform | Status | Get it |
+| --- | --- | --- |
+| Mac | 1.0 Beta 1 (macOS 14+) | [DMG](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-466). Updates are available in the app. |
+| Windows | Early Preview (x64) | [Installer](https://github.com/MntDew1031/fusion/releases/tag/windows-preview-latest). Windows shows an “unknown publisher” warning because the build has no public signing certificate yet. Click **More info → Run anyway**. Updates are available in the app. |
+| Linux | Early Preview (x86_64) | [AppImage or `.deb`](https://github.com/MntDew1031/fusion/releases). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds. |
+| Web | Early Preview | [Self-host with Docker Compose](docs/self-hosting.md). |
+
+See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work.
 
 ## Start on Mac
 
@@ -16,7 +36,13 @@ Fusion is a local-first agent for local models. Chat about a project, edit code,
 2. In **Settings → Models**, add the URL of your local model server and choose a model.
 3. Start a chat and, if needed, grant access to a project folder.
 
-The [self-hosting guide](docs/self-hosting.md) covers the Web Beta companion. [Development](docs/development.md) covers source builds and tests. An iPhone app is planned.
+[Development](docs/development.md) covers source builds and tests. An iPhone app is planned.
+
+## Web Early Preview
+
+| Browser | Phone browser |
+| --- | --- |
+| <img src="docs/images/fusion-web-chat.png" alt="Fusion Web chat in a desktop browser" width="880"> | <img src="docs/images/fusion-web-phone.png" alt="Fusion Web chat in a phone browser" width="880"> |
 
 ## Optional account providers
 
