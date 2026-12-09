@@ -216,6 +216,283 @@ import XCTest
         XCTAssertTrue(server.text.hasPrefix("POST /v1/chat/completions HTTP/1.1\r\n"))
     }
 
+    func testAutomaticAwayCatalogUsesSameEndpointAsChat() async throws {
+        let server = try await AdmissionLoopbackServer()
+        let port = server.port
+        let name = "qwen-fixture.example.ts.net"
+        let active = "http://\(name):31031/v1"
+        let seam = NativeAdmittedHTTPTransport.Seam(
+            endpoint: { _, _ in ("127.0.0.1", port) },
+            facts: { _ in .init(local: "100.101.102.103", remote: "100.100.100.101") })
+        let catalog = NativeModelCatalogClient(admitted: .init(timeout: 5, seam: seam))
+        var gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let state = NativeAwayRouteState(readGateway: { gateway }, readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(),
+            catalog: catalog, away: state, network: lo)
+        await store.load()
+        try await store.save(kind: .litellm, baseURL: home, modelID: model, apiKeyUpdate: .replace(Self.redactionKey))
+        try store.saveCurrentHome(label: "Fixture")
+        try store.saveAwaySettings(for: .litellm, address: name, mode: .automatic)
+        let homeRevision = try XCTUnwrap(store.catalogRouteID(for: .litellm))
+
+        gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:02")
+        state.refresh(networkChanged: true)
+        let chat = try store.chatConfiguration(for: .litellm)
+        XCTAssertEqual(chat.provider.baseUrl, active)
+        XCTAssertNotEqual(store.catalogRouteID(for: .litellm), homeRevision)
+        do {
+            let models = try await store.discoveredModels(kind: .litellm, baseURL: home, apiKeyUpdate: .unchanged)
+            XCTAssertEqual(models.map(\.id), ["fixture-model"])
+        } catch {
+            XCTFail("The active away route refused model discovery: \(error)")
+        }
+        XCTAssertEqual(server.requestCount, 2, "One catalog refresh makes one models GET and one optional metadata GET")
+        XCTAssertEqual(server.text.components(separatedBy: "GET /v1/models HTTP/1.1\r\n").count - 1, 1)
+        XCTAssertTrue(server.text.contains("Host: \(name):31031\r\n"))
+        XCTAssertTrue(server.sawAuthorization)
+    }
+
+    func testChooserCanFormatTheActiveTailnetEndpoint() async throws {
+        var gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let state = NativeAwayRouteState(readGateway: { gateway }, readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(),
+            catalog: AdmissionCatalog(), away: state)
+        await store.load()
+        try await store.save(kind: .litellm, baseURL: home, modelID: model, apiKeyUpdate: .unchanged)
+        try store.saveCurrentHome(label: "Fixture")
+        try store.saveAwaySettings(for: .litellm, address: "qwen-fixture.example.ts.net", mode: .automatic)
+        gateway = nil
+        state.refresh(networkChanged: true)
+
+        let chat = try store.chatConfiguration(for: .litellm).provider
+        let projected = NativeModelConnection(kind: chat.kind, baseURL: chat.baseUrl, modelID: chat.modelId)
+        let displayed = ChatModelChooserPresentation.destination(provider: .litellm, connection: projected)
+        XCTAssertEqual(displayed, "http://qwen-fixture.example.ts.net:31031")
+    }
+
+    func testAwayContextProbeUsesTheChatEndpoint() async throws {
+        let server = try await AdmissionLoopbackServer()
+        let port = server.port
+        let name = "probe-fixture.example.ts.net"
+        let seam = NativeAdmittedHTTPTransport.Seam(
+            endpoint: { _, _ in ("127.0.0.1", port) },
+            facts: { _ in .init(local: "100.101.102.103", remote: "100.100.100.101") })
+        let probe = NativeModelContextProbe(transport: NativeAdmittedHTTPTransport(timeout: 5, seam: seam), network: lo)
+        var gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let state = NativeAwayRouteState(readGateway: { gateway }, readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(),
+            catalog: AdmissionCatalog(), contextProbe: probe, away: state, network: lo)
+        await store.load()
+        try await store.save(kind: .litellm, baseURL: home, modelID: model, customContextLimit: 32_768,
+                             advertisedContextLimit: nil, apiKeyUpdate: .replace(Self.redactionKey))
+        try store.saveCurrentHome(label: "Fixture")
+        try store.saveAwaySettings(for: .litellm, address: name, mode: .automatic)
+        gateway = nil
+        state.refresh(networkChanged: true)
+
+        let chat = try store.chatConfiguration(for: .litellm)
+        XCTAssertEqual(chat.provider.baseUrl, "http://\(name):31031/v1")
+        do {
+            _ = try await store.measureQwenWorkerContext()
+            XCTFail("A catalog fixture cannot return marker-verified context proof")
+        } catch {
+            XCTAssertEqual(error as? NativeModelContextProbeError, .malformedResponse)
+        }
+        XCTAssertEqual(server.requestCount, 1)
+        XCTAssertTrue(server.text.hasPrefix("POST /v1/chat/completions HTTP/1.1\r\n"))
+        XCTAssertTrue(server.text.contains("Host: \(name):31031\r\n"))
+        XCTAssertTrue(server.sawAuthorization)
+    }
+
+    func testSavedNetworkLocationOverridesAutomaticRouting() async throws {
+        let suite = "FusionNetworkLocation." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let homeGateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let awayGateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:02")
+        let preferences = AdmissionPreferences()
+        let vault = AdmissionVault()
+        let homeState = NativeAwayRouteState(defaults: defaults, readGateway: { homeGateway }, readTailscale: { true })
+        let original = NativeModelConnectionStore(preferences: preferences, vault: vault,
+            catalog: AdmissionCatalog(), away: homeState)
+        await original.load()
+        try await original.save(kind: .litellm, baseURL: home, modelID: model, apiKeyUpdate: .unchanged)
+        try original.saveCurrentHome(label: "Fixture")
+        try original.saveAwaySettings(for: .litellm, address: "100.64.0.42", mode: .automatic)
+        let savedKey = "nativeModelAwayRoutes.v1"
+        let saved = try XCTUnwrap(defaults.data(forKey: savedKey))
+        let legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+
+        func reopen(location: String?, gateway: NativeGatewayMAC?) async throws -> NativeModelConnectionStore {
+            var updated = legacy
+            if let location { updated["location"] = location }
+            defaults.set(try JSONSerialization.data(withJSONObject: updated), forKey: savedKey)
+            let state = NativeAwayRouteState(defaults: defaults, readGateway: { gateway }, readTailscale: { true })
+            let store = NativeModelConnectionStore(preferences: preferences, vault: vault,
+                catalog: AdmissionCatalog(), away: state)
+            await store.load()
+            return store
+        }
+
+        let automatic = try await reopen(location: nil, gateway: awayGateway)
+        XCTAssertEqual(try automatic.chatConfiguration(for: .litellm).provider.networkRoute?.path, .tailscale)
+        let forceHome = try await reopen(location: "home", gateway: awayGateway)
+        let homeProvider = try forceHome.chatConfiguration(for: .litellm).provider
+        XCTAssertEqual(homeProvider.baseUrl, home)
+        XCTAssertEqual(homeProvider.networkRoute?.path, .home)
+        XCTAssertEqual(homeProvider.networkRoute?.gatewayMAC, homeGateway?.rawValue)
+        XCTAssertNil(homeProvider.networkRoute?.fallbackBaseURL)
+        var otherNetwork = lo
+        otherNetwork.gateway = { .init(mac: awayGateway!, interface: "lo0") }
+        let lease = try XCTUnwrap(homeProvider.networkRoute)
+        XCTAssertFalse(NativeRouteAdmission.gate(lease, network: otherNetwork)(nil))
+
+        let forceAway = try await reopen(location: "away", gateway: homeGateway)
+        let awayProvider = try forceAway.chatConfiguration(for: .litellm).provider
+        XCTAssertEqual(awayProvider.baseUrl, "http://100.64.0.42:31031/v1")
+        XCTAssertEqual(awayProvider.networkRoute?.path, .tailscale)
+    }
+
+    func testNetworkLocationDoesNotPersistAnUnavailableAwayOverride() async throws {
+        let suite = "FusionNetworkLocation." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let state = NativeAwayRouteState(defaults: defaults, readGateway: { gateway }, readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(),
+            catalog: AdmissionCatalog(), away: state)
+        await store.load()
+        try await store.save(kind: .litellm, baseURL: home, modelID: model, apiKeyUpdate: .unchanged)
+        try store.saveCurrentHome(label: "Fixture")
+
+        XCTAssertEqual(store.networkLocation, .automatic)
+        XCTAssertFalse(store.canForceAway)
+        XCTAssertThrowsError(try store.selectNetworkLocation(.away)) {
+            XCTAssertEqual($0 as? NativeAwayStateError, .missingTailscaleAddress)
+        }
+        XCTAssertEqual(store.networkLocation, .automatic)
+
+        try store.saveAwaySettings(for: .litellm, address: "100.64.0.42", mode: .off)
+        try await store.save(kind: .llamacpp, baseURL: "http://10.253.21.11:11434",
+                             modelID: "fixture-model", apiKeyUpdate: .unchanged)
+        XCTAssertTrue(store.canForceAway)
+        try store.selectNetworkLocation(.away)
+        XCTAssertEqual(try store.chatConfiguration(for: .litellm).provider.networkRoute?.path, .tailscale)
+        XCTAssertThrowsError(try store.chatConfiguration(for: .llamacpp)) {
+            XCTAssertEqual($0 as? NativeAwayStateError, .unavailable)
+        }
+        XCTAssertEqual(NativeAwayRouteState(defaults: defaults).location, .away)
+
+        try store.selectNetworkLocation(.home)
+        XCTAssertEqual(try store.chatConfiguration(for: .litellm).provider.networkRoute?.path, .home)
+        try store.selectNetworkLocation(.automatic)
+        XCTAssertEqual(NativeAwayRouteState(defaults: defaults).location, .automatic)
+    }
+
+    func testChangingNetworkRetiresCatalogFailureAndRefreshesExactlyOnce() async throws {
+        let suite = "FusionRouteCatalog." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let server = try await AdmissionLoopbackServer(body: #"{"data":[{"id":"fixture-model","meta":{"n_ctx":32768}}]}"#)
+        let port = server.port
+        let seam = NativeAdmittedHTTPTransport.Seam(
+            endpoint: { _, _ in ("127.0.0.1", port) },
+            facts: { _ in .init(local: "100.101.102.103", remote: "100.100.100.101") })
+        let catalog = NativeModelCatalogClient(admitted: .init(timeout: 5, seam: seam))
+        var gateway = NativeGatewayMAC(rawValue: "02:00:00:00:00:01")
+        let state = NativeAwayRouteState(readGateway: { gateway }, readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(),
+            catalog: catalog, away: state, network: lo)
+        await store.load()
+        try await store.save(kind: .llamacpp, baseURL: home, modelID: "fixture-model", apiKeyUpdate: .unchanged)
+        try store.saveCurrentHome(label: "Fixture")
+        try store.saveAwaySettings(for: .llamacpp, address: "catalog-fixture.example.ts.net", mode: .automatic)
+        let selection = NativeChatModelSelectionStore(defaults: defaults)
+        selection.load(local: store)
+        await selection.refreshLocalCatalog(for: .llamacpp, local: store, onlyIfUnchecked: true)
+        XCTAssertNotNil(selection.currentCatalogError(for: .llamacpp, local: store))
+        XCTAssertEqual(server.byteCount, 0, "The Home socket failed its admission check")
+
+        gateway = nil
+        state.refresh(networkChanged: true)
+        XCTAssertNil(selection.currentCatalogError(for: .llamacpp, local: store))
+        let awayRoute = store.catalogRouteID(for: .llamacpp)
+        await selection.refreshLocalCatalog(for: .llamacpp, local: store, onlyIfUnchecked: true)
+        state.refresh(networkChanged: true)
+        XCTAssertEqual(store.catalogRouteID(for: .llamacpp), awayRoute)
+        await selection.refreshLocalCatalog(for: .llamacpp, local: store, onlyIfUnchecked: true)
+        XCTAssertEqual(selection.currentCatalog(for: .llamacpp, local: store)?.map(\.id), ["fixture-model"])
+        XCTAssertEqual(server.text.components(separatedBy: "GET /v1/models HTTP/1.1\r\n").count - 1, 1)
+        XCTAssertNil(selection.currentCatalogError(for: .llamacpp, local: store))
+    }
+
+    func testTailnetHostnameNeverSendsCredentialsOnAnOrdinarySocket() async throws {
+        let server = try await AdmissionLoopbackServer()
+        let port = server.port
+        let seam = NativeAdmittedHTTPTransport.Seam(
+            endpoint: { _, _ in ("127.0.0.1", port) },
+            facts: { _ in .init(local: "100.101.102.103", remote: "10.253.21.10") })
+        let client = NativeModelCatalogClient(admitted: .init(timeout: 5, seam: seam))
+        let gate = NativeRouteAdmission.gate(.init(path: .tailscale), network: lo)
+        do {
+            _ = try await client.discoveredModels(kind: .litellm,
+                baseURL: "http://catalog-fixture.example.ts.net:31031/v1", apiKey: Self.redactionKey,
+                gate: gate, viaTailscale: true)
+            XCTFail("A named Tailscale route cannot write to an ordinary LAN socket")
+        } catch {
+            XCTAssertEqual(error as? NativeAwayStateError, .unavailable)
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while server.requestCount == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(server.requestCount, 1)
+        XCTAssertEqual(server.byteCount, 0)
+        XCTAssertFalse(server.sawAuthorization)
+    }
+
+    func testTailnetIPv6AdmissionIsBoundToThisMacsTailnetInterface() {
+        let gate = NativeRouteAdmission.gate(.init(path: .tailscale), network: lo)
+        XCTAssertTrue(gate(.init(local: "fd7a:115c:a1e0::7", remote: "fd7a:115c:a1e0::99")))
+        XCTAssertFalse(gate(.init(local: "fd7a:115c:a1e0::8", remote: "fd7a:115c:a1e0::99")))
+        XCTAssertFalse(gate(.init(local: "fd7a:115c:a1e0::7", remote: "fd01:115c:a1e0::99")))
+    }
+
+    func testContextProofAppliesOnlyToTheVerifiedRoute() async throws {
+        let persistence = AdmissionPreferences()
+        let vault = AdmissionVault()
+        let awayState = NativeAwayRouteState(
+            readGateway: { NativeGatewayMAC(rawValue: "02:00:00:00:00:01") },
+            readTailscale: { true })
+        let store = NativeModelConnectionStore(preferences: persistence, vault: vault,
+            catalog: AdmissionCatalog(), contextProbe: AdmissionProofFixture(), away: awayState)
+        await store.load()
+        try await store.save(kind: .litellm, baseURL: home, modelID: model, customContextLimit: 32_768,
+                             advertisedContextLimit: nil, apiKeyUpdate: .replace(Self.redactionKey))
+        try store.saveCurrentHome(label: "Fixture")
+        try store.saveAwaySettings(for: .litellm, address: "proof-fixture.example.ts.net", mode: .automatic)
+
+        let homeProof = try await store.measureQwenWorkerContext()
+        XCTAssertEqual(homeProof.canonicalBaseURL, home)
+        XCTAssertEqual(try store.chatConfiguration(for: .litellm).contextCapacity?.source, .liveProven)
+
+        try store.selectNetworkLocation(.away)
+        XCTAssertNil(try store.chatConfiguration(for: .litellm).contextCapacity)
+        let awayProof = try await store.measureQwenWorkerContext()
+        let awayChat = try store.chatConfiguration(for: .litellm)
+        XCTAssertEqual(awayProof.canonicalBaseURL, awayChat.provider.baseUrl)
+        XCTAssertEqual(awayChat.contextCapacity?.source, .liveProven)
+        XCTAssertTrue(awayProof.viaTailscale)
+        let rejection = try await store.invalidateContextProof(for: awayChat)
+        XCTAssertTrue(rejection)
+        XCTAssertNil(try store.chatConfiguration(for: .litellm).contextCapacity)
+
+        try store.selectNetworkLocation(.home)
+        let homeChat = try store.chatConfiguration(for: .litellm)
+        XCTAssertEqual(homeChat.provider.baseUrl, home)
+        XCTAssertEqual(homeChat.contextCapacity?.source, .liveProven)
+    }
+
     func testTailscaleDownIsShownAndNothingIsRouted() async throws {
         let suite = "FusionRouteAdmissionTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -328,6 +605,15 @@ actor AdmissionRecordingTransport: NativeHTTPTransport {
         count += 1
         if request.value(forHTTPHeaderField: "Authorization") != nil { keyed += 1 }
         return NativeHTTPResult(statusCode: 400, url: request.url!, mimeType: "application/json", data: Data("{}".utf8))
+    }
+}
+
+private struct AdmissionProofFixture: NativeModelContextProbing {
+    func prove(_ snapshot: NativeModelRunConfigurationSnapshot) async throws -> NativeModelContextLiveProof {
+        let provider = snapshot.configuration.provider
+        return try .init(kind: provider.kind, baseURL: provider.baseUrl, modelID: provider.modelId,
+                         serverObservedInputTokens: 24_576, requestedOutputTokens: 8_192,
+                         preservedBoundaryMarkers: true, viaTailscale: provider.networkRoute?.path == .tailscale)
     }
 }
 

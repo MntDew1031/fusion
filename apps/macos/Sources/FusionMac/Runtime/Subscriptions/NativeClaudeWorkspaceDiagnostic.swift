@@ -107,7 +107,8 @@ enum NativeClaudeWorkspaceDiagnostic {
     static func code(for error: Error) -> String {
         if error is NativeClaudeWorkspacePluginUnsupported { return "plugin-unsupported" }
         if error is NativeClaudeWorkspaceProtocolFailure { return "workspace-protocol" }
-        if let runtime = error as? NativeRuntimeError, case .runtimeFailure(let code, _, _) = runtime {
+        let runtime = (error as? NativeClaudeReportedAPIError)?.failure ?? (error as? NativeRuntimeError)
+        if case .runtimeFailure(let code, _, _)? = runtime {
             switch code {
             case "claude-workspace-account-rejected": return "workspace-account-rejected"
             case "claude-workspace-rate-limited": return "workspace-rate-limited"

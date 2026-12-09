@@ -37,8 +37,14 @@ struct NativeAdmittedHTTPTransport: NativeHTTPTransport {
     }
 
     func send(_ request: URLRequest, maximumResponseBytes: Int, gate: @escaping NativeRouteGate) async throws -> NativeHTTPResult {
+        try await send(request, maximumResponseBytes: maximumResponseBytes, gate: gate, viaTailscale: false)
+    }
+
+    func send(_ request: URLRequest, maximumResponseBytes: Int, gate: @escaping NativeRouteGate,
+              viaTailscale: Bool) async throws -> NativeHTTPResult {
         guard let url = request.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host, IPv4Address(host) != nil || IPv6Address(host) != nil,
+              let host = url.host,
+              viaTailscale ? NativeAwayRouting.isTailscaleHost(host) : IPv4Address(host) != nil || IPv6Address(host) != nil,
               let port = UInt16(exactly: url.port ?? (scheme == "https" ? 443 : 80)), port != 0,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               let head = Self.requestHead(request, url: url, host: host, port: url.port) else {

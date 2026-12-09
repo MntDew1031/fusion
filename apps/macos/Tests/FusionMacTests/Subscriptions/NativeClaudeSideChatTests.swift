@@ -167,6 +167,43 @@ final class NativeClaudeSideChatTests: XCTestCase {
         XCTAssertNil(store.sideChatFailureNotice)
     }
 
+    @MainActor
+    func testReportedAPIErrorKeepsTheSameSideChatRuntimeAvailableForRetry() async throws {
+        let errorText = "Claude could not start the model right now. Try again."
+        let failure = NativeClaudeReportedAPIError(failure: NativeClaudeTextFailure.providerResult.error,
+                                                    content: [["type": "text", "text": errorText]])
+        let client = ClaudeSideChatStoreClient(firstError: failure)
+        let store = NativeClaudeSubscriptionStore(factory: { client }, openBrowser: { _ in XCTFail(); return false })
+        store.connect()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !store.isConnected, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let admission = try XCTUnwrap(store.chatAdmissionID)
+        let runtime = try XCTUnwrap(store.makeSideChatRuntime())
+        let provider = NativeLocalModelProvider(kind: .claude, providerId: "claude", modelId: "default", baseUrl: "")
+        let first = try NativeRuntimeGenerateRequest(prompt: "synthetic prompt", provider: provider, subscriptionConnectionID: admission)
+        let run = try runtime.prepareRun(for: first, toolHandler: nil, subscriptionBinding: nil, workspaceBinding: nil)
+        do {
+            for try await _ in run.events() {}
+            XCTFail("The provider error must end the first attempt")
+        } catch {
+            XCTAssertEqual(NativeChatPaneStore.responseFailureMessage(error, provider: .claude), errorText)
+        }
+        let failedCleanup = await run.cleanup(.cancel)
+        XCTAssertEqual(failedCleanup, .settled)
+        XCTAssertTrue(run.acknowledgeCleanup())
+        XCTAssertNil(store.sideChatFailureNotice)
+        XCTAssertEqual(store.chatAdmissionID, admission)
+        let second = try NativeRuntimeGenerateRequest(prompt: "synthetic prompt", provider: provider, subscriptionConnectionID: admission)
+        let retry = try runtime.prepareRun(for: second, toolHandler: nil, subscriptionBinding: nil, workspaceBinding: nil)
+        var events: [NativeRuntimeEvent] = []
+        for try await event in retry.events() { events.append(event) }
+        XCTAssertEqual(events, [.accepted, .completed(text: "Synthetic retry reply", finishReason: "stop", usage: nil)])
+        let retryCleanup = await retry.cleanup(.finish)
+        XCTAssertEqual(retryCleanup, .settled)
+        XCTAssertTrue(retry.acknowledgeCleanup())
+        await store.disconnect()
+    }
+
     private func temporaryRoot() -> URL {
         URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("fusion-claude-sidechat-" + UUID().uuidString, isDirectory: true)
@@ -203,13 +240,25 @@ private final class ClaudeSideChatProcess: NativeClaudeAccountProcessOwning, @un
 
 private actor ClaudeSideChatStoreClient: NativeClaudeAccountConnecting {
     nonisolated let supportsSideChat = true
+    private var firstError: Error?
+
+    init(firstError: Error = NativeRuntimeError.claudeTextProtocolRejected(.assistantReportedAuthenticationFailed)) {
+        self.firstError = firstError
+    }
+
     func readAccount() async throws -> NativeClaudeAccountSummary? { .init(authMethod: "claude.ai", subscriptionType: "pro") }
     func login(subscription: Bool, onChallenge: @escaping @Sendable (NativeClaudeLoginChallenge) async -> Void) async throws {
         throw NativeClaudeAccountError.invalidRequest
     }
     func reserveSideChat(_ request: NativeRuntimeGenerateRequest,
                          dispatchEvidence: NativeSubscriptionDispatchRecord?) async throws -> NativeClaudePreparedTextReservation {
-        throw NativeRuntimeError.claudeTextProtocolRejected(.assistantReportedAuthenticationFailed)
+        let failure = firstError
+        firstError = nil
+        return .init(run: { onEvent in
+            if let failure { throw failure }
+            try await onEvent(.accepted)
+            try await onEvent(.completed(text: "Synthetic retry reply", finishReason: "stop", usage: nil))
+        }, cleanup: { _ in .settled }, acknowledge: { true })
     }
     func disconnect() async -> Bool { true }
     var cleanupState: NativeRuntimeCleanupState { .settled }

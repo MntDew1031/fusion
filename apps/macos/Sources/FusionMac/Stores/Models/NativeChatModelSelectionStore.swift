@@ -302,9 +302,10 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         guard let choice = choices(for: key)?.choices[NativeLocalProviderKind.custom.rawValue],
               let endpoint = choice.endpoint, let model = typedID ?? choice.modelID,
               NativeModelEndpoint.validModelID(model),
-              local.connections.contains(where: { $0.kind == .custom && $0.baseURL.utf8.elementsEqual(endpoint.utf8) }) else { return nil }
+              let connection = local.connections.first(where: { $0.kind == .custom && $0.baseURL.utf8.elementsEqual(endpoint.utf8) }),
+              let active = local.activeProvider(for: connection) else { return nil }
         let id = Data(model.utf8)
-        let memory = saved?.customCatalogMemory?[Data(endpoint.utf8).base64EncodedString()]
+        let memory = saved?.customCatalogMemory?[Data(active.baseUrl.utf8).base64EncodedString()]
         let seen = memory?.seen.contains(id) == true
         let listed = currentCatalog(for: .custom, local: local).map { catalog in
             catalog.contains { $0.wireID == id }
@@ -501,9 +502,11 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         } else { next.defaults = value }
         if let route = value.choices[NativeLocalProviderKind.custom.rawValue],
            let endpoint = route.endpoint, let model = route.modelID,
-           let local = localStore, local.connections.contains(where: { $0.kind == .custom && $0.baseURL.utf8.elementsEqual(endpoint.utf8) }),
+           let local = localStore,
+           let connection = local.connections.first(where: { $0.kind == .custom && $0.baseURL.utf8.elementsEqual(endpoint.utf8) }),
+           let active = local.activeProvider(for: connection),
            currentCatalog(for: .custom, local: local)?.contains(where: { $0.wireID == Data(model.utf8) }) == true {
-            let routeKey = Data(endpoint.utf8).base64EncodedString()
+            let routeKey = Data(active.baseUrl.utf8).base64EncodedString()
             var memory = next.customCatalogMemory?[routeKey] ?? .init(seen: [], lastListed: [])
             let id = Data(model.utf8)
             if !memory.seen.contains(id) { memory.seen.append(id) }
@@ -583,8 +586,8 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         } else {
             if persistObservation, provider == .custom, let routeID, let local = localStore,
                local.catalogRouteID(for: .custom) == routeID,
-               let endpoint = local.connections.first(where: { $0.kind == .custom })?.baseURL,
-               var next = saved {
+               let connection = local.connections.first(where: { $0.kind == .custom }),
+               let endpoint = local.activeProvider(for: connection)?.baseUrl, var next = saved {
                 let routeKey = Data(endpoint.utf8).base64EncodedString()
                 let listed = Set(models.map(\.wireID))
                 let prior = next.customCatalogMemory?[routeKey] ?? .init(seen: [], lastListed: [])
@@ -662,13 +665,19 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
 
     /// One shared request per route. Opening the popover itself never calls this.
     func refreshLocalCatalog(for provider: NativeLocalProviderKind, local: NativeModelConnectionStore,
-                             detailModelID: String? = nil, persistObservation: Bool = true) async {
+                             detailModelID: String? = nil, persistObservation: Bool = true,
+                             onlyIfUnchecked: Bool = false) async {
         guard isLoaded, !provider.isSubscription, !local.pendingCredentials.contains(provider),
               let connection = local.connections.first(where: { $0.kind == provider }),
               let route = local.catalogRouteID(for: provider) else { return }
-        if loadingProviders.contains(provider), catalogRoutes[provider] == route { return }
+        if catalogRoutes[provider] == route {
+            if loadingProviders.contains(provider) { return }
+            if onlyIfUnchecked, catalogs[provider] != nil || catalogErrors[provider] != nil { return }
+        } else {
+            clearCatalog(provider)
+            catalogErrors[provider] = nil
+        }
         let request = UUID()
-        if catalogRoutes[provider] != route { clearCatalog(provider) }
         catalogRoutes[provider] = route
         catalogRequests[provider] = request
         setLoading(true, provider: provider)
@@ -693,7 +702,7 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         } catch {
             guard !Task.isCancelled, catalogRequests[provider] == request,
                   local.catalogRouteID(for: provider) == route else { return }
-            catalogFailed(provider, message: (error as? NativeModelConnectionError)?.localizedDescription ?? "Models could not be loaded. Try again.")
+            catalogFailed(provider, message: (error as? LocalizedError)?.errorDescription ?? "Models could not be loaded. Try again.")
         }
     }
     func configuration(local: NativeModelConnectionStore, chat key: NativeChatModelSelectionKey? = nil,

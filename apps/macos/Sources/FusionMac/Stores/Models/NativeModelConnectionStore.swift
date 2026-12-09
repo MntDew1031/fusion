@@ -114,7 +114,35 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     private var configurationRevision = UUID()
     /// Presentation freshness only; no credential or request-budget authority.
     private var catalogRouteRevisions: [NativeLocalProviderKind: UUID] = [:]
+    @ObservationIgnored private var catalogProviders: [NativeLocalProviderKind: NativeLocalModelProvider] = [:]
     func catalogRouteID(for kind: NativeLocalProviderKind) -> UUID? { catalogRouteRevisions[kind] }
+
+    private func refreshCatalogRoutes() {
+        for connection in connections where catalogRouteRevisions[connection.kind] != nil {
+            let kind = connection.kind
+            let active = catalogProvider(connection)
+            guard catalogProviders[kind] != active else { continue }
+            catalogProviders[kind] = active
+            catalogRouteRevisions[kind] = UUID()
+            discoveryRevisions[kind] = nil
+            verifiedAdvertisements = verifiedAdvertisements.filter { $0.key.kind != kind }
+            verifiedLiveProofs = verifiedLiveProofs.filter { !($0.key.kind == kind && $0.key.viaTailscale) }
+            liveProofAttempts = liveProofAttempts.filter { !($0.key.kind == kind && $0.key.viaTailscale) }
+            liveProofStateRevision = UUID()
+        }
+    }
+
+    private func catalogProvider(_ connection: NativeModelConnection) -> NativeLocalModelProvider? {
+        let catalog = NativeModelConnection(kind: connection.kind, baseURL: connection.baseURL, modelID: "catalog")
+        guard let provider = try? networkProvider(catalog, permitsFallback: false, refreshNetwork: false) else { return nil }
+        if provider.networkRoute?.path == .home, provider.networkRoute?.gatewayMAC != away.gateway?.rawValue { return nil }
+        return provider
+    }
+
+    func activeProvider(for connection: NativeModelConnection) -> NativeLocalModelProvider? {
+        guard connections.contains(where: { $0.kind == connection.kind && $0.baseURL == connection.baseURL }) else { return nil }
+        return try? networkProvider(connection, permitsFallback: false, refreshNetwork: false)
+    }
     @ObservationIgnored private var keys: [NativeLocalProviderKind: String] = [:]
     private(set) var pendingCredentials: Set<NativeLocalProviderKind> = []
     private(set) var keyFailures: Set<NativeLocalProviderKind> = []
@@ -186,7 +214,22 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         if let proofBindings { self.proofBindings = proofBindings }
         else if systemPersistence { self.proofBindings = KeychainNativeContextProofBindingVault() }
         else { self.proofBindings = EphemeralNativeContextProofBindingVault() }
+        self.away.onRouteChange = { [weak self] in self?.refreshCatalogRoutes() }
     }
+    var networkLocation: NativeNetworkLocation { away.location }
+    var canForceAway: Bool {
+        connections.contains { connection in
+            NativeAwayRouting.isHomeAddress(connection.baseURL) &&
+                NativeAwayRouting.tailscaleEndpoint(homeAddress: connection.baseURL,
+                    settings: away.settings(connection), kind: connection.kind) != nil
+        }
+    }
+
+    func selectNetworkLocation(_ location: NativeNetworkLocation) throws {
+        guard location != .away || canForceAway else { throw NativeAwayStateError.missingTailscaleAddress }
+        try away.selectLocation(location)
+    }
+    var isOnSavedHomeNetwork: Bool { away.homes.contains { $0.gatewayMAC == away.gateway } }
     var homeNetworks: [NativeHomeNetwork] { away.homes }
     var homeNetworkStatus: String { away.homeStatus }
 
@@ -239,11 +282,22 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         let policy: NativeModelNetworkRoute
         switch decision.route {
         case .home:
-            guard let gateway = away.gateway else { throw NativeAwayStateError.unavailable }
+            let gateway: NativeGatewayMAC
+            if away.location == .home {
+                // Selecting a destination does not authorise the current LAN. The
+                // socket still has to match a saved home before sending any bytes.
+                guard let savedHome = away.homes.first(where: { $0.gatewayMAC == away.gateway }) ?? away.homes.first else {
+                    throw NativeAwayStateError.homeNetworkRequired
+                }
+                gateway = savedHome.gatewayMAC
+            } else {
+                guard let current = away.gateway else { throw NativeAwayStateError.unavailable }
+                gateway = current
+            }
             let settings = away.settings(connection)
-            let fallback = permitsFallback && settings.mode == .automatic
-                ? settings.tailscaleAddress.flatMap { try? NativeAwayRouting.canonicalTailscaleAddress(
-                    $0, homeAddress: connection.baseURL, kind: connection.kind) } : nil
+            let fallback = permitsFallback && away.location == .automatic && settings.mode == .automatic
+                ? NativeAwayRouting.tailscaleEndpoint(homeAddress: connection.baseURL, settings: settings,
+                                                      kind: connection.kind) : nil
             policy = .init(path: .home, gatewayMAC: gateway.rawValue, fallbackBaseURL: fallback)
         case .tailscale:
             policy = .init(path: .tailscale)
@@ -290,7 +344,10 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         // Mark every captured partition unknown before publishing readiness; nil is
         // only a confirmed absent key after its read finishes.
         let hydration = preferencesFailed ? [] : connections
-        for connection in hydration { catalogRouteRevisions[connection.kind] = UUID() }
+        for connection in hydration {
+            catalogRouteRevisions[connection.kind] = UUID()
+            catalogProviders[connection.kind] = catalogProvider(connection)
+        }
         pendingCredentials = Set(hydration.map(\.kind))
         isLoaded = true
         for c in hydration {
@@ -365,14 +422,11 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             capacity = snapshot.connection.contextCapacity
         }
         let provider = try networkProvider(snapshot.connection, permitsFallback: snapshot.liveContextProof == nil)
-        let home = provider.networkRoute?.path != .tailscale
-        return .init(
-            provider: provider,
-            apiKey: snapshot.configuration.apiKey,
-            contextCapacity: home ? capacity : nil,
-            contextProofScope: home && NativeQwenContextNegotiation.localWorkerTargetLimit(for: snapshot.connection) != nil
-                ? proofScope(snapshot.connection, apiKey: snapshot.configuration.apiKey) : nil
-        )
+        let key = snapshot.configuration.apiKey
+        let awayContext = try awayChatContext(provider, manualLimit: snapshot.connection.customContextLimit, apiKey: key)
+        return .init(provider: provider, apiKey: key,
+                     contextCapacity: provider.networkRoute?.path == .tailscale ? awayContext.capacity : capacity,
+                     contextProofScope: provider.networkRoute?.path == .tailscale ? awayContext.scope : snapshot.configuration.contextProofScope)
     }
 
     /// Resolve a chat's reference against the saved route before attaching its key.
@@ -404,13 +458,49 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             if budget.evidence == .liveConfirmed { capacity = budget.resolution.capacity }
         }
         let provider = try networkProvider(connection, permitsFallback: proof == nil, refreshNetwork: refreshNetwork)
-        let home = provider.networkRoute?.path != .tailscale
-        return .init(provider: provider, apiKey: current.apiKey, contextCapacity: home ? capacity : nil,
+        let viaTailscale = provider.networkRoute?.path == .tailscale
+        let awayContext = try awayChatContext(provider, manualLimit: connection.customContextLimit, apiKey: current.apiKey)
+        return .init(provider: provider, apiKey: current.apiKey,
+                     contextCapacity: viaTailscale ? awayContext.capacity : capacity,
                      maximumTurnOutputTokens: choice.maximumTurnOutputTokens,
-                     contextProofScope: home && proofScope.targetLimit != nil ? proofScope : nil,
+                     contextProofScope: viaTailscale ? awayContext.scope : (proofScope.targetLimit != nil ? proofScope : nil),
                      supportsFunctionCalling: supportsFunctionCalling, supportsVision: supportsVision,
                      providerMaximumOutputTokens: providerMaximumOutputTokens,
                      requestedOutputOverrideTokens: requestedOutputOverrideTokens)
+    }
+
+    private func awayContextConnection(_ provider: NativeLocalModelProvider, manualLimit: Int?,
+                                       apiKey: String?) -> NativeModelConnection {
+        let scope = AdvertisementScope(kind: provider.kind, baseURL: provider.baseUrl, modelID: provider.modelId)
+        if let evidence = verifiedAdvertisements[scope], evidence.modelID.utf8.elementsEqual(provider.modelId.utf8),
+           evidence.credentialFingerprint == Self.credentialFingerprint(apiKey) {
+            return .verifiedAdvertised(customContextLimit: manualLimit, evidence: evidence, viaTailscale: true)
+        }
+        return .init(kind: provider.kind, baseURL: provider.baseUrl, modelID: provider.modelId,
+                     customContextLimit: manualLimit)
+    }
+
+    private func awayChatContext(_ provider: NativeLocalModelProvider, manualLimit: Int?, apiKey: String?)
+        throws -> (capacity: NativeModelContextCapacity?, scope: LiveProofScope?) {
+        guard provider.networkRoute?.path == .tailscale else { return (nil, nil) }
+        let connection = awayContextConnection(provider, manualLimit: manualLimit, apiKey: apiKey)
+        let scope = proofScope(connection, apiKey: apiKey, viaTailscale: true)
+        _ = liveProofStateRevision
+        guard scope.targetLimit != nil,
+              let proof = verifiedLiveProofs[scope] else {
+            // Do not borrow a Home advertisement or live proof on the away route.
+            let reported = connection.advertisedContextLimit.map {
+                NativeModelContextCapacity.resolve(manual: nil, advertised: $0)
+            }
+            return (reported, nil)
+        }
+        let budget = try NativeQwenContextNegotiation.workerBudget(for: connection, liveProof: proof, viaTailscale: true)
+        return (budget.resolution.capacity, scope)
+    }
+
+    func contextVerificationConnection(_ saved: NativeModelConnection) -> NativeModelConnection {
+        guard let provider = activeProvider(for: saved), provider.networkRoute?.path == .tailscale else { return saved }
+        return awayContextConnection(provider, manualLimit: saved.customContextLimit, apiKey: keys[saved.kind])
     }
 
     /// Returns the current Local Worker budget without exposing a provider
@@ -463,12 +553,18 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         guard localWorkerReservations.isEmpty else { throw NativeModelConnectionError.busy }
         let snapshot = try runConfigurationSnapshot(for: .litellm)
         let provider = try networkProvider(snapshot.connection, permitsFallback: false)
-        guard provider.networkRoute?.path != .tailscale else { throw NativeAwayStateError.verifyAtHome }
-        let routed = NativeModelRunConfigurationSnapshot(revision: snapshot.revision, connection: snapshot.connection,
-            configuration: .init(provider: provider, apiKey: snapshot.configuration.apiKey,
-                contextCapacity: snapshot.configuration.contextCapacity, contextProofScope: snapshot.configuration.contextProofScope),
-            liveContextProof: snapshot.liveContextProof)
-        let scope = proofScope(snapshot.connection, apiKey: snapshot.configuration.apiKey)
+        let key = snapshot.configuration.apiKey
+        let viaTailscale = provider.networkRoute?.path == .tailscale
+        let connection = viaTailscale
+            ? awayContextConnection(provider, manualLimit: snapshot.connection.customContextLimit, apiKey: key)
+            : snapshot.connection
+        let scope = proofScope(connection, apiKey: key, viaTailscale: viaTailscale)
+        let routed = NativeModelRunConfigurationSnapshot(revision: snapshot.revision, connection: connection,
+            configuration: .init(provider: provider, apiKey: key,
+                                 contextCapacity: connection.contextCapacity(viaTailscale: viaTailscale),
+                                 contextProofScope: scope),
+            liveContextProof: nil)
+        let routeID = catalogRouteID(for: .litellm)
         let attempt = UUID()
         verifiedLiveProofs.removeValue(forKey: scope)
         liveProofAttempts[scope] = attempt
@@ -478,9 +574,10 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         }
         let proof: NativeModelContextLiveProof
         do {
-            try await retireContextProof(for: .litellm, invalidatingAttempts: false)
+            if !viaTailscale { try await retireContextProof(for: .litellm, invalidatingAttempts: false) }
             try Task.checkCancellation()
-            guard configurationRevision == snapshot.revision, liveProofAttempts[scope] == attempt else {
+            guard configurationRevision == snapshot.revision, liveProofAttempts[scope] == attempt,
+                  catalogRouteID(for: .litellm) == routeID else {
                 throw NativeModelConnectionError.busy
             }
             proof = try await contextProbe.prove(routed)
@@ -499,12 +596,11 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
               current.revision == snapshot.revision,
               current.connection == snapshot.connection,
               current.configuration.provider == snapshot.configuration.provider,
-              current.configuration.apiKey == snapshot.configuration.apiKey,
-              proof.matches(
-                  kind: snapshot.connection.kind,
-                  baseURL: snapshot.connection.baseURL,
-                  modelID: snapshot.connection.modelID
-              ) else {
+              current.configuration.apiKey == key,
+              try networkProvider(current.connection, permitsFallback: false) == provider,
+              catalogRouteID(for: .litellm) == routeID,
+              proof.viaTailscale == viaTailscale,
+              proof.matches(kind: connection.kind, baseURL: connection.baseURL, modelID: connection.modelID) else {
             if liveProofAttempts[scope] == attempt {
                 liveProofAttempts.removeValue(forKey: scope)
                 verifiedLiveProofs.removeValue(forKey: scope)
@@ -512,14 +608,23 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             }
             throw NativeModelConnectionError.busy
         }
-        let record = try NativePersistedContextProof(connection: snapshot.connection, proof: proof)
+        // The durable binding belongs to the saved Home connection. Away proof
+        // stays in memory with its own exact endpoint, model and key fingerprint.
+        if viaTailscale {
+            verifiedLiveProofs[scope] = proof
+            liveProofStateRevision = UUID()
+            return proof
+        }
+        let record = try NativePersistedContextProof(connection: connection, proof: proof)
         do {
             try await proofBindings.save(record, credentialFingerprint: scope.credentialFingerprint)
             try Task.checkCancellation()
             guard configurationRevision == snapshot.revision, liveProofAttempts[scope] == attempt,
                   let current = try? runConfigurationSnapshot(for: .litellm),
                   current.connection == snapshot.connection,
-                  current.configuration.apiKey == snapshot.configuration.apiKey else {
+                  current.configuration.apiKey == snapshot.configuration.apiKey,
+                  try networkProvider(current.connection, permitsFallback: false) == provider,
+                  catalogRouteID(for: .litellm) == routeID else {
                 throw NativeModelConnectionError.busy
             }
             try persistContextProof(record)
@@ -612,6 +717,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         defer {
             changing = false
             catalogRouteRevisions[kind] = UUID()
+            catalogProviders[kind] = connections.first { $0.kind == kind }.flatMap(catalogProvider)
             configurationRevision = UUID()
             liveProofAttempts.removeAll()
             liveProofStateRevision = UUID()
@@ -692,8 +798,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         let endpoint = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind)
         let discoveryConnection = NativeModelConnection(kind: kind, baseURL: endpoint, modelID: "catalog")
         let provider = try networkProvider(discoveryConnection, permitsFallback: false)
-        guard provider.networkRoute?.path != .tailscale,
-              let host = URLComponents(string: endpoint)?.host,
+        let activeEndpoint = provider.baseUrl
+        let viaTailscale = provider.networkRoute?.path == .tailscale
+        guard let host = URLComponents(string: activeEndpoint)?.host,
               !NativeAwayRouting.isLocalDNSHost(host) else {
             throw NativeAwayStateError.catalogUnavailable
         }
@@ -709,6 +816,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         } else { previous = nil }
         let key = try resolvedKey(update: apiKeyUpdate, previous: previous)
         try Task.checkCancellation()
+        guard try networkProvider(discoveryConnection, permitsFallback: false) == provider else {
+            throw NativeModelConnectionError.cancelled
+        }
         let revision = UUID()
         discoveryRevisions[kind] = revision
         verifiedAdvertisements = verifiedAdvertisements.filter { $0.key.kind != kind }
@@ -717,30 +827,36 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             let gate = provider.networkRoute.map { NativeRouteAdmission.gate($0, network: network) }
             if let gate {
                 guard let client = catalog as? NativeModelCatalogClient else { throw NativeAwayStateError.catalogUnavailable }
-                discovered = try await client.discoveredModels(kind: kind, baseURL: endpoint, apiKey: key, gate: gate)
+                discovered = try await client.discoveredModels(kind: kind, baseURL: activeEndpoint, apiKey: key,
+                    gate: gate, viaTailscale: viaTailscale)
             } else {
-                discovered = try await catalog.discoveredModels(kind: kind, baseURL: endpoint, apiKey: key)
+                discovered = try await catalog.discoveredModels(kind: kind, baseURL: activeEndpoint, apiKey: key)
             }
             try Task.checkCancellation()
             if kind == .ollama, discoveryRevisions[kind] == revision, let detailModelID,
                let index = discovered.firstIndex(where: { $0.id.utf8.elementsEqual(detailModelID.utf8) }) {
                 let details: NativeDiscoveredModel?
                 if let client = catalog as? NativeModelCatalogClient {
-                    details = try? await client.modelDetails(kind: kind, baseURL: endpoint, apiKey: key,
-                                                              modelID: detailModelID, gate: gate)
+                    details = try? await client.modelDetails(kind: kind, baseURL: activeEndpoint, apiKey: key,
+                        modelID: detailModelID, gate: gate, viaTailscale: viaTailscale)
                 } else {
-                    details = try? await catalog.modelDetails(kind: kind, baseURL: endpoint, apiKey: key, modelID: detailModelID)
+                    details = try? await catalog.modelDetails(kind: kind, baseURL: activeEndpoint, apiKey: key, modelID: detailModelID)
                 }
                 try Task.checkCancellation()
                 if let details, details.id.utf8.elementsEqual(detailModelID.utf8) { discovered[index] = details }
             }
+            guard try networkProvider(discoveryConnection, permitsFallback: false) == provider else {
+                throw NativeModelConnectionError.cancelled
+            }
+            // A newer lookup on the same route owns the advertised evidence.
+            // Each caller still receives its own catalog result.
             guard discoveryRevisions[kind] == revision else { return discovered }
             for model in discovered {
                 guard case .advertised(let limit) = model.contextAdvertisement else { continue }
-                let scope = AdvertisementScope(kind: kind, baseURL: endpoint, modelID: model.id)
+                let scope = AdvertisementScope(kind: kind, baseURL: activeEndpoint, modelID: model.id)
                 verifiedAdvertisements[scope] = .init(
                     kind: kind,
-                    baseURL: endpoint,
+                    baseURL: activeEndpoint,
                     modelID: model.id,
                     limit: limit,
                     credentialFingerprint: Self.credentialFingerprint(key)
@@ -763,14 +879,18 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     @discardableResult
     func invalidateContextProof(for configuration: NativeModelConfiguration) async throws -> Bool {
         guard let scope = configuration.contextProofScope,
-              let connection = connections.first(where: { $0.kind == scope.kind }),
-              proofScope(connection, apiKey: keys[scope.kind]) == scope,
-              // Stable provider identity: the one-request home lease is not part of it. A Tailscale
-              // request carries another address and no proof scope, so it can never match.
-              configuration.provider.withoutNetworkRoute == connection.provider,
+              let saved = connections.first(where: { $0.kind == scope.kind }),
+              Self.credentialFingerprint(keys[scope.kind]) == scope.credentialFingerprint,
               Self.credentialFingerprint(configuration.apiKey) == scope.credentialFingerprint,
+              (configuration.provider.networkRoute?.path == .tailscale) == scope.viaTailscale,
+              configuration.provider.baseUrl == scope.baseURL,
+              configuration.provider.modelId.utf8.elementsEqual(scope.modelID.utf8),
               verifiedLiveProofs[scope] != nil || liveProofAttempts[scope] != nil ||
                 localWorkerReservations.values.contains(where: { $0.scope == scope }) else { return false }
+        if !scope.viaTailscale {
+            guard configuration.provider.withoutNetworkRoute == saved.provider,
+                  proofScope(saved, apiKey: keys[scope.kind]) == scope else { return false }
+        }
         // Withdraw an overlapping probe before the first await so its later success cannot restore authority.
         verifiedLiveProofs.removeValue(forKey: scope)
         liveProofAttempts.removeValue(forKey: scope)
@@ -779,17 +899,17 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         }
         liveProofStateRevision = UUID()
         errorMessage = "The request hit a context limit. Fusion withdrew this route's verification and is using its conservative budget. Verify Context Capacity again before sending larger requests."
-        try await retireContextProof(for: scope.kind)
+        if !scope.viaTailscale { try await retireContextProof(for: scope.kind) }
         return true
     }
 
-    private func proofScope(_ connection: NativeModelConnection, apiKey: String?) -> LiveProofScope {
-        let output = try? NativeChatContextBudgetPolicy.resolve(connection.contextCapacity, purpose: .localWorker)
+    private func proofScope(_ connection: NativeModelConnection, apiKey: String?, viaTailscale: Bool = false) -> LiveProofScope {
+        let output = try? NativeChatContextBudgetPolicy.resolve(connection.contextCapacity(viaTailscale: viaTailscale), purpose: .localWorker)
         return .init(kind: connection.kind, baseURL: connection.baseURL, modelID: connection.modelID,
             manualTarget: connection.customContextLimit,
-            targetLimit: NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection),
+            targetLimit: NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection, viaTailscale: viaTailscale),
             requestedOutputTokens: output?.maximumOutputTokens ?? 0,
-            credentialFingerprint: Self.credentialFingerprint(apiKey))
+            credentialFingerprint: Self.credentialFingerprint(apiKey), viaTailscale: viaTailscale)
     }
 
     private func observeLiveProof(for scope: LiveProofScope) {

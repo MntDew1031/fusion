@@ -243,6 +243,7 @@ actor NativeChatFolderStore {
         var sourceRevision: UInt64? = nil
         var target: NativeChatMessageRecord? = nil
         var submitted: NativeChatMessageRecord? = nil
+        var preservingSourceHistory: Bool? = nil
     }
     private struct Owner: Codable { let schemaVersion: Int; let ownerID: LocalProfileID }
     private struct SyncEnrollment: Codable { let schemaVersion: Int; let ownerID: LocalProfileID }
@@ -447,16 +448,18 @@ actor NativeChatFolderStore {
         }
     }
 
-    /// Copy an inert transcript through any selected message into a new chat.
+    /// Copy a transcript through a selected message, or keep a Side Chat from its exact source head.
     func clonePrefixThroughMessage(sourceThreadID: UUID, target: NativeChatMessageRecord,
                                    expectedSourceRevision: UInt64, metadata: NativeChatFolderMetadata,
-                                   operationID: UUID, appending messages: [NativeChatMessageRecord] = []) throws
+                                   operationID: UUID, appending messages: [NativeChatMessageRecord] = [],
+                                   preservingSourceHistory: Bool = false) throws
         -> NativeChatFolderSnapshot {
         let additions = messages.map { NativeChatFolderTransaction(id: $0.id, messages: [$0],
             updatedAtMilliseconds: max($0.createdAtMilliseconds, metadata.updatedAtMilliseconds)) }
         let bound = try bindPublication(metadata, operationID: operationID,
             intent: PublicationIntent(kind: "clone-through-message", metadata: unbound(metadata),
-                sourceThreadID: sourceThreadID, sourceRevision: expectedSourceRevision, target: target),
+                sourceThreadID: sourceThreadID, sourceRevision: expectedSourceRevision, target: target,
+                preservingSourceHistory: preservingSourceHistory ? true : nil),
             records: additions)
         return try withRoot { root in
             if let replay = try publicationReplay(root, metadata: bound) { return replay }
@@ -470,9 +473,31 @@ actor NativeChatFolderStore {
                 let rolling = metadata.lineage?.kind == .retry && sourceRolling?.throughMessageID == target.id
                     ? nil : sourceRolling
                 var cursor: Int64 = 0
+                var appended = additions.makeIterator()
+                if preservingSourceHistory {
+                    var lastMessage: NativeChatMessageRecord?
+                    return try publish(root, metadata: bound, rolling: rolling, cancelBeforePublication: true) {
+                        try Task.checkCancellation()
+                        guard cursor < current.committedBytes else {
+                            guard let lastMessage, try self.encode(lastMessage) == self.encode(target) else {
+                                throw NativeChatLibraryError.staleThread
+                            }
+                            return appended.next()
+                        }
+                        let (data, next) = try self.forwardLine(log, at: cursor, end: current.committedBytes)
+                        cursor = next
+                        let record = try self.decode(data, id: sourceThreadID).transaction
+                        lastMessage = record.messages.last ?? lastMessage
+                        // Tool observations and response state are historical. Mutation
+                        // receipts from the source cannot authorize or replay child writes.
+                        return NativeChatFolderTransaction(id: record.id, messages: record.messages,
+                            executions: record.executions, responseStates: record.responseStates,
+                            toolRecords: record.toolRecords, updatedAtMilliseconds: record.updatedAtMilliseconds,
+                            toolHistoryVersion: record.toolHistoryVersion)
+                    }
+                }
                 var pending: [NativeChatMessageRecord] = []
                 var found = false
-                var appended = additions.makeIterator()
                 return try publish(root, metadata: bound, rolling: rolling,
                     cancelBeforePublication: true) {
                     try Task.checkCancellation()

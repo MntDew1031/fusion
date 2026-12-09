@@ -36,6 +36,8 @@ struct NativeHomeNetwork: Codable, Equatable, Identifiable, Sendable {
 
 enum NativeAwayMode: String, Codable, CaseIterable, Sendable { case off, ask, automatic }
 
+enum NativeNetworkLocation: String, Codable, CaseIterable, Sendable { case automatic, home, away }
+
 struct NativeAwaySettings: Codable, Equatable, Sendable {
     var tailscaleAddress: String?
     var mode: NativeAwayMode
@@ -71,16 +73,23 @@ enum NativeAwayRouting {
     static func decision(
         homeAddress: String, settings: NativeAwaySettings, savedHomes: [NativeHomeNetwork],
         gatewayMAC: NativeGatewayMAC?, consent: NativeAwayConsent? = nil,
-        kind: NativeLocalProviderKind = .custom
+        kind: NativeLocalProviderKind = .custom, location: NativeNetworkLocation = .automatic
     ) -> NativeAwayRouteDecision {
-        guard isHomeAddress(homeAddress), !savedHomes.isEmpty else {
+        guard isHomeAddress(homeAddress) else { return .init(route: .home, baseURL: homeAddress) }
+        if location == .away {
+            guard let tailnet = tailscaleEndpoint(homeAddress: homeAddress, settings: settings, kind: kind) else {
+                return .init(route: .unavailable, baseURL: nil)
+            }
+            return .init(route: .tailscale, baseURL: tailnet)
+        }
+        if location == .home || savedHomes.isEmpty {
             return .init(route: .home, baseURL: homeAddress)
         }
         if let gatewayMAC, savedHomes.contains(where: { $0.gatewayMAC == gatewayMAC }) {
             return .init(route: .home, baseURL: homeAddress)
         }
-        guard settings.mode != .off, let address = settings.tailscaleAddress,
-              let tailscale = try? canonicalTailscaleAddress(address, homeAddress: homeAddress, kind: kind) else {
+        guard settings.mode != .off,
+              let tailscale = tailscaleEndpoint(homeAddress: homeAddress, settings: settings, kind: kind) else {
             return .init(route: .unavailable, baseURL: nil)
         }
         if settings.mode == .ask {
@@ -91,6 +100,11 @@ enum NativeAwayRouting {
             }
         }
         return .init(route: .tailscale, baseURL: tailscale)
+    }
+
+    static func tailscaleEndpoint(homeAddress: String, settings: NativeAwaySettings, kind: NativeLocalProviderKind) -> String? {
+        guard let address = settings.tailscaleAddress else { return nil }
+        return try? canonicalTailscaleAddress(address, homeAddress: homeAddress, kind: kind)
     }
 
     static func canonicalTailscaleAddress(_ input: String, homeAddress: String, kind: NativeLocalProviderKind) throws -> String {
@@ -180,12 +194,12 @@ struct NativeNetworkObservation: Sendable {
     /// This Mac's Tailscale addresses: 100.64.0.0/10 on a utun interface that also carries
     /// Tailscale's fd7a:115c:a1e0::/48 address. Other VPNs also use utun and may use 100.64.0.0/10,
     /// but not Tailscale's IPv6 prefix.
-    static func tailscaleAddresses(_ interfaces: [String: [String]]) -> [String] {
+    static func tailscaleAddresses(_ interfaces: [String: [String]], allowIPv6: Bool = false) -> [String] {
         interfaces.filter { name, addresses in
             name.hasPrefix("utun") && name.count > 4 && name.dropFirst(4).allSatisfy { $0.isASCII && $0.isNumber } &&
                 addresses.contains { NativeAwayRouting.isTailscaleAddress($0, allowIPv6: true) && $0.contains(":") }
         }
-        .flatMap(\.value).filter { NativeAwayRouting.isTailscaleAddress($0) }
+        .flatMap(\.value).filter { NativeAwayRouting.isTailscaleAddress($0, allowIPv6: allowIPv6) }
     }
 
     static func systemInterfaces() -> [String: [String]] {
@@ -220,7 +234,7 @@ enum NativeRouteAdmission {
                 guard let facts else { return true }
                 return interfaces[gateway.interface]?.contains(facts.local) == true
             case .tailscale:
-                let mine = NativeNetworkObservation.tailscaleAddresses(interfaces)
+                let mine = NativeNetworkObservation.tailscaleAddresses(interfaces, allowIPv6: true)
                 guard !mine.isEmpty else { return false }
                 guard let facts else { return true }
                 return mine.contains(facts.local) && NativeAwayRouting.isTailscaleAddress(facts.remote, allowIPv6: true)

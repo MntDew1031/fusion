@@ -126,6 +126,7 @@ struct NativeModelContextProbe: NativeModelContextProbing {
     func prove(_ snapshot: NativeModelRunConfigurationSnapshot) async throws -> NativeModelContextLiveProof {
         let connection = snapshot.connection
         let configuration = snapshot.configuration
+        let viaTailscale = configuration.provider.networkRoute?.path == .tailscale
         guard connection.kind == .litellm,
               NativeQwenContextNegotiation.supportsModel(connection.modelID),
               connection.provider == configuration.provider.withoutNetworkRoute,
@@ -133,7 +134,7 @@ struct NativeModelContextProbe: NativeModelContextProbing {
               !configuration.supportsSubscriptionWorkspaceReads,
               !configuration.supportsSubscriptionWorkspaceMutations,
               !configuration.supportsSubscriptionWorkspaceCommands,
-              let targetLimit = NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection),
+              let targetLimit = NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection, viaTailscale: viaTailscale),
               let endpoint = URL(string: connection.baseURL + "/chat/completions"),
               let host = endpoint.host, !NativeAwayRouting.isLocalDNSHost(host) else {
             throw NativeModelContextProbeError.unavailable
@@ -241,7 +242,8 @@ struct NativeModelContextProbe: NativeModelContextProbing {
                             modelID: connection.modelID,
                             serverObservedInputTokens: final.serverObservedInputTokens,
                             requestedOutputTokens: Self.outputReserve,
-                            preservedBoundaryMarkers: true
+                            preservedBoundaryMarkers: true,
+                            viaTailscale: viaTailscale
                         )
                     } catch {
                         throw NativeModelContextProbeError.insufficientCoverage
@@ -357,8 +359,16 @@ struct NativeModelContextProbe: NativeModelContextProbing {
         do {
             Self.logger.notice("Qwen probe attempt repeats=\(repeats, privacy: .public) outputReserve=\(requestedOutputTokens, privacy: .public)")
             if let route = configuration.provider.networkRoute {
-                response = try await routed.send(request, maximumResponseBytes: Self.maximumResponseBytes,
-                                                 gate: NativeRouteAdmission.gate(route, network: network))
+                let gate = NativeRouteAdmission.gate(route, network: network)
+                if route.path == .tailscale {
+                    guard let admitted = routed as? NativeAdmittedHTTPTransport else {
+                        throw NativeAwayStateError.unavailable
+                    }
+                    response = try await admitted.send(request, maximumResponseBytes: Self.maximumResponseBytes,
+                                                       gate: gate, viaTailscale: true)
+                } else {
+                    response = try await routed.send(request, maximumResponseBytes: Self.maximumResponseBytes, gate: gate)
+                }
             } else {
                 response = try await transport.send(request, maximumResponseBytes: Self.maximumResponseBytes)
             }

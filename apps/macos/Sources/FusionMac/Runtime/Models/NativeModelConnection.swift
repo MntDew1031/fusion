@@ -36,13 +36,14 @@ enum NativeQwenContextNegotiation {
         kind: NativeLocalProviderKind,
         baseURL: String,
         modelID: String,
-        advertisedLimit: Int?
+        advertisedLimit: Int?,
+        viaTailscale: Bool = false
     ) -> NativeModelContextAdvertisement {
         guard let advertisedLimit else { return .absent }
         guard kind == .litellm,
               supportsModel(modelID),
               NativeModelEndpoint.validContextLimit(advertisedLimit),
-              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind),
+              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale),
               canonical == baseURL else {
             return .ambiguous
         }
@@ -52,12 +53,13 @@ enum NativeQwenContextNegotiation {
     /// Returns the one configured target that a marker-verified local probe may
     /// attempt for the exact Qwen LiteLLM route. A manual value is only a probe
     /// target: it does not change the worker's conservative budget by itself.
-    static func localWorkerTargetLimit(for connection: NativeModelConnection) -> Int? {
+    static func localWorkerTargetLimit(for connection: NativeModelConnection, viaTailscale: Bool = false) -> Int? {
         guard connection.kind == .litellm,
               supportsModel(connection.modelID),
               let canonical = try? NativeModelEndpoint.canonicalBaseURL(
                   connection.baseURL,
-                  kind: connection.kind
+                  kind: connection.kind,
+                  allowTailscaleName: viaTailscale
               ),
               canonical == connection.baseURL else {
             return nil
@@ -72,7 +74,8 @@ enum NativeQwenContextNegotiation {
                   kind: connection.kind,
                   baseURL: connection.baseURL,
                   modelID: connection.modelID,
-                  advertisedLimit: advertised
+                  advertisedLimit: advertised,
+                  viaTailscale: viaTailscale
               ) == .advertised(advertised) else {
             return nil
         }
@@ -122,6 +125,7 @@ struct NativeModelContextLiveProof: Sendable, Equatable {
     let serverObservedInputTokens: Int
     let requestedOutputTokens: Int
     let provenContextLimit: Int
+    let viaTailscale: Bool
 
     init(
         kind: NativeLocalProviderKind,
@@ -129,7 +133,8 @@ struct NativeModelContextLiveProof: Sendable, Equatable {
         modelID: String,
         serverObservedInputTokens: Int,
         requestedOutputTokens: Int,
-        preservedBoundaryMarkers: Bool
+        preservedBoundaryMarkers: Bool,
+        viaTailscale: Bool = false
     ) throws {
         guard !kind.isSubscription,
               NativeModelEndpoint.validModelID(modelID),
@@ -140,7 +145,7 @@ struct NativeModelContextLiveProof: Sendable, Equatable {
         }
         let canonicalBaseURL: String
         do {
-            canonicalBaseURL = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind)
+            canonicalBaseURL = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale)
         } catch {
             throw NativeModelContextLiveProofError.invalidScope
         }
@@ -156,11 +161,12 @@ struct NativeModelContextLiveProof: Sendable, Equatable {
         self.serverObservedInputTokens = serverObservedInputTokens
         self.requestedOutputTokens = requestedOutputTokens
         self.provenContextLimit = provenContextLimit
+        self.viaTailscale = viaTailscale
     }
 
     func matches(kind: NativeLocalProviderKind, baseURL: String, modelID: String) -> Bool {
         guard self.kind == kind, self.modelID == modelID,
-              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind) else {
+              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale) else {
             return false
         }
         return canonical == canonicalBaseURL
@@ -205,9 +211,10 @@ struct NativeModelContextCapacity: Codable, Sendable, Equatable {
         kind: NativeLocalProviderKind,
         baseURL: String,
         modelID: String,
-        requestedOutputTokens: Int
+        requestedOutputTokens: Int,
+        viaTailscale: Bool = false
     ) -> Bool {
-        guard let liveProof,
+        guard let liveProof, liveProof.viaTailscale == viaTailscale,
               liveProof.matches(kind: kind, baseURL: baseURL, modelID: modelID),
               (64...NativeRuntimeProtocolV3.maximumContextOutputTokens).contains(requestedOutputTokens),
               requestedOutputTokens < limit,
@@ -439,12 +446,14 @@ struct NativeModelConnection: Codable, Identifiable, Equatable, Sendable {
     var provider: NativeLocalModelProvider {
         .init(kind: kind, providerId: kind.rawValue, modelId: modelID, baseUrl: baseURL)
     }
-    var contextCapacity: NativeModelContextCapacity {
+    var contextCapacity: NativeModelContextCapacity { contextCapacity(viaTailscale: false) }
+
+    func contextCapacity(viaTailscale: Bool) -> NativeModelContextCapacity {
         // Invalid, public, noncanonical, and subscription routes cannot turn either
         // persisted field into request-budget authority. Saved production connections
         // are canonicalized earlier; this repeat check protects decoded/direct values.
         guard !kind.isSubscription,
-              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind),
+              let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale),
               canonical == baseURL else {
             return NativeModelContextCapacity.resolve(
                 manual: nil,
@@ -483,20 +492,23 @@ struct NativeModelConnection: Codable, Identifiable, Equatable, Sendable {
     /// its active serving context for ordinary chat. The worker still requires the LiteLLM proof.
     static func verifiedAdvertised(
         customContextLimit: Int?,
-        evidence: NativeVerifiedModelContextAdvertisement
+        evidence: NativeVerifiedModelContextAdvertisement,
+        viaTailscale: Bool = false
     ) -> NativeModelConnection {
         let advertisement: NativeModelContextAdvertisement
         if evidence.kind == .llamacpp,
            NativeModelEndpoint.validModelID(evidence.modelID),
            NativeModelEndpoint.validContextLimit(evidence.limit),
-           (try? NativeModelEndpoint.canonicalBaseURL(evidence.baseURL, kind: .llamacpp)) == evidence.baseURL {
+           (try? NativeModelEndpoint.canonicalBaseURL(evidence.baseURL, kind: .llamacpp,
+                allowTailscaleName: viaTailscale)) == evidence.baseURL {
             advertisement = .advertised(evidence.limit)
         } else {
             advertisement = NativeQwenContextNegotiation.trustedAdvertisement(
                 kind: evidence.kind,
                 baseURL: evidence.baseURL,
                 modelID: evidence.modelID,
-                advertisedLimit: evidence.limit
+                advertisedLimit: evidence.limit,
+                viaTailscale: viaTailscale
             )
         }
         let trust: AdvertisedContextTrust

@@ -894,12 +894,16 @@ final class NativeChatPaneStoreTests: XCTestCase {
         let request = try await runtime.nextRequest()
         await runtime.emit(.delta("Keep this unfinished answer."), requestID: request.requestID)
         try await eventually { pane.streamingResponse == "Keep this unfinished answer." }
-        await runtime.fail(.runtimeFailure(code: "claude-text-provider-result", message: ""), requestID: request.requestID)
+        let errorText = "Synthetic Claude API error shown in the originating chat."
+        let failure = NativeClaudeReportedAPIError(failure: NativeClaudeTextFailure.providerResult.error,
+                                                   content: [["type": "text", "text": errorText]])
+        await runtime.fail(failure, requestID: request.requestID)
         try await eventually { pane.state == .failed }
         await pane.drain().value
         let drained = await library.drain(threadID: thread.id)
         XCTAssertTrue(drained)
-        XCTAssertEqual(pane.errorMessage, NativeRuntimeFailurePresentation.message(code: "claude-text-provider-result"))
+        XCTAssertEqual(pane.errorMessage, errorText)
+        XCTAssertTrue(pane.isRetryLastResponseAvailable)
         let saved = try XCTUnwrap(library.thread(id: thread.id))
         XCTAssertEqual(saved.messages.map(\.role), [.user])
         XCTAssertEqual(saved.executions.map(\.status), [.error])
@@ -910,6 +914,7 @@ final class NativeChatPaneStoreTests: XCTestCase {
             return false
         })
         let bytes = try fixture.rootBytes()
+        XCTAssertFalse(bytes.values.contains { String(decoding: $0, as: UTF8.self).contains(errorText) })
         let reloaded = NativeChatLibraryService(ownerID: fixture.owner,
             profile: ChatCleanupTestProfile(fixture.owner), storage: storage)
         await reloaded.load()
@@ -3215,6 +3220,10 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
         streams[requestID]?.yield(event)
         if case .completed = event { streams.removeValue(forKey: requestID)?.finish() }
         if case .fileProposal = event { streams.removeValue(forKey: requestID)?.finish() }
+    }
+
+    func fail(_ error: NativeClaudeReportedAPIError, requestID: String) {
+        streams.removeValue(forKey: requestID)?.finish(throwing: error)
     }
 
     func fail(_ error: NativeRuntimeError, requestID: String) {

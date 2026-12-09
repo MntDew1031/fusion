@@ -300,12 +300,9 @@ struct ModelsSettingsView: View {
     }
 
     private var qwenCapacityVerificationState: NativeQwenCapacityVerificationControlState {
-        .init(
-            kind: savedQwenWorkerRoute?.kind,
-            modelID: savedQwenWorkerRoute?.modelID,
-            customContextLimit: savedQwenWorkerRoute?.customContextLimit,
-            advertisedContextLimit: savedQwenWorkerRoute?.advertisedContextLimit
-        )
+        let route = savedQwenWorkerRoute.map(connections.contextVerificationConnection)
+        return .init(kind: route?.kind, modelID: route?.modelID, customContextLimit: route?.customContextLimit,
+                     advertisedContextLimit: route?.advertisedContextLimit)
     }
 
     /// The action may remain visible while the saved route refreshes its
@@ -420,6 +417,24 @@ struct ModelsSettingsView: View {
                 }
             }
             Section("Home networks") {
+                Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in
+                    do { try connections.selectNetworkLocation(location) }
+                    catch { status = error.localizedDescription; failed = true }
+                })) {
+                    Text("Automatic").tag(NativeNetworkLocation.automatic)
+                    Text("Home").tag(NativeNetworkLocation.home)
+                    Text("Away").tag(NativeNetworkLocation.away).disabled(!connections.canForceAway)
+                }
+                .disabled(!connections.isLoaded)
+                .accessibilityIdentifier("models.away.networkLocation")
+                if !connections.canForceAway {
+                    Text("Save a Tailscale address to choose Away.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if connections.networkLocation == .home && !connections.isOnSavedHomeNetwork {
+                    Text("Connect to a saved home network to use your Home address.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button("This is my home network") {
                     homeLabel = "Home"
                     showsSaveHome = true
@@ -586,6 +601,11 @@ struct ModelsSettingsView: View {
         .onChange(of: draft.kind) { _, _ in loadModelLimits() }
         .onChange(of: draft.baseURL) { _, _ in loadModelLimits() }
         .onChange(of: draft.modelID) { _, _ in loadModelLimits() }
+        .onChange(of: connections.catalogRouteID(for: draft.kind)) {
+            guard !isSaving else { return }
+            cancelOperation()
+            clearCatalog()
+        }
         .alert("Save current home network", isPresented: $showsSaveHome) {
             TextField("Short label", text: $homeLabel)
             Button("Save") { saveCurrentHome() }
@@ -621,7 +641,7 @@ struct ModelsSettingsView: View {
         if qwenCapacityVerificationState.displaysControl {
             Button("Verify Context Capacity", systemImage: "checkmark.seal", action: verifyQwenWorkerCapacity)
                 .disabled(isWorking || !connections.isLoaded || !qwenCapacityVerificationState.enablesVerification)
-                .help("Verifies capacity for chat and Local Worker on the saved LiteLLM Qwen route. Sends only synthetic text and can occupy the node for several minutes; no project text, tools, browser state, or account content is sent.")
+                .help("Verifies the active LiteLLM Qwen address for chats. Local Worker uses the Home verification. The check sends synthetic text and can take several minutes.")
         }
         if let prerequisiteText = qwenCapacityVerificationState.prerequisiteText {
             Text(prerequisiteText)
@@ -707,7 +727,7 @@ struct ModelsSettingsView: View {
                     failed = false
                 } else {
                     testedConnection = nil
-                    status = (error as? NativeModelConnectionError)?.errorDescription ?? "The model server could not be reached. Check the connection and try again."
+                    status = (error as? LocalizedError)?.errorDescription ?? "The model server could not be reached. Check the connection and try again."
                     failed = true
                 }
             }
@@ -762,7 +782,10 @@ struct ModelsSettingsView: View {
                 guard !Task.isCancelled, operationID == id else { return }
                 let policy = try NativeChatContextBudgetPolicy.resolve(
                     connections.chatConfiguration(for: .litellm).contextCapacity, purpose: .conversation)
-                status = "Verified Context Capacity: \(proof.provenContextLimit.formatted()) total tokens; chat can plan about \(policy.budget.maximumEstimatedInputTokens.formatted()) input tokens. Verification is saved across restarts and route selection until this route changes or the provider rejects its context."
+                let duration = proof.viaTailscale
+                    ? "Tailscale verification lasts until the route changes or Fusion quits."
+                    : "Verification is saved across restarts until this connection changes or the server rejects its context."
+                status = "Verified Context Capacity: \(proof.provenContextLimit.formatted()) total tokens. Chat can plan about \(policy.budget.maximumEstimatedInputTokens.formatted()) input tokens. \(duration)"
                 failed = false
             } catch {
                 guard !Task.isCancelled, operationID == id else { return }

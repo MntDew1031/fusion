@@ -160,7 +160,8 @@ enum NativeClaudeTextDiagnostic: String, Equatable, Sendable, CaseIterable {
     /// The closed `authentication_failed` label, in either form Fusion carries it:
     /// the real client's protocol rejection, or the fixed runtime code.
     static func isReportedAuthenticationFailure(_ error: Error) -> Bool {
-        switch error as? NativeRuntimeError {
+        let runtime = (error as? NativeClaudeReportedAPIError)?.failure ?? (error as? NativeRuntimeError)
+        return switch runtime {
         case .claudeTextProtocolRejected(.assistantReportedAuthenticationFailed)?: true
         case .runtimeFailure("claude-text-" + Self.assistantReportedAuthenticationFailed.rawValue, _, _)?: true
         default: false

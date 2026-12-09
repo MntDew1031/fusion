@@ -9,10 +9,12 @@ final class NativeClaudeModelTests: XCTestCase {
             ["value": "opus", "displayName": "Opus", "resolvedModel": "claude-opus-5-5"],
             ["value": "sonnet", "displayName": "Sonnet", "resolvedModel": "claude-sonnet-5-5"],
             ["value": "haiku", "displayName": "Haiku", "resolvedModel": "claude-haiku-5-5"],
-            ["value": "claude-opus-4-7", "displayName": "Opus", "resolvedModel": "claude-opus-4-7"]
+            ["value": "claude-opus-4-7", "displayName": "Opus", "resolvedModel": "claude-opus-4-7"],
+            ["value": "claude-opus-5-5", "displayName": "Opus 5.5"]
         ])
         XCTAssertEqual(models.map(\.displayName), ["Default (Opus 5.5)", "Opus 5.5",
-                                                    "Sonnet 5.5", "Haiku 5.5", "Opus 4.7"])
+                                                    "Sonnet 5.5", "Haiku 5.5", "Opus 4.7", "Opus 5.5"])
+        XCTAssertTrue(models.allSatisfy(\.isSupported))
     }
 
     func testEffortMetadataDistinguishesUnknownFalseEmptyAndReportedSubsets() throws {

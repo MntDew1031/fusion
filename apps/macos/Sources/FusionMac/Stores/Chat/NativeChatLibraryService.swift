@@ -1132,6 +1132,7 @@ final class NativeChatLibraryService {
                              messageID: UUID,
                              kind: NativeChatThreadLineageKind = .edit,
                              appending messages: [NativeChatMessageRecord] = [],
+                             preservingSourceHistory: Bool = false,
                              initializeSelection: @MainActor (UUID) throws -> Void) async throws -> NativeChatThreadRecord {
         try Task.checkCancellation()
         guard let folderStorage, canMutate, pendingBranchOperations[owner] != nil,
@@ -1144,7 +1145,8 @@ final class NativeChatLibraryService {
         try initializeSelection(owner.operationID)
         let result = try await folderStorage.branchThroughMessage(sourceThreadID: owner.sourceThreadID,
             sourceRevision: revision, messageID: messageID, branchID: owner.operationID,
-            createdAtMilliseconds: NativeChatMessageRecord.milliseconds(now()), kind: kind, appending: messages)
+            createdAtMilliseconds: NativeChatMessageRecord.milliseconds(now()), kind: kind, appending: messages,
+            preservingSourceHistory: preservingSourceHistory)
         folderMessageCounts = await folderStorage.messageCounts()
         _ = try publishCommitted(result.document)
         return result.thread

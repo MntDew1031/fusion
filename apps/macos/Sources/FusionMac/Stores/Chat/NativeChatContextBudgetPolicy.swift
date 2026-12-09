@@ -226,9 +226,10 @@ extension NativeQwenContextNegotiation {
     /// until an exact route/model live proof covers that target.
     static func workerBudget(
         for connection: NativeModelConnection,
-        liveProof: NativeModelContextLiveProof?
+        liveProof: NativeModelContextLiveProof?,
+        viaTailscale: Bool = false
     ) throws -> WorkerBudget {
-        let metadataAvailability = connection.contextCapacity.advertisedMetadataAvailability
+        let metadataAvailability = connection.contextCapacity(viaTailscale: viaTailscale).advertisedMetadataAvailability
         let fallback = try NativeChatContextBudgetPolicy.resolve(
             NativeModelContextCapacity(
                 limit: NativeModelContextCapacity.fallbackLimit,
@@ -238,7 +239,7 @@ extension NativeQwenContextNegotiation {
             purpose: .localWorker
         )
 
-        guard let targetLimit = localWorkerTargetLimit(for: connection) else {
+        guard let targetLimit = localWorkerTargetLimit(for: connection, viaTailscale: viaTailscale) else {
             return WorkerBudget(
                 evidence: .conservativeFallback,
                 advertisedContextLimit: nil,
@@ -258,7 +259,7 @@ extension NativeQwenContextNegotiation {
             targetCapacity,
             purpose: .localWorker
         )
-        guard let liveProof,
+        guard let liveProof, liveProof.viaTailscale == viaTailscale,
               liveProof.matches(
                   kind: connection.kind,
                   baseURL: connection.baseURL,

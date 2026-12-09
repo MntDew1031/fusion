@@ -119,6 +119,7 @@ final class NativeClaudeSubscriptionStore {
                 if error as? NativeClaudeAccountError == .cleanupIncomplete {
                     self.beginDisconnect(failure: "Claude Code is still stopping. Retry disconnect before sending another message.")
                 } else if sideChat {
+                    if error is NativeClaudeReportedAPIError, !NativeClaudeTextDiagnostic.isReportedAuthenticationFailure(error) { return }
                     if !(error is CancellationError), error as? NativeRuntimeError != .cancelled,
                        error as? NativeRuntimeError != .busy, error as? NativeClaudeAccountError != .busy {
                         let failure = NativeClaudePlainFailure(.streamParse, error)

@@ -174,7 +174,7 @@ final class NativeChatPaneStore {
                         maximumUTF8Bytes: NativeChatContextBudget.maximumUTF8Bytes, readOnly: true)
                     try Task.checkCancellation()
                     guard selectedThreadID == threadID, !isRunning else { return nil }
-                    let history = try folderHistory(capture, prompt: "", budget: .nativeDefault)
+                    let history = try NativeChatContextAssembly.folderHistory(capture, prompt: "", budget: .nativeDefault)
                     return .init(history, requiresPreparation: capture.hasMore)
                 }
                 let history = try NativeChatRequestHistoryProjector.history(from: thread,
@@ -1707,7 +1707,7 @@ final class NativeChatPaneStore {
                 providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                 localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                 requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
-        let history = try folderHistory(capture, prompt: prompt,
+        let history = try NativeChatContextAssembly.folderHistory(capture, prompt: prompt,
             budget: policy?.budget ?? .nativeDefault, excludingPromptMessageID: excludingPromptMessageID)
         let purpose = try preflightFolderContext(history: history, prompt: prompt,
             configuration: configuration, dispatch: dispatch, policy: policy)
@@ -1737,24 +1737,6 @@ final class NativeChatPaneStore {
             subscriptionPurpose: purpose, reasoningEffort: configuration.reasoningEffort)
         try Self.preflightDurableHistory(request)
         return purpose
-    }
-
-    private func folderHistory(_ capture: NativeChatFolderContextCapture,
-                               prompt: String, budget: NativeChatContextBudget,
-                               maximumMessageUTF16Units: Int? = nil,
-                               excludingPromptMessageID: UUID? = nil) throws
-        -> [NativeChatHistoryMessage] {
-        if let excluded = excludingPromptMessageID {
-            guard !capture.hasMore, capture.messages.last?.id == excluded,
-                  capture.messages.last?.role == .user else {
-                throw NativeChatRequestHistoryProjector.Failure.invalidPromptReference
-            }
-        }
-        return (capture.priorCheckpoint.map { [NativeChatContextAssembly.message(for: $0)] } ?? []) +
-            (try NativeChatRequestHistoryProjector.history(from: capture.contextThread,
-                excludingPromptMessageID: excludingPromptMessageID, prompt: prompt, budget: budget,
-                maximumMessageUTF16Units: maximumMessageUTF16Units, requireComplete: true,
-                includingMessageIDs: Set(capture.messages.map(\.id))))
     }
 
     private func makeFolderPreparation(library: NativeChatLibraryService, threadID: UUID,
@@ -1915,7 +1897,7 @@ final class NativeChatPaneStore {
                     throw MemoryPreparationFailure.noProgress
                 }
                 do {
-                    let history = try folderHistory(prefix,
+                    let history = try NativeChatContextAssembly.folderHistory(prefix,
                         prompt: NativeChatSummaryPrefixPlanner.instruction, budget: summaryBudget,
                         maximumMessageUTF16Units: NativeRuntimeProtocolV1.maximumPromptCharacters)
                     guard NativeChatContextBudgetPolicy.fits(history: history,
@@ -4266,14 +4248,15 @@ final class NativeChatPaneStore {
         hadTransientFileContext: Bool = false
     ) async -> (persisted: Bool, contextRejectionMessage: String?) {
         if cancelled { cancelPrepared(prepared, owner: owner, library: library) }
+        let recordedError: Error = (error as? NativeClaudeReportedAPIError)?.failure ?? error
         // Reserve the exact terminal and frozen text before proof retirement or
         // cleanup can suspend. Quit/Delete must join it, never relabel it.
         let terminal: Result<Task<NativeChatThreadRecord, Error>, Error>? = library.requiresTerminalization(owner)
             ? Result {
                 try library.prepareTerminalExecution(owner: owner, status: cancelled ? .cancelled : .error,
-                    failureCode: cancelled ? nil : Self.failureCode(error, hadTransientFileContext: hadTransientFileContext),
+                    failureCode: cancelled ? nil : Self.failureCode(recordedError, hadTransientFileContext: hadTransientFileContext),
                     failureDiagnostic: cancelled ? nil : NativeRuntimeFailurePresentation.savedDiagnostic(
-                        for: error, includeLocalNetworkEndpoint: !hadTransientFileContext),
+                        for: recordedError, includeLocalNetworkEndpoint: !hadTransientFileContext),
                     unfinishedReasoning: reasoningForTerminal(owner))
             } : nil
         // Selection/Stop may have superseded presentation, but the rejection

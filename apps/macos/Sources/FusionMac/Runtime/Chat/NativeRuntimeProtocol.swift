@@ -334,6 +334,7 @@ struct NativeRuntimeExpandedFrameAuthorization: Equatable, Sendable {
     private let modelID: String
     private let canonicalBaseURL: String
     private let credentialFingerprint: Data
+    private let viaTailscale: Bool
 
     private init(
         policy: NativeRuntimeContextPolicy,
@@ -347,6 +348,7 @@ struct NativeRuntimeExpandedFrameAuthorization: Equatable, Sendable {
         modelID = provider.modelId
         self.canonicalBaseURL = canonicalBaseURL
         self.credentialFingerprint = credentialFingerprint
+        self.viaTailscale = provider.networkRoute?.path == .tailscale
     }
 
     static func liveProven(
@@ -359,16 +361,19 @@ struct NativeRuntimeExpandedFrameAuthorization: Equatable, Sendable {
                 NativeChatContextBudget.nativeDefault.maximumUTF8Bytes else {
             return nil
         }
+        let viaTailscale = provider.networkRoute?.path == .tailscale
         guard !provider.kind.isSubscription,
               resolution.capacity.hasLiveProof(
                 kind: provider.kind,
                 baseURL: provider.baseUrl,
                 modelID: provider.modelId,
-                requestedOutputTokens: resolution.maximumOutputTokens
+                requestedOutputTokens: resolution.maximumOutputTokens,
+                viaTailscale: viaTailscale
               ),
               let canonicalBaseURL = try? NativeModelEndpoint.canonicalBaseURL(
                 provider.baseUrl,
-                kind: provider.kind
+                kind: provider.kind,
+                allowTailscaleName: viaTailscale
               ) else {
             throw NativeRuntimeError.unsafeCapabilities
         }
@@ -390,9 +395,11 @@ struct NativeRuntimeExpandedFrameAuthorization: Equatable, Sendable {
               provider.providerId == providerID,
               provider.modelId == modelID,
               Self.fingerprint(apiKey) == credentialFingerprint,
+              (provider.networkRoute?.path == .tailscale) == viaTailscale,
               let candidateBaseURL = try? NativeModelEndpoint.canonicalBaseURL(
                 provider.baseUrl,
-                kind: provider.kind
+                kind: provider.kind,
+                allowTailscaleName: viaTailscale
               ) else {
             return false
         }

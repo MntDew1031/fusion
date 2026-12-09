@@ -1,3 +1,4 @@
+import Foundation
 import OSLog
 
 /// Plain failures share the workspace stage/code format. Only closed values
@@ -58,7 +59,8 @@ struct NativeClaudePlainFailure: Equatable, Sendable {
     }
 
     private static func classify(_ error: Error) -> Code {
-        switch error as? NativeRuntimeError {
+        let runtime = (error as? NativeClaudeReportedAPIError)?.failure ?? (error as? NativeRuntimeError)
+        switch runtime {
         case .claudeTextProtocolRejected(let code): return .rejected(code)
         case .claudeMalformedResponse(let code): return .malformed(code)
         case .runtimeFailure(let code, _, _):
@@ -100,4 +102,24 @@ struct NativeClaudePlainFailure: Equatable, Sendable {
         default: return .fixed(error is CancellationError ? .cancelled : .other)
         }
     }
+}
+
+/// The originating chat presents the CLI's text as a plain error. Diagnostics
+/// and terminal records use the fixed underlying category.
+struct NativeClaudeReportedAPIError: LocalizedError, CustomStringConvertible, CustomDebugStringConvertible, Sendable {
+    let failure: NativeRuntimeError
+    private let displayText: String
+
+    init(failure: NativeRuntimeError, content: Any?) {
+        self.failure = failure
+        let blocks = content as? [Any] ?? []
+        displayText = blocks.compactMap { block -> String? in
+            guard let block = block as? [String: Any], block["type"] as? String == "text" else { return nil }
+            return block["text"] as? String
+        }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    var errorDescription: String? { displayText.isEmpty ? failure.errorDescription : displayText }
+    var description: String { failure.errorDescription ?? "Claude reported an API error." }
+    var debugDescription: String { description }
 }

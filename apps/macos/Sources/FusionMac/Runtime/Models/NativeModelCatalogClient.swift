@@ -103,9 +103,10 @@ struct NativeModelCatalogClient: NativeModelCatalog {
     /// With a gate, the request uses the admitted transport: the gate runs on the open
     /// connection before the key is written. Without one, the provider is not routed.
     func discoveredModels(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?,
-                          gate: NativeRouteGate?) async throws -> [NativeDiscoveredModel] {
+                          gate: NativeRouteGate?, viaTailscale: Bool = false) async throws -> [NativeDiscoveredModel] {
+        guard !viaTailscale || gate != nil else { throw NativeAwayStateError.unavailable }
         let responseLimit = Self.isPublic(kind) ? Self.maximumPublicBytes : Self.maximumBytes
-        let canonical = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind)
+        let canonical = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale)
         guard let url = URL(string: canonical + (kind == .ollama ? "/api/tags" : "/models")) else {
             throw NativeModelConnectionError.invalidEndpoint
         }
@@ -121,7 +122,8 @@ struct NativeModelCatalogClient: NativeModelCatalog {
                 return try await NativeModelCatalogLoad(configuration: config, maximumBytes: responseLimit).run(request)
             }
             do {
-                let result = try await admitted.send(request, maximumResponseBytes: responseLimit, gate: gate)
+                let result = try await admitted.send(request, maximumResponseBytes: responseLimit, gate: gate,
+                                                     viaTailscale: viaTailscale)
                 if let failure = Self.statusFailure(result.statusCode) { throw failure }
                 return result.data
             } catch is CancellationError {
@@ -136,6 +138,7 @@ struct NativeModelCatalogClient: NativeModelCatalog {
             data = try await load(request)
         }
         catch NativeModelCatalogTransportFailure.notConnected {
+            guard !viaTailscale else { throw NativeModelConnectionError.unreachable }
             // Only explicit model discovery reaches here. The canonical endpoint
             // already excludes public hosts, credentials and ambiguous URLs.
             guard admit() else { throw NativeAwayStateError.unavailable }
@@ -239,9 +242,10 @@ struct NativeModelCatalogClient: NativeModelCatalog {
 
     /// Ollama detail is explicit for one selected model; catalog refresh never fans out `/api/show`.
     func modelDetails(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?, modelID: String,
-                      gate: NativeRouteGate?) async throws -> NativeDiscoveredModel? {
+                      gate: NativeRouteGate?, viaTailscale: Bool = false) async throws -> NativeDiscoveredModel? {
+        guard !viaTailscale || gate != nil else { throw NativeAwayStateError.unavailable }
         guard kind == .ollama else { return nil }
-        let canonical = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind)
+        let canonical = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale)
         guard NativeModelEndpoint.validModelID(modelID),
               let url = URL(string: canonical + "/api/show") else { throw NativeModelConnectionError.invalidResponse }
         if let apiKey, !NativeModelEndpoint.validAPIKey(apiKey) { throw NativeModelConnectionError.invalidKey }
@@ -255,7 +259,8 @@ struct NativeModelCatalogClient: NativeModelCatalog {
         let data: Data
         if let gate {
             do {
-                let response = try await admitted.send(request, maximumResponseBytes: Self.maximumBytes, gate: gate)
+                let response = try await admitted.send(request, maximumResponseBytes: Self.maximumBytes, gate: gate,
+                                                       viaTailscale: viaTailscale)
                 if let failure = Self.statusFailure(response.statusCode) { throw failure }
                 data = response.data
             } catch is CancellationError {

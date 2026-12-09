@@ -3284,9 +3284,11 @@ final class WorkspaceStore {
                     let capture = try await library.captureFolderContext(threadID: source.id, expectedRevision: source.revision,
                         maximumMessages: NativeRuntimeProtocolV1.maximumHistoryMessages,
                         maximumUTF8Bytes: NativeChatContextBudget.maximumUTF8Bytes, readOnly: true)
-                    seed = capture.priorCheckpoint.map { [NativeChatContextAssembly.message(for: $0)] } ?? []
-                    seed += capture.messages.map { .init(role: $0.role == .user ? .user : .assistant, content: $0.content) }
-                    guard !capture.hasMore, seed.count <= NativeRuntimeProtocolV1.maximumHistoryMessages else {
+                    guard !capture.hasMore else { throw NativeChatContextPlanningError.contextTooLarge }
+                    // The selected route applies its own budget when Side Chat sends.
+                    let budget = NativeChatContextBudget.projectionMaximum
+                    seed = try NativeChatContextAssembly.folderHistory(capture, prompt: "", budget: budget)
+                    guard NativeChatContextBudgetPolicy.fits(history: seed, prompt: "", budget: budget) else {
                         throw NativeChatContextPlanningError.contextTooLarge
                     }
                     boundary = capture.messages.last?.id ?? capture.priorCheckpoint?.throughMessageID
@@ -3429,7 +3431,8 @@ final class WorkspaceStore {
                     let kept: NativeChatThreadRecord
                     if let owner, let revision = side.revision, let boundary = side.boundary {
                         kept = try await library.commitMessageBranch(owner: owner, revision: revision,
-                            messageID: boundary, appending: appended, initializeSelection: initialize)
+                            messageID: boundary, appending: appended, preservingSourceHistory: true,
+                            initializeSelection: initialize)
                     } else {
                         let text = try appended.map {
                             try NativeChatMessageRecord(id: $0.id, role: $0.role, content: $0.content,

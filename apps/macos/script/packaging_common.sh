@@ -22,7 +22,7 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "466" ]] || packaging_fail "unexpected candidate build"
+  [[ "$FUSION_EXPECTED_BUILD" == "468" ]] || packaging_fail "unexpected candidate build"
   validate_update_feed_url "$FUSION_UPDATE_FEED_URL" || \
     packaging_fail "update feed URL must be an HTTPS Gitea release or direct manifest endpoint"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&

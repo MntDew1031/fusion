@@ -15,7 +15,7 @@ PUBLIC = "https://updates.example.invalid/fusion-macos-update.json"
 GITHUB_REPO = "https://github.com/MntDew1031/fusion"
 GITHUB_FEED = f"{GITHUB_REPO}/releases/latest/download/fusion-macos-update.json"
 VERSION = "1.0.0"
-BUILD = "466"
+BUILD = "468"
 
 
 class UpdateFeedPackagingTests(unittest.TestCase):

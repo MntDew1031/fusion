@@ -468,6 +468,19 @@ final class NativeChatFolderServiceTests: XCTestCase {
         let tab = try XCTUnwrap(container.workPanelTabBar.subviews.compactMap { $0 as? NSButton }
             .first { $0.title == "Side Chat" })
         XCTAssertEqual(tab.accessibilityValue() as? String, "Selected work tab")
+        let closeButton = try XCTUnwrap(container.workPanelTabBar.subviews.compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Close Side Chat work tab" })
+        for width: CGFloat in [1_200, 860] {
+            window.setContentSize(NSSize(width: width, height: 650))
+            container.layoutSubtreeIfNeeded()
+            XCTAssertTrue(container.isSideChatVisible)
+            XCTAssertFalse(closeButton.isHidden)
+            XCTAssertFalse(closeButton.frame.isEmpty)
+            XCTAssertEqual(closeButton.attributedTitle.string, "", "The close glyph must not draw a title")
+            XCTAssertEqual(closeButton.imagePosition, .imageOnly)
+            XCTAssertNotNil(closeButton.image)
+            XCTAssertEqual(closeButton.frame.maxX, tab.frame.maxX)
+        }
         container.workPanelTabBar.setNewTabVisible(true)
         container.layoutSubtreeIfNeeded()
         XCTAssertFalse(container.isSideChatVisible)
@@ -647,6 +660,115 @@ final class NativeChatFolderServiceTests: XCTestCase {
             XCTAssertTrue(workspace.canOpenSideChat(from: paneID))
             XCTAssertEqual(try profileTree(fixture.root), before)
         }
+    }
+
+    func testSideChatUsesAndKeepsTheParentsRecordedToolHistory() async throws {
+        for kind in [NativeLocalProviderKind.llamacpp, .litellm, .openai, .codex, .claude] {
+            try await assertSideChatUsesAndKeepsTheParentsRecordedToolHistory(kind: kind)
+        }
+    }
+
+    private func assertSideChatUsesAndKeepsTheParentsRecordedToolHistory(kind: NativeLocalProviderKind) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = NativeChatFolderStore(rootURL: fixture.root, ownerID: fixture.owner)
+        let coveredPrompt = try NativeChatMessageRecord(id: UUID(), role: .user, content: "Earlier question.", createdAtMilliseconds: 2_000)
+        let coveredAnswer = try NativeChatMessageRecord(id: UUID(), role: .assistant, content: "Earlier answer.", createdAtMilliseconds: 3_000)
+        let unfinishedPrompt = try NativeChatMessageRecord(id: UUID(), role: .user, content: "Unfinished question.", createdAtMilliseconds: 4_000)
+        let inherited = try NativeChatInheritedResponseContext(userMessageID: unfinishedPrompt.id,
+            sourceThreadID: UUID(), sourceUserMessageID: UUID(), sourceExecutionID: "earlier-attempt",
+            sourceSequence: 1, status: .cancelled, content: "Unfinished draft from an earlier branch.",
+            isTruncated: false, providerKind: kind.rawValue, providerID: kind.rawValue, modelID: "fixture-side-chat")
+        let parent = try await store.create(metadata: .init(ownerID: fixture.owner,
+            title: "Fixture parent", createdAtMilliseconds: 1_000, inheritedResponseContexts: [inherited]),
+            initialRecords: [
+                .init(messages: [coveredPrompt, coveredAnswer], updatedAtMilliseconds: 3_000),
+                .init(messages: [unfinishedPrompt], updatedAtMilliseconds: 4_000)
+            ]).metadata
+        let metadata = try await store.metadata(threadID: parent.id)
+        let covered = try await store.captureContext(threadID: parent.id, expectedRevision: metadata.revision,
+            maximumMessages: 2, maximumUTF8Bytes: 8_192)
+        let summary = try await store.commitContext(capture: covered, summary: "Fixture parent checkpoint",
+            createdAtMilliseconds: 20_000)
+        let prompt = "What did you just change?"
+        let source: NativeChatThreadRecord
+        let keptID: UUID
+        do {
+            let library = fixture.service(profile: FolderProfile(fixture.owner))
+            await library.load()
+            try await library.hydrateFolderThread(parent.id)
+            let owner = NativeChatRunOwner(paneID: UUID(), threadID: parent.id,
+                selectionGeneration: 1, requestID: UUID().uuidString.lowercased())
+            let provider = NativeLocalModelProvider(kind: kind, providerId: kind.rawValue,
+                modelId: kind == .claude ? "default" : "fixture-side-chat",
+                baseUrl: kind.isSubscription ? "" : kind.publicAPIEndpoint ?? "http://127.0.0.1:1/v1")
+            try library.reserveRun(owner)
+            _ = try await library.beginExecution(prompt: "Read the README and update the distances.",
+                userMessageID: UUID(), assistantMessageID: UUID(), provider: provider, owner: owner)
+            for (name, path, result) in [
+                ("readFile", "README.md", "The distances are stored in kilometers."),
+                ("editFile", "src/format.ts", "The formatter now appends km.")
+            ] {
+                let id = UUID().uuidString.lowercased()
+                _ = try await library.beginToolCall(owner: owner, callID: id, toolName: name, relativePath: path)
+                _ = try await library.recordToolOutcome(owner: owner, callID: id, outcome: .init(
+                    status: .completed, observedAtMilliseconds: NativeChatMessageRecord.milliseconds(Date()),
+                    output: .init(observedUTF8: result)))
+                _ = try await library.resolveToolDelivery(owner: owner, callID: id, delivery: .delivered)
+            }
+            source = try await library.completeExecution(text: "Updated the formatter.", finishReason: "stop",
+                usage: nil, owner: owner)
+            library.releaseRun(owner)
+            let expected = try [NativeChatContextAssembly.message(for: summary)] +
+                NativeChatRequestHistoryProjector.history(from: source, excludingPromptMessageID: nil,
+                    prompt: prompt, includingMessageIDs: Set(source.messages.dropFirst(2).map(\.id)))
+            XCTAssertTrue(expected.contains { $0.content.contains(NativeChatToolHistoryContext.marker)
+                && $0.content.contains("readFile") && $0.content.contains("editFile")
+                && $0.content.contains("The formatter now appends km.") })
+            let runtime = AutomaticMemoryRuntime { _ in
+                AutomaticMemoryRunProbe(events: [.completed(text: "The formatter now appends km.",
+                    finishReason: "stop", usage: nil)])
+            }
+            let configuration = NativeModelConfiguration(provider: provider,
+                subscriptionConnectionID: kind.isSubscription ? UUID().uuidString : nil)
+            let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
+                chatConfiguration: { configuration })
+            if kind.isSubscription { workspace.subscriptionSideChatRoute = { _ in (configuration, runtime) } }
+            workspace.nativeCompositionIsClear = { true }
+            workspace.bindChatLibrary(library)
+            workspace.selectChat(threadID: parent.id)
+            let paneID = workspace.layout.focusedPaneID
+            try await eventually { workspace.canOpenSideChat(from: paneID) }
+            let before = try profileTree(fixture.root)
+            await (try XCTUnwrap(workspace.openSideChat(from: paneID))).value
+            let side = try XCTUnwrap(workspace.sideChat?.pane)
+            side.draft = prompt
+            XCTAssertTrue(side.send(), "\(kind): \(side.errorMessage ?? "no failure message")")
+            try await eventually { side.sideChatCanKeep }
+            let prepared = try XCTUnwrap(runtime.preparations.first)
+            XCTAssertEqual(prepared.request.history, expected, "Side Chat must see the same recorded tool evidence as the next parent turn")
+            XCTAssertFalse(prepared.hadToolHandler || prepared.hadWorkspaceBinding || prepared.hadSubscriptionBinding)
+            XCTAssertEqual(prepared.request.subscriptionConnectionID, configuration.subscriptionConnectionID)
+            XCTAssertEqual(try profileTree(fixture.root), before)
+            await (try XCTUnwrap(workspace.keepSideChat())).value
+            keptID = try XCTUnwrap(library.threads.first { $0.id != parent.id }).id
+            XCTAssertEqual(library.thread(id: parent.id), source)
+        }
+        let reopened = NativeChatFolderStore(rootURL: fixture.root, ownerID: fixture.owner)
+        let saved = try await reopened.snapshot(threadID: keptID)
+        let replayed = try await reopened.captureContext(threadID: keptID, expectedRevision: saved.metadata.revision,
+            maximumMessages: 60, maximumUTF8Bytes: 65_536)
+        XCTAssertEqual(replayed.priorCheckpoint?.summary, summary.summary)
+        XCTAssertEqual(replayed.contextThread.toolHistory, source.toolHistory)
+        XCTAssertEqual(saved.page.records.reversed().flatMap(\.messages).map(\.content),
+            source.messages.map(\.content) + [prompt, "The formatter now appends km."])
+        XCTAssertEqual(saved.metadata.inheritedResponseContexts, [inherited])
+        let sourceSnapshot = try await store.snapshot(threadID: parent.id)
+        let committed = try XCTUnwrap(sourceSnapshot.page.records.first { $0.runReceipt != nil })
+        let imported = try await store.transaction(threadID: keptID, id: committed.id)
+        XCTAssertNotNil(imported)
+        XCTAssertNil(imported?.runReceipt)
+        XCTAssertNil(imported?.runRequestDigest)
     }
 
     func testKeepSideChatClonesOpeningPrefixAndPublishesVolatileMessages() async throws {

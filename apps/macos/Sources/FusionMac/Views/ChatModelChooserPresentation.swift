@@ -23,13 +23,13 @@ struct ChatModelChooserPresentation {
          localGenerationOutputAllowanceTokens: Int? = nil,
          requestedOutputOverrideTokens: Int? = nil,
          settingsContextOverride: Bool = false,
-         manual: Bool = false, unifiedChatGPT: Bool = false) {
+         manual: Bool = false, unifiedChatGPT: Bool = false, routedDestination: String? = nil) {
         self.warning = warning
         canVerifyContextCapacity = provider == .litellm && NativeQwenContextNegotiation.supportsModel(chosen)
         let isChatGPT: Bool
         if provider == .codex, case .chatGPTRegistration = codexConnection { isChatGPT = true }
         else { isChatGPT = false }
-        destination = unifiedChatGPT && provider == .codex ? "ChatGPT" : isChatGPT ? "ChatGPT in Fusion" : preferencesUnavailable && !provider.isSubscription ? "Connection settings unavailable" : Self.destination(provider: provider, connection: connection)
+        destination = unifiedChatGPT && provider == .codex ? "ChatGPT" : isChatGPT ? "ChatGPT in Fusion" : preferencesUnavailable && !provider.isSubscription ? "Connection settings unavailable" : routedDestination ?? Self.destination(provider: provider, connection: connection)
         if let selectionProblem {
             state = .unavailable; status = "Saved choice unavailable"; detail = selectionProblem
         } else if preferencesUnavailable && !provider.isSubscription {
@@ -125,12 +125,22 @@ struct ChatModelChooserPresentation {
 
     static func destination(provider: NativeLocalProviderKind, connection: NativeModelConnection?) -> String {
         if provider.isSubscription { return "\(provider.displayName) account" }
-        guard let connection,
-              let canonical = try? NativeModelEndpoint.canonicalBaseURL(connection.baseURL, kind: provider),
-              canonical == connection.baseURL,
+        guard let connection else { return "No configured server" }
+        return endpointDescription(connection.baseURL, kind: provider, route: nil)
+    }
+
+    static func endpointDescription(_ baseURL: String, kind: NativeLocalProviderKind,
+                                    route: NativeModelNetworkRoute.Path?) -> String {
+        guard let canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind,
+                  allowTailscaleName: true), canonical == baseURL,
               let url = URLComponents(string: canonical), let host = url.host else { return "No configured server" }
         // Do not render arbitrary URL paths, user-info, query values or fragments.
-        return (url.scheme ?? "") + "://" + host + (url.port.map { ":\($0)" } ?? "")
+        let address = (url.scheme ?? "") + "://" + host + (url.port.map { ":\($0)" } ?? "")
+        switch route {
+        case .home: return "Home · " + address
+        case .tailscale: return "Tailscale · " + address
+        case nil: return address
+        }
     }
 
     static func filtered(_ options: [NativeChatModelOption], query: String) -> [NativeChatModelOption] {

@@ -691,10 +691,28 @@ sys.exit(0)
          "message": ["id": "current-message", "role": "assistant", "content": [["type": "text", "text": "visible prefix"]]]]
     }
 
+    func test75USideChatAPIErrorWithoutHTTPStatusOrOriginUsesProviderFailure() throws {
+        var parser = try serverFailureParser(profile: .candidate2_1_318)
+        var frame = try serverFailure()
+        frame.removeValue(forKey: "api_error_status")
+        frame.removeValue(forKey: "api_error_origin")
+        XCTAssertEqual(frame.keys.sorted(),
+            ["error", "is_api_error_message", "message", "parent_tool_use_id", "session_id", "timestamp", "type", "uuid"])
+        let text = "Claude could not start the model right now. Try again."
+        var message = try XCTUnwrap(frame["message"] as? [String: Any])
+        message["content"] = [["type": "text", "text": text]]
+        frame["message"] = message
+        XCTAssertThrowsError(try parser.consume(json(frame))) {
+            XCTAssertEqual(NativeClaudePlainFailure(.streamParse, $0).code, .result(.providerResult))
+            XCTAssertEqual(($0 as? LocalizedError)?.errorDescription, text)
+        }
+        XCTAssertNil(parser.result)
+    }
+
     func testObservedCandidateServerFailureIsNotAnAssistantAnswer() throws {
         var parser = try serverFailureParser()
         XCTAssertThrowsError(try parser.consume(json(serverFailure()))) {
-            XCTAssertEqual($0 as? NativeRuntimeError, .runtimeFailure(code: "claude-text-provider-result", message: ""))
+            XCTAssertEqual(($0 as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
         }
         XCTAssertNil(parser.result)
     }
@@ -710,7 +728,7 @@ sys.exit(0)
         guard case .delta(let text) = action else { return XCTFail("Expected the original partial text") }
         XCTAssertEqual(text, "Retain this unfinished text.")
         XCTAssertThrowsError(try parser.consume(json(serverFailure()))) {
-            XCTAssertEqual($0 as? NativeRuntimeError, .runtimeFailure(code: "claude-text-provider-result", message: ""))
+            XCTAssertEqual(($0 as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
         }
         XCTAssertNil(parser.result)
     }
@@ -728,21 +746,18 @@ sys.exit(0)
         try assertNotProviderFailure(&fresh, frame: serverFailure())
     }
 
-    func testServerFailureRejectsForeignIdentityReplayAndChangedEnvelope() throws {
+    func testServerFailureRejectsForeignIdentityReplayAndInvalidErrorSignal() throws {
         let changes: [(String, Any)] = [
             ("session_id", UUID().uuidString), ("uuid", "invalid"), ("uuid", prefaceID), ("uuid", prefaceID.lowercased()),
-            ("parent_tool_use_id", "tool-private"), ("error", "unknown"),
-            ("is_api_error_message", false), ("is_api_error_message", 1),
-            ("api_error_status", true), ("api_error_status", "503"),
-            ("api_error_status", 503.5), ("api_error_status", 500),
-            ("timestamp", "invalid"), ("unexpected", "extra")
+            ("parent_tool_use_id", "tool-private"),
+            ("is_api_error_message", false), ("is_api_error_message", 1)
         ]
         for (key, value) in changes {
             var frame = try serverFailure(); frame[key] = value
             var parser = try serverFailureParser(prefaced: true)
             try assertNotProviderFailure(&parser, frame: frame)
         }
-        for key in try serverFailure().keys {
+        for key in ["type", "message", "parent_tool_use_id", "session_id", "uuid", "is_api_error_message"] {
             for replacement: Any? in [nil, NSNull()] {
                 if key == "parent_tool_use_id", replacement != nil { continue }
                 var frame = try serverFailure(); frame[key] = replacement
@@ -752,30 +767,39 @@ sys.exit(0)
         }
     }
 
-    func testServerFailureRejectsChangedMessageOrToolActivity() throws {
-        let changes: [(String, Any)] = [
-            ("id", "invalid"), ("model", "claude-opus-5-5"), ("role", "user"),
-            ("stop_reason", "end_turn"), ("stop_sequence", "unexpected"),
-            ("type", "tool_result"), ("diagnostics", "private"), ("unexpected", true),
-            ("content", [["type": "tool_use", "id": "tool", "name": "readFile", "input": [:]]]),
-            ("content", [["type": "thinking", "thinking": "private"]]),
-            ("content", [["type": "text", "text": "one"], ["type": "text", "text": "two"]]),
-            ("content", [["type": "text", "text": "one", "unexpected": true]]),
-            ("usage", [:])
-        ]
-        for (key, value) in changes {
-            var frame = try serverFailure(), message = try XCTUnwrap(frame["message"] as? [String: Any])
-            message[key] = value; frame["message"] = message
+    func testServerFailureRejectsChangedMessageIdentity() throws {
+        for (key, value) in [("id", "invalid"), ("role", "user"), ("type", "tool_result")] {
+            var frame = try serverFailure()
+            var message = try XCTUnwrap(frame["message"] as? [String: Any])
+            message[key] = value
+            frame["message"] = message
             var parser = try serverFailureParser()
             try assertNotProviderFailure(&parser, frame: frame)
         }
-        let original = try XCTUnwrap(serverFailure()["message"] as? [String: Any])
-        for key in original.keys {
-            var frame = try serverFailure(), message = original
-            message.removeValue(forKey: key); frame["message"] = message
+        for key in ["id", "role", "type"] {
+            var frame = try serverFailure()
+            var message = try XCTUnwrap(frame["message"] as? [String: Any])
+            message.removeValue(forKey: key)
+            frame["message"] = message
             var parser = try serverFailureParser()
             try assertNotProviderFailure(&parser, frame: frame)
         }
+    }
+
+    func testReportedAPIErrorDiscardsVendorMetadataAndToolShapedDiagnostics() throws {
+        var frame = try serverFailure()
+        frame["error"] = "future_error_category"
+        frame["api_error_status"] = ["future": 1]
+        frame["timestamp"] = NSNull()
+        var message = try XCTUnwrap(frame["message"] as? [String: Any])
+        message["content"] = [["type": "tool_use", "id": "inert", "name": "readFile", "input": [:]]]
+        message["usage"] = ["future": 123]
+        frame["message"] = message
+        var parser = try serverFailureParser(profile: .candidate2_1_318)
+        XCTAssertThrowsError(try parser.consume(json(frame))) {
+            XCTAssertEqual(($0 as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
+        }
+        XCTAssertNil(parser.result)
     }
 
     func testServerFailureRejectsPreviouslyStreamedMessageUUIDAcrossCaseVariants() throws {
@@ -788,20 +812,21 @@ sys.exit(0)
         }
     }
 
-    func testServerFailureDiscardsOpaqueVendorText() throws {
+    func testServerFailureShowsOnlyItsTextAndKeepsDiagnosticsRedacted() throws {
         var frame = try serverFailure(), message = try XCTUnwrap(frame["message"] as? [String: Any])
         let opaque = "PRIVATE-FIXTURE https://invalid.example/?token=not-real <script>untrusted</script>"
         message["content"] = [["type": "text", "text": opaque]]; frame["message"] = message
         var parser = try serverFailureParser()
         XCTAssertThrowsError(try parser.consume(json(frame))) { error in
-            XCTAssertEqual(error as? NativeRuntimeError, .runtimeFailure(code: "claude-text-provider-result", message: ""))
-            XCTAssertFalse(error.localizedDescription.contains("PRIVATE-FIXTURE"))
-            XCTAssertFalse(String(describing: error).contains(opaque))
+            XCTAssertEqual((error as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
+            XCTAssertEqual(error.localizedDescription, opaque)
+            XCTAssertEqual(NativeClaudePlainFailure(.streamParse, error).code, .result(.providerResult))
+            XCTAssertFalse(String(reflecting: error).contains(opaque))
         }
         XCTAssertNil(parser.result)
     }
 
-    func testServerFailureRejectsFabricatedUsageAndToolCounters() throws {
+    func testServerFailureIgnoresUsageAndToolCountersWithoutCompletingTheReply() throws {
         let changes: [(String, Any)] = [
             ("input_tokens", true), ("output_tokens", 1), ("cache_creation_input_tokens", "0"),
             ("cache_read_input_tokens", -1), ("iterations", []), ("unexpected", NSNull()),
@@ -814,7 +839,10 @@ sys.exit(0)
             var usage = try XCTUnwrap(message["usage"] as? [String: Any])
             usage[key] = value; message["usage"] = usage; frame["message"] = message
             var parser = try serverFailureParser()
-            try assertNotProviderFailure(&parser, frame: frame)
+            XCTAssertThrowsError(try parser.consume(json(frame))) {
+                XCTAssertEqual(($0 as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
+            }
+            XCTAssertNil(parser.result)
         }
     }
 
@@ -972,11 +1000,12 @@ sys.exit(0)
             .deletingLastPathComponent().appendingPathComponent("Fixtures/claude_2_1_301_server_error.json")
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
     }
-    private func serverFailureParser(prefaced: Bool = false) throws -> NativeClaudeTextResponse {
-        var parser = NativeClaudeTextResponse(requestID: requestID, model: "opus", protocolProfile: .candidate2_1_301)
+    private func serverFailureParser(prefaced: Bool = false, profile: NativeClaudeProtocolProfile = .candidate2_1_301)
+        throws -> NativeClaudeTextResponse {
+        var parser = NativeClaudeTextResponse(requestID: requestID, model: "opus", protocolProfile: profile)
         if prefaced { _ = try parser.consume(preface()) }
-        _ = try parser.consume(ack(version: "2.1.301"))
-        _ = try parser.consume(systemInit(version: "2.1.301", workspace: false))
+        _ = try parser.consume(ack(version: profile.rawValue))
+        _ = try parser.consume(systemInit(version: profile.rawValue, workspace: false))
         return parser
     }
     private func stream(_ event: [String: Any]) throws -> Data {
@@ -985,7 +1014,8 @@ sys.exit(0)
     }
     private func assertNotProviderFailure(_ parser: inout NativeClaudeTextResponse, frame: [String: Any]) throws {
         XCTAssertThrowsError(try parser.consume(json(frame))) {
-            XCTAssertNotEqual($0 as? NativeRuntimeError, .runtimeFailure(code: "claude-text-provider-result", message: ""))
+            XCTAssertFalse($0 is NativeClaudeReportedAPIError)
+            XCTAssertNotEqual($0 as? NativeRuntimeError, NativeClaudeTextFailure.providerResult.error)
         }
         XCTAssertNil(parser.result)
     }

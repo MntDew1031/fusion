@@ -12,6 +12,7 @@ import Observation
     }
 
     private struct Saved: Codable {
+        var location: NativeNetworkLocation?
         var homes: [NativeHomeNetwork] = []
         var providers: [String: Alternate] = [:]
     }
@@ -28,6 +29,7 @@ import Observation
     @ObservationIgnored private let readGateway: @MainActor () -> NativeGatewayMAC?
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var wake: NSObjectProtocol?
+    @ObservationIgnored var onRouteChange: (() -> Void)?
 
     init(defaults: UserDefaults? = nil, observeNetwork: Bool = false,
          readGateway: @escaping @MainActor () -> NativeGatewayMAC? = { NativeGatewayMACSource.current() },
@@ -66,7 +68,17 @@ import Observation
     }
 
     var homes: [NativeHomeNetwork] { saved.homes }
-    var isManaged: Bool { unreadable || !saved.homes.isEmpty }
+    var location: NativeNetworkLocation { saved.location ?? .automatic }
+    var isManaged: Bool { unreadable || location != .automatic || !saved.homes.isEmpty }
+
+    func selectLocation(_ location: NativeNetworkLocation) throws {
+        guard self.location != location else { return }
+        var next = saved
+        next.location = location
+        try commit(next)
+        refresh(networkChanged: true)
+        onRouteChange?()
+    }
 
     func settings(_ connection: NativeModelConnection) -> NativeAwaySettings {
         guard let alternate = saved.providers[connection.kind.rawValue],
@@ -89,10 +101,13 @@ import Observation
 
     func refresh(networkChanged: Bool = false) {
         let current = isManaged || observesHomeStatus ? readGateway() : nil
-        if networkChanged || current != gateway { consent.removeAll() }
-        if current != gateway { gateway = current }
         let tailscale = isManaged ? readTailscale() : true
+        let changed = current != gateway || tailscale != tailscaleConnected
+        let dropsConsent = (networkChanged || current != gateway) && !consent.isEmpty
+        if dropsConsent { consent.removeAll() }
+        if current != gateway { gateway = current }
         if tailscale != tailscaleConnected { tailscaleConnected = tailscale }
+        if changed || dropsConsent { onRouteChange?() }
     }
 
     func decision(_ connection: NativeModelConnection) -> NativeAwayRouteDecision {
@@ -101,7 +116,7 @@ import Observation
         }
         let decision = NativeAwayRouting.decision(homeAddress: connection.baseURL,
             settings: settings(connection), savedHomes: homes, gatewayMAC: gateway,
-            consent: consent[connection.kind], kind: connection.kind)
+            consent: consent[connection.kind], kind: connection.kind, location: location)
         // Tailscale off: no utun interface carries a 100.64.0.0/10 address, so nothing may be sent.
         return decision.route == .tailscale && !tailscaleConnected ? .init(route: .tailscaleDown, baseURL: nil) : decision
     }
@@ -111,12 +126,14 @@ import Observation
         next.providers[connection.kind.rawValue] = .init(homeAddress: connection.baseURL, settings: settings)
         try commit(next)
         consent.removeValue(forKey: connection.kind)
+        onRouteChange?()
     }
 
     func answer(_ connection: NativeModelConnection, with answer: NativeAwayConsent) {
         refresh()
         guard decision(connection).route == .ask else { return }
         consent[connection.kind] = answer
+        onRouteChange?()
     }
 
     func saveHome(label: String) throws {
@@ -135,6 +152,7 @@ import Observation
         }
         try commit(next)
         refresh(networkChanged: true)
+        onRouteChange?()
     }
 
     func removeHome(_ id: UUID) throws {
@@ -142,6 +160,7 @@ import Observation
         next.homes.removeAll { $0.id == id }
         try commit(next)
         refresh(networkChanged: true)
+        onRouteChange?()
     }
 
     private func commit(_ next: Saved) throws {
@@ -154,13 +173,15 @@ import Observation
 }
 
 enum NativeAwayStateError: Error, LocalizedError {
-    case invalidLabel, missingGateway, tooManyHomes, unavailable, verifyAtHome, catalogUnavailable, tailscaleDisconnected, localNameNeedsHome
+    case invalidLabel, missingGateway, tooManyHomes, missingTailscaleAddress, homeNetworkRequired, unavailable, verifyAtHome, catalogUnavailable, tailscaleDisconnected, localNameNeedsHome
     var errorDescription: String? {
         switch self {
         case .invalidLabel: "Enter a home network label of up to 32 characters."
         case .missingGateway: "Fusion can't read this router. Connect at home and try again."
         case .tooManyHomes: "Remove a saved home before adding another."
-        case .unavailable: "Away from home. This provider is unavailable."
+        case .missingTailscaleAddress: "Save a Tailscale address before choosing Away."
+        case .homeNetworkRequired: "Save your home network before using the Home override."
+        case .unavailable: "The selected network path is unavailable for this connection."
         case .localNameNeedsHome: "Press This is my home network in Providers and models before using a .local address."
         case .tailscaleDisconnected: "Tailscale isn't connected. Turn on Tailscale on this Mac, then try again."
         case .catalogUnavailable: "Model discovery is unavailable on this route. Enter the model name manually."

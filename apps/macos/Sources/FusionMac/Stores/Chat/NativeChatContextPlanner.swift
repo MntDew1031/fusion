@@ -153,6 +153,14 @@ struct NativeChatContextBudget: Equatable, Sendable {
         validated: true
     )
 
+    static let projectionMaximum = NativeChatContextBudget(
+        maximumHistoryMessages: NativeRuntimeProtocolV1.maximumHistoryMessages,
+        maximumUTF8Bytes: maximumUTF8Bytes,
+        maximumUTF16Units: maximumUTF16Units,
+        maximumEstimatedInputTokens: maximumUTF8Bytes / 4,
+        validated: true
+    )
+
     init(
         maximumHistoryMessages: Int,
         maximumUTF8Bytes: Int,
@@ -294,6 +302,24 @@ struct NativeChatContextPlan: Equatable, Sendable {
 
 /// Builds inert history messages from validated context.
 enum NativeChatContextAssembly {
+    static func folderHistory(_ capture: NativeChatFolderContextCapture,
+                              prompt: String, budget: NativeChatContextBudget,
+                              maximumMessageUTF16Units: Int? = nil,
+                              excludingPromptMessageID: UUID? = nil) throws
+        -> [NativeChatHistoryMessage] {
+        if let excluded = excludingPromptMessageID {
+            guard !capture.hasMore, capture.messages.last?.id == excluded,
+                  capture.messages.last?.role == .user else {
+                throw NativeChatRequestHistoryProjector.Failure.invalidPromptReference
+            }
+        }
+        return (capture.priorCheckpoint.map { [message(for: $0)] } ?? []) +
+            (try NativeChatRequestHistoryProjector.history(from: capture.contextThread,
+                excludingPromptMessageID: excludingPromptMessageID, prompt: prompt, budget: budget,
+                maximumMessageUTF16Units: maximumMessageUTF16Units, requireComplete: true,
+                includingMessageIDs: Set(capture.messages.map(\.id))))
+    }
+
     /// Role for every injected block. Matches the existing precedent for
     /// untrusted historical text in `NativeChatRequestHistoryProjector`, which
     /// frames an unfinished draft as an assistant message. Chosen deliberately for
@@ -494,14 +520,7 @@ struct NativeChatContextPlanner: NativeChatContextPlanning {
         } else {
             projectionThread = thread
         }
-        let projectionBudget = budget == .nativeDefault
-            ? budget
-            : try NativeChatContextBudget(
-                maximumHistoryMessages: NativeRuntimeProtocolV1.maximumHistoryMessages,
-                maximumUTF8Bytes: NativeChatContextBudget.maximumUTF8Bytes,
-                maximumUTF16Units: NativeChatContextBudget.maximumUTF16Units,
-                maximumEstimatedInputTokens: NativeChatContextBudget.maximumUTF8Bytes / 4
-            )
+        let projectionBudget = budget == .nativeDefault ? budget : .projectionMaximum
         let projected = try NativeChatRequestHistoryProjector.history(
             from: projectionThread,
             excludingPromptMessageID: excludingPromptMessageID,

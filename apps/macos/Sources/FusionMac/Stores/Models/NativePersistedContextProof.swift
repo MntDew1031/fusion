@@ -10,6 +10,7 @@ struct NativeModelContextProofScope: Hashable, Sendable {
     let targetLimit: Int?
     let requestedOutputTokens: Int
     let credentialFingerprint: Data
+    let viaTailscale: Bool
 }
 
 /// Nonsecret evidence; its exact encoded contents and credential are bound in Keychain.
@@ -26,7 +27,8 @@ struct NativePersistedContextProof: Codable, Equatable, Sendable {
     let markerEvidenceVersion: Int
 
     init(connection: NativeModelConnection, proof: NativeModelContextLiveProof) throws {
-        guard let target = NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection),
+        guard !proof.viaTailscale,
+              let target = NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection),
               proof.matches(kind: connection.kind, baseURL: connection.baseURL, modelID: connection.modelID) else {
             throw NativeModelContextLiveProofError.invalidScope
         }

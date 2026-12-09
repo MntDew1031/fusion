@@ -162,8 +162,18 @@ struct ChatModelPicker: View {
               requestedOutputOverrideTokens: effectiveConfiguration?.requestedOutputOverrideTokens,
               settingsContextOverride: selection.choice(for: chatKey)?.manualContextLimit == nil &&
                   effectiveConfiguration?.contextCapacity?.provenance == .manual,
-              manual: manualModel, unifiedChatGPT: usesUnifiedChatGPT)
+              manual: manualModel, unifiedChatGPT: usesUnifiedChatGPT,
+              routedDestination: resolvedDestination(for: provider, connection: connection))
     }
+
+    private func resolvedDestination(for kind: NativeLocalProviderKind, connection: NativeModelConnection?) -> String {
+        guard !kind.isSubscription, let connection else {
+            return ChatModelChooserPresentation.destination(provider: kind, connection: connection)
+        }
+        guard let active = local.activeProvider(for: connection) else { return "Network path unavailable" }
+        return ChatModelChooserPresentation.endpointDescription(active.baseUrl, kind: kind, route: active.networkRoute?.path)
+    }
+
     private var effectiveConfiguration: NativeModelConfiguration? {
         guard !provider.isSubscription else { return nil }
         return try? selection.configuration(local: local, chat: chatKey, refreshNetwork: false)
@@ -253,7 +263,7 @@ struct ChatModelPicker: View {
                             if kind == .codex, usesUnifiedChatGPT {
                                 return (kind, chatGPT?.activeMergedRegistrationID == nil ? "Not connected" : "Connected")
                             }
-                            return (kind, local.hasUnavailablePreferences && !kind.isSubscription ? "Settings unavailable" : ChatModelChooserPresentation.destination(provider: kind, connection: local.connections.first { $0.kind == kind }))
+                            return (kind, local.hasUnavailablePreferences && !kind.isSubscription ? "Settings unavailable" : resolvedDestination(for: kind, connection: local.connections.first { $0.kind == kind }))
                         }), chosen: chosen, models: options, catalogIDs: Set((catalog ?? []).map(\.wireID)),
                         presentation: presentation, canChoose: signedIn && !disabled && routeAvailable,
                         canRefresh: signedIn && routeAvailable && !loading && !local.pendingCredentials.contains(provider) && (provider.isSubscription || local.catalogRouteID(for: provider) != nil),
@@ -376,7 +386,7 @@ struct ChatModelPicker: View {
                 if claude.hasLoadedModels { updateClaude() }
             }
             else if mayDiscover, ProcessInfo.processInfo.environment["FUSION_QA_SKIP_AUTOMATIC_MODEL_CATALOG"] != "1" {
-                await refresh()
+                await refresh(onlyIfUnchecked: true)
             }
         }
         .onChange(of: codex.isConnected) { _, connected in
@@ -562,7 +572,7 @@ struct ChatModelPicker: View {
         }, for: .claude, persistObservation: persistCatalogObservations) }
         catch { selection.catalogFailed(.claude, message: "Claude model choices are unavailable.") }
     }
-    private func refresh() async {
+    private func refresh(onlyIfUnchecked: Bool = false) async {
         let captured = provider
         guard selection.isLoaded, routeAvailable else { return }
         if captured == .codex {
@@ -578,6 +588,6 @@ struct ChatModelPicker: View {
             return
         }
         await selection.refreshLocalCatalog(for: captured, local: local, detailModelID: chosen,
-            persistObservation: persistCatalogObservations)
+            persistObservation: persistCatalogObservations, onlyIfUnchecked: onlyIfUnchecked)
     }
 }

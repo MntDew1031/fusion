@@ -94,7 +94,8 @@ final class NativeClaudeAccountCleanupReceiptTests: XCTestCase {
             }
             XCTFail("A server failure cannot complete successfully")
         } catch {
-            XCTAssertEqual(error as? NativeRuntimeError, .runtimeFailure(code: "claude-text-provider-result", message: ""))
+            XCTAssertEqual((error as? NativeClaudeReportedAPIError)?.failure, NativeClaudeTextFailure.providerResult.error)
+            XCTAssertEqual(error.localizedDescription, "Synthetic server failure text; must never become an answer.")
         }
         XCTAssertEqual(accepted.value, 1)
         XCTAssertEqual(process.snapshot().drains, 1)

@@ -175,7 +175,7 @@ compile_build_lock_helper "$build_lock_helper" "$packaging_helper_module_cache"
 [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || exit 1
 [[ "$FUSION_EXECUTABLE_NAME" == "FusionMac" ]] || exit 1
 [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || exit 1
-[[ "$FUSION_EXPECTED_BUILD" == "466" ]] || exit 1
+[[ "$FUSION_EXPECTED_BUILD" == "468" ]] || exit 1
 [[ "$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION" == "Fusion connects to self-hosted AI model servers that you configure on your local network." ]] || exit 1
 
 symlink_claim_root="$scratch/symlink-publication"

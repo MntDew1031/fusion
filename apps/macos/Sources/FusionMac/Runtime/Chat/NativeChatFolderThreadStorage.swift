@@ -265,7 +265,8 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     func branchThroughMessage(sourceThreadID: UUID, sourceRevision: UInt64, messageID: UUID,
                               branchID: UUID, createdAtMilliseconds: Int64,
                               kind: NativeChatThreadLineageKind = .edit,
-                              appending messages: [NativeChatMessageRecord] = []) async throws
+                              appending messages: [NativeChatMessageRecord] = [],
+                              preservingSourceHistory: Bool = false) async throws
         -> (document: NativeChatLibraryDocument, thread: NativeChatThreadRecord) {
         guard createdAtMilliseconds >= 0, sourceThreadID != branchID,
               generation < UInt64.max else {
@@ -274,23 +275,25 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         let source = try current(sourceThreadID, revision: sourceRevision, requiresTail: false)
         let target = try await message(threadID: sourceThreadID, id: messageID)
         _ = try current(sourceThreadID, revision: sourceRevision, requiresTail: false)
+        guard let sourceMetadata = metadata[sourceThreadID] else { throw NativeChatLibraryError.staleThread }
         let branch = NativeChatFolderMetadata(ownerID: owner, id: branchID, title: source.title,
             titleIsUserDefined: source.titleIsUserDefined,
             createdAtMilliseconds: source.createdAtMilliseconds,
             updatedAtMilliseconds: max(createdAtMilliseconds, target.createdAtMilliseconds),
             project: source.project,
             lineage: NativeChatThreadLineage(kind: kind, parentThreadID: sourceThreadID,
-                parentMessageID: messageID))
+                parentMessageID: messageID),
+            inheritedResponseContexts: preservingSourceHistory ? sourceMetadata.inheritedResponseContexts : [])
         let saved: NativeChatFolderSnapshot
         do {
             saved = try await store.clonePrefixThroughMessage(sourceThreadID: sourceThreadID,
                 target: target, expectedSourceRevision: sourceRevision, metadata: branch,
-                operationID: branchID, appending: messages)
+                operationID: branchID, appending: messages, preservingSourceHistory: preservingSourceHistory)
         } catch {
             // The first call may have published before reporting an error.
             saved = try await store.clonePrefixThroughMessage(sourceThreadID: sourceThreadID,
                 target: target, expectedSourceRevision: sourceRevision, metadata: branch,
-                operationID: branchID, appending: messages)
+                operationID: branchID, appending: messages, preservingSourceHistory: preservingSourceHistory)
         }
         do { if metadata[branchID] != saved.metadata { try accept(saved) } }
         catch { throw NativeChatFolderPublicationUncertain(underlying: error) }

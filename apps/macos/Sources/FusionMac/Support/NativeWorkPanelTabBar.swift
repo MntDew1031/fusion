@@ -141,7 +141,9 @@ import SwiftUI
         var x = padding
         let minimumTabWidth: CGFloat = 88
         let accessoryCount = (showsNewTab ? 1 : 0) + (hasGalaxyTab ? 1 : 0) + (sideChatID == nil ? 0 : 1)
-        let preferredAccessoryRoom: CGFloat = CGFloat(accessoryCount) * 120
+        let preferredAccessoryWidth: CGFloat = 132
+        let preferredAccessoryRoom = CGFloat(accessoryCount) * preferredAccessoryWidth
+            + CGFloat(max(0, accessoryCount - 1)) * gap
         let newTabRoom = min(preferredAccessoryRoom, max(0, overflowButton.frame.minX - gap - padding))
         let allTabsFit = CGFloat(tabButtons.count) * minimumTabWidth
             + CGFloat(max(0, tabButtons.count - 1)) * gap <= addButton.frame.minX - gap - padding - newTabRoom
@@ -172,7 +174,7 @@ import SwiftUI
             close.frame = NSRect(x: tab.frame.maxX - 28, y: 5, width: 28, height: controlHeight)
             x = tab.frame.maxX + gap
         }
-        let accessoryWidth = min(116, max(0, (tabLimit - x - gap * CGFloat(max(0, accessoryCount - 1))) /
+        let accessoryWidth = min(preferredAccessoryWidth, max(0, (tabLimit - x - gap * CGFloat(max(0, accessoryCount - 1))) /
             CGFloat(max(1, accessoryCount))))
         for (button, close, shown) in [(galaxyButton, closeGalaxyButton, hasGalaxyTab),
                                         (sideChatButton, closeSideChatButton, sideChatID != nil),
@@ -670,6 +672,7 @@ import SwiftUI
 
     private func style(_ button: WorkPanelChromeButton, selected: Bool = false, embedded: Bool = false) {
         button.isBordered = false
+        if embedded { button.title = "" }
         button.font = .systemFont(ofSize: Spectrum.TypeSize.control, weight: selected ? .medium : .regular)
         let foreground = NSColor(selected ? Spectrum.text : Spectrum.secondary)
         button.contentTintColor = foreground
@@ -680,6 +683,7 @@ import SwiftUI
         button.image = button.image?.withSymbolConfiguration(
             NSImage.SymbolConfiguration(pointSize: embedded ? 10 : 12, weight: .regular)
                 .applying(.init(paletteColors: [foreground])))
+        if embedded { button.imagePosition = .imageOnly }
         button.selectedSurface = selected
         button.embeddedSurface = embedded
     }
@@ -743,6 +747,7 @@ private final class WorkPanelChromeButton: NSButton {
             .foregroundColor: contentTintColor ?? NSColor.labelColor,
         ]
         let titleSize = (title as NSString).size(withAttributes: titleAttributes)
+        let image = self.image.flatMap { $0.size.width <= usableRect.width ? $0 : nil }
         let imageSize = image?.size ?? .zero
         let gap: CGFloat = image == nil || title.isEmpty ? 0 : 6
         let maximumTitleWidth = max(0, usableRect.width - imageSize.width - gap)

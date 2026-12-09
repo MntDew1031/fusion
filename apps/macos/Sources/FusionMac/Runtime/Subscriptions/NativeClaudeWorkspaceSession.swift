@@ -264,10 +264,7 @@ struct NativeClaudeWorkspaceSession: Sendable {
             case .some(.thinking): .thinking
             case .some(.redactedThinking): .redactedThinking
             }
-            switch error as? NativeRuntimeError {
-            case .some(.runtimeFailure(let code, _, _)) where ["claude-workspace-account-rejected",
-                "claude-workspace-rate-limited", "claude-workspace-provider-error"].contains(code): break
-            default:
+            if !(error is NativeClaudeReportedAPIError) {
                 if diagnosticStage == .stream {
                     NativeClaudeWorkspaceDiagnostic.recordStreamShape(frame, activeBlock: activeBlock)
                 }
@@ -898,7 +895,7 @@ struct NativeClaudeWorkspaceSession: Sendable {
     }
 
     private mutating func receiveAssistant(_ top: [Data: Data], frame: Data) throws -> [Action] {
-        if protocolProfile.isCandidate, top[Self.key("error")] != nil {
+        if protocolProfile.isCandidate, (try? Self.boolean(top, "is_api_error_message")) == true {
             throw try apiErrorFailure(top, frame: frame)
         }
         let message = try Self.object(top, "message")
@@ -993,81 +990,41 @@ struct NativeClaudeWorkspaceSession: Sendable {
         return try advance()
     }
 
-    /// A synthetic API failure has no mirror, output or tool authority.
-    private mutating func apiErrorFailure(_ top: [Data: Data], frame: Data) throws -> NativeRuntimeError {
-        var extras = ["message", "error", "is_api_error_message", "api_error_status", "api_error_origin"]
-        if top[Self.key("request_id")] != nil {
-            _ = try Self.string(top, "request_id")
-            extras.append("request_id")
-        }
-        try requireSessionEnvelope(top, extra: extras, optional: ["timestamp"])
+    /// The CLI's error text is presentation only and never settles a tool or reply.
+    private mutating func apiErrorFailure(_ top: [Data: Data], frame: Data) throws -> NativeClaudeReportedAPIError {
+        try requireSessionEnvelope(top, extra: ["message", "is_api_error_message"], optional: ["error"])
         guard protocolInputReady else { throw NativeSubscriptionToolError.invalidPhase }
         let event = try Self.opaque(top, "uuid")
         guard let eventUUID = UUID(uuidString: event.string),
               !eventUUIDs.contains(where: { UUID(uuidString: $0.string) == eventUUID }) else {
             throw NativeSubscriptionToolError.replay
         }
-        let origin = try Self.string(top, "api_error_origin")
-        guard try Self.boolean(top, "is_api_error_message"),
-              let status = try Self.integer(top, "api_error_status"), (400...599).contains(status),
-              (1...256).contains(origin.utf8.count),
-              !origin.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            throw NativeSubscriptionToolError.invalidJSON
-        }
         let message = try Self.object(top, "message")
-        try require(message, ["id", "type", "role", "content", "model", "stop_reason", "stop_sequence",
-                                   "usage", "context_management", "container", "diagnostics", "stop_details"])
+        try requireInertMetadata(message, ["id", "type", "role"], optional: ["content"])
         let id = try Self.opaque(message, "id")
         guard let messageUUID = UUID(uuidString: id.string),
               currentMessage.map({ UUID(uuidString: $0.id.string) != messageUUID }) ?? true,
               !completedMessages.contains(where: { UUID(uuidString: $0.string) == messageUUID }),
               try Self.string(message, "type") == "message",
-              try Self.string(message, "role") == "assistant",
-              try Self.string(message, "model") == "<synthetic>",
-              try Self.string(message, "stop_reason") == "stop_sequence",
-              try Self.string(message, "stop_sequence").isEmpty else {
+              try Self.string(message, "role") == "assistant" else {
             throw NativeSubscriptionToolError.invalidIdentity
         }
-        for name in ["context_management", "container", "diagnostics", "stop_details"] {
-            guard try Self.isNull(message, name) else { throw NativeSubscriptionToolError.invalidJSON }
-        }
-        let rawContent = message[Self.key("content")]!
-        guard rawContent.first == 91 else { throw NativeSubscriptionToolError.invalidJSON }
-        let content = try Self.singletonArrayElement(rawContent)
-        try require(content, ["type", "text"])
-        guard try Self.string(content, "type") == "text", try !Self.string(content, "text").isEmpty else {
-            throw NativeSubscriptionToolError.invalidJSON
-        }
-        let usage = try Self.object(message, "usage")
-        let zeroFields = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-        let nullFields = ["output_tokens_details", "service_tier", "inference_geo", "iterations", "speed", "fallback_credit"]
-        try require(usage, zeroFields + nullFields + ["server_tool_use", "cache_creation"])
-        for name in zeroFields {
-            guard try Self.integer(usage, name) == 0 else { throw NativeSubscriptionToolError.invalidJSON }
-        }
-        for name in nullFields {
-            guard try Self.isNull(usage, name) else { throw NativeSubscriptionToolError.invalidJSON }
-        }
-        for (name, keys) in [("server_tool_use", ["web_search_requests", "web_fetch_requests"]),
-                             ("cache_creation", ["ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens"])] {
-            let fields = try Self.object(usage, name)
-            try require(fields, keys)
-            for key in keys {
-                guard try Self.integer(fields, key) == 0 else { throw NativeSubscriptionToolError.invalidJSON }
-            }
-        }
         let code: String
-        switch try Self.string(top, "error") {
+        switch try? Self.string(top, "error") {
         case "authentication_failed", "oauth_org_not_allowed", "account_on_hold":
             code = "claude-workspace-account-rejected"
-        case "rate_limit": code = "claude-workspace-rate-limited"
-        case "billing_error", "overloaded", "invalid_request", "model_not_found", "server_error",
-             "max_output_tokens", "cloud_credential_error", "unknown": code = "claude-workspace-provider-error"
-        default: throw NativeSubscriptionToolError.unsupported
+        case "rate_limit":
+            code = "claude-workspace-rate-limited"
+        default:
+            if let category = top[Self.key("error")] {
+                ignoredMetadata.observe([Self.key("error"): category])
+            }
+            code = "claude-workspace-provider-error"
         }
         try recordEvent(event)
         try chargeOther(frame.count)
-        return .runtimeFailure(code: code, message: "")
+        let content = message[Self.key("content")].flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        return .init(failure: .runtimeFailure(code: code, message: ""), content: content)
     }
 
     // MARK: - Echo and terminal
