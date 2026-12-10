@@ -1,0 +1,46 @@
+name: "Bug report: Web"
+description: Something in Fusion for Web doesn't work as expected.
+labels: [bug, web]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [known limitations](https://github.com/MntDew1031/fusion/blob/main/docs/macos/1.0-known-limitations.md) first.
+        Don't paste API keys, tokens, private hostnames or chat content you don't want public.
+  - type: input
+    id: version
+    attributes:
+      label: Fusion version
+      description: The Web companion shows it in Settings, e.g. 0.19.23.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS version
+      placeholder: Safari 19 on iOS, Chrome 140 on Android…
+  - type: input
+    id: model
+    attributes:
+      label: Model server and model
+      placeholder: Ollama with qwen3:32b, llama.cpp, LiteLLM, Codex, Claude Code…
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. …
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or logs
+      description: Optional. Remove any private details first.

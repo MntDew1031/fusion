@@ -1,31 +1,24 @@
-name: Bug report
-description: Something in Fusion doesn't work as expected.
-labels: [bug]
+name: "Bug report: Windows"
+description: Something in Fusion for Windows doesn't work as expected.
+labels: [bug, windows]
 body:
   - type: markdown
     attributes:
       value: |
         Check the [known limitations](https://github.com/MntDew1031/fusion/blob/main/docs/macos/1.0-known-limitations.md) first.
         Don't paste API keys, tokens, private hostnames or chat content you don't want public.
-  - type: dropdown
-    id: platform
-    attributes:
-      label: Platform
-      options: [Mac, Windows, Linux, Web]
-    validations:
-      required: true
   - type: input
     id: version
     attributes:
       label: Fusion version
-      description: Mac shows it in Fusion → About Fusion, e.g. 1.0.0 (468).
+      description: Windows shows it in Settings → General → About Fusion, e.g. 0.8.0-dev.14.
     validations:
       required: true
   - type: input
     id: os
     attributes:
       label: OS version
-      placeholder: macOS 15.2, Windows 11 24H2, Arch Linux…
+      placeholder: Windows 11 24H2
   - type: input
     id: model
     attributes:
