@@ -38,7 +38,7 @@ A local-first agent for local models.
 | Linux | Early Preview (x86_64) | [AppImage or `.deb`](https://github.com/MntDew1031/fusion/releases). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds. If your file manager can't open the AppImage, run it from a terminal. |
 | Web | Early Preview | [Self-host with Docker Compose](docs/self-hosting.md). |
 
-See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work.
+See [known limitations](docs/macos/1.0-known-limitations.md) before relying on Fusion for important work. What's coming next is in the [roadmap](ROADMAP.md).
 
 ## Start on Mac
 
