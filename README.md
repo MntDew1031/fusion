@@ -33,7 +33,7 @@ A local-first agent for local models.
 
 | Platform | Status | Get it |
 | --- | --- | --- |
-| Mac | 1.0 Beta 3 (macOS 14+) | [DMG](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-476). Updates are available in the app. |
+| Mac | 1.0 Beta 3 (macOS 14+) | [DMG](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-477). Updates are available in the app. |
 | Windows | Early Preview (x64) | [Installer](https://github.com/MntDew1031/fusion/releases/tag/windows-0.8.0-dev.15-80016) (dev.15). Windows shows an “unknown publisher” warning because the build has no public signing certificate yet. Click **More info → Run anyway**. Updates are available in the app. |
 | Linux | Early Preview (x86_64) | [AppImage or `.deb`](https://github.com/MntDew1031/fusion/releases/tag/linux-0.8.7) (0.8.7). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds. If your file manager can't open the AppImage, run it from a terminal. |
 | Web | Early Preview | [Self-host with Docker Compose](docs/self-hosting.md). |
