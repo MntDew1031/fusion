@@ -7,6 +7,7 @@ What's planned for Fusion, roughly in order. There are no dates: Fusion is built
 - Fix Fusion closing while an accessibility tool (such as VoiceOver) reads the window.
 - Keep spaces between streamed reply segments on Mac.
 - Make project tools work with OpenAI-compatible API endpoints that currently reject them (HTTP 400).
+- Add Anthropic API-key connections. On Mac, build 476 adds the clearer provider menu and the vLLM preset for [issue #4](https://github.com/MntDew1031/fusion/issues/4).
 
 See [known limitations](docs/macos/1.0-known-limitations.md) for what works today.
 
