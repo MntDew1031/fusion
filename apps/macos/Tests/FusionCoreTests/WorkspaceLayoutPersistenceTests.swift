@@ -121,9 +121,15 @@ final class WorkspaceLayoutPersistenceTests: XCTestCase {
         try assertMalformed { $0["schemaVersion"] = true }
     }
 
-    func testMissingUnknownOrMalformedFocusFails() throws {
+    func testStaleFocusRestoresAndMissingOrMalformedFocusFails() throws {
+        let layout = WorkspaceLayout(preset: .chatCode)
+        let encoded = try JSONEncoder().encode(layout)
+        var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        wire["focusedPaneID"] = UUID().uuidString
+        let restored = try JSONDecoder().decode(WorkspaceLayout.self, from: JSONSerialization.data(withJSONObject: wire))
+        XCTAssertEqual(restored, layout)
+
         try assertMalformed { $0.removeValue(forKey: "focusedPaneID") }
-        try assertMalformed { $0["focusedPaneID"] = UUID().uuidString }
         try assertMalformed { $0["focusedPaneID"] = "not-an-id" }
         try assertMalformed { $0["focusedPaneID"] = NSNull() }
     }

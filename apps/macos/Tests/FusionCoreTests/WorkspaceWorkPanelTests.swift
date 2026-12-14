@@ -113,8 +113,7 @@ final class WorkspaceWorkPanelTests: XCTestCase {
         var missing = original; missing.removeValue(forKey: "workPanel"); variants.append(missing)
         var future = original; future["schemaVersion"] = WorkspaceLayout.currentSchemaVersion + 1; variants.append(future)
         var unknown = original; unknown["newAuthority"] = true; variants.append(unknown)
-        for (key, value) in [("primaryPaneID", UUID().uuidString), ("selectedTabID", UUID().uuidString),
-                             ("selectedTabID", layout.panes[0].id.uuidString)] {
+        for (key, value) in [("primaryPaneID", UUID().uuidString), ("selectedTabID", layout.panes[0].id.uuidString)] {
             var bad = original, changed = panel; changed[key] = value; bad["workPanel"] = changed; variants.append(bad)
         }
         var noSelection = original, omitted = panel; omitted.removeValue(forKey: "selectedTabID")
@@ -124,6 +123,14 @@ final class WorkspaceWorkPanelTests: XCTestCase {
         let originalPanes = try XCTUnwrap(original["panes"] as? [[String: Any]])
         var duplicate = original; duplicate["panes"] = originalPanes + [originalPanes[0]]
         variants.append(duplicate)
+        var staleSelection = original
+        var stalePanel = panel
+        stalePanel["selectedTabID"] = UUID().uuidString
+        staleSelection["workPanel"] = stalePanel
+        let restored = try JSONDecoder().decode(WorkspaceLayout.self,
+            from: JSONSerialization.data(withJSONObject: staleSelection))
+        XCTAssertEqual(restored, layout)
+
         for wire in variants {
             XCTAssertThrowsError(try JSONDecoder().decode(WorkspaceLayout.self, from: JSONSerialization.data(withJSONObject: wire)))
         }

@@ -11,7 +11,7 @@ final class SettingsLayoutTests: XCTestCase {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
         let headings: [(NativeSettingsTab, String)] = [
-            (.models, "Codex"), (.usage, "Usage limits"), (.account, "Fusion account"),
+            (.models, "Local & API models"), (.usage, "Usage limits"), (.account, "Fusion account"),
             (.agentAccess, "How should Fusion actions be approved?"),
             (.extensions, "Skills, tools & workflows"), (.folderAccess, "Manage folder access"),
             (.terminal, "Shell setup"), (.connectedServers, "SSH hosts"),

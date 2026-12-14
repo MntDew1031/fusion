@@ -97,14 +97,19 @@ import XCTest
         defer { window.orderOut(nil); window.close() }
         host.layoutSubtreeIfNeeded()
         _ = window.accessibilityChildren()
+        // The route detail is under Advanced routing. Check the visible provider
+        // fields, including the secure key field, before searching for the key.
+        let providerControls = ["Home address", "API key (optional)", "Advanced routing"]
         var tree: (nodes: Int, text: [String]) = (0, [])
         let deadline = ContinuousClock.now + .seconds(5)
         repeat {
             tree = Self.accessibilityText(windowTitle: window.title)
-            if tree.nodes <= 20 { try await Task.sleep(for: .milliseconds(100)) }
-        } while tree.nodes <= 20 && ContinuousClock.now < deadline
+            if providerControls.allSatisfy(tree.text.contains) { break }
+            try await Task.sleep(for: .milliseconds(100))
+        } while ContinuousClock.now < deadline
         XCTAssertGreaterThan(tree.nodes, 20, "The accessibility tree must actually be searched")
-        XCTAssertTrue(tree.text.contains("models.away.currentPath"), "The provider row must be in the searched tree")
+        XCTAssertEqual(providerControls.filter { !tree.text.contains($0) }, [],
+            "The provider fields must be in the searched tree")
         observed.append(contentsOf: tree.text)
         XCTAssertGreaterThan(server.byteCount, 0, "The key-carrying discovery must actually run")
         XCTAssertTrue(server.sawAuthorization)
