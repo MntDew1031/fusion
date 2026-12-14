@@ -59,15 +59,15 @@ candidate_root_owned=0
 archive_owned=0
 cleanup() {
   if [[ "$candidate_root_owned" -eq 1 && -d "$candidate_root" && ! -L "$candidate_root" ]]; then
-    /bin/rm -rf "$candidate_root"
+    /usr/bin/trash "$candidate_root"
   fi
   if [[ "$archive_owned" -eq 1 && -f "$archive" && ! -L "$archive" ]]; then
-    /bin/rm "$archive"
+    /usr/bin/trash "$archive"
   fi
   if [[ -d "$temporary_root" && ! -L "$temporary_root" && \
         "$(/usr/bin/dirname "$temporary_root")" == "$candidate_parent" && \
         "$(/usr/bin/basename "$temporary_root")" == ".fusion-candidate-$version-$build."* ]]; then
-    /bin/rm -rf "$temporary_root"
+    /usr/bin/trash "$temporary_root"
   fi
 }
 trap cleanup EXIT
@@ -109,7 +109,7 @@ archive_owned=1
 candidate_root_owned=0
 archive_owned=0
 
-/bin/rm "$staged_archive"
+/usr/bin/trash "$staged_archive"
 /bin/rmdir "$temporary_root"
 trap - EXIT
 

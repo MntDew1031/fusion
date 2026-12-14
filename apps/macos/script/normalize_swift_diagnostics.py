@@ -22,16 +22,24 @@ DIAGNOSTIC_FILES = {
     b"apps/macos/TerminalSpike/renderer/.build-deps/SwiftTerm/Sources/SwiftTerm/Apple/Metal/MetalTerminalRenderer.swift",
     b"apps/macos/TerminalSpike/renderer/Sources/FusionTerminalRenderer/RetainedTerminalRenderer.swift",
 }
-BUNDLE_FALLBACKS = {
-    b"apps/macos/.build/arm64-apple-macosx/debug/FusionMac_FusionMac.bundle",
-    b"apps/macos/.build/arm64-apple-macosx/debug/SwiftTerm_SwiftTerm.bundle",
+SCRATCH_BUNDLE_FALLBACKS = {
+    b"arm64-apple-macosx/debug/FusionMac_FusionMac.bundle",
+    b"arm64-apple-macosx/debug/SwiftTerm_SwiftTerm.bundle",
 }
+BUNDLE_FALLBACKS = {b"apps/macos/.build/" + path for path in SCRATCH_BUNDLE_FALLBACKS}
 
 
 def normalize(executable, build_root):
-    prefix = os.fsencode(os.path.realpath(build_root)) + b"/"
-    if len(prefix) < len(b"/var/empty/"):
+    build_prefix = os.fsencode(os.path.realpath(build_root)) + b"/"
+    fallbacks_by_prefix = {build_prefix: BUNDLE_FALLBACKS}
+    scratch_root = os.environ.get("FUSION_SWIFTPM_SCRATCH")
+    if scratch_root:
+        scratch_prefix = os.fsencode(os.path.realpath(scratch_root)) + b"/"
+        fallbacks_by_prefix.setdefault(scratch_prefix, set()).update(SCRATCH_BUNDLE_FALLBACKS)
+    prefixes = sorted(fallbacks_by_prefix, key=len, reverse=True)
+    if any(len(prefix) < len(b"/var/empty/") for prefix in prefixes):
         raise ValueError("Unexpected build root")
+    build_paths = re.compile(b"|".join(map(re.escape, prefixes)))
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(executable, flags)
     try:
@@ -40,14 +48,15 @@ def normalize(executable, build_root):
         with mmap.mmap(fd, 0, access=mmap.ACCESS_WRITE) as image:
             start, stop = text_cstrings(image)
             matches = []
-            for match in re.compile(re.escape(prefix)).finditer(image, start, stop):
+            for match in build_paths.finditer(image, start, stop):
+                prefix = match[0]
                 end = image.find(b"\0", match.end(), stop)
                 if end < 0 or (match.start() != start and image[match.start() - 1] != 0):
                     raise ValueError("Unexpected checkout reference in Swift strings")
                 relative = image[match.end():end]
-                if relative in DIAGNOSTIC_FILES:
+                if prefix == build_prefix and relative in DIAGNOSTIC_FILES:
                     replacement = b"./"
-                elif relative in BUNDLE_FALLBACKS:
+                elif relative in fallbacks_by_prefix[prefix]:
                     # Packaged resources resolve relative to the app. A missing
                     # resource must never fall back to another user's checkout.
                     replacement = b"/var/empty/"

@@ -9,6 +9,7 @@ struct NativeAgentMutationReviewView: View {
     var hunkPlan: NativeAgentMutationHunkPlan? = nil
     var onChooseHunks: (Set<Int>) -> Void = { _ in }
     var onRejectHunks: () -> Void = {}
+    @State private var showCompleteFiles = false
 
     var body: some View {
         if let hunkPlan, hunkPlan.hunks.count > 1 {
@@ -36,11 +37,37 @@ struct NativeAgentMutationReviewView: View {
                 Spacer(minLength: 16)
             } else {
                 Text(review.path).font(.headline).textSelection(.enabled)
-                Text("The complete proposed file is shown below. Applying writes it to your project.")
-                    .foregroundStyle(.secondary)
-                HStack(alignment: .top, spacing: 16) {
-                    if let original = review.oldText { contents("Original", text: original) }
-                    contents("Proposed", text: review.newText)
+                if let diff = NativeAgentReviewDiff(original: review.oldText ?? "", proposed: review.newText) {
+                    HStack {
+                        Text("+\(diff.added) −\(diff.removed) lines")
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityIdentifier("agentReview.changeCounts")
+                        Spacer()
+                        Toggle("Show full file", isOn: $showCompleteFiles)
+                            .help("Show the complete original and proposed files side by side.")
+                            .toggleStyle(.checkbox)
+                            .accessibilityIdentifier("agentReview.fullFiles")
+                    }
+                    Text("Review the proposed change before applying it to your project.")
+                        .foregroundStyle(.secondary)
+                    if showCompleteFiles {
+                        HStack(alignment: .top, spacing: 16) {
+                            contents("Original", text: review.oldText ?? "")
+                            contents("Proposed", text: review.newText)
+                        }
+                    } else {
+                        NativeAgentReviewText(text: diff.text, accessibilityTitle: "Changes to \(review.path)",
+                            wrapsLines: true, initialScrollLocation: diff.firstChangeUTF16)
+                            .frame(maxWidth: 620, maxHeight: .infinity)
+                            .background(.background)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+                            .accessibilityIdentifier("agentReview.unifiedDiff")
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 16) {
+                        if let original = review.oldText { contents("Original", text: original) }
+                        contents("Proposed", text: review.newText)
+                    }
                 }
             }
             HStack {
@@ -52,21 +79,23 @@ struct NativeAgentMutationReviewView: View {
                     ProgressView().controlSize(.small)
                     Text("Saving decision…").font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Stop Response", systemImage: "stop.fill", action: stop)
-                    .help("Cancel this response without applying the proposed change")
+                Button("Stop response", systemImage: "stop.fill", action: stop)
+                    .help("Stop this response; the proposed change is not applied and the agent turn ends")
                     .accessibilityIdentifier("agentReview.stopResponse")
-                Button("Deny") { decide(false) }.keyboardShortcut(.cancelAction)
+                Button("Decline change") { decide(false) }.keyboardShortcut(.cancelAction)
                     .disabled(isSavingDecision)
-                    .help("Deny this change and let the agent respond")
-                Button("Allow") { decide(true) }
-                    .keyboardShortcut(.defaultAction)
+                    .help("Decline this change and let the agent respond")
+                Button("Apply change") { decide(true) }
+                    .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(isSavingDecision)
+                    .accessibilityIdentifier("agentReview.applyChange")
             }
         }
         .padding(24)
         .frame(minWidth: 620, idealWidth: review.operation == .createDirectory ? 680 : 900,
                minHeight: review.operation == .createDirectory ? 250 : 420,
                idealHeight: review.operation == .createDirectory ? 300 : 620)
+        .interactiveDismissDisabled()
     }
 
     private var title: String {
@@ -131,12 +160,12 @@ private struct NativeAgentMutationHunkChooser: View {
                 Text("\(selected.count) of \(plan.hunks.count) changes selected")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Stop Response", systemImage: "stop.fill", action: stop)
-                    .help("Cancel this response without applying the proposed change")
+                Button("Stop response", systemImage: "stop.fill", action: stop)
+                    .help("Stop this response; no change is applied and the agent turn ends")
                     .accessibilityIdentifier("agentReview.stopResponse")
-                Button("Reject", action: reject)
+                Button("Decline change", action: reject)
                     .keyboardShortcut(.cancelAction).disabled(isSavingDecision)
-                    .help("Reject all changes in this file and let the agent respond")
+                    .help("Decline all changes in this file and let the agent respond")
                 Button("Review All") { choose(Set(plan.hunks.map(\.id))) }
                     .disabled(isSavingDecision)
                     .accessibilityIdentifier("agentReview.reviewAll")
@@ -194,3 +223,60 @@ struct NativeReviewedHunkChoices: View {
         .frame(maxWidth: .infinity)
     }
 }
+
+#if FUSION_VISUAL_QA_PROFILE
+/// Inert review scenes for screenshot acceptance. No grant, writer, or runtime is created.
+struct NativeAgentMutationReviewQAFixture: View {
+    private let showMultiFile = ProcessInfo.processInfo.environment["FUSION_QA_77M_REVIEW_FILE"] == "multi"
+    @State private var selectedFile = ProcessInfo.processInfo.environment["FUSION_QA_77M_REVIEW_FILE"] == "late" ? 1 : 0
+    @State private var largeText = ProcessInfo.processInfo.environment["FUSION_QA_77M_LARGE_TEXT"] == "1"
+    @State private var lastDecision = ""
+
+    private static let distanceLine = "    return (kilometers * kilometersPerUnit).formatted(.number.precision(.fractionLength(2)))"
+    private static let examples: [(path: String, old: String, new: String)] = [
+        ("flight-distance.swift", "func distanceLabel(_ kilometers: Double) -> String {\n\(distanceLine)\n}\n",
+            "func distanceLabel(_ kilometers: Double) -> String {\n\(distanceLine) + \" km\"\n}\n"),
+        ("Sources/LateChange.swift", String(repeating: "let stable = 1\n", count: 2_000) + "let value = 1\n",
+            String(repeating: "let stable = 1\n", count: 2_000) + "let value = 2\n"),
+        ("Documentation/Overview.md", "# Before\n", "# After\nAdded context.\n")
+    ]
+    private static let reviews: [NativeAgentMutationReview] = examples.enumerated().compactMap { index, example in
+        let call = NativeWorkspaceToolCall(callID: "qa-review-\(index)", grantID: "qa-inert",
+            toolName: "replaceFile", arguments: NativeWorkspaceToolArguments(path: example.path,
+                text: example.new, expectedHash: "synthetic"))
+        return try? NativeAgentMutationReview(call: call, oldText: example.old,
+            sourceIdentity: nil, proposedText: example.new)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if showMultiFile {
+                NativeReviewedCodeChangesView(syntheticQA: ())
+            } else {
+                HStack {
+                    Picker("File", selection: $selectedFile) {
+                        ForEach(Self.examples.indices, id: \.self) { index in
+                            Text(Self.examples[index].path).tag(index)
+                        }
+                    }
+                    .frame(maxWidth: 300)
+                    Toggle("Larger text", isOn: $largeText)
+                }
+                if !lastDecision.isEmpty {
+                    Text(lastDecision).font(.caption).foregroundStyle(.secondary)
+                }
+                if Self.reviews.indices.contains(selectedFile) {
+                    NativeAgentMutationReviewView(review: Self.reviews[selectedFile], decide: { approved in
+                        lastDecision = approved ? "Apply selected" : "Decline selected"
+                    }, stop: { lastDecision = "Stop selected" })
+                    .id(selectedFile)
+                }
+            }
+        }
+        .padding()
+        .dynamicTypeSize(largeText ? .accessibility1 : .large)
+        .frame(minWidth: 760, minHeight: 580)
+    }
+
+}
+#endif

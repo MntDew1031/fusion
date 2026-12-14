@@ -108,6 +108,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     private let away: NativeAwayRouteState
     private let network: NativeNetworkObservation
     private(set) var isLoaded = false
+    /// A configured default is available for development, but does not mean
+    /// this profile has saved a model during onboarding.
+    private(set) var hasSavedModelConnection = false
     private(set) var selectedKind: NativeLocalProviderKind = .ollama
     private(set) var connections: [NativeModelConnection] = [.developerDefault]
     private(set) var errorMessage: String?
@@ -328,6 +331,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                     }
                 }
                 connections = saved.connections; selectedKind = saved.selectedKind
+                hasSavedModelConnection = true
             }
         } catch { preferencesFailed = true; errorMessage = NativeModelConnectionError.preferencesUnavailable.localizedDescription }
         if !preferencesFailed {
@@ -782,6 +786,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                 throw NativeModelConnectionError.preferencesUnavailable
             }
             connections = updated; selectedKind = kind; keys[kind] = key; keyFailures.remove(kind); preferencesFailed = false; errorMessage = nil
+            hasSavedModelConnection = true
         } catch {
             let safe = (error as? NativeModelConnectionError) ?? .keychainUnavailable
             errorMessage = safe.localizedDescription; throw safe

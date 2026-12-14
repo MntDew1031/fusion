@@ -115,7 +115,10 @@ struct FusionMacApp: App {
                 }
             }
 #endif
-            .modifier(NativeSetupGuideAutomaticPresentation(device: deviceServices))
+            .modifier(NativeSetupGuideAutomaticPresentation(device: deviceServices, models: modelConnections))
+#if FUSION_VISUAL_QA_PROFILE
+            .modifier(Native77MVisualWindowPresentation(ready: deviceServices.state == .ready))
+#endif
 #if FUSION_RECOVERY_74C_QA_PROFILE
             .task { Native74CRecoveryQA.start() }
 #endif
@@ -185,6 +188,9 @@ struct FusionMacApp: App {
                 agentRunStop: agentRunStop, quitCoordinator: applicationDelegate.quitCoordinator)
             FusionSettingsCommands()
             NativeSetupGuideCommands()
+#if FUSION_VISUAL_QA_PROFILE
+            Native77MVisualWindowCommands()
+#endif
         }
 
         Window(FusionSettingsView.windowTitle, id: FusionSettingsView.windowID) {
@@ -225,10 +231,27 @@ struct FusionMacApp: App {
 
         Window("Fusion Setup Guide", id: NativeSetupGuideView.windowID) {
             NativeSetupGuideWindow(router: settingsRouter)
+                .environment(modelConnections)
+                .environment(chatModels)
+#if FUSION_VISUAL_QA_PROFILE
+                .background(Native77MVisualWindowCapture(name: "model-setup"))
+#endif
                 .preferredColorScheme(appearance.colorScheme)
                 .tint(Spectrum.accent)
         }
         .windowResizability(.contentSize)
+#if FUSION_VISUAL_QA_PROFILE
+        Window("File Review QA", id: Native77MVisualWindowPresentation.reviewWindowID) {
+            if let projects = deviceServices.projects {
+                NativeAgentMutationReviewQAFixture()
+                    .environment(projects)
+                    .background(Native77MVisualWindowCapture(name: "file-review"))
+                    .preferredColorScheme(appearance.colorScheme)
+                    .tint(Spectrum.accent)
+            }
+        }
+        .windowResizability(.contentSize)
+#endif
     }
 
     @ViewBuilder private func workspaceView(sceneID: Binding<UUID?>) -> some View {
@@ -237,6 +260,80 @@ struct FusionMacApp: App {
         }
     }
 }
+
+#if FUSION_VISUAL_QA_PROFILE
+private struct Native77MVisualWindowPresentation: ViewModifier {
+    static let reviewWindowID = "agent-mutation-review-qa"
+
+    let ready: Bool
+    @Environment(\.openWindow) private var openWindow
+    @State private var didOpen = false
+
+    func body(content: Content) -> some View {
+        content.onChange(of: ready, initial: true) { _, ready in
+            guard ready, !didOpen else { return }
+            let environment = ProcessInfo.processInfo.environment
+            if environment["FUSION_QA_SETUP_GUIDE_STEP"] == "models" {
+                didOpen = true
+                openWindow(id: NativeSetupGuideView.windowID)
+            } else if environment["FUSION_QA_77M_REVIEW"] == "1" {
+                didOpen = true
+                openWindow(id: Self.reviewWindowID)
+            }
+        }
+    }
+}
+
+private struct Native77MVisualWindowCapture: NSViewRepresentable {
+    let name: String
+
+    func makeNSView(context: Context) -> CaptureView { CaptureView(name: name) }
+    func updateNSView(_ view: CaptureView, context: Context) {}
+
+    final class CaptureView: NSView {
+        private let name: String
+
+        init(name: String) {
+            self.name = name
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard ProcessInfo.processInfo.environment["FUSION_QA_77M_CAPTURE"] == "1",
+                  let window else { return }
+            Task { @MainActor [weak window] in
+                try? await Task.sleep(for: .seconds(1))
+                guard let window, window.isVisible, let content = window.contentView else { return }
+                content.layoutSubtreeIfNeeded()
+                content.displayIfNeeded()
+                let bounds = content.bounds
+                guard let bitmap = content.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+                content.cacheDisplay(in: bounds, to: bitmap)
+                guard let data = bitmap.representation(using: .png, properties: [:]) else { return }
+                let appearance = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    ? "dark" : "light"
+                let output = NativeQAProfile.configuration.root.appendingPathComponent("\(name)-\(appearance).png")
+                try? data.write(to: output, options: .withoutOverwriting)
+            }
+        }
+    }
+}
+
+private struct Native77MVisualWindowCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(after: .help) {
+            Button("File Review QA…") {
+                openWindow(id: Native77MVisualWindowPresentation.reviewWindowID)
+            }
+        }
+    }
+}
+#endif
 
 private struct FusionSettingsCommands: Commands {
     @Environment(\.openWindow) private var openWindow

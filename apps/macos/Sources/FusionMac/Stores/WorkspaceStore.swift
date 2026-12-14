@@ -4005,6 +4005,10 @@ final class WorkspaceStore {
 
     func focus(_ id: UUID, reportingWorkPanelFailure: Bool = false) {
         guard !quickOpen.isPresented, !isClosed, !isInputFrozen else { return }
+        guard let pane = layout.panes.first(where: { $0.id == id }) else {
+            if keyboardFocusRequest?.paneID == id { keyboardFocusRequest = nil }
+            return
+        }
         clearBrowserInputFocusRequests()
         if id != layout.focusedPaneID || !isPaneVisible(id) {
             guard admitWorkPanelChange(reportingFailure: reportingWorkPanelFailure) else { return }
@@ -4016,9 +4020,7 @@ final class WorkspaceStore {
                 setNewTabPagePresented(false)
                 setPanelGalaxyPresented(false)
             }
-            if let pane = layout.panes.first(where: { $0.id == id }) {
-                destination = NavigationDestination(kind: pane.kind)
-            }
+            destination = NavigationDestination(kind: pane.kind)
             keyboardFocusRequest = PaneFocusRequest(paneID: id)
         } catch {
             errorMessage = error.localizedDescription
@@ -4774,9 +4776,13 @@ final class WorkspaceStore {
                           !self.isClosed, !self.isInputFrozen,
                           self.layout.panes.contains(where: { $0.id == id && $0.kind == .chat }),
                           let session = self.browsers.agentSession,
-                          self.isPaneVisible(session.paneID) else { return nil }
+                          self.layout.panes.contains(where: { $0.id == session.paneID && $0.kind == .browser })
+                    else { return nil }
                     return try session.captureBrowserAgentTarget(transferApprovalOwner: .init(
                         paneID: id, mode: self.chatApprovalMode(for: id)))
+                },
+                browserPanePresent: { [weak self] in
+                    self?.layout.panes.contains(where: { $0.kind == .browser }) == true
                 },
                 library: chatLibrary,
                 requiresDurableLibrary: true,

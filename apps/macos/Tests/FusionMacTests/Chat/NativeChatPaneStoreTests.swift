@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FusionCore
 import XCTest
@@ -5,6 +6,82 @@ import XCTest
 
 @MainActor
 final class NativeChatPaneStoreTests: XCTestCase {
+
+    func testLocalTurnReadsGrantedLoopbackPageAndStopRemovesBrowserTools() async throws {
+        let server = try await AdmissionLoopbackServer(
+            body: "<html><body><main>Distance is 12 km</main></body></html>", contentType: "text/html")
+        let url = URL(string: "http://127.0.0.1:\(server.port)/fixture")!
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.requestPreset(.chatBrowser)
+        workspace.selectChat(threadID: thread.id)
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        let browserID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser })?.id)
+        let session = try XCTUnwrap(workspace.browsers.session(for: browserID))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 620, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = session.webView
+        window.orderFront(nil)
+        defer { window.orderOut(nil); _ = workspace.finishNativeClose() }
+        session.navigate(to: url.absoluteString)
+        do {
+            try await eventually(timeout: .seconds(8)) { session.webView.url == url && session.canAllowBrowserAgent }
+        } catch {
+            XCTFail("Loopback page did not become ready. Requests: \(server.requestCount).")
+            return
+        }
+        try workspace.browsers.allowAgent(on: browserID)
+        workspace.focus(UUID())
+        XCTAssertNil(workspace.errorMessage)
+        XCTAssertTrue(workspace.browsers.agentSession === session)
+
+        let pane = try XCTUnwrap(workspace.chatStore(for: chatID))
+        pane.draft = "Read the shared page"
+        do {
+            try await eventually { pane.canSend }
+        } catch {
+            XCTFail("The workspace chat could not send the fixture turn.")
+            return
+        }
+        guard pane.send() else {
+            XCTFail("The workspace chat refused Send.")
+            return
+        }
+        let first: NativeRuntimeGenerateRequest
+        do {
+            first = try await runtime.nextRequest()
+        } catch {
+            XCTFail("The fake runtime received no request. \(pane.errorMessage ?? "No chat error.")")
+            return
+        }
+        let binding = try XCTUnwrap(first.browserBinding)
+        XCTAssertTrue(binding.configuration.tools.contains("browser_snapshot"))
+        let result = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
+        XCTAssertTrue(result.success)
+        XCTAssertTrue(result.output.contains("Distance is 12 km"))
+        await runtime.emit(.accepted, requestID: first.requestID)
+        await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: first.requestID)
+        try await eventually { !pane.isRunning }
+        XCTAssertGreaterThan(server.requestCount, 0)
+
+        workspace.browsers.stopAgentAccess()
+        pane.draft = "Next turn"
+        XCTAssertTrue(pane.send())
+        let next = try await runtime.nextRequest(after: first.requestID)
+        XCTAssertNil(next.browserBinding)
+        XCTAssertEqual(pane.providerCapabilityNotice, "Allow agent access in the Browser pane to use browser tools.")
+        await runtime.emit(.accepted, requestID: next.requestID)
+        await runtime.emit(.completed(text: "Fixture text", finishReason: "stop", usage: nil), requestID: next.requestID)
+        try await eventually { !pane.isRunning }
+    }
 
     func test74XPrivatePreRequestFailurePersistsSettingsProofAndRetryAcrossReload() async throws {
         let fixture = try ChatTransferFolderFixture()
@@ -3196,10 +3273,21 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     private var cancellations: [String] = []
     private let cancellationGate: ChatPaneAsyncGate?
     private let finishesOnCancel: Bool
+    private let admitsBrowserFixture: Bool
 
-    init(cancellationGate: ChatPaneAsyncGate? = nil, finishesOnCancel: Bool = true) {
+    init(cancellationGate: ChatPaneAsyncGate? = nil, finishesOnCancel: Bool = true,
+         admitsBrowserFixture: Bool = false) {
         self.cancellationGate = cancellationGate
         self.finishesOnCancel = finishesOnCancel
+        self.admitsBrowserFixture = admitsBrowserFixture
+    }
+
+    nonisolated func events(for request: NativeRuntimeGenerateRequest,
+                            toolHandler: NativeWorkspaceToolHandler?) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
+        guard request.workspace == nil, request.browser == nil || admitsBrowserFixture else {
+            return AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.invalidRequest("Agent access is unavailable.")) }
+        }
+        return events(for: request)
     }
 
     nonisolated func events(for request: NativeRuntimeGenerateRequest) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {

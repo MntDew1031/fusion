@@ -289,6 +289,8 @@ struct ModelsSettingsView: View {
     @State private var testedConnection: NativeModelSettingsConnectionTest?
     @State private var showsCatalog = false
     @State private var showsKeyDetails = false
+    @State private var showsAdvancedModelLimits = false
+    @State private var showsAdvancedRouting = false
     @State private var isWorking = false
     @State private var isSaving = false
     @State private var operationDescription = "Connecting and loading models…"
@@ -444,19 +446,6 @@ struct ModelsSettingsView: View {
 
     var body: some View {
         Form {
-            if showsSubscriptionAccounts {
-                if let chatGPTConnections {
-                    NativeChatGPTSettingsSection(connections: chatGPTConnections)
-                } else {
-                    Section("Codex") {
-                        NativeVendorProgramStatusView(vendor: .codex, status: vendorPrograms.codexStatus,
-                                                      isChecking: vendorPrograms.isChecking) {
-                            Task { await vendorPrograms.refresh() }
-                        }
-                    }
-                }
-                NativeClaudeSubscriptionSettingsSection(subscription: claudeSubscription)
-            }
             Section("Local & API models") {
                 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
                 LabeledContent("Connection", value: NativeLocalProviderKind.custom.connectionPickerName)
@@ -507,6 +496,7 @@ struct ModelsSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if savedPrivateConnection != nil {
+                  DisclosureGroup("Advanced routing", isExpanded: $showsAdvancedRouting) {
                     LabeledContent("Current path", value: awayRouteLabel)
                         .accessibilityIdentifier("models.away.currentPath")
                     if connections.awayDecision(for: draft.kind).route == .unavailable {
@@ -548,48 +538,7 @@ struct ModelsSettingsView: View {
                         }
                         .accessibilityIdentifier("models.away.homeHint")
                     }
-                }
-            }
-            Section("Home networks") {
-                Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in
-                    do { try connections.selectNetworkLocation(location) }
-                    catch { status = error.localizedDescription; failed = true }
-                })) {
-                    Text("Automatic").tag(NativeNetworkLocation.automatic)
-                    Text("Home").tag(NativeNetworkLocation.home)
-                    Text("Away").tag(NativeNetworkLocation.away).disabled(!connections.canForceAway)
-                }
-                .disabled(!connections.isLoaded)
-                .accessibilityIdentifier("models.away.networkLocation")
-                if !connections.canForceAway {
-                    Text("Save a Tailscale address to choose Away.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if connections.networkLocation == .home && !connections.isOnSavedHomeNetwork {
-                    Text("Connect to a saved home network to use your Home address.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Button("This is my home network") {
-                    homeLabel = "Home"
-                    showsSaveHome = true
-                }
-                .disabled(!connections.isLoaded)
-                .accessibilityIdentifier("models.away.saveCurrentHome")
-                Text(connections.homeNetworkStatus)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("models.away.homeStatus")
-                Text("Use this while connected to your home network. Fusion identifies it by its router and saves only the label shown here.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                ForEach(connections.homeNetworks) { home in
-                    HStack {
-                        Text(home.label)
-                        Spacer()
-                        Button("Remove", systemImage: "trash", role: .destructive) { connections.removeHome(id: home.id) }
-                            .labelStyle(.iconOnly)
-                            .accessibilityLabel("Remove \(home.label)")
-                    }
+                  }
                 }
             }
             Section("Model") {
@@ -600,6 +549,7 @@ struct ModelsSettingsView: View {
                     .autocorrectionDisabled()
                     .disabled(isWorking)
 
+                DisclosureGroup("Advanced model limits", isExpanded: $showsAdvancedModelLimits) {
                 HStack(spacing: 8) {
                     TextField("Context window (tokens)", text: $draft.contextLimitText, prompt: Text("Automatic"))
                         .font(.system(.body, design: .monospaced))
@@ -659,6 +609,7 @@ struct ModelsSettingsView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("models.replySource")
+                }
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
@@ -733,6 +684,63 @@ struct ModelsSettingsView: View {
                     }
                 }
             }
+            Section("Advanced · Home networks") {
+              DisclosureGroup("Home network and away routing", isExpanded: $showsAdvancedRouting) {
+                Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in
+                    do { try connections.selectNetworkLocation(location) }
+                    catch { status = error.localizedDescription; failed = true }
+                })) {
+                    Text("Automatic").tag(NativeNetworkLocation.automatic)
+                    Text("Home").tag(NativeNetworkLocation.home)
+                    Text("Away").tag(NativeNetworkLocation.away).disabled(!connections.canForceAway)
+                }
+                .disabled(!connections.isLoaded)
+                .accessibilityIdentifier("models.away.networkLocation")
+                if !connections.canForceAway {
+                    Text("Save a Tailscale address to choose Away.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if connections.networkLocation == .home && !connections.isOnSavedHomeNetwork {
+                    Text("Connect to a saved home network to use your Home address.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Button("This is my home network") {
+                    homeLabel = "Home"
+                    showsSaveHome = true
+                }
+                .disabled(!connections.isLoaded)
+                .accessibilityIdentifier("models.away.saveCurrentHome")
+                Text(connections.homeNetworkStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("models.away.homeStatus")
+                Text("Use this while connected to your home network. Fusion identifies it by its router and saves only the label shown here.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(connections.homeNetworks) { home in
+                    HStack {
+                        Text(home.label)
+                        Spacer()
+                        Button("Remove", systemImage: "trash", role: .destructive) { connections.removeHome(id: home.id) }
+                            .labelStyle(.iconOnly)
+                            .accessibilityLabel("Remove \(home.label)")
+                    }
+                }
+              }
+            }
+            if showsSubscriptionAccounts {
+                if let chatGPTConnections {
+                    NativeChatGPTSettingsSection(connections: chatGPTConnections)
+                } else {
+                    Section("Codex") {
+                        NativeVendorProgramStatusView(vendor: .codex, status: vendorPrograms.codexStatus,
+                                                      isChecking: vendorPrograms.isChecking) {
+                            Task { await vendorPrograms.refresh() }
+                        }
+                    }
+                }
+                NativeClaudeSubscriptionSettingsSection(subscription: claudeSubscription)
+            }
         }
         .formStyle(.grouped)
         .task {
@@ -779,16 +787,16 @@ struct ModelsSettingsView: View {
     }
 
     @ViewBuilder private var modelActions: some View {
-        Button("Save", action: save)
+        Button("Load Models", systemImage: "arrow.clockwise", action: loadModels)
             .buttonStyle(.borderedProminent)
+            .disabled(isWorking || draft.baseURL.isEmpty || connections.pendingCredentials.contains(draft.kind))
+            .help("Test this endpoint and discover the model IDs it advertises.")
+        Button("Save", action: save)
             .accessibilityIdentifier("models.saveConnection")
             .disabled(isWorking || !NativeModelSettingsSaveDecision.allowsSave(
                 draft: draft, savedConnection: connections.connections.first { $0.kind == draft.kind },
                 tested: testedConnection) ||
                 !connections.isLoaded || connections.pendingCredentials.contains(draft.kind))
-        Button("Load Models", systemImage: "arrow.clockwise", action: loadModels)
-            .disabled(isWorking || draft.baseURL.isEmpty || connections.pendingCredentials.contains(draft.kind))
-            .help("Test this endpoint and discover the model IDs it advertises.")
         if !draft.baseURL.isEmpty && !draft.modelID.isEmpty && !NativeModelSettingsSaveDecision.allowsSave(
             draft: draft, savedConnection: connections.connections.first { $0.kind == draft.kind },
             tested: testedConnection) {

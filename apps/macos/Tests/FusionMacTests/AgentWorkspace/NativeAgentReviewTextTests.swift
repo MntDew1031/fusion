@@ -61,4 +61,64 @@ final class NativeAgentReviewTextTests: XCTestCase {
         XCTAssertEqual(Data(view.string.utf8), Data(composed.utf8))
         XCTAssertNotEqual(Data(view.string.utf8), Data(decomposed.utf8))
     }
+
+    func testUnifiedDiffKeepsLineNumbersMarkersAndSelectedBytesSeparate() throws {
+        let before = "one\r\ntwo\r\nthree\r\n"
+        let after = "one\r\nTWO\r\nthree\r\nfour\r\n"
+        let diff = try XCTUnwrap(NativeAgentReviewDiff(original: before, proposed: after))
+        XCTAssertEqual(diff.added, 2)
+        XCTAssertEqual(diff.removed, 1)
+        XCTAssertTrue(diff.text.contains("2\t\t- two"))
+        XCTAssertTrue(diff.text.contains("\t2\t+ TWO"))
+        XCTAssertTrue(diff.text.contains("\t4\t+ four"))
+        XCTAssertTrue((diff.text as NSString).substring(from: diff.firstChangeUTF16).hasPrefix("2"))
+    }
+
+    func testLateChangeAndKilometerLineAreBoundedAndWrapped() throws {
+        let prefix = String(repeating: "let stable = 1\n", count: 2_000)
+        let longLine = String(repeating: "wide · ", count: 150)
+        let diff = try XCTUnwrap(NativeAgentReviewDiff(original: prefix + "old\n",
+            proposed: prefix + longLine + "\n"))
+        XCTAssertEqual(diff.added, 1)
+        XCTAssertEqual(diff.removed, 1)
+        XCTAssertTrue(diff.text.contains("2001\t\t- old"))
+        XCTAssertTrue(diff.text.contains("\t2001\t+ \(longLine)"))
+        XCTAssertLessThan(diff.firstChangeUTF16, 160)
+        let scroll = NativeAgentReviewText.makeScrollView(text: diff.text,
+            accessibilityTitle: "Long diff", wrapsLines: true,
+            initialScrollLocation: diff.firstChangeUTF16)
+        scroll.frame = NSRect(x: 0, y: 0, width: 620, height: 220)
+        scroll.tile()
+        NativeAgentReviewText.update(scroll, text: diff.text, accessibilityTitle: "Long diff",
+            wrapsLines: true, initialScrollLocation: diff.firstChangeUTF16)
+        let view = try XCTUnwrap(scroll.documentView as? NSTextView)
+        XCTAssertFalse(scroll.hasHorizontalScroller)
+        XCTAssertTrue(view.textContainer?.widthTracksTextView == true)
+        XCTAssertEqual(view.string, diff.text)
+        XCTAssertFalse(view.isEditable)
+    }
+
+    func testDistinctFileDiffsKeepOwnCountsAndFirstChange() throws {
+        let first = try XCTUnwrap(NativeAgentReviewDiff(original: "old\n", proposed: "new\n"))
+        let second = try XCTUnwrap(NativeAgentReviewDiff(original: "a\nb\n", proposed: "a\nb\nc\n"))
+        XCTAssertEqual(first.added, 1)
+        XCTAssertEqual(first.removed, 1)
+        XCTAssertEqual(second.added, 1)
+        XCTAssertEqual(second.removed, 0)
+        XCTAssertTrue(first.text.contains("- old"))
+        XCTAssertFalse(second.text.contains("- old"))
+        XCTAssertTrue(second.text.contains("+ c"))
+    }
+
+    func testDisplayProjectionDoesNotChangeNativeReviewOrApprovalIdentity() throws {
+        let call = NativeWorkspaceToolCall(callID: "qa-review", grantID: "qa-grant", toolName: "replaceFile",
+            arguments: NativeWorkspaceToolArguments(path: "src/example.txt", text: "new\n", expectedHash: "fixture"))
+        let review = try NativeAgentMutationReview(call: call, oldText: "old\n",
+            sourceIdentity: nil, proposedText: "new\n")
+        let original = review
+        _ = NativeAgentReviewDiff(original: review.oldText ?? "", proposed: review.newText)
+        XCTAssertEqual(review, original)
+        XCTAssertEqual(review.id, original.id)
+        XCTAssertEqual(Data(review.newText.utf8), Data(original.newText.utf8))
+    }
 }

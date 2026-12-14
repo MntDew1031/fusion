@@ -22,7 +22,7 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "484" ]] || packaging_fail "unexpected candidate build"
+  [[ "$FUSION_EXPECTED_BUILD" == "485" ]] || packaging_fail "unexpected candidate build"
   validate_update_feed_url "$FUSION_UPDATE_FEED_URL" || \
     packaging_fail "update feed URL must be an HTTPS Gitea release or direct manifest endpoint"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&
@@ -258,7 +258,7 @@ expected = {
     "icon_512x512@2x.png": (1024, 1024),
 }
 
-with tempfile.TemporaryDirectory(prefix="fusion-icon-verification-", dir="/private/tmp") as root:
+with tempfile.TemporaryDirectory(prefix="fusion-icon-verification-") as root:
     iconset = os.path.join(root, "AppIcon.iconset")
     subprocess.run(
         ["/usr/bin/iconutil", "-c", "iconset", sys.argv[1], "-o", iconset],
@@ -353,16 +353,16 @@ verify_language_service_bundle_payload() {
 install_app_icon_assets() {
   local resources="$1" source="$packaging_app_root/Support/Fusion.icon" scratch image
   assert_real_directory_chain "$source"
-  scratch="$(/usr/bin/mktemp -d /private/tmp/fusion-icon-compile.XXXXXX)"
+  scratch="$(/usr/bin/mktemp -d "${TMPDIR:-/private/tmp}/fusion-icon-compile.XXXXXX")"
   if ! /usr/bin/xcrun actool "$source" --compile "$scratch" --platform macosx \
       --target-device mac --minimum-deployment-target 26.0 --app-icon Fusion \
       --output-partial-info-plist "$scratch/Info.plist" >"$scratch/compile.log" 2>&1; then
     /bin/cat "$scratch/compile.log" >&2
-    /bin/rm -rf "$scratch"
+    /usr/bin/trash "$scratch"
     packaging_fail "Icon Composer compilation failed"
   fi
   install_new_regular_file "$scratch/Assets.car" "$resources/Assets.car" 644
-  /bin/rm -rf "$scratch"
+  /usr/bin/trash "$scratch"
   for image in FusionGalaxyLight FusionGalaxyDark FusionDropsLight FusionDropsDark; do
     install_new_regular_file "$packaging_app_root/Sources/FusionMac/Resources/$image.png" \
       "$resources/$image.png" 644

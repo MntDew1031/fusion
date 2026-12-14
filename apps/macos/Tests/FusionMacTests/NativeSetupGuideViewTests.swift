@@ -5,6 +5,72 @@ import XCTest
 @testable import FusionMac
 
 @MainActor final class NativeSetupGuideViewTests: XCTestCase {
+    func testFreshProfileNeedsModelAndSavedConnectionSurvivesReopen() async throws {
+        let suite = "FusionSetupGuideSaved-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func store() -> NativeModelConnectionStore {
+            NativeModelConnectionStore(preferences: UserDefaultsNativeModelPreferences(defaults: defaults),
+                vault: GuideFixtureVault(), catalog: GuideFixtureCatalog(),
+                contextProbe: NativeModelContextProbe(transport: GuideFixtureHTTP()))
+        }
+        let fresh = store()
+        await fresh.load()
+        XCTAssertFalse(fresh.hasSavedModelConnection)
+        XCTAssertFalse(fresh.connections.isEmpty, "The developer default is not a saved onboarding choice")
+        let route = NativeModelConnection.developerDefault
+        try await fresh.save(kind: route.kind, baseURL: route.baseURL, modelID: "fixture-model",
+                             apiKeyUpdate: .unchanged)
+        XCTAssertTrue(fresh.hasSavedModelConnection)
+        let reopened = store()
+        await reopened.load()
+        XCTAssertTrue(reopened.hasSavedModelConnection)
+        XCTAssertEqual(reopened.connections.first?.modelID, "fixture-model")
+    }
+
+    func testEmptyCatalogCannotAdmitModelSave() async throws {
+        let suite = "FusionSetupGuideEmpty-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let catalog = GuideFixtureCatalog(mode: .empty)
+        let store = NativeModelConnectionStore(preferences: UserDefaultsNativeModelPreferences(defaults: defaults),
+            vault: GuideFixtureVault(), catalog: catalog,
+            contextProbe: NativeModelContextProbe(transport: GuideFixtureHTTP()))
+        await store.load()
+        let route = NativeModelConnection.developerDefault
+        let loaded = try await store.discoveredModels(kind: route.kind, baseURL: route.baseURL,
+            apiKeyUpdate: .unchanged)
+        XCTAssertTrue(loaded.isEmpty)
+        let emptyCalls = await catalog.calls
+        XCTAssertEqual(emptyCalls, 1)
+        var draft = NativeModelSettingsDraft()
+        draft.load(kind: route.kind, connections: store.connections)
+        let test = NativeModelSettingsConnectionTest(draft: draft, outcome: .listed([]))
+        XCTAssertFalse(test.admits(draft))
+        XCTAssertFalse(NativeModelSettingsSaveDecision.allowsSave(draft: draft,
+            savedConnection: nil, tested: test))
+    }
+
+    func testUnavailableLoopbackLeavesConnectionUnsaved() async throws {
+        let suite = "FusionSetupGuideUnavailable-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let catalog = GuideFixtureCatalog(mode: .unavailable)
+        let store = NativeModelConnectionStore(preferences: UserDefaultsNativeModelPreferences(defaults: defaults),
+            vault: GuideFixtureVault(), catalog: catalog,
+            contextProbe: NativeModelContextProbe(transport: GuideFixtureHTTP()))
+        await store.load()
+        let route = NativeModelConnection.developerDefault
+        do {
+            _ = try await store.discoveredModels(kind: route.kind, baseURL: route.baseURL,
+                apiKeyUpdate: .unchanged)
+            XCTFail("Unavailable synthetic loopback must fail discovery")
+        } catch { }
+        let unavailableCalls = await catalog.calls
+        XCTAssertEqual(unavailableCalls, 1)
+        XCTAssertFalse(store.hasSavedModelConnection)
+    }
+
     func testBuiltInModelPresetWaitsForAnExplicitOpenBeforeCatalogDiscovery() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
@@ -50,7 +116,7 @@ import XCTest
     func testGuideSkipsOptionalStepsAndRoutesExplicitSyncActionToAccount() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
-        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 540, height: 332),
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 620, height: 530),
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Fusion Setup Guide Test \(UUID())"
         window.isReleasedWhenClosed = false
@@ -66,8 +132,8 @@ import XCTest
 
         _ = try await find("Welcome to Fusion", window: window)
         try await press("Continue", window: window)
-        _ = try await find("Choose a model", window: window)
-        try await press("Skip", window: window)
+        _ = try await find("Connect a model", window: window)
+        try await press("Skip for now", window: window)
         _ = try await find("Open a project folder", window: window)
         try await press("Skip", window: window)
         _ = try await find("Sync (optional)", window: window)
@@ -81,7 +147,7 @@ import XCTest
         window.contentView = NSHostingView(rootView: guide)
         _ = try await find("Welcome to Fusion", window: window)
         try await press("Continue", window: window)
-        try await press("Skip", window: window)
+        try await press("Skip for now", window: window)
         _ = try await find("Open a project folder", window: window)
         try await press("Skip", window: window)
         try await press("Set up sync", window: window)
@@ -110,10 +176,17 @@ import XCTest
 }
 
 private actor GuideFixtureCatalog: NativeModelCatalog {
+    enum Mode { case listed, empty, unavailable }
+    let mode: Mode
     private(set) var calls = 0
+    init(mode: Mode = .listed) { self.mode = mode }
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
         calls += 1
-        return ["fixture-model"]
+        switch mode {
+        case .listed: return ["fixture-model"]
+        case .empty: return []
+        case .unavailable: throw NativeModelConnectionError.notConfigured
+        }
     }
 }
 

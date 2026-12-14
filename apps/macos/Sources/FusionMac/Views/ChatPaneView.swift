@@ -854,6 +854,10 @@ struct ChatPaneView: View {
                     .font(.callout)
                     .foregroundStyle(Spectrum.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if modelConnections.isLoaded && !modelConnections.hasSavedModelConnection {
+                    Button("Connect a model") { openWindow(id: NativeSetupGuideView.windowID) }
+                        .accessibilityIdentifier("chat.connectModel")
+                }
             }
         }
         .multilineTextAlignment(.center)

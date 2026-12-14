@@ -377,10 +377,19 @@ fi
 if [[ "$visual_preview" == "true" ]]; then
   archive_swift_flags+=(-Xswiftc -DFUSION_VISUAL_QA_PROFILE -Xlinker -lsandbox)
 fi
-run_offline /usr/bin/swift build --disable-sandbox --package-path "$app_root" --build-system native --scratch-path "$scratch" \
-  --only-use-versions-from-resolved-file "${archive_swift_flags[@]}" --jobs 1
-app_build_dir="$(run_offline /usr/bin/swift build --disable-sandbox --package-path "$app_root" --build-system native --scratch-path "$scratch" \
-  --only-use-versions-from-resolved-file "${archive_swift_flags[@]}" --show-bin-path)"
+qa_swift_build=(/usr/bin/swift build --disable-sandbox --package-path "$app_root" --build-system native
+  --scratch-path "$scratch" --only-use-versions-from-resolved-file)
+if [[ -n "${FUSION_SWIFTPM_CACHE:-}" ]]; then
+  qa_swift_build+=(--cache-path "$FUSION_SWIFTPM_CACHE")
+fi
+if [[ -n "${FUSION_SWIFTPM_CONFIG:-}" ]]; then
+  qa_swift_build+=(--config-path "$FUSION_SWIFTPM_CONFIG")
+fi
+if [[ -n "${FUSION_SWIFTPM_SECURITY:-}" ]]; then
+  qa_swift_build+=(--security-path "$FUSION_SWIFTPM_SECURITY")
+fi
+run_offline "${qa_swift_build[@]}" "${archive_swift_flags[@]}" --jobs 1
+app_build_dir="$(run_offline "${qa_swift_build[@]}" "${archive_swift_flags[@]}" --show-bin-path)"
 app_build_dir="$(cd "$app_build_dir" && pwd -P)"
 app_executable="$app_build_dir/$FUSION_EXECUTABLE_NAME"
 terminal_source="$app_build_dir/FusionTerminalBootstrap"

@@ -317,11 +317,30 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
             }
             decodedPanes.append(try paneContainer.decode(PaneInstance.self))
         }
-        let decodedFocus = try container.decode(UUID.self, forKey: .focusedPaneID)
+        let paneIDs = Set(decodedPanes.map(\.id))
+        var focus = try container.decode(UUID.self, forKey: .focusedPaneID)
+        var panel = version == 1 ? nil : try container.decode(WorkspaceWorkPanel.self, forKey: .workPanel)
+        var split = try container.decodeIfPresent(UUID.self, forKey: .splitPaneID)
+        if let decoded = panel, paneIDs.contains(decoded.primaryPaneID) {
+            if let splitID = split, !paneIDs.contains(splitID) {
+                split = nil
+            }
+            if let selection = decoded.selectedTabID, !paneIDs.contains(selection) {
+                var tabs = decodedPanes.filter { $0.id != decoded.primaryPaneID && $0.id != split }
+                if tabs.isEmpty, split != nil {
+                    split = nil
+                    tabs = decodedPanes.filter { $0.id != decoded.primaryPaneID }
+                }
+                let restoredSelection = tabs.first(where: { $0.id == focus })?.id ?? tabs.first?.id
+                panel = try WorkspaceWorkPanel(primaryPaneID: decoded.primaryPaneID,
+                    selectedTabID: restoredSelection, isPanelCollapsed: decoded.isPanelCollapsed)
+            }
+            if !paneIDs.contains(focus) { focus = decoded.primaryPaneID }
+        } else if version == 1, !paneIDs.contains(focus), let first = decodedPanes.first {
+            focus = first.id
+        }
         do {
-            try self.init(panes: decodedPanes, focusedPaneID: decodedFocus,
-                          workPanel: version == 1 ? nil : container.decode(WorkspaceWorkPanel.self, forKey: .workPanel),
-                          splitPaneID: container.decodeIfPresent(UUID.self, forKey: .splitPaneID),
+            try self.init(panes: decodedPanes, focusedPaneID: focus, workPanel: panel, splitPaneID: split,
                           poppedPanes: container.decodeIfPresent([UUID: WorkspacePaneFrame].self, forKey: .poppedPanes) ?? [:])
         } catch {
             throw DecodingError.dataCorrupted(.init(

@@ -845,6 +845,7 @@ final class NativeChatPaneStore {
     @ObservationIgnored private let prepareBranchSelection: (@MainActor () throws -> (@MainActor (UUID) throws -> Void))?
     @ObservationIgnored var prepareBranchProjectAccess: (@MainActor () -> (@MainActor (UUID) async -> Void))?
     @ObservationIgnored private let browserBinding: (@MainActor () throws -> NativeBrowserSendTarget?)?
+    @ObservationIgnored private let browserPanePresent: @MainActor () -> Bool
     @ObservationIgnored private let workspaceBinding: (@MainActor () throws -> NativeWorkspaceRunBinding?)?
     @ObservationIgnored private let claudeAgentFallback: (@MainActor (UUID?, UInt64) -> Void)?
     @ObservationIgnored private var pendingClaudeAgentFallback: NativeChatRunOwner?
@@ -1053,6 +1054,7 @@ final class NativeChatPaneStore {
          workspaceBinding: (@MainActor () throws -> NativeWorkspaceRunBinding?)? = nil,
          claudeAgentFallback: (@MainActor (UUID?, UInt64) -> Void)? = nil,
          browserBinding: (@MainActor () throws -> NativeBrowserSendTarget?)? = nil,
+         browserPanePresent: @escaping @MainActor () -> Bool = { false },
          library: NativeChatLibraryService? = nil,
          archivePager: (any NativeChatArchivePaging)? = nil,
          requiresDurableLibrary: Bool = false,
@@ -1079,6 +1081,7 @@ final class NativeChatPaneStore {
         self.invalidateContextProof = invalidateContextProof
         self.prepareBranchSelection = prepareBranchSelection
         self.browserBinding = browserBinding
+        self.browserPanePresent = browserPanePresent
         self.workspaceBinding = workspaceBinding
         self.claudeAgentFallback = claudeAgentFallback
         self.library = library
@@ -1238,7 +1241,8 @@ final class NativeChatPaneStore {
                 subscriptionPurpose: isSubscriptionSideChat
                     ? try NativeSubscriptionRequestContract.folderPurpose(requestID: requestID, history: history) : nil,
                 reasoningEffort: configuration.reasoningEffort,
-                browserBinding: lease == nil && configuration.admitsModelTools ? try browserBinding?()?.bind() : nil,
+                browserBinding: bindBrowserTarget(captureBrowserTarget(configuration, usingFileAssistance: lease != nil),
+                    configuration: configuration, workspace: workspaceRun),
                 extensionBinding: lease == nil ? try extensionBinding(for: sideExtensionProject, requestID: requestID,
                     configuration: configuration) : nil)
             if isSubscriptionSideChat { try Self.preflightSubscriptionHistory(request) }
@@ -1586,6 +1590,50 @@ final class NativeChatPaneStore {
         return true
     }
 
+    private func captureBrowserTarget(_ configuration: NativeModelConfiguration,
+                                      usingFileAssistance: Bool = false) -> NativeBrowserSendTarget? {
+        guard configuration.admitsModelTools else { return nil }
+        guard !usingFileAssistance else {
+            if browserPanePresent() {
+                providerCapabilityNotice = "Browser tools cannot be used with file assistance in the same turn."
+            }
+            return nil
+        }
+        do {
+            if let target = try browserBinding?() { return target }
+            if browserPanePresent() {
+                providerCapabilityNotice = "Allow agent access in the Browser pane to use browser tools."
+            }
+        } catch {
+            providerCapabilityNotice = "Browser tools are unavailable until the shared page is visible and ready."
+        }
+        return nil
+    }
+
+    private func bindBrowserTarget(_ target: NativeBrowserSendTarget?, configuration: NativeModelConfiguration,
+                                   workspace: NativeWorkspaceRunBinding?) -> NativeBrowserRunBinding? {
+        guard let target else { return nil }
+        if configuration.provider.kind.isSubscription, workspace == nil {
+            providerCapabilityNotice = "Allow project access to use browser tools with this subscription."
+            return nil
+        }
+        do {
+            return try target.bind()
+        } catch {
+            switch error as? NativeBrowserAuthority.Failure {
+            case .some(.busy):
+                providerCapabilityNotice = "Browser tools are busy. Wait for the current browser action to finish."
+            case .some(.userHasControl):
+                providerCapabilityNotice = "Hand back control in the Browser pane to use browser tools."
+            case .some(.unavailable):
+                providerCapabilityNotice = "Browser tools are unavailable until the shared page is visible and ready."
+            default:
+                providerCapabilityNotice = "Browser access changed before Send. Allow access on the current page to use browser tools."
+            }
+            return nil
+        }
+    }
+
     private func sendDurably(timeout: Duration?, configuration: NativeModelConfiguration,
                              retrySource: SameChatRetry? = nil) -> Bool {
         // Cleared before the guard, so a send abandoned because the library or
@@ -1594,12 +1642,9 @@ final class NativeChatPaneStore {
         provisionalAccounting = nil
         guard let library, let threadID = selectedThreadID else { return false }
         let prompt = retrySource?.prompt.content ?? composerPrompt
-        let browserTarget: NativeBrowserSendTarget?
-        do {
-            try requireProjectSendAccess()
-            browserTarget = fileAssistance?.contextPresentation != nil || !configuration.admitsModelTools ? nil : try browserBinding?()
-        }
+        do { try requireProjectSendAccess() }
         catch { errorMessage = Self.message(error); state = .failed; return false }
+        let browserTarget = captureBrowserTarget(configuration, usingFileAssistance: fileAssistance?.contextPresentation != nil)
         do {
             if let retrySource { try validateSameChatRetrySource(retrySource, library: library) }
             guard let thread = library.thread(id: threadID) else { throw NativeChatLibraryServiceError.threadNotFound }
@@ -2753,7 +2798,8 @@ final class NativeChatPaneStore {
                 subscriptionConnectionID: configuration.subscriptionConnectionID,
                 subscriptionPurpose: planned.subscriptionPurpose,
                 reasoningEffort: configuration.reasoningEffort,
-                browserBinding: lease == nil ? try browserTarget?.bind() : nil,
+                browserBinding: bindBrowserTarget(lease == nil ? browserTarget : nil,
+                    configuration: configuration, workspace: workspaceRun),
                 memoryBinding: memoryRun, extensionBinding: lease == nil
                     ? try extensionBinding(for: thread.project, requestID: requestID, configuration: configuration, owner: owner) : nil)
             try Self.preflightDurableHistory(request)
@@ -3351,10 +3397,8 @@ final class NativeChatPaneStore {
             state = .failed
             return false
         }
-        let browserTarget: NativeBrowserSendTarget?
         _ = applyModelToolCapability(configuration, hasFileAssistance: false)
-        do { browserTarget = configuration.admitsModelTools ? try browserBinding?() : nil }
-        catch { errorMessage = Self.message(error); state = .failed; return false }
+        let browserTarget = captureBrowserTarget(configuration)
         let adoptProjectAccess = prepareBranchProjectAccess?()
         activeProvider = configuration.provider
         fileAssistance?.invalidate()
@@ -3927,7 +3971,8 @@ final class NativeChatPaneStore {
                 subscriptionConnectionID: configuration.subscriptionConnectionID,
                 subscriptionPurpose: planned.subscriptionPurpose,
                 reasoningEffort: configuration.reasoningEffort,
-                browserBinding: try browserTarget?.bind(), memoryBinding: memoryRun,
+                browserBinding: bindBrowserTarget(browserTarget, configuration: configuration,
+                    workspace: workspaceRun), memoryBinding: memoryRun,
                 extensionBinding: try extensionBinding(for: branchThread.project, requestID: requestID,
                     configuration: configuration, owner: owner))
             try Self.preflightDurableHistory(request)

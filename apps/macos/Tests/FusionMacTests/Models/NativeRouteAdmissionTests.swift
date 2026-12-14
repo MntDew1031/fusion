@@ -644,7 +644,8 @@ final class AdmissionLoopbackServer: @unchecked Sendable {
     let port: UInt16
 
     init(body: String = #"{"data":[{"id":"fixture-model"}]}"#,
-         redirect: URL? = nil, responseHeaders: [String: String] = [:], bodyBytes: Data? = nil) async throws {
+         redirect: URL? = nil, responseHeaders: [String: String] = [:], bodyBytes: Data? = nil,
+         contentType: String = "application/json") async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         parameters.allowLocalEndpointReuse = true
@@ -655,7 +656,7 @@ final class AdmissionLoopbackServer: @unchecked Sendable {
         let headers = redirect.map { "302 Found\r\nLocation: \($0.absoluteString)" } ?? "200 OK"
         let extraHeaders = responseHeaders.map { "\($0.key): \($0.value)\r\n" }.joined()
         let payload = bodyBytes ?? Data(body.utf8)
-        let reply = Data("HTTP/1.1 \(headers)\r\n\(extraHeaders)Content-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload
+        let reply = Data("HTTP/1.1 \(headers)\r\n\(extraHeaders)Content-Type: \(contentType)\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload
         listener.newConnectionHandler = { connection in received.accept(connection, reply: reply) }
         let ready = AdmissionReady()
         listener.stateUpdateHandler = { state in

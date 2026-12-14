@@ -16,7 +16,7 @@ case "$1" in
   --stage)
     assert_new_path "$target"
     scratch="$(/usr/bin/mktemp -d "$resources/.fusion-helper.XXXXXX")"
-    trap '/bin/rm -rf -- "$scratch"' EXIT
+    trap '/usr/bin/trash "$scratch"' EXIT
     "$helper_source/build.sh" "$scratch/build"
     /bin/mkdir "$target"
     install_new_regular_file "$pins" "$target/pins.json" 644

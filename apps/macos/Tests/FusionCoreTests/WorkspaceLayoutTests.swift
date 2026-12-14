@@ -32,6 +32,25 @@ final class WorkspaceLayoutTests: XCTestCase {
         }
     }
 
+    func testRestoringStaleSelectionKeepsTheBrowserPane() throws {
+        let saved = WorkspaceLayout(preset: .chatBrowser)
+        let chat = saved.panes[0].id
+        let browser = saved.panes[1].id
+        let stale = UUID().uuidString
+        let encoded = try JSONEncoder().encode(saved)
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var panel = try XCTUnwrap(snapshot["workPanel"] as? [String: Any])
+        panel["selectedTabID"] = stale
+        snapshot["workPanel"] = panel
+        snapshot["focusedPaneID"] = stale
+        let restored = try JSONDecoder().decode(WorkspaceLayout.self,
+            from: JSONSerialization.data(withJSONObject: snapshot))
+
+        XCTAssertEqual(restored.panes, saved.panes)
+        XCTAssertEqual(restored.workPanel.selectedTabID, browser)
+        XCTAssertEqual(restored.focusedPaneID, chat)
+    }
+
     func testAddingDuplicatePaneCreatesIndependentIdentityAndFocusesIt() throws {
         var layout = WorkspaceLayout()
         let originalID = layout.panes[0].id
