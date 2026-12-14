@@ -1,6 +1,45 @@
 #!/bin/bash
 # Production paths are fixed in updater_main. Functions are sourceable by fixtures.
 
+# Failure phases are assigned at operation boundaries, never inferred from logs.
+# Restore the caller's phase after success so a later publication error cannot
+# accidentally inherit the last successful signature or profile check.
+updater_with_reason() {
+  local previous="${updater_failure_reason:-unknown}" reason="$1"
+  shift
+  updater_failure_reason="$reason"
+  "$@"
+  local status=$?
+  [[ "$status" -eq 0 ]] || return "$status"
+  updater_failure_reason="$previous"
+}
+
+updater_record_failure() {
+  [[ "${updater_attempt:-}" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+  # A missing or unsafe helper cannot safely write a result. The controller's
+  # pending attempt still allows it to report an interrupted update next launch.
+  updater_result_native --write-result "$updater_attempt" "${updater_failure_reason:-unknown}"
+}
+
+updater_result_native() {
+  # The native handoff pins cwd to the verified old resources before exec.
+  # Keep using that helper even if the installed path changes or is swapped.
+  local helper="${updater_result_helper:-${updater_tools_root:-}/update-helper}"
+  (updater_regular_file "$helper" && [[ -x "$helper" ]] &&
+    verify_fusion_developer_id_signature "$helper") || return 1
+  "$helper" "$@"
+}
+
+updater_handoff_failure() {
+  local status="$1"
+  trap - EXIT
+  # The full apply cleanup replaces this trap. Reaching this one means setup
+  # never finished, including Bash 3's zero exit for a missing source file.
+  [[ "$status" -ne 0 ]] || status=1
+  updater_record_failure || printf 'Could not persist updater result.\n' >&2
+  exit "$status"
+}
+
 updater_private_directory() {
   assert_real_directory_chain "$1"
   [[ "$(/usr/bin/stat -f '%u:%Lp' "$1")" == "$(/usr/bin/id -u):700" ]] || packaging_fail "updater directory must be owned and mode 0700"
@@ -31,7 +70,7 @@ updater_prerequisites() {
 updater_bind_native_preservation() {
   installer_private_root_guard() {
     if [[ -n "${1:-}" ]]; then set -- --paired-backup "$1"; else set --; fi
-    updater_native --guard \
+    updater_with_reason profile updater_native --guard \
       --home "$HOME" --backups "$HOME/Fusion-Recovery-Backups.noindex" \
       --build "$FUSION_EXPECTED_BUILD" --retire-legacy "$@" || packaging_fail "private-root preservation check failed"
   }
@@ -41,7 +80,7 @@ updater_bind_native_preservation() {
       --backups "$HOME/Fusion-Recovery-Backups.noindex" --build "$FUSION_EXPECTED_BUILD"
     [[ -z "$displaced" ]] || set -- "$@" --displaced "$(/usr/bin/dirname "$(/usr/bin/dirname "$displaced")")"
     [[ -z "$paired" ]] || set -- "$@" --paired-backup "$paired"
-    updater_native --retention "$@" || packaging_fail "installed app verified but retention did not complete"
+    updater_with_reason replacement updater_native --retention "$@" || packaging_fail "installed app verified but retention did not complete"
   }
 }
 
@@ -52,18 +91,24 @@ updater_target() {
 }
 
 updater_install_location() {
-  local parent
+  local parent previous_reason="${updater_failure_reason:-unknown}"
   parent="$(/usr/bin/dirname "$FUSION_INSTALL_PATH")"
+  updater_failure_reason=location
   assert_real_directory_chain "$parent"
+  updater_failure_reason=permission
   [[ -w "$parent" ]] || packaging_fail "Applications is not writable; install this release manually"
   [[ "$(/usr/bin/stat -f '%u' "$parent")" == 0 || "$(/usr/bin/stat -f '%u' "$parent")" == "$(/usr/bin/id -u)" ]] ||
     packaging_fail "Applications has an unexpected owner"
-  installer_verify_existing "$FUSION_INSTALL_PATH"
+  updater_with_reason signature installer_verify_existing "$FUSION_INSTALL_PATH"
   [[ "$(/usr/bin/stat -f '%u' "$FUSION_INSTALL_PATH")" == "$(/usr/bin/id -u)" && -w "$FUSION_INSTALL_PATH" ]] ||
     packaging_fail "Fusion is not owned and writable; install this release manually"
+  updater_native --check-install-permission || packaging_fail "Fusion cannot be replaced with current filesystem permissions"
+  updater_failure_reason="$previous_reason"
 }
 
 updater_verify_candidate() {
+  local previous_reason="${updater_failure_reason:-unknown}"
+  updater_failure_reason=staged
   local candidate="$1" installed_requirement candidate_requirement old_build continuity_installed="$FUSION_INSTALL_PATH"
   assert_real_directory_chain "$candidate"
   verify_packaging_plist "$candidate/Contents/Info.plist"
@@ -74,12 +119,14 @@ updater_verify_candidate() {
     old_build="$(packaging_plist_value "$installer_stage/Contents/Info.plist" CFBundleVersion)"
   fi
   [[ "$old_build" =~ ^[1-9][0-9]{0,8}$ && "$FUSION_EXPECTED_BUILD" -gt "$old_build" ]] || packaging_fail "update build must be strictly newer"
+  updater_failure_reason=signature
   updater_verify_signature "$candidate"
   installed_requirement="$(installer_designated_requirement "$continuity_installed")" || packaging_fail "installed requirement unavailable"
   candidate_requirement="$(installer_designated_requirement "$candidate")" || packaging_fail "update requirement unavailable"
   [[ "$installed_requirement" == "$candidate_requirement" ]] || packaging_fail "automatic updates require exact designated requirement equality"
   installer_verify_signing_continuity "$continuity_installed" "$candidate" "$installed_requirement" "$candidate_requirement" equal-only
   updater_assess_notarization "$candidate"
+  updater_failure_reason="$previous_reason"
 }
 
 updater_verify_signature() {
@@ -254,6 +301,22 @@ updater_rollback() {
 updater_apply_cleanup() {
   local status="$1" restored=true
   trap - EXIT
+  if [[ "$status" -ne 0 ]]; then
+    if [[ "${updater_failure_reason:-unknown}" == replacement ]]; then
+      if ! (installer_require_stopped); then
+        updater_failure_reason=running
+      else
+        local permission_status=0
+        updater_result_native --check-install-permission || permission_status=$?
+        [[ "$permission_status" -ne 77 ]] || updater_failure_reason=permission
+      fi
+    fi
+    updater_record_failure || printf 'Could not persist updater result.\n' >&2
+  fi
+  if [[ "${updater_recovery_allowed:-true}" != true ]]; then
+    updater_release_profile_locks || true
+    exit "$status"
+  fi
   if [[ "$status" -ne 0 && -n "${installer_previous_identity:-}" ]] && ! updater_recover_bundle_tools; then
     updater_release_profile_locks || true
     printf 'Original signed bundle cannot be identified; retained paths and installer lock require inspection.\n' >&2
@@ -287,20 +350,24 @@ updater_relaunch() {
 updater_publish_locked() {
   local work="$1" version="$2" build="$3" backup="$4"
   local installer_expected_previous_identity="${6:-}"
-  if [[ -n "$installer_expected_previous_identity" &&
-        "$(/usr/bin/stat -f '%d:%i' "$FUSION_INSTALL_PATH")" != "$installer_expected_previous_identity" ]]; then
-    packaging_fail "installed application changed before updater handoff"
-  fi
+  updater_attempt="${7:-${updater_attempt:-}}"
+  updater_failure_reason=replacement
+  updater_recovery_allowed=false
   updater_work="$work"
   updater_lock_fds="$5"
-  updater_target "$version" "$build"
-  updater_use_bundle_tools "$FUSION_INSTALL_PATH"
   updater_launch_succeeded=false
   installer_previous_identity=""
   installer_published_identity=""
   installer_lock=""
   installer_lock_identity=""
+  updater_use_bundle_tools "$FUSION_INSTALL_PATH"
   trap 'updater_apply_cleanup "$?"' EXIT
+  if [[ -n "$installer_expected_previous_identity" &&
+        "$(/usr/bin/stat -f '%d:%i' "$FUSION_INSTALL_PATH")" != "$installer_expected_previous_identity" ]]; then
+    packaging_fail "installed application changed before updater handoff"
+  fi
+  updater_recovery_allowed=true
+  updater_with_reason staged updater_target "$version" "$build"
   installer_verify_candidate() { updater_verify_candidate "$1"; }
   installer_register_and_verify() {
     installer_verify_candidate "$FUSION_INSTALL_PATH"
@@ -311,12 +378,15 @@ updater_publish_locked() {
     updater_use_bundle_tools "$installer_stage"
   }
   installer_before_lock_release() {
+    updater_failure_reason=profile
     updater_release_profile_locks || packaging_fail "could not release profile locks"
+    updater_failure_reason=relaunch
     updater_relaunch || packaging_fail "could not relaunch updated Fusion"
     updater_launch_succeeded=true
+    updater_failure_reason=replacement
   }
   updater_install_location
-  updater_compare_resources "$FUSION_INSTALL_PATH/Contents/Resources/Updater" "$work/Updater"
+  updater_with_reason staged updater_compare_resources "$FUSION_INSTALL_PATH/Contents/Resources/Updater" "$work/Updater"
   installer_publish "$work/Fusion.app" "$installer_helper" true "$backup" equal-only
 }
 
@@ -333,16 +403,26 @@ updater_start_log() {
 }
 
 updater_main() {
-  [[ ( $# -eq 6 && "$1" == --verify ) || ( $# -eq 5 && "$1" == --apply ) ]] || {
-    printf 'Usage: update_candidate.sh --verify workDir version build dmgSize sha256 | --apply workDir version build FusionPID\n' >&2
+  [[ ( $# -eq 6 && "$1" == --verify ) || ( $# -eq 6 && "$1" == --apply ) ]] || {
+    printf 'Usage: update_candidate.sh --verify workDir version build dmgSize sha256 | --apply workDir version build FusionPID attemptUUID\n' >&2
     return 64
   }
   local app_root mode="$1" work="$2"
+  if [[ "$mode" == --apply ]]; then
+    [[ "$6" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 64
+    updater_attempt="$6"
+    updater_failure_reason=unknown
+  fi
   app_root="$(cd "$(/usr/bin/dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
   [[ "$app_root" == /Applications/Fusion.app/Contents/Resources/Updater ]] || {
     printf 'Automatic update must start from the installed updater.\n' >&2
     return 64
   }
+  if [[ "$mode" == --apply ]]; then
+    updater_result_helper="$app_root/update-helper"
+    updater_failure_reason=replacement
+    trap 'updater_handoff_failure "$?"' EXIT
+  fi
   source "$app_root/script/packaging_common.sh"
   source "$app_root/script/install_candidate.sh"
   updater_bind_native_preservation
@@ -353,6 +433,7 @@ updater_main() {
   FUSION_BUNDLE_IDENTIFIER=com.obsidian-raven.fusion.mac.app
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
   unset PYTHONPATH PYTHONHOME BASH_ENV ENV
+  updater_failure_reason=profile
   HOME="$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory | /usr/bin/sed -n 's/^NFSHomeDirectory: //p')"
   assert_real_directory_chain "$HOME"
   export HOME
@@ -364,28 +445,32 @@ updater_main() {
     installer_lock=""
     installer_lock_identity=""
     trap 'updater_apply_cleanup "$?"' EXIT
-    updater_start_log
+    updater_with_reason profile updater_start_log
   fi
-  updater_prerequisites
-  updater_private_directory "$work"
+  updater_with_reason permission updater_prerequisites
+  updater_with_reason staged updater_private_directory "$work"
+  updater_failure_reason=permission
   updater_regular_file "$app_root/atomic-publication"
   [[ -x "$app_root/atomic-publication" ]] || packaging_fail "precompiled updater helper is unavailable; install manually"
-  installer_verify_existing "$FUSION_INSTALL_PATH"
+  updater_with_reason signature installer_verify_existing "$FUSION_INSTALL_PATH"
   updater_tools_ready=true
   if [[ "$mode" == --verify ]]; then
     updater_verify "$work" "$3" "$4" "$5" "$6"
   else
-    updater_compare_resources "$app_root" "$work/Updater"
-    updater_target "$3" "$4"
+    updater_with_reason staged updater_compare_resources "$app_root" "$work/Updater"
+    updater_with_reason staged updater_target "$3" "$4"
     updater_install_location
-    updater_wait_for_exit "$5"
+    updater_with_reason running updater_wait_for_exit "$5"
     updater_work="$work"
     installer_previous_identity=""
     installer_lock=""
     installer_lock_identity=""
     trap 'updater_apply_cleanup "$?"' EXIT
     updater_verify_candidate "$work/Fusion.app"
-    exec "$updater_tools_root/update-helper" --apply "$work" "$3" "$4"
+    updater_failure_reason=replacement
+    # Failed exec must reach the EXIT trap instead of replacing the process.
+    shopt -s execfail
+    exec "$updater_tools_root/update-helper" --apply "$work" "$3" "$4" "$updater_attempt"
   fi
 }
 

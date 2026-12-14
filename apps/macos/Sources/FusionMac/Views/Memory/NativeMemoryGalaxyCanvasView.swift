@@ -9,6 +9,7 @@ struct NativeMemoryGalaxyCanvasView: View {
     @State private var magnifyStart: Double?
 
     var body: some View {
+        let zoomPercentage = Int(store.camera.zoom * 100)
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Button("Pan left", systemImage: "arrow.left") { store.camera.offsetX -= 60 }.help("Pan left")
@@ -18,9 +19,9 @@ struct NativeMemoryGalaxyCanvasView: View {
                 Divider().frame(height: 16)
                 Button("Zoom out", systemImage: "minus.magnifyingglass") { store.camera.setZoom(store.camera.zoom / 1.25) }
                     .keyboardShortcut("-", modifiers: .command).help("Zoom out")
-                Text("\(Int(store.camera.zoom * 100))%")
+                Text("\(zoomPercentage)%")
                     .font(.caption.monospacedDigit()).frame(width: 42)
-                    .accessibilityLabel("Zoom \(Int(store.camera.zoom * 100)) percent")
+                    .accessibilityLabel(Text(verbatim: "Zoom \(zoomPercentage) percent"))
                 Button("Zoom in", systemImage: "plus.magnifyingglass") { store.camera.setZoom(store.camera.zoom * 1.25) }
                     .keyboardShortcut("+", modifiers: .command).help("Zoom in")
                 Button("Fit", systemImage: "arrow.up.left.and.arrow.down.right") { store.camera.fit(store.layout, size: size) }

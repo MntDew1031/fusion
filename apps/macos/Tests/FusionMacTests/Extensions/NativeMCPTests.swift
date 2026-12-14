@@ -4,6 +4,22 @@ import XCTest
 @testable import FusionMac
 
 final class NativeMCPTests: XCTestCase {
+    func testServerNamesNormalizeBeforeValidation() throws {
+        for (input, expected) in [
+            ("Hindsight", "hindsight"),
+            ("My Server", "my-server"),
+            ("  My__Server -- 2  ", "my-server-2"),
+            ("already-valid-9", "already-valid-9"),
+        ] {
+            let name = NativeMCPValidation.normalizedServerName(input)
+            XCTAssertEqual(name, expected)
+            XCTAssertNoThrow(try NativeMCPValidation.validate(.init(name: name, url: "http://127.0.0.1/mcp")))
+        }
+        let empty = NativeMCPValidation.normalizedServerName(" --!? ")
+        XCTAssertEqual(empty, "")
+        XCTAssertThrowsError(try NativeMCPValidation.validate(.init(name: empty, url: "http://127.0.0.1/mcp")))
+    }
+
     func testEndpointQueriesCannotPersistCredentialsInMetadata() {
         for url in ["https://mcp.example/mcp?token=synthetic-query-token", "http://localhost/mcp?key=synthetic-query-token"] {
             XCTAssertThrowsError(try NativeMCPValidation.endpoint(url)) { error in

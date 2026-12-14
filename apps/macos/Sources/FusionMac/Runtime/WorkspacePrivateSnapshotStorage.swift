@@ -4,15 +4,27 @@ import FusionCore
 
 /// Closed private snapshot namespace. Names and byte bounds never come from persisted paths.
 enum WorkspaceSnapshotName: Equatable, Sendable {
-    case presentation, drafts, damaged(UUID)
+    case presentation, drafts, damaged(UUID), composerAttachments(UUID)
     var value: String {
         switch self {
         case .presentation: "workspace-presentation.json"
         case .drafts: "workspace-drafts.json"
         case .damaged(let id): "workspace-presentation-damaged-\(id.uuidString.lowercased()).json"
+        case .composerAttachments(let id): "workspace-composer-attachments-\(id.uuidString.lowercased()).snapshot"
         }
     }
-    var maximumBytes: Int { WorkspacePresentationDocument.maximumBytes }
+    var maximumBytes: Int {
+        if case .composerAttachments = self { return 2 * 1_024 * 1_024 }
+        return WorkspacePresentationDocument.maximumBytes
+    }
+
+    static func composerAttachmentID(_ name: String) -> UUID? {
+        let prefix = "workspace-composer-attachments-", suffix = ".snapshot"
+        guard name.hasPrefix(prefix), name.hasSuffix(suffix),
+              let id = UUID(uuidString: String(name.dropFirst(prefix.count).dropLast(suffix.count))),
+              composerAttachments(id).value == name else { return nil }
+        return id
+    }
 }
 
 struct WorkspacePrivateSnapshotStorage: Sendable {
@@ -119,11 +131,34 @@ struct WorkspacePrivateSnapshotStorage: Sendable {
         try validateBinding(directory: directory, lock: lock)
     }
 
+    /// Best-effort garbage collection is called only after both reference documents
+    /// are verified. A noncanonical name or unsafe entry is never removed.
+    func pruneComposerAttachments(keeping retained: Set<UUID>, directory: PresentationDescriptor,
+        lock: PresentationDescriptor) throws {
+        var removed = false
+        try enumerate(directory.fd) { name in
+            guard let id = WorkspaceSnapshotName.composerAttachmentID(name), !retained.contains(id) else { return }
+            try Task.checkCancellation()
+            try validateBinding(directory: directory, lock: lock)
+            guard let file = try? openFile(directory.fd, name, flags: O_RDONLY, absentAllowed: true) else { return }
+            defer { file.close() }
+            guard (try? validateFile(file.fd, maximumBytes: WorkspaceSnapshotName.composerAttachments(id).maximumBytes)) != nil else { return }
+            var held = stat(), named = stat()
+            guard fstat(file.fd, &held) == 0,
+                  fstatat(directory.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  sameFile(held, named) else { return }
+            guard unlinkat(directory.fd, name, 0) == 0 else { throw WorkspacePresentationStorageError.unavailable }
+            removed = true
+        }
+        if removed { try synchronize(directory: directory, lock: lock) }
+    }
+
     private func hasKnownState(_ directory: Int32) throws -> Bool {
         var found = false
         try enumerate(directory) { name in
             if name == WorkspaceSnapshotName.presentation.value || name == WorkspaceSnapshotName.drafts.value ||
-                name.hasPrefix("workspace-presentation-damaged-") || name.hasPrefix(".workspace-presentation-") { found = true }
+                name.hasPrefix("workspace-presentation-damaged-") || name.hasPrefix(".workspace-presentation-") ||
+                WorkspaceSnapshotName.composerAttachmentID(name) != nil { found = true }
         }
         return found
     }

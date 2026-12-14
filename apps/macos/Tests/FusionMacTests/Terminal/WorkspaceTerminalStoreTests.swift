@@ -48,6 +48,30 @@ final class WorkspaceTerminalStoreTests: XCTestCase {
         try await close(store)
     }
 
+    func test77BUpdateReviewNamesRunningCommandAndOmitsStoppedTerminal() async throws {
+        let root = try directory(), pane = UUID()
+        let store = try makeStore { helper, directory, identity, expectedRootIdentity in
+            try await NativeTerminalSession.launch(helper: helper, directory: directory, identity: identity,
+                homeRoot: root.appendingPathComponent("homes"), expectedRootIdentity: expectedRootIdentity)
+        }
+        let renderer = try await ready(store, pane: pane, root: root)
+        addTeardownBlock {
+            _ = await store.finishClosedWindow()
+            try FileManager.default.removeItem(at: root)
+        }
+        try await renderer.session.write(Data("/bin/sleep 20\n".utf8), identity: renderer.identity)
+        try await until { await renderer.session.runningCommandNames().contains("sleep") }
+        let receipt = store.capture()
+        let terminal = try XCTUnwrap(store.terminalsForUpdate(receipt).first)
+        XCTAssertEqual(terminal.paneID, pane)
+        XCTAssertTrue(store.sessionForUpdate(terminal) === renderer.session)
+        let stopped = await store.stopForUpdate(terminal, receipt: receipt)
+        XCTAssertTrue(stopped)
+        try await until { store.terminalsForUpdate(receipt).isEmpty }
+        XCTAssertTrue(store.matches(receipt), "Verified Stop does not replace the terminal owner")
+        try await close(store)
+    }
+
     func testManualInterruptReportsDisabledTerminalSignallingWithoutStoppingShell() async throws {
         let store = try makeStore(), root = try directory(), pane = UUID()
         let binding = try await ready(store, pane: pane, root: root)

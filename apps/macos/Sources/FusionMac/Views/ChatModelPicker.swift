@@ -197,7 +197,14 @@ struct ChatModelPicker: View {
     }
 
     private var pickerContent: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let modelTitle = self.modelTitle
+        let localRouteLabel = self.localRouteLabel
+        let connectionTitle = self.connectionTitle
+        let presentation = self.presentation
+        let routeDescription = localRouteLabel.map { "\($0), " } ?? ""
+        let activityDescription = isResponding ? ", response running" : ""
+        let modelDescription = "\(modelTitle), \(connectionTitle), \(routeDescription)\(presentation.destination), \(presentation.status)\(activityDescription)"
+        return VStack(alignment: .leading, spacing: 2) {
             Button { showsChooser.toggle() } label: {
                 HStack(spacing: Spectrum.Space.xs) {
                     Text(modelTitle)
@@ -230,7 +237,7 @@ struct ChatModelPicker: View {
             .onHover { hovered = $0 }
             .disabled(disabled || !selection.isLoaded)
             .accessibilityLabel("Model and connection for the next message")
-            .accessibilityValue("\(modelTitle), \(connectionTitle), \(localRouteLabel.map { "\($0), " } ?? "")\(presentation.destination), \(presentation.status)\(isResponding ? ", response running" : "")")
+            .accessibilityValue(Text(verbatim: modelDescription))
             .accessibilityIdentifier("chat.modelChooser")
             .help("\(chosen) · \(connectionTitle) · \(presentation.destination). \(presentation.detail) Running responses keep their original model.")
             .sheet(isPresented: $showsChooser) {

@@ -98,7 +98,7 @@ struct NativeAgentMutationCommitResult: Sendable {
 
 enum NativeAgentMutationBoundary: Sendable { case recoveryReady, beforeCommit, afterCommit }
 enum NativeAgentMutationFailure: Error, LocalizedError {
-    case pending, conflict, reserved, unavailable, recoveryFull, metadata, unsupportedMove, ambiguousEdit, missingEdit, editedFileTooLarge
+    case pending, conflict, reserved, unavailable, recoveryFull, recoveryMigrationLimit, metadata, unsupportedMove, ambiguousEdit, missingEdit, editedFileTooLarge
     var errorDescription: String? {
         switch self {
         case .ambiguousEdit: "The exact oldText occurs more than once. Supply a larger unique fragment; no edit was prepared."
@@ -106,6 +106,7 @@ enum NativeAgentMutationFailure: Error, LocalizedError {
         case .editedFileTooLarge: "The complete edited file would exceed the 262144-byte limit. No edit was prepared."
         case .unsupportedMove: "Move supports only regular UTF-8 files up to 262144 bytes, to a different unused path with an existing parent. Directory moves and case-only renames are not enabled."
         case .recoveryFull: "The project has reached its 32 retained agent recovery records that could not be safely verified for archival. Inspect these records before writing more files."
+        case .recoveryMigrationLimit: "Recovery upgrade stopped at its safety limit of 4,096 entries or 16 MiB. Your project and old recovery records are unchanged. Quit Fusion, back up the project including hidden files, and ask Fusion support to help preserve and relocate the old recovery records before retrying. Do not delete pending recovery records."
         case .metadata: "This file has ownership, ACL, extended attributes, or flags that this editing checkpoint cannot preserve."
         case .pending: "Another file change is awaiting review."
         case .conflict: "The destination changed or already exists. Current destination bytes and hash were not verified; earlier reads may be stale. A fresh read is required before any new proposal."
@@ -248,16 +249,17 @@ extension AgentWorkspaceRoot {
             try Task.checkCancellation()
             try validate()
             guard authorization.authorize(grantID: pending.review.grantID) else { throw CancellationError() }
-            let journalLock = try acquireRecoveryLock(authorization: authorization, grantID: pending.review.grantID)
-            defer { _ = flock(journalLock.value, LOCK_UN) }
-            try requireRecoveryCapacity()
+            let recoverySession = try beginRecovery(authorization: authorization, grantID: pending.review.grantID)
+            defer { withExtendedLifetime(recoverySession) {} }
+            let recovery = recoverySession.root
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             let (parent, _) = try open(path: pending.parentPath, directory: true)
             try validateMutationDestination(pending, parent: parent)
+            try recoverySession.revalidate()
             let recoveryLeaf = ".fusion-agent-recovery-" + pending.review.id.uuidString.lowercased()
-            guard Darwin.mkdirat(descriptor.value, recoveryLeaf, 0o700) == 0 else { throw NativeAgentMutationFailure.unavailable }
+            guard Darwin.mkdirat(recovery.descriptor.value, recoveryLeaf, 0o700) == 0 else { throw NativeAgentMutationFailure.unavailable }
             recoveryPath = recoveryLeaf
-            let journal = try AgentWorkspaceDescriptor(Darwin.openat(descriptor.value, recoveryLeaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+            let journal = try AgentWorkspaceDescriptor(Darwin.openat(recovery.descriptor.value, recoveryLeaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
             let journalIdentity = try journal.metadata()
             let newBytes = Data(pending.review.newText.utf8)
             let stage = try createMutationFile(parent: journal.value, name: "proposed", bytes: newBytes)
@@ -284,31 +286,33 @@ extension AgentWorkspaceRoot {
                 proposedHash: mutationHash(newBytes), recovery: "original is the reviewed snapshot; after replacement proposed contains the displaced file. Preserve all files if verification is absent.")
             let intentBytes = try JSONEncoder().encode(intent)
             _ = try createMutationFile(parent: journal.value, name: "intent.json", bytes: intentBytes)
-            guard Darwin.fsync(journal.value) == 0, Darwin.fsync(parent.value) == 0, Darwin.fsync(descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
+            guard Darwin.fsync(journal.value) == 0, Darwin.fsync(parent.value) == 0, Darwin.fsync(recovery.descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             try checkpoint(.recoveryReady)
             try Task.checkCancellation()
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
-            try authenticateMutationDirectory(parent: descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
+            try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
             try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
             try checkpoint(.beforeCommit)
             try Task.checkCancellation()
             // Recheck after test/coordination hook, immediately before syscall.
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
-            try authenticateMutationDirectory(parent: descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
+            try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
             try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
-            let archive = try recoveryArchive(create: true)
-            let archiveIdentity = try authenticateRecoveryArchive(archive)
+            try recoverySession.revalidate()
+            let archive = try recovery.recoveryArchive(create: true)
+            let archiveIdentity = try recovery.authenticateRecoveryArchive(archive)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
-            try authenticateMutationDirectory(parent: descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
+            try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
             try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
             let flags = UInt32(RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
                 | UInt32(pending.review.toolName == "createFile" ? RENAME_EXCL : RENAME_SWAP)
             let renamed = try authorization.performAuthorized(grantID: pending.review.grantID) {
                 try Task.checkCancellation()
-                guard try authenticateRecoveryArchive(archive).sameIdentity(as: archiveIdentity) else { throw NativeAgentMutationFailure.conflict }
+                try recoverySession.revalidate()
+                guard try recovery.authenticateRecoveryArchive(archive).sameIdentity(as: archiveIdentity) else { throw NativeAgentMutationFailure.conflict }
                 return Darwin.renameatx_np(journal.value, "proposed", parent.value, pending.leaf, flags)
             }
             guard renamed == 0 else {
@@ -317,13 +321,14 @@ extension AgentWorkspaceRoot {
             committed = true
             try checkpoint(.afterCommit)
             // No cancellation can be reported as a clean failure after this point.
-            guard Darwin.fsync(parent.value) == 0, Darwin.fsync(journal.value) == 0, Darwin.fsync(descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
+            guard Darwin.fsync(parent.value) == 0, Darwin.fsync(journal.value) == 0, Darwin.fsync(recovery.descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
             if let originalIdentity = pending.originalIdentity, let oldText = pending.review.oldText {
                 try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: originalIdentity, bytes: Data(oldText.utf8), provenance: pending.provenance)
             }
-            try authenticateMutationDirectory(parent: descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
+            try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
+            try recoverySession.revalidate()
             _ = try createMutationFile(parent: journal.value, name: "verified.json", bytes: Data("{\"verified\":true}".utf8))
             guard Darwin.fsync(journal.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             struct Receipt: Encodable {
@@ -343,7 +348,7 @@ extension AgentWorkspaceRoot {
                 journalFiles["original"] = Data(original.utf8)
                 journalFiles["proposed"] = Data(original.utf8)
             }
-            try rotateVerifiedRecovery(leaf: recoveryLeaf, journal: journal, expected: journalIdentity,
+            try recovery.rotateVerifiedRecovery(leaf: recoveryLeaf, journal: journal, expected: journalIdentity,
                 files: journalFiles, recoveryPath: &recoveryPath, archive: archive)
             try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
@@ -384,7 +389,7 @@ extension AgentWorkspaceRoot {
     }
     static let recoveryArchiveName = ".fusion-agent-recovery-archive"
 
-    func requireRecoveryCapacity() throws {
+    func requireRecoveryCapacity(allowLegacyRotation: Bool = true) throws {
         let all = try entries(path: ".", includeRecovery: true)
         var retained = all.filter {
             $0.name.lowercased().hasPrefix(".fusion-agent-recovery-") && $0.name.lowercased() != ".fusion-agent-recovery-lock"
@@ -394,6 +399,7 @@ extension AgentWorkspaceRoot {
             retained.removeAll { $0.name == Self.recoveryArchiveName }
         }
         guard retained.count >= 32 else { return }
+        guard allowLegacyRotation else { throw NativeAgentMutationFailure.recoveryFull }
         // Legacy markers are not authority. Re-observe complete v1 journals and
         // the actual current destination; archive intact, never delete evidence.
         var activeCount = retained.count, unverifiedCount = 0

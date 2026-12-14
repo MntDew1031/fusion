@@ -16,7 +16,7 @@ parser.add_argument('--verify-existing', action='store_true', help='Verify an ex
 args = parser.parse_args()
 revision = '5d14406844143538cd8f8851d2d8a67c1fe443e5'
 patch = root / 'Policy/policy.patch'
-if hashlib.sha256(patch.read_bytes()).hexdigest() != 'dd33789fe465b22392d00eed12cbeff38c876d1c5ccd532828425f1245c4c024':
+if hashlib.sha256(patch.read_bytes()).hexdigest() != '9f9f64cad3cb55f745148a31da01e09c92b676f9c6795a8fc466391b51cb427f':
     raise SystemExit('Policy patch checksum does not match the reviewed artifact.')
 parent = root / '.build-deps'
 if parent.is_symlink():

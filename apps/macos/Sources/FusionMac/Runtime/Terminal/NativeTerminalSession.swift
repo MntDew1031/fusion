@@ -257,8 +257,17 @@ actor NativeTerminalSession {
     /// presentation only and are never used to signal or settle a process.
     func survivingProgramNames() -> (names: Set<String>, unreadable: Bool) {
         if remote != nil { return ([], state != .exited) }
-        guard !reaped, state == .cleanupIncomplete || state == .stopping,
-              fusion_terminal_observe(originalPID) >= 0 else { return ([], state != .exited) }
+        guard state == .cleanupIncomplete || state == .stopping else { return ([], state != .exited) }
+        return observedProgramNames()
+    }
+
+    func runningCommandNames() -> Set<String> {
+        guard remote == nil, state == .running else { return [] }
+        return observedProgramNames().names
+    }
+
+    private func observedProgramNames() -> (names: Set<String>, unreadable: Bool) {
+        guard !reaped, fusion_terminal_observe(originalPID) >= 0 else { return ([], state != .exited) }
         let programs = ProgramNames()
         let count = fusion_terminal_member_names(originalPID, { context, value in
             guard let context else { return }

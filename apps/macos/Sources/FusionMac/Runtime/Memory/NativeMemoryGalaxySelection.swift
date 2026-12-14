@@ -36,7 +36,8 @@ final class NativeMemoryGalaxySelection: @unchecked Sendable {
         do {
             let root = try opener.open(url, budget: budget)
             return Self(url: url, profileID: profileID, windowID: windowID, root: root, budget: budget,
-                        opener: opener, scope: scope, scopeStarted: started, scopeReservation: reservation, vaultTypes: vaultTypes)
+                        opener: opener, scope: scope, scopeStarted: started, scopeReservation: reservation,
+                        vaultTypes: vaultTypes)
         } catch {
             if started { scope.stop(url) }; reservation.release()
             throw NativeMemoryGalaxyError.unsafeRoot
@@ -48,6 +49,17 @@ final class NativeMemoryGalaxySelection: @unchecked Sendable {
         guard !lock.withLock({ revoked }) else { throw NativeMemoryGalaxyError.cancelled }
         try opener.validate(url, opened: root, budget: budget)
         guard !lock.withLock({ revoked }) else { throw NativeMemoryGalaxyError.cancelled }
+    }
+
+    /// Editor admission remains limited to the existing Fusion-managed scopes.
+    static func supportsVaultNote(_ path: String) -> Bool {
+        let components = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let scope = components.first, NativeMemoryVault.scopes.contains(scope),
+              path.utf8.count <= NativeMemoryVault.maximumScopedPathBytes,
+              components.count >= (scope == "workspaces" ? 3 : 2),
+              scope != "workspaces" || NativeMemoryVault.validWorkspaceKey(components[1][...])
+        else { return false }
+        return (try? NativeMemoryGalaxySnapshotReader.validatePath(components, directory: false, vaultTypes: true)) != nil
     }
     /// The caller rechecks presentation authority before the external-app handoff.
     func validatedNoteURL(relativePath: String) throws -> URL {
@@ -143,6 +155,13 @@ final class NativeMemoryGalaxyOperation: @unchecked Sendable {
         }
     }
     var rawReadBytes: Int { lock.withLock { chargedReadBytes } }
+
+    /// A retry is a fresh, serial capture. Its read ceiling resets while the
+    /// operation retains the same cancellation state, runtime owner and deadline.
+    func resetReadBudgetForRetry() throws {
+        try check()
+        lock.withLock { chargedReadBytes = 0 }
+    }
 
     func attachAdmission(_ admission: NativeOwnedDuplexProcess.Admission) {
         let stop = lock.withLock { self.admission = admission; return cancelled }

@@ -181,7 +181,8 @@ struct LocalWorkerPaneView: View {
 
     private func taskRow(_ task: NativeLocalWorkerTaskStore.Task,
                          coordinator: NativeLocalWorkerTaskCoordinator) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let title = statusTitle(for: task, coordinator: coordinator)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
                 Button {
                     expandedTaskID = expandedTaskID == task.id ? nil : task.id
@@ -194,7 +195,7 @@ struct LocalWorkerPaneView: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(expandedTaskID == task.id ? 3 : 1)
                         Spacer(minLength: 8)
-                        Text(statusTitle(for: task, coordinator: coordinator))
+                        Text(title)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(statusColor(for: task, coordinator: coordinator))
                         Image(systemName: expandedTaskID == task.id ? "chevron.up" : "chevron.down")
@@ -205,7 +206,7 @@ struct LocalWorkerPaneView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(task.brief), \(statusTitle(for: task, coordinator: coordinator))")
+                .accessibilityLabel(Text(verbatim: "\(task.brief), \(title)"))
                 .accessibilityHint(expandedTaskID == task.id ? "Hide task details" : "Show task details")
 
                 rowControls(task, coordinator: coordinator)

@@ -1,4 +1,28 @@
 import Foundation
+import Observation
+
+/// One process-wide, off-main toolchain probe. Reading status never launches a process.
+@MainActor @Observable final class NativeSwiftFormatAvailability {
+    enum Status: Equatable { case unknown, checking, available, unavailable }
+    static let shared = NativeSwiftFormatAvailability()
+
+    private(set) var status: Status = .unknown
+    @ObservationIgnored private let probe: @Sendable () -> Bool
+
+    init(probe: @escaping @Sendable () -> Bool = NativeDocumentFormatter.probeSwiftFormat) {
+        self.probe = probe
+    }
+
+    func startIfNeeded() {
+        guard status == .unknown else { return }
+        status = .checking
+        let probe = self.probe
+        Task { @MainActor [weak self] in
+            let available = await Task.detached(priority: .utility) { probe() }.value
+            self?.status = available ? .available : .unavailable
+        }
+    }
+}
 
 /// Formats supplied editor text only. It receives no project URL or file authority.
 enum NativeDocumentFormatter {
@@ -20,21 +44,29 @@ enum NativeDocumentFormatter {
         }
     }
 
-    static func unavailableReason(fileName: String, text: String) -> String? {
+    @MainActor static func unavailableReason(fileName: String, text: String,
+                                            availability: NativeSwiftFormatAvailability = .shared) -> String? {
+        if let reason = basicUnavailableReason(fileName: fileName, text: text) { return reason }
+        guard (fileName as NSString).pathExtension.lowercased() == "swift" else { return nil }
+        switch availability.status {
+        case .unknown, .checking: return "Checking for Swift formatter…"
+        case .unavailable: return "Swift formatting requires an installed Swift toolchain."
+        case .available: return nil
+        }
+    }
+
+    private static func basicUnavailableReason(fileName: String, text: String) -> String? {
         let suffix = (fileName as NSString).pathExtension.lowercased()
         guard suffix == "json" || suffix == "swift" else {
             return suffix.isEmpty ? "No formatter is available for this file type."
                 : "No formatter is available for .\(suffix) files."
         }
         guard !text.isEmpty else { return "The document is empty." }
-        if suffix == "swift" && !swiftFormatAvailable {
-            return "Swift formatting requires an installed Swift toolchain."
-        }
         return nil
     }
 
     static func format(_ text: String, fileName: String) throws -> String {
-        if let reason = unavailableReason(fileName: fileName, text: text) {
+        if let reason = basicUnavailableReason(fileName: fileName, text: text) {
             throw Failure.unavailable(reason)
         }
         switch (fileName as NSString).pathExtension.lowercased() {
@@ -100,7 +132,7 @@ enum NativeDocumentFormatter {
         return count
     }
 
-    private static let swiftFormatAvailable: Bool = {
+    static func probeSwiftFormat() -> Bool {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun") else { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
@@ -109,7 +141,7 @@ enum NativeDocumentFormatter {
         process.standardError = FileHandle.nullDevice
         do { try process.run(); process.waitUntilExit(); return process.terminationStatus == 0 }
         catch { return false }
-    }()
+    }
 
     private static func runSwiftFormat(_ text: String, fileName: String) throws -> String {
         let process = Process()

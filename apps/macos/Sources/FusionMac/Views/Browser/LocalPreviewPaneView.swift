@@ -276,6 +276,7 @@ struct LocalPreviewActiveSessionView: View {
             .disabled(session.historyItems.count < 2)
             .accessibilityLabel("Browser history")
 
+            let isLoading = session.isLoading
             Button {
                 if session.isLoading {
                     session.stopLoading()
@@ -283,12 +284,12 @@ struct LocalPreviewActiveSessionView: View {
                     session.reload()
                 }
             } label: {
-                Image(systemName: session.isLoading ? "xmark" : "arrow.clockwise")
+                Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
             }
             .buttonStyle(.borderless)
             .frame(width: 32, height: 32).background(Spectrum.interactive, in: Circle())
-            .accessibilityLabel(session.isLoading ? "Stop loading" : "Reload")
-            .help(session.isLoading ? "Stop Loading" : "Reload")
+            .accessibilityLabel(isLoading ? "Stop loading" : "Reload")
+            .help(isLoading ? "Stop Loading" : "Reload")
 
             NativeBrowserAddressBarField(
                 workspace: workspace,

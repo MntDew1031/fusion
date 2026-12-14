@@ -5,8 +5,13 @@ import FusionCore
 @MainActor final class NativeMemoryVaultAccess {
     static let shared = NativeMemoryVaultAccess(bookmarks: .shared)
     let bookmarks: NativeMemoryGalaxyBookmarks
+    private let importWitnessDirectory: URL
 
-    init(bookmarks: NativeMemoryGalaxyBookmarks) { self.bookmarks = bookmarks }
+    init(bookmarks: NativeMemoryGalaxyBookmarks,
+         importWitnessDirectory: URL = NativeMemoryVaultImportTransaction.defaultWitnessDirectory) {
+        self.bookmarks = bookmarks
+        self.importWitnessDirectory = importWitnessDirectory
+    }
 
     func grant(_ profile: LocalProfileID) -> NativeMemoryGalaxyBookmarks.Record? {
         bookmarks.load(profile)
@@ -33,10 +38,16 @@ import FusionCore
         let intent = intent ?? bookmarks.beginIntent(profile)
         guard bookmarks.isCurrentIntent(intent, profile: profile) else { throw CancellationError() }
         let lease = NativeMemoryVault.Lease()
-        let opened = try await Task.detached(priority: .utility) { try NativeMemoryVault(url: url, lease: lease) }.value
+        let opened = try await Task.detached(priority: .utility) { [importWitnessDirectory] in
+            try NativeMemoryVault(url: url, lease: lease, importWitnessDirectory: importWitnessDirectory)
+        }.value
         try Task.checkCancellation()
-        let record = try await bookmarks.remember(url, profile: profile, intent: intent, writable: true)
+        let record = try await bookmarks.rememberPickedFolder(url, profile: profile, intent: intent)
         try bookmarks.requireCurrent(record, profile: profile)
+        if let current = bookmarks.writableVaults[profile], current.id == record.id {
+            lease.revoke()
+            return
+        }
         bookmarks.writableVaults[profile] = (record.id, opened, lease)
     }
 
@@ -51,7 +62,9 @@ import FusionCore
         if let current = bookmarks.writableVaults[profile], current.id == record.id { return current.vault }
         let url = try await bookmarks.restoreURL(record, profile: profile)
         let lease = NativeMemoryVault.Lease()
-        let opened = try await Task.detached(priority: .utility) { try NativeMemoryVault(url: url, lease: lease) }.value
+        let opened = try await Task.detached(priority: .utility) { [importWitnessDirectory] in
+            try NativeMemoryVault(url: url, lease: lease, importWitnessDirectory: importWitnessDirectory)
+        }.value
         try bookmarks.requireCurrent(record, profile: profile)
         try Task.checkCancellation()
         if let current = bookmarks.writableVaults[profile], current.id == record.id { return current.vault }

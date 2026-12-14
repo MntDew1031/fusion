@@ -7,13 +7,14 @@ import XCTest
     func testCopyCitationRequiresCurrentApprovedSavedNoteAndExactPath() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp/fusion-citation-copy-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
         let suite = "fusion.citation.copy.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let profile = LocalProfileID()
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
         let editor = NativeMemoryVaultEditorState()
         editor.selectedPath = "shared/Unsaved.md"
         var citation = await editor.citationText(access: access, profile: profile)
@@ -50,13 +51,14 @@ import XCTest
     func testGalaxyOpensWritableNoteInBoundEditorAndForgetRevokesIt() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp/fusion-vault321-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
         let suite = "fusion.test.vault321." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
         let profile = LocalProfileID()
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
         try await access.choose(folder, profile: profile)
         let record = try XCTUnwrap(bookmarks.record(profile))
         let vault = try await access.vault(profile, matching: record)
@@ -79,16 +81,17 @@ import XCTest
         let folder = URL(fileURLWithPath: "/private/tmp/fusion-vault321-large-\(UUID())", isDirectory: true)
         let shared = folder.appendingPathComponent("shared", isDirectory: true)
         try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
         for index in 0..<2_000 {
             try Data("Synthetic note \(index)".utf8).write(to: shared.appendingPathComponent("Note-\(index).md"))
         }
         let suite = "fusion.test.vault321.large." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
         let profile = LocalProfileID()
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
         try await access.choose(folder, profile: profile)
         let record = try XCTUnwrap(bookmarks.record(profile))
         let editor = NativeMemoryVaultEditorState()
@@ -102,13 +105,14 @@ import XCTest
     func testGalaxySelectionChangeDuringReadCannotPublishObsoleteNote() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp/fusion-vault321-stale-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
         let suite = "fusion.test.vault321.stale." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
         let profile = LocalProfileID()
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
         try await access.choose(folder, profile: profile)
         let record = try XCTUnwrap(bookmarks.record(profile))
         let vault = try await access.vault(profile, matching: record)
@@ -154,14 +158,16 @@ import XCTest
         for root in [first, second] {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         }
-        defer { try? FileManager.default.removeItem(at: folder) }
+        defer { try? FileManager.default.trashItem(at: folder, resultingItemURL: nil) }
         let suite = "fusion.test.vault314." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
         let profile = LocalProfileID()
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
-        let otherWindow = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
+        let otherWindow = NativeMemoryVaultAccess(bookmarks: bookmarks,
+            importWitnessDirectory: folder.appendingPathComponent(".fixture-import-witness"))
         try await access.choose(first, profile: profile)
         let original = try await access.vault(profile)
         let path = "shared/Old.md"

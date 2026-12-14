@@ -129,7 +129,7 @@ test("exact Qwen full-body admission refuses a near request before POST; other m
   let settled = 0;
   await assert.rejects(generateNativeLocalResponse(base, AbortSignal.timeout(5_000), async () => {},
     undefined, undefined, undefined, async () => { settled += 1; }),
-  error => error instanceof Error && (error as { code?: string }).code === "provider-context-exceeded");
+  error => error instanceof Error && (error as { code?: string }).code === "provider-newest-input-too-large");
   assert.equal(posts, 0);
   assert.equal(settled, 1);
   const ordinary = await generateNativeLocalResponse({ ...base, requestId: "near_other_model",

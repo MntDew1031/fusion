@@ -201,6 +201,9 @@ private struct NativeMCPServerEditor: View {
             Text("MCP server").font(.title2.bold())
             Form {
                 TextField("Server name", text: $draft.name)
+                Text("Lowercase letters, numbers, and dashes. Spaces become dashes on save.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 TextField("Description", text: $draft.description)
                 TextField("Server URL", text: $draft.url)
                 Text("Use HTTPS, or HTTP for a loopback server.").foregroundStyle(.secondary)
@@ -225,7 +228,7 @@ private struct NativeMCPServerEditor: View {
     }
 
     private func save() {
-        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        draft.name = NativeMCPValidation.normalizedServerName(draft.name)
         draft.description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
         draft.url = draft.url.trimmingCharacters(in: .whitespacesAndNewlines)
         draft.headerName = draft.authType == .header ? header.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : nil

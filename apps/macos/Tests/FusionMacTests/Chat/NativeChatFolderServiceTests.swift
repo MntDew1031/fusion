@@ -2,11 +2,39 @@ import AppKit
 import Darwin
 import Foundation
 import FusionCore
+import SwiftUI
 import XCTest
 @testable import FusionMac
 
 @MainActor
 final class NativeChatFolderServiceTests: XCTestCase {
+    func test77A4NotificationTapSelectsExactChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let first = try await library.createThread()
+        let target = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: first.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: workspace.layout.focusedPaneID))
+        XCTAssertEqual(pane.selectedThreadID, first.id)
+
+        let window = NotificationRouteWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let router = NativeSettingsWorkspaceRouter(activateForNotification: {})
+        router.register(window: window, workspace: workspace)
+        defer { router.unregister(workspace: workspace) }
+        router.openNotificationChat(ownerID: LocalProfileID(), threadID: target.id, currentOwnerID: fixture.owner)
+        XCTAssertEqual(pane.selectedThreadID, first.id)
+        XCTAssertEqual(window.frontRequests, 0)
+        router.openNotificationChat(ownerID: fixture.owner, threadID: target.id, currentOwnerID: fixture.owner)
+        try await eventually { pane.selectedThreadID == target.id }
+        XCTAssertEqual(window.frontRequests, 1)
+    }
+
     func testDismissedBranchNoticeSurvivesFreshStoreWithoutHidingSiblingOrChangingAnActiveBranch() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -425,6 +453,235 @@ final class NativeChatFolderServiceTests: XCTestCase {
         let (_, transcript) = try await library.portableTranscript(threadID: kept.id)
         XCTAssertEqual(transcript.map(\.content), ["Fixture prompt", "Fixture answer"])
         XCTAssertEqual(library.threads.first { $0.id == original.first?.id }, original.first)
+    }
+
+    func testClickFocusesSideChatComposerWhenItIsTheOnlyWorkTab() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        try await assertSideChatComposerReceivesClick(withOtherTabs: false)
+    }
+
+    func testClickFocusesSideChatComposerWithCodeAndBrowserTabs() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        try await assertSideChatComposerReceivesClick(withOtherTabs: true)
+    }
+
+    private func assertSideChatComposerReceivesClick(withOtherTabs: Bool) async throws {
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
+            modelId: "fixture-side-chat", baseUrl: "http://127.0.0.1:1/v1")
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() },
+            chatProvider: provider, chatConfiguration: { .init(provider: provider) })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        let parent = workspace.layout.workPanel.primaryPaneID
+        if withOtherTabs {
+            workspace.add(.code)
+            workspace.add(.browser)
+            workspace.focus(parent)
+        }
+        XCTAssertEqual(workspace.layout.workTabs.count, withOtherTabs ? 2 : 0)
+        if !withOtherTabs { XCTAssertNil(workspace.layout.workPanel.selectedTabID) }
+
+        let container = NativePaneScrollView.PaneScrollContainer(workspace: workspace, chats: library)
+        let window = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 1_220, height: 700),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "Side Chat click \(UUID())"
+        let root = try XCTUnwrap(window.contentView)
+        // The workspace canvas lives next to a sidebar in the actual app.
+        container.frame = NSRect(x: 180, y: 0, width: 1_040, height: 700)
+        root.addSubview(container)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); _ = workspace.finishNativeClose() }
+        root.layoutSubtreeIfNeeded()
+
+        container.workPanelTabBar.setNewTabVisible(true)
+        await (try XCTUnwrap(workspace.openSideChat(from: parent))).value
+        container.configure(workspace: workspace)
+        root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        root.layoutSubtreeIfNeeded()
+        XCTAssertTrue(container.isSideChatVisible)
+        let sideHost = try XCTUnwrap(container.subviews.compactMap { $0 as? NSHostingView<NativeSideChatView> }.first)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let editors = descendants(sideHost).compactMap { $0 as? NSTextView }.filter(\.isEditable)
+        let fields = descendants(sideHost).compactMap { $0 as? NSTextField }.filter(\.isEditable)
+        XCTAssertEqual(editors.count + fields.count, 1, "Side Chat must expose exactly one editable composer")
+        let composer = try XCTUnwrap((editors.first as NSView?) ?? fields.first)
+        let point = composer.convert(NSPoint(x: composer.bounds.midX, y: composer.bounds.midY), to: nil)
+        let hit = try XCTUnwrap(root.hitTest(root.convert(point, from: nil)))
+        guard hit === sideHost || hit.isDescendant(of: sideHost) else {
+            let direct = sideHost.hitTest(container.convert(point, from: nil))
+            return XCTFail("Side Chat’s composer point hit \(type(of: hit)). Direct host hit: \(direct.map { String(describing: type(of: $0)) } ?? "none").")
+        }
+
+        func clickEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        window.makeFirstResponder(nil)
+        window.postEvent(try clickEvent(.leftMouseUp), atStart: true)
+        // The hosted XCTest process can be inactive even with a visible window.
+        if composer is NSTextView { window.becomeKey() }
+        window.sendEvent(try clickEvent(.leftMouseDown))
+        if let textView = composer as? NSTextView {
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertIdentical(window.firstResponder, textView, "The click must focus the TextEditor's actual NSTextView")
+        } else {
+            let field = try XCTUnwrap(composer as? NSTextField)
+            let editor = try XCTUnwrap(field.currentEditor(), "The click must open the composer's field editor.")
+            XCTAssertIdentical(window.firstResponder, editor)
+        }
+    }
+
+    func test75YHostedSideChatReturnAndMessageAlignment() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+#if DEBUG
+        var messageFrames: [UUID: CGRect] = [:]
+        let priorFrameObserver = NativeSideChatView.messageFrameDidChange
+        NativeSideChatView.messageFrameDidChange = { id, frame in messageFrames[id] = frame }
+        defer { NativeSideChatView.messageFrameDidChange = priorFrameObserver }
+#endif
+        let probe = AutomaticMemoryRunProbe(events: [
+            .completed(text: "Synthetic answer", finishReason: "stop", usage: nil)
+        ], holdEvents: true)
+        let runtime = AutomaticMemoryRuntime(probes: [probe])
+        let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
+            modelId: "fixture-side-chat", baseUrl: "http://127.0.0.1:1/v1")
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
+            chatConfiguration: { .init(provider: provider) })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let parent = workspace.layout.focusedPaneID
+        try await eventually { workspace.canOpenSideChat(from: parent) }
+
+        let container = NativePaneScrollView.PaneScrollContainer(workspace: workspace, chats: library)
+        let window = NSWindow(contentRect: NSRect(x: 20, y: 20, width: 1_220, height: 700),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.title = "Side Chat keyboard \(UUID())"
+        let root = try XCTUnwrap(window.contentView)
+        container.frame = NSRect(x: 180, y: 0, width: 1_040, height: 700)
+        root.addSubview(container)
+        window.makeKeyAndOrderFront(nil)
+        defer { probe.forceSettlement(); window.orderOut(nil); _ = workspace.finishNativeClose() }
+        container.workPanelTabBar.setNewTabVisible(true)
+        await (try XCTUnwrap(workspace.openSideChat(from: parent))).value
+        container.configure(workspace: workspace)
+        root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        root.layoutSubtreeIfNeeded()
+        let sideHost = try XCTUnwrap(container.subviews.compactMap { $0 as? NSHostingView<NativeSideChatView> }.first)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let textView = descendants(sideHost).compactMap { $0 as? NSTextView }.first { $0.isEditable }
+        let field = descendants(sideHost).compactMap { $0 as? NSTextField }.first { $0.isEditable }
+        let composer = try XCTUnwrap((textView as NSView?) ?? field)
+        let monitor = descendants(sideHost).compactMap { $0 as? ChatComposerReturnMonitor.MarkerView }.first
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        let editor = try XCTUnwrap(textView ?? (field?.currentEditor() as? NSTextView),
+            "The hosted composer must have a real first-responder NSTextView")
+        XCTAssertIdentical(window.firstResponder, editor)
+        let side = try XCTUnwrap(workspace.sideChat?.pane)
+
+        func key(_ modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r",
+                charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        }
+
+        side.draft = "Hi"
+        root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        let firstReturn = try key()
+        if let monitor {
+            XCTAssertNil(monitor.handle(firstReturn), "Plain Return should be consumed by Side Chat")
+        } else {
+            // The pre-75Y axis-vertical TextField has no monitor. Deliver the
+            // same native key to its actual field editor to prove the RED send failure.
+            window.sendEvent(firstReturn)
+        }
+        let sendDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while runtime.prepareCount == 0 && ContinuousClock.now < sendDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(runtime.prepareCount, 1, "Plain Return must dispatch exactly one Side Chat prompt")
+        guard runtime.prepareCount == 1 else { return }
+        try await eventually { side.isRunning }
+        XCTAssertEqual(side.messages.filter { $0.role == .user }.map(\.content), ["Hi"])
+        XCTAssertEqual(side.draft, "", "A dispatched prompt must clear the composer")
+
+        side.draft = "Keep this while replying"
+        let busyReturn = try key()
+        if let monitor {
+            XCTAssertNil(monitor.handle(busyReturn), "Return during a reply must not insert a newline")
+        } else {
+            window.sendEvent(busyReturn)
+        }
+        XCTAssertEqual(runtime.prepareCount, 1, "Return during a reply must not dispatch another request")
+        XCTAssertEqual(side.messages.filter { $0.role == .user }.map(\.content), ["Hi"])
+        XCTAssertEqual(side.draft, "Keep this while replying")
+
+        await fulfillment(of: [probe.started], timeout: 3)
+        probe.releaseEvents()
+        try await eventually { !side.isRunning && side.messages.contains { $0.role == .assistant && $0.content == "Synthetic answer" } }
+        let answer = try XCTUnwrap(side.messages.first { $0.role == .assistant && $0.content == "Synthetic answer" })
+        let prepared = try XCTUnwrap(runtime.preparations.first?.request)
+        XCTAssertEqual(side.answeringModel(for: answer.id), prepared.provider.modelId,
+            "A selected explicit model must caption the Side Chat answer")
+        side.draft = "Line one"
+        root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(30))
+        let shifted = try key(.shift)
+        if let monitor { XCTAssertNotNil(monitor.handle(shifted), "Shift+Return belongs to the text editor") }
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        editor.keyDown(with: shifted)
+        try await eventually { side.draft == "Line one\n" }
+        XCTAssertEqual(runtime.prepareCount, 1)
+        XCTAssertEqual(side.messages.filter { $0.role == .user }.map(\.content), ["Hi"])
+
+        root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+#if DEBUG
+        let prompt = try XCTUnwrap(side.messages.first { $0.role == .user && $0.content == "Hi" })
+        try await eventually { messageFrames[prompt.id] != nil && messageFrames[answer.id] != nil }
+        let user = try XCTUnwrap(messageFrames[prompt.id], "User message must expose a rendered frame")
+        let assistant = try XCTUnwrap(messageFrames[answer.id], "Assistant message must expose a rendered frame")
+        XCTAssertGreaterThan(user.width, 0)
+        XCTAssertGreaterThan(assistant.width, 0)
+        XCTAssertGreaterThan(user.midX, assistant.midX + 24,
+            "A short user message should sit toward the trailing edge")
+        XCTAssertGreaterThan(user.minX, assistant.minX + 24,
+            "Assistant text should start on the leading edge")
+        let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+        root.cacheDisplay(in: root.bounds, to: bitmap)
+        // SwiftUI global coordinates include the title bar above the cached content view.
+        let contentY = user.midY - (window.frame.height - root.bounds.height)
+        let y = Int(contentY * CGFloat(bitmap.pixelsHigh) / root.bounds.height)
+        func red(at horizontalPosition: CGFloat) throws -> CGFloat {
+            let x = Int(horizontalPosition * CGFloat(bitmap.pixelsWide) / root.bounds.width)
+            let color = try XCTUnwrap(bitmap.colorAt(x: x, y: y),
+                "No pixel at (\(x), \(y)) of \(bitmap.pixelsWide) × \(bitmap.pixelsHigh). User row: \(user).")
+            let pixel = try XCTUnwrap(color.usingColorSpace(.sRGB))
+            return pixel.redComponent
+        }
+        let bubble = try red(at: user.midX)
+        let transcript = try red(at: user.minX - Spectrum.Space.md)
+        XCTAssertGreaterThan(bubble, transcript + 0.03,
+            "The rendered bubble fill must stand out from the dark transcript")
+#endif
+        await workspace.closeSideChat()?.value
     }
 
     func testSideChatRightPanelTabKeepsItsVolatilePaneAndClosesIt() async throws {
@@ -1212,6 +1469,93 @@ final class NativeChatFolderServiceTests: XCTestCase {
         await pane.retire().value
     }
 
+    func test77A2CompactsFortyToolResultsAndKeepsOriginalChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = fixture.service(profile: FolderProfile(fixture.owner))
+        await service.load()
+        let thread = try await service.createThread()
+        let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
+            modelId: "fixture", baseUrl: "http://127.0.0.1:31031/v1")
+        let configuration = NativeModelConfiguration(provider: provider,
+            contextCapacity: .init(limit: 16_384, provenance: .manual))
+        let owner = NativeChatRunOwner(paneID: UUID(), threadID: thread.id,
+            selectionGeneration: 1, requestID: UUID().uuidString.lowercased())
+        try service.reserveRun(owner)
+        _ = try await service.beginExecution(prompt: "Read the synthetic files", userMessageID: UUID(),
+            assistantMessageID: UUID(), provider: provider, owner: owner)
+        let repeatedOutput = String(repeating: "synthetic-long-file-content ", count: 400)
+        for index in 0..<40 {
+            let id = UUID().uuidString.lowercased()
+            _ = try await service.beginToolCall(owner: owner, callID: id, toolName: "readFile",
+                relativePath: "fixture-\(index).txt")
+            let outcome = try NativeChatToolOutcome(status: .completed,
+                observedAtMilliseconds: NativeChatMessageRecord.milliseconds(Date()),
+                output: .init(observedUTF8: "Fixture \(index)\n" + repeatedOutput))
+            _ = try await service.recordToolOutcome(owner: owner, callID: id, outcome: outcome)
+            _ = try await service.resolveToolDelivery(owner: owner, callID: id, delivery: .delivered)
+        }
+        _ = try service.admitResponseDelta("Preserved unfinished reply", owner: owner)
+        let original = try await service.terminalizeExecution(owner: owner, status: .error)
+        service.releaseRun(owner)
+        XCTAssertTrue(ChatCompactionEligibility.hasContent(thread: original, checkpointMessageID: nil))
+
+        let runtime = AutomaticMemoryRuntime { request in
+            let text = request.inferenceProfile == .contextSummary ? "Forty synthetic files were read." : "Continued in this chat."
+            return AutomaticMemoryRunProbe(events: [.completed(text: text, finishReason: "stop", usage: nil)])
+        }
+        let pane = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: provider,
+            configuration: { configuration }, library: service, initialSelection: .restored(thread.id))
+        pane.draft = "Continue the review"
+        try await eventually { pane.canSend }
+        XCTAssertTrue(pane.send())
+        try await eventually { !pane.isRunning && service.canStartRun(threadID: thread.id) }
+        XCTAssertNil(pane.errorMessage)
+        XCTAssertEqual(pane.selectedThreadID, thread.id)
+        XCTAssertEqual(pane.messages.first?.content, "Read the synthetic files")
+        XCTAssertEqual(pane.messages.last?.content, "Continued in this chat.")
+        let saved = try XCTUnwrap(service.thread(id: thread.id))
+        XCTAssertEqual(saved.responseStates.first?.content, original.responseStates.first?.content)
+        XCTAssertEqual(saved.toolHistory, original.toolHistory)
+        let prepared = runtime.preparations.map(\.request)
+        let summaries = prepared.filter { $0.inferenceProfile == .contextSummary }
+        XCTAssertFalse(summaries.isEmpty)
+        XCTAssertTrue(summaries.flatMap(\.history).contains { $0.content.contains("fixture-39.txt") })
+        let longExcerpt = String(repeatedOutput.prefix(1_024))
+        XCTAssertFalse(summaries.flatMap(\.history).contains { $0.content.contains(longExcerpt) })
+        XCTAssertEqual(prepared.filter { $0.inferenceProfile == nil }.map(\.prompt), ["Continue the review"])
+        await pane.retire().value
+    }
+
+    func test77A2OversizedNewestMessageKeepsDraftInTheSameChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let service = fixture.service(profile: FolderProfile(fixture.owner))
+        await service.load()
+        let thread = try await service.createThread()
+        let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
+            modelId: "fixture", baseUrl: "http://127.0.0.1:31031/v1")
+        let configuration = NativeModelConfiguration(provider: provider,
+            contextCapacity: .init(limit: 8_192, provenance: .manual))
+        let runtime = AutomaticMemoryRuntime { _ in
+            XCTFail("An oversized message must never reach the runtime")
+            return AutomaticMemoryRunProbe(events: [])
+        }
+        let pane = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: provider,
+            configuration: { configuration }, library: service, initialSelection: .restored(thread.id))
+        let draft = String(repeating: "Synthetic ", count: 4_000)
+        pane.draft = draft
+        try await eventually { pane.canSend }
+        XCTAssertTrue(pane.send())
+        try await eventually { !pane.isRunning }
+        XCTAssertEqual(pane.selectedThreadID, thread.id)
+        XCTAssertEqual(pane.draft, draft)
+        XCTAssertTrue(pane.errorMessage?.contains("This message alone exceeds the model’s input budget.") == true,
+                      pane.errorMessage ?? "Missing failure")
+        XCTAssertTrue(runtime.preparations.isEmpty)
+        await pane.retire().value
+    }
+
     func testLongBranchedChatFailureAndSecondSendStayGatedUntilExplicitCompactAndContinue() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.trashItem(at: fixture.root, resultingItemURL: nil) }
@@ -1535,6 +1879,11 @@ final class NativeChatFolderServiceTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+}
+
+@MainActor private final class NotificationRouteWindow: NSWindow {
+    private(set) var frontRequests = 0
+    override func makeKeyAndOrderFront(_ sender: Any?) { frontRequests += 1 }
 }
 
 private final class BranchCompactionSummarySequence: @unchecked Sendable {

@@ -4,6 +4,21 @@ import XCTest
 @testable import FusionMac
 
 final class NativeRuntimeProtocolTests: XCTestCase {
+    func testInvalidToolCallDiagnosticRequiresExactSafeShape() throws {
+        let safe = Data(#"{"type":"invalid-tool-call","requestId":"fixture","reason":"invalid-json","preview":"{\"x\":x}"}"#.utf8)
+        let envelope = try JSONDecoder().decode(NativeRuntimeOutputEnvelope.self, from: safe)
+        XCTAssertEqual(envelope.invalidToolCall?.reason, .invalidJSON)
+        XCTAssertEqual(envelope.invalidToolCall?.preview, #"{"x":x}"#)
+        for json in [
+            #"{"type":"invalid-tool-call","requestId":"fixture","reason":"unknown-tool","preview":"{\"secret\":x}"}"#,
+            #"{"type":"invalid-tool-call","requestId":"fixture","reason":"invalid-arguments","preview":"token"}"#,
+            #"{"type":"invalid-tool-call","requestId":"fixture","reason":"other","preview":"{}"}"#,
+            #"{"type":"invalid-tool-call","requestId":"fixture","reason":"invalid-json","preview":"{}","raw":"private"}"#,
+        ] {
+            XCTAssertThrowsError(try JSONDecoder().decode(NativeRuntimeOutputEnvelope.self, from: Data(json.utf8)))
+        }
+    }
+
     func testModelProgressRequiresExactEnvelopeAndCarriesNoContent() throws {
         let data = Data(#"{"type":"model-progress","requestId":"fixture"}"#.utf8)
         let envelope = try JSONDecoder().decode(NativeRuntimeOutputEnvelope.self, from: data)

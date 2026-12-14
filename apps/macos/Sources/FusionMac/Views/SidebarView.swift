@@ -60,8 +60,7 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func chatRowLabel(_ thread: NativeChatThreadRecord) -> some View {
-        let isCurrent = currentChatID == thread.id
+    private func chatRowLabel(_ thread: NativeChatThreadRecord, isCurrent: Bool) -> some View {
         HStack(spacing: 0) {
             Text(thread.title)
                 .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
@@ -99,24 +98,26 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func chatRow(_ thread: NativeChatThreadRecord) -> some View {
+        let isCurrent = currentChatID == thread.id
         let lineage = ChatLineagePresentation(thread: thread,
             parent: thread.lineage.flatMap { chats.thread(id: $0.parentThreadID) })
         Group {
             if workspace.isSelectingChats {
+                let isSelected = workspace.isChatSelected(thread.id)
                 Toggle(isOn: selectionBinding(for: thread.id)) {
-                    chatRowLabel(thread)
+                    chatRowLabel(thread, isCurrent: isCurrent)
                 }
                 .toggleStyle(.checkbox)
                 .accessibilityLabel("Select chat \(thread.title)")
-                .accessibilityValue(workspace.isChatSelected(thread.id) ? "Selected" : "Not selected")
+                .accessibilityValue(isSelected ? "Selected" : "Not selected")
             } else {
                 HStack(spacing: 0) {
                     Button { workspace.selectChat(threadID: thread.id) } label: {
-                        chatRowLabel(thread)
+                        chatRowLabel(thread, isCurrent: isCurrent)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)")
-                    .accessibilityValue(currentChatID == thread.id ? "Current chat" : "")
+                    .accessibilityValue(isCurrent ? "Current chat" : "")
                     .contextMenu {
                         chatListActions(thread)
                         Button("Export chat…") { portability = .export(thread.id) }
@@ -181,7 +182,7 @@ struct SidebarView: View {
                     .buttonStyle(.plain)
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .disabled(!workspace.canCreateChat)
-                    .help("New chat in the current project (Command-N)")
+                    .help("New chat outside any project (Command-N)")
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["headerFirst": $0] }
                 Button("Search chats", systemImage: "magnifyingglass") { isSearching = true }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -262,7 +263,7 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .padding(.horizontal, Spectrum.Space.sm)
             .disabled(!workspace.canCreateChat)
-            .help("New chat in the current project (Command-N)")
+            .help("New chat outside any project (Command-N)")
         }
         .padding(.bottom, 1)
     }
@@ -367,9 +368,10 @@ struct SidebarView: View {
     }
 
     private var selectionControls: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let selectedCount = workspace.selectedChatCount
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(workspace.selectedChatCount) selected").font(.headline)
+                Text("\(selectedCount) selected").font(.headline)
                 Spacer(minLength: 8)
                 Button("Done") { workspace.endChatSelection() }
                     .buttonStyle(.borderless)
@@ -379,15 +381,15 @@ struct SidebarView: View {
                     ? "Select all" : "Select results") { workspace.selectAllVisibleChats() }
                     .disabled(!workspace.canSelectChats || workspace.recentChats.isEmpty)
                 Button("Clear") { workspace.clearChatSelection() }
-                    .disabled(workspace.selectedChatCount == 0)
+                    .disabled(selectedCount == 0)
             }
             .buttonStyle(.borderless)
             Button(role: .destructive) { workspace.requestBulkChatDelete() } label: {
-                Label(workspace.selectedChatCount == 0 ? "Select chats to delete" : "Delete selected…", systemImage: "trash")
+                Label(selectedCount == 0 ? "Select chats to delete" : "Delete selected…", systemImage: "trash")
                     .frame(maxWidth: .infinity, minHeight: 28)
             }
             .disabled(!workspace.canRequestBulkChatDelete)
-            .accessibilityLabel("Delete \(workspace.selectedChatCount) selected chats")
+            .accessibilityLabel(Text(verbatim: "Delete \(selectedCount) selected chats"))
         }
         .padding(12)
         .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 10))

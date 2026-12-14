@@ -802,12 +802,6 @@ final class NativeLocalWorkerTaskCoordinator {
         }
     }
 
-    var updateRestartRefusalReason: String? {
-        runtimeStartID != nil || runtimeOwner != nil
-            ? "Wait for the active Local Worker task to finish before restarting to update."
-            : nil
-    }
-
     /// Freeze new worker admission before the app begins its asynchronous quit
     /// drain. An action already minting fresh source authority is allowed to
     /// return so it can observe this hold and clean up; quit then joins it.

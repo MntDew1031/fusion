@@ -142,6 +142,7 @@ final class NativeChatLibraryService {
     private(set) var isRecovering = false
     private(set) var isWriteRecoveryRequired = false
     let ownerID: LocalProfileID
+    @ObservationIgnored var onCompletedReply: ((LocalProfileID, UUID, String) -> Void)?
     var modelUsage: NativeModelUsageStore?
     var agentRunHistory: NativeAgentRunHistoryLedger?
     var extensions: NativeExtensionsStore?
@@ -2421,14 +2422,6 @@ final class NativeChatLibraryService {
         return canThawShutdown
     }
 
-    var updateRestartRefusalReason: String? {
-        if !activeRuns.isEmpty || !adoptedStandaloneRuntimeRuns.isEmpty ||
-            panes.values.contains(where: { $0.value?.isRunning == true }) {
-            return "Wait for the active response to finish before restarting to update."
-        }
-        return nil
-    }
-
     var nativeQuitRefusalReason: String? {
         switch state {
         case .loading:
@@ -2565,6 +2558,7 @@ final class NativeChatLibraryService {
                 try await settleResponseCheckpoint(owner: owner)
                 let result = try await executeRecovery(recoveryOperation)
                 let saved = try resultThread(owner.threadID, in: result.document)
+                onCompletedReply?(ownerID, owner.threadID, owner.requestID)
                 return saved
             }
             let mutationID = try await mintMutationID()
@@ -2575,7 +2569,9 @@ final class NativeChatLibraryService {
             _ = await stageLocalCitation(pendingCitation, fence: publicationFence)
             let result = try await commitLifecycle(mutation, mutationID: mutationID,
                 owner: owner, token: token, authorization: authorization)
-            return try resultThread(owner.threadID, in: result.document)
+            let saved = try resultThread(owner.threadID, in: result.document)
+            onCompletedReply?(ownerID, owner.threadID, owner.requestID)
+            return saved
         }
         finalizations[owner] = FinalizationEntry(token: token, payload: payload, task: task)
         return task

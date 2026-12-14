@@ -162,14 +162,15 @@ struct TerminalPaneView: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 8) {
+        let statusTitle = self.statusTitle
+        return HStack(spacing: 8) {
             Text(binding?.isRemote == true ? "SSH terminal" : shellSetup.sessionLabel).font(.caption)
                 .accessibilityIdentifier("terminal.shellSetup.\(paneID)")
             Text(statusTitle).font(.caption.weight(.medium)).lineLimit(1)
                 .foregroundStyle(statusIsWarning ? Spectrum.warning : Spectrum.secondary)
                 .accessibilityIdentifier("terminal.status.\(paneID)")
                 .accessibilityLabel("Terminal status")
-                .accessibilityValue(statusTitle)
+                .accessibilityValue(Text(verbatim: statusTitle))
                 .help(terminalNeedsCleanup ? Self.cleanupNotice : statusTitle)
             Spacer(minLength: 4)
             ViewThatFits(in: .horizontal) {

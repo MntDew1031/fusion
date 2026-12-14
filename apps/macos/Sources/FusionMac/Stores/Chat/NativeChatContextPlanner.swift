@@ -305,7 +305,8 @@ enum NativeChatContextAssembly {
     static func folderHistory(_ capture: NativeChatFolderContextCapture,
                               prompt: String, budget: NativeChatContextBudget,
                               maximumMessageUTF16Units: Int? = nil,
-                              excludingPromptMessageID: UUID? = nil) throws
+                              excludingPromptMessageID: UUID? = nil,
+                              compactToolOutput: Bool = false) throws
         -> [NativeChatHistoryMessage] {
         if let excluded = excludingPromptMessageID {
             guard !capture.hasMore, capture.messages.last?.id == excluded,
@@ -317,7 +318,7 @@ enum NativeChatContextAssembly {
             (try NativeChatRequestHistoryProjector.history(from: capture.contextThread,
                 excludingPromptMessageID: excludingPromptMessageID, prompt: prompt, budget: budget,
                 maximumMessageUTF16Units: maximumMessageUTF16Units, requireComplete: true,
-                includingMessageIDs: Set(capture.messages.map(\.id))))
+                includingMessageIDs: Set(capture.messages.map(\.id)), compactToolOutput: compactToolOutput))
     }
 
     /// Role for every injected block. Matches the existing precedent for

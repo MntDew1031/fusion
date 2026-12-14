@@ -48,14 +48,14 @@ struct NativeUpdateDownloadProgress {
     }
 }
 
-/// Internal timing dependency; production checks five minutes after success.
+/// Internal timing dependency for the automatic update schedule.
 @MainActor
 struct NativeUpdateClock {
     var now: () -> Date = { Date() }
     var sleep: (TimeInterval) async throws -> Void = { seconds in
         try await Task.sleep(for: .seconds(seconds))
     }
-    var interval: TimeInterval = 300
+    var interval: TimeInterval = 21_600
 }
 
 @MainActor @Observable
@@ -68,7 +68,6 @@ final class NativeUpdateController {
     private static let retryCheckKey = "fusion.native.updates.retryPending"
     private static let retryAfterKey = "fusion.native.updates.retryAfter"
     private static let failureCountKey = "fusion.native.updates.failureCount"
-    private static let restartTargetKey = "fusion.native.updates.restartTarget"
     static func productionFeedURL(in bundle: Bundle = .main) -> URL? {
         guard let raw = bundle.object(forInfoDictionaryKey: "FusionUpdateFeedURL") as? String,
               raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
@@ -109,6 +108,9 @@ final class NativeUpdateController {
     private(set) var availablePresentation: NativeUpdateAvailablePresentation?
     private(set) var downloadProgress: NativeUpdateDownloadProgress?
     private(set) var status: String?
+    private var manualInstall: NativeUpdateProblem?
+    private var restartFailure: NativeUpdateProblem?
+    var updateProblem: NativeUpdateProblem? { restartFailure ?? manualInstall }
     private(set) var readyVersion: String?
     private(set) var releaseNotes: String?
     var readyPresentation: NativeUpdateReadyPresentation? {
@@ -138,6 +140,7 @@ final class NativeUpdateController {
     @ObservationIgnored private let installedAppURL: URL
     @ObservationIgnored private let stagingParent: URL?
     @ObservationIgnored private let updaterScript: URL?
+    @ObservationIgnored private let resultProfile: URL?
     @ObservationIgnored private let currentBuild: Int
     @ObservationIgnored private let terminate: @MainActor () -> Void
     @ObservationIgnored private var staged: Staged?
@@ -157,28 +160,36 @@ final class NativeUpdateController {
         return updatedVersion
     }
 
-    static func consumeRestartTarget(defaults: UserDefaults, version: String?, build: Int) -> String? {
-        guard let target = defaults.dictionary(forKey: restartTargetKey) else { return nil }
-        defaults.removeObject(forKey: restartTargetKey)
-        return target["version"] as? String == version && target["build"] as? Int == build ? version : nil
+    func dismissUpdateProblem() {
+        if restartFailure != nil { restartFailure = nil }
+        else { manualInstall = nil }
+    }
+
+    private func consumeRestartTarget(profile: URL?, version: String?) {
+        switch NativeUpdateRestartResult.consume(defaults: defaults, profile: profile, version: version, build: currentBuild) {
+        case .installed(let version): updatedVersion = version
+        case .failed(let problem): restartFailure = problem
+        case nil: break
+        }
     }
 
     private init() {
         let defaults = UserDefaults.standard
-        let build = Self.bundleBuild
         self.defaults = defaults
         clock = NativeUpdateClock()
-        currentBuild = build
-        updatedVersion = Self.consumeRestartTarget(defaults: defaults,
-            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-            build: build)
+        currentBuild = Self.bundleBuild
         checksAutomatically = defaults.object(forKey: Self.automaticKey) as? Bool ?? true
         lastCheck = defaults.object(forKey: Self.lastCheckKey) as? Date
         feed = NativeUpdateFeed()
         let packagedScript = Bundle.main.resourceURL?.appendingPathComponent("Updater/script/update_candidate.sh")
+#if FUSION_RELEASE_BUILD
+        let selectedScript = packagedScript
+#else
         let selectedScript = packagedScript.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
             ?? Bundle.module.url(forResource: "update_candidate", withExtension: "sh", subdirectory: "Updater/script")
+#endif
         let temp = Self.physicalFileURL(FileManager.default.temporaryDirectory.path)
+        let profilePath = "Library/Application Support/com.obsidian-raven.fusion.mac.dev"
 #if FUSION_QA_PROFILE && !FUSION_RELEASE_BUILD
         func qaValue(_ name: String) -> String? { getenv(name).map { String(cString: $0) } }
         let qaRoot = qaValue("FUSION_UPDATE_QA_WORK_ROOT").flatMap(Self.physicalFileURL)
@@ -195,20 +206,25 @@ final class NativeUpdateController {
         installedAppURL = isolated ? qaApp! : Bundle.main.bundleURL
         stagingParent = isolated ? qaRoot : temp
         updaterScript = isolated ? qaScript : selectedScript
+        resultProfile = isolated ? qaRoot?.appendingPathComponent("home").appendingPathComponent(profilePath) : nil
 #else
         feedURL = Self.productionFeedURL()
         enforcesDirectFeedBinding = true
         installedAppURL = Bundle.main.bundleURL
         stagingParent = temp
         updaterScript = selectedScript
+        resultProfile = URL(filePath: NSHomeDirectory()).appendingPathComponent(profilePath)
 #endif
         terminate = { NSApp.terminate(nil) }
+        consumeRestartTarget(profile: resultProfile,
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
     }
 
 #if DEBUG && !FUSION_RELEASE_BUILD
     init(feed: NativeUpdateFeed, feedURL: URL?, installedAppURL: URL, stagingParent: URL,
          updaterScript: URL?, defaults: UserDefaults, currentBuild: Int? = nil,
          clock: NativeUpdateClock? = nil, enforcesDirectFeedBinding: Bool = false,
+         resultProfile: URL? = nil, currentVersion: String? = nil,
          terminate: @escaping @MainActor () -> Void) {
         self.clock = clock ?? NativeUpdateClock()
         self.feed = feed
@@ -217,11 +233,13 @@ final class NativeUpdateController {
         self.installedAppURL = installedAppURL
         self.stagingParent = stagingParent
         self.updaterScript = updaterScript
+        self.resultProfile = resultProfile
         self.defaults = defaults
         self.currentBuild = currentBuild ?? Self.bundleBuild
         self.terminate = terminate
         checksAutomatically = defaults.object(forKey: Self.automaticKey) as? Bool ?? true
         lastCheck = defaults.object(forKey: Self.lastCheckKey) as? Date
+        consumeRestartTarget(profile: resultProfile, version: currentVersion)
     }
 
     func stageForTesting(_ manifest: NativeUpdateManifest, in workDir: URL) {
@@ -323,11 +341,19 @@ final class NativeUpdateController {
             guard manifest.isEligible(currentBuild: currentBuild,
                 macOSVersion: ProcessInfo.processInfo.operatingSystemVersion) else {
                 clearStaged()
+                manualInstall = nil
                 status = "Fusion is up to date."
                 succeeded = true
                 recordSuccessfulCheck()
                 return
             }
+            if let issue = restartPreflightIssue {
+                requireManualInstall(for: manifest, because: issue)
+                succeeded = true
+                recordSuccessfulCheck()
+                return
+            }
+            manualInstall = nil
             if staged?.manifest.build == manifest.build,
                staged?.manifest.version == manifest.version,
                staged?.manifest.dmgSHA256 == manifest.dmgSHA256 {
@@ -336,12 +362,10 @@ final class NativeUpdateController {
                 return
             }
             availablePresentation = NativeUpdateAvailablePresentation(manifest)
-            guard canReplaceInstalledApp else {
-                clearStaged()
-                status = "Update needs a manual install."
+            guard let updaterScript, FileManager.default.isReadableFile(atPath: updaterScript.path) else {
+                offerDownload(for: manifest, message: "The installed updater is unavailable.")
                 return
             }
-            guard let updaterScript else { throw UpdateError.missingUpdater }
             guard let stagingParent else { throw UpdateError.stagingUnavailable }
             let workDir = stagingParent.appendingPathComponent("fusion-update-\(UUID().uuidString)", isDirectory: true)
             var created = false
@@ -356,6 +380,13 @@ final class NativeUpdateController {
                 checkProgress = .verifying
                 try await Self.verify(script: updaterScript, workDir: workDir, manifest: manifest)
                 try Task.checkCancellation()
+                if let issue = restartPreflightIssue {
+                    Self.discard(workDir)
+                    requireManualInstall(for: manifest, because: issue)
+                    succeeded = true
+                    recordSuccessfulCheck()
+                    return
+                }
                 let prior = staged
                 staged = Staged(manifest: manifest, workDir: workDir)
                 readyVersion = manifest.version
@@ -366,6 +397,11 @@ final class NativeUpdateController {
                 if let prior { Self.discard(prior.workDir) }
             } catch {
                 if created, error as? UpdateError != .mountedStage { Self.discard(workDir) }
+                if error as? UpdateError == .verificationFailed {
+                    if let issue = restartPreflightIssue { requireManualInstall(for: manifest, because: issue) }
+                    else { offerDownload(for: manifest, message: "Fusion couldn't verify the update.") }
+                    return
+                }
                 throw error
             }
         } catch {
@@ -438,7 +474,7 @@ final class NativeUpdateController {
     }
 
     func restartToUpdate() {
-        guard canRestartToUpdate else { return }
+        guard canRestartToUpdate, recheckStagedInstallation() else { return }
         isRestartPending = true
         cancelAutomaticTimer()
         status = nil
@@ -448,36 +484,64 @@ final class NativeUpdateController {
     func terminationWasRejected(reason: String? = nil) {
         guard isRestartPending else { return }
         isRestartPending = false
-        if status == nil { status = reason ?? "Restart was cancelled. Try again when you’re ready." }
+        if status == nil, manualInstall == nil { status = reason ?? "Restart was cancelled. Try again when you’re ready." }
         scheduleAutomaticCheck()
     }
 
     /// The quit coordinator calls this once after all participants drain, immediately before its accepted AppKit reply.
     func prepareAcceptedRestart() -> Bool {
         guard isRestartPending else { return true }
-        guard !didStartHandoff, let staged else { return false }
+        guard !didStartHandoff, let staged, recheckStagedInstallation() else { return false }
         guard let updaterScript, FileManager.default.isReadableFile(atPath: updaterScript.path) else {
             status = "Update could not start. The installed updater is unavailable."
             return false
         }
+        let attempt = UUID().uuidString.lowercased()
         do {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = [updaterScript.path, "--apply", staged.workDir.path,
-                staged.manifest.version, String(staged.manifest.build), String(ProcessInfo.processInfo.processIdentifier)]
+                staged.manifest.version, String(staged.manifest.build),
+                String(ProcessInfo.processInfo.processIdentifier), attempt]
             process.environment = Self.updaterEnvironment
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
-            defaults.set(["version": staged.manifest.version, "build": staged.manifest.build],
-                         forKey: Self.restartTargetKey)
+            defaults.set(["version": staged.manifest.version, "build": staged.manifest.build, "attempt": attempt],
+                         forKey: NativeUpdateRestartResult.targetKey)
+            guard defaults.synchronize() else { throw UpdateError.stagingUnavailable }
             try process.run()
             didStartHandoff = true
             return true
         } catch {
-            defaults.removeObject(forKey: Self.restartTargetKey)
+            defaults.removeObject(forKey: NativeUpdateRestartResult.targetKey)
             status = "Update could not start. Try restarting again."
             return false
         }
+    }
+
+    @discardableResult
+    func recheckStagedInstallation() -> Bool {
+        guard let staged else { return false }
+        guard let issue = restartPreflightIssue else { return true }
+        requireManualInstall(for: staged.manifest, because: issue)
+        return false
+    }
+
+    private func requireManualInstall(for manifest: NativeUpdateManifest, because issue: NativeUpdateFailureReason) {
+        let message = switch issue {
+        case .permission: "Fusion can't update itself on this Mac (no permission to replace the app)."
+        case .quarantine: "macOS opened Fusion from a temporary location. Open it from Applications to update."
+        case .profile: "Fusion couldn't prepare its local update files."
+        default: "Open Fusion from Applications to update."
+        }
+        offerDownload(for: manifest, message: message)
+    }
+
+    private func offerDownload(for manifest: NativeUpdateManifest, message: String) {
+        clearStaged()
+        status = nil
+        availablePresentation = NativeUpdateAvailablePresentation(manifest)
+        manualInstall = NativeUpdateProblem(message, version: manifest.version, build: manifest.build)
     }
 
     private func clearStaged() {
@@ -488,16 +552,44 @@ final class NativeUpdateController {
         if let prior { Self.discard(prior.workDir) }
     }
 
-    private var canReplaceInstalledApp: Bool {
-        let app = installedAppURL.standardizedFileURL
-        let fm = FileManager.default
+    private var restartPreflightIssue: NativeUpdateFailureReason? {
 #if DEBUG && !FUSION_RELEASE_BUILD
-        let permittedPath = app.pathExtension == "app"
+        let issue = Self.replacementIssue(at: installedAppURL)
 #else
-        let permittedPath = app.path == "/Applications/Fusion.app"
+        let issue = Self.replacementIssue(at: installedAppURL, requiredPath: "/Applications/Fusion.app")
 #endif
-        return permittedPath && fm.isWritableFile(atPath: app.path)
-            && fm.isWritableFile(atPath: app.deletingLastPathComponent().path)
+        if let issue { return issue }
+        if let resultProfile, !NativeUpdateRestartResult.canPrepare(in: resultProfile) { return .profile }
+        return nil
+    }
+
+    static func replacementIssue(at app: URL, requiredPath: String? = nil) -> NativeUpdateFailureReason? {
+        if app.pathComponents.contains("AppTranslocation") { return .quarantine }
+        guard app.pathExtension == "app", requiredPath == nil || app.path == requiredPath else { return .location }
+        let parent = app.deletingLastPathComponent()
+        var appInfo = stat()
+        var parentInfo = stat()
+        guard lstat(app.path, &appInfo) == 0, lstat(parent.path, &parentInfo) == 0 else {
+            return errno == EACCES || errno == EPERM ? .permission : .location
+        }
+        guard appInfo.st_mode & S_IFMT == S_IFDIR, parentInfo.st_mode & S_IFMT == S_IFDIR,
+              requiredPath == nil || physicalFileURL(app.path)?.path == requiredPath else { return .location }
+        // Match the publisher's ownership checks and the rights needed to make a
+        // sibling staging directory and atomically exchange the installed bundle.
+        let uid = getuid()
+        guard appInfo.st_uid == uid, parentInfo.st_uid == 0 || parentInfo.st_uid == uid,
+              !hasBlockingReplacementFlags(app: appInfo.st_flags, parent: parentInfo.st_flags),
+              Darwin.access(app.path, W_OK | X_OK) == 0,
+              Darwin.access(app.path, _DELETE_OK) == 0,
+              Darwin.access(parent.path, W_OK | X_OK) == 0,
+              Darwin.access(parent.path, _APPEND_OK | _RMFILE_OK) == 0 else { return .permission }
+        return nil
+    }
+
+    static func hasBlockingReplacementFlags(app: UInt32, parent: UInt32) -> Bool {
+        let blocking = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND | SF_RESTRICTED)
+        // /Applications can carry SF_NOUNLINK. Only the app itself is exchanged.
+        return (app | parent) & blocking != 0 || app & UInt32(SF_NOUNLINK) != 0
     }
 
     private static func verify(script: URL, workDir: URL, manifest: NativeUpdateManifest) async throws {
@@ -533,7 +625,7 @@ final class NativeUpdateController {
         let manifest: NativeUpdateManifest
         let workDir: URL
     }
-    private enum UpdateError: Error, Equatable { case missingUpdater, stagingUnavailable, verificationFailed, mountedStage }
+    private enum UpdateError: Error, Equatable { case stagingUnavailable, verificationFailed, mountedStage }
 
     private static var updaterEnvironment: [String: String] {
         ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory()]

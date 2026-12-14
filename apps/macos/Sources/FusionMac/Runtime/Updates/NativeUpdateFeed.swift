@@ -101,8 +101,10 @@ final class NativeUpdateFeed: @unchecked Sendable {
     private let loopbackEndpoint: (@Sendable (URL) -> URL?)?
 #endif
 
-    struct GitHubRelease {
+    struct GitHubRelease: Sendable {
         private static let manifestName = "fusion-macos-update.json"
+        static let publicRelease = GitHubRelease(feedURL: URL(string:
+            "https://github.com/MntDew1031/fusion/releases/latest/download/fusion-macos-update.json")!)!
         let latestURL: URL
         private let repository: String
 
@@ -125,11 +127,19 @@ final class NativeUpdateFeed: @unchecked Sendable {
         }
 
         func dmgURL(for manifest: NativeUpdateManifest) -> URL {
-            assetURL("Fusion-\(manifest.version).dmg", tag: tag(for: manifest))
+            dmgURL(version: manifest.version, build: manifest.build)
+        }
+
+        func dmgURL(version: String, build: Int) -> URL {
+            assetURL("Fusion-\(version).dmg", tag: tag(version: version, build: build))
         }
 
         private func tag(for manifest: NativeUpdateManifest) -> String {
-            "fusion-\(manifest.version)-\(manifest.build)"
+            tag(version: manifest.version, build: manifest.build)
+        }
+
+        private func tag(version: String, build: Int) -> String {
+            "fusion-\(version)-\(build)"
         }
 
         private func assetURL(_ name: String, tag: String) -> URL {

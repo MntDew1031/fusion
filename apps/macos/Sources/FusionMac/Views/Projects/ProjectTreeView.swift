@@ -189,7 +189,10 @@ struct ProjectTreeView: View {
     }
 
     private var treeList: some View {
-        List(selection: selection) {
+        let loadingDescription = tree.firstRootRowMilliseconds.map {
+            "First tree row in \($0) ms · \(tree.directories[.root]?.entries.count ?? 0) root rows · \(tree.directories.count) loaded folders"
+        } ?? ""
+        return List(selection: selection) {
             ForEach(items) { item in
                 switch item {
                 case .entry(let entry, let depth):
@@ -212,9 +215,7 @@ struct ProjectTreeView: View {
         .scrollContentBackground(.hidden)
         .focused($hasKeyboardFocus)
         .accessibilityLabel("\(title) project files")
-        .accessibilityValue(tree.firstRootRowMilliseconds.map {
-            "First tree row in \($0) ms · \(tree.directories[.root]?.entries.count ?? 0) root rows · \(tree.directories.count) loaded folders"
-        } ?? "")
+        .accessibilityValue(Text(verbatim: loadingDescription))
         .onChange(of: hasKeyboardFocus) { _, focused in if focused { onFocus() } }
         .onKeyPress(.rightArrow) { moveRight() }
         .onKeyPress(.leftArrow) { moveLeft() }
@@ -387,18 +388,19 @@ struct ProjectTreeView: View {
     }
 
     private func entryRow(_ entry: ProjectEntry, depth: Int) -> some View {
-        HStack(spacing: 6) {
+        let isExpanded = tree.expanded.contains(entry.id.relativePath)
+        return HStack(spacing: 6) {
             if entry.kind == .directory {
                 Button {
                     toggle(entry)
                 } label: {
-                    Image(systemName: tree.expanded.contains(entry.id.relativePath) ? "chevron.down" : "chevron.right")
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .medium))
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(tree.expanded.contains(entry.id.relativePath) ? "Collapse" : "Expand") \(entry.displayName)")
+                .accessibilityLabel(Text(verbatim: "\(isExpanded ? "Collapse" : "Expand") \(entry.displayName)"))
             } else {
                 Color.clear.frame(width: 24, height: 1).accessibilityHidden(true)
             }

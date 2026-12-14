@@ -16,8 +16,12 @@ enum NativeAppIcon: String, CaseIterable, Identifiable {
 
     @MainActor
     static func loadImage(named name: String) -> NSImage? {
-        let url = Bundle.main.url(forResource: name, withExtension: "png")
-            ?? Bundle.module.url(forResource: name, withExtension: "png")
+        let packaged = Bundle.main.url(forResource: name, withExtension: "png")
+        #if FUSION_RELEASE_BUILD
+        let url = packaged
+        #else
+        let url = packaged ?? Bundle.module.url(forResource: name, withExtension: "png")
+        #endif
         return url.flatMap(NSImage.init(contentsOf:))
     }
 

@@ -13,12 +13,12 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await updates.startAutomaticChecks()
         await fixture.waitForCompletion(1, updates: updates)
         XCTAssertEqual(Update74MProtocol.count, 1, "Startup must not repeat a completed activation check")
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         await fixture.waitForCompletion(2, updates: updates)
         updates.checksAutomatically = false
     }
 
-    func testLaunchChecksDespiteRecentSuccessThenRunsEveryFiveMinutesWithoutFocus() async throws {
+    func test77BLaunchChecksDespiteRecentSuccessThenRunsEverySixHoursWithoutFocus() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
         fixture.defaults.set(fixture.time.now, forKey: "fusion.native.updates.lastSuccessfulCheck")
@@ -26,17 +26,20 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await updates.startAutomaticChecks()
         XCTAssertEqual(Update74MProtocol.count, 1, "Launch checks even after a recent success")
         await fixture.waitForCompletion(1, updates: updates)
-        fixture.time.advance(299)
+        fixture.time.advance(300)
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(Update74MProtocol.count, 1, "The retired five-minute timer must not run")
+        fixture.time.advance(21_299)
         XCTAssertEqual(fixture.time.pendingSleepCount, 1)
         XCTAssertEqual(Update74MProtocol.count, 1)
         fixture.time.advance(1)
         await fixture.waitForCompletion(2, updates: updates)
-        XCTAssertEqual(Update74MProtocol.count, 2, "Running app checks at five minutes without focus")
+        XCTAssertEqual(Update74MProtocol.count, 2, "Running app checks at six hours without focus")
         XCTAssertEqual(updates.lastCheck, fixture.time.now)
         updates.checksAutomatically = false
     }
 
-    func testTimerHonorsFailureBackoffAndResumesFiveMinutesAfterSuccess() async throws {
+    func testTimerHonorsFailureBackoffAndResumesSixHoursAfterSuccess() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
         Update74MProtocol.failure = true
@@ -57,7 +60,7 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await fixture.waitForCompletion(3, updates: updates)
         XCTAssertEqual(Update74MProtocol.count, 3)
         XCTAssertEqual(updates.lastCheck, fixture.time.now)
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         await fixture.waitForCompletion(4, updates: updates)
         XCTAssertEqual(Update74MProtocol.count, 4)
         updates.checksAutomatically = false
@@ -78,12 +81,12 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         updates.checksAutomatically = false
     }
 
-    func testFocusUsesFiveMinuteSuccessAge() async throws {
+    func testFocusUsesSixHourSuccessAge() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
         let updates = fixture.controller()
         await updates.checkNow()
-        fixture.time.advance(299)
+        fixture.time.advance(21_599)
         await updates.checkIfDue()
         XCTAssertEqual(Update74MProtocol.count, 1)
         fixture.time.advance(1)
@@ -117,7 +120,7 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await updates.checkNow() // A user's explicit retry bypasses backoff and resets it on success.
         let successfulCount = Update74MProtocol.count
         updates.checksAutomatically = true
-        fixture.time.advance(299)
+        fixture.time.advance(21_599)
         await updates.checkIfDue()
         XCTAssertEqual(Update74MProtocol.count, successfulCount)
         fixture.time.advance(1)
@@ -146,12 +149,12 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         XCTAssertEqual(Update74MProtocol.count, 1)
         updates.checksAutomatically = true
         await fixture.waitForCompletion(1, updates: updates)
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         await fixture.waitForCompletion(2, updates: updates)
         XCTAssertEqual(Update74MProtocol.count, 2)
         updates.checksAutomatically = false
         await fixture.waitFor("automatic timer cancelled") { fixture.time.pendingSleepCount == 0 }
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         await updates.checkIfDue()
         XCTAssertEqual(Update74MProtocol.count, 2)
     }
@@ -168,7 +171,7 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await fixture.waitFor("held manual request cancels the armed timer") {
             updates.isChecking && Update74MProtocol.count == 2 && fixture.time.pendingSleepCount == 0
         }
-        fixture.time.advance(300) // The previous automatic timer would have fired here.
+        fixture.time.advance(21_600) // The previous automatic timer would have fired here.
         await updates.checkIfDue()
         await updates.checkNow()
         await updates.startAutomaticChecks()
@@ -178,7 +181,7 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         Update74MProtocol.finishHeld()
         await manual.value
         await fixture.waitForCompletion(2, updates: updates)
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         await fixture.waitForCompletion(3, updates: updates)
         XCTAssertEqual(updates.lastCheck, fixture.time.now)
         updates.checksAutomatically = false
@@ -196,7 +199,7 @@ final class Native74MUpdateSchedulingTests: XCTestCase {
         await updates.startAutomaticChecks()
         await updates.checkIfDue()
         await updates.checkNow()
-        fixture.time.advance(300)
+        fixture.time.advance(21_600)
         XCTAssertEqual(fixture.time.pendingSleepCount, 0)
         XCTAssertEqual(Update74MProtocol.count, 1)
         XCTAssertNil(updates.readyPresentation)

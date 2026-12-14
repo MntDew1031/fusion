@@ -18,7 +18,7 @@ final class Native74WNoticePresentationTests: XCTestCase {
 
     func testCompactIsHiddenForEmptyOrUnfinishedChat() throws {
         let source = try viewSource("ChatPaneView")
-        XCTAssertTrue(source.contains("ChatCompactionEligibility.hasContent("))
+        XCTAssertTrue(source.contains("ChatCompactionEligibility.canOfferManualCompact("))
         XCTAssertTrue(source.contains("if !selectedProvider.isSubscription && selectedThread != nil && (canCompact || chat.compactionStatus != nil)"))
         XCTAssertTrue(source.contains("if canCompact {"))
         let now = Date(timeIntervalSince1970: 1_700_000_000)
@@ -42,6 +42,15 @@ final class Native74WNoticePresentationTests: XCTestCase {
         }
         XCTAssertFalse(ChatCompactionEligibility.reachedManualThreshold(provider: .litellm, historyTokens: nil, capacity: 1000))
         XCTAssertFalse(ChatCompactionEligibility.reachedManualThreshold(provider: .litellm, historyTokens: 1000, capacity: nil))
+    }
+
+    func test77A2OverBudgetHistoryShowsCompactForCompatibleModels() {
+        for provider: NativeLocalProviderKind in [.litellm, .custom, .openai] {
+            XCTAssertTrue(ChatCompactionEligibility.reachedManualThreshold(provider: provider,
+                historyTokens: 0, capacity: 16_384, historyRequiresPreparation: true))
+        }
+        XCTAssertFalse(ChatCompactionEligibility.reachedManualThreshold(provider: .codex,
+            historyTokens: 0, capacity: 16_384, historyRequiresPreparation: true))
     }
 
     func testNoticeDismissButtonHasMouseTargetAndExactAccessibilityLabel() throws {

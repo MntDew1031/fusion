@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer, type ServerResponse } from "node:http";
 import { test, type TestContext } from "node:test";
 import { generateNativeLocalResponse } from "../mastra-engine";
-import { nativeFailureDiagnostic } from "../diagnostics";
+import { nativeFailureDiagnostic, NativeDiagnosticError } from "../diagnostics";
 import type { GenerateRequest } from "../protocol";
 
 type Step = { text?: string; reasoning?: string; finish?: string; name?: string; args?: unknown; status?: number; hang?: boolean; trailingError?: boolean };
@@ -66,17 +66,17 @@ for (const invalid of ["schema", "json", "unknown-name"] as const) {
 
 test("75B F1 third consecutive invalid call stops with the exact fixed message", async context => {
   const f = await fixture(context, Array.from({ length: 4 }, () => ({ name: "readFile", args: { path: 42 } })));
-  await assert.rejects(f.run(), error => nativeFailureDiagnostic(error).message === "Fusion stopped this turn: the model sent 3 invalid tool calls in a row.");
+  await assert.rejects(f.run(), error => nativeFailureDiagnostic(error).message === "Fusion stopped this turn after the model sent 3 invalid tool calls.");
   assert.equal(f.bodies.length, 3);
   assert.deepEqual(f.calls, []);
 });
 
-test("75B F1 valid tool call resets the invalid streak", async context => {
+test("77A1 two corrections can succeed across separate tool steps", async context => {
   const bad = { name: "readFile", args: { path: 42 } };
-  const f = await fixture(context, [bad, bad, { name: "readFile", args: { path: "fixture.txt" } }, bad, bad, { text: "Done." }]);
+  const f = await fixture(context, [bad, { name: "readFile", args: { path: "fixture.txt" } }, bad, { text: "Done." }]);
   assert.equal((await f.run()).text, "Done.");
   assert.deepEqual(f.calls, ["fixture.txt"]);
-  assert.equal(f.bodies.length, 6);
+  assert.equal(f.bodies.length, 4);
 });
 
 test("75B F1 a text length continuation does not reset an invalid-call streak", async context => {
@@ -169,7 +169,9 @@ test("75B F3 input context-fit rejection still prevents every provider POST", as
   const f = await fixture(context, [{ text: "Must not send." }]);
   f.request.contextPolicy!.capacityTokens = 4096;
   f.request.prompt = "Too much synthetic input. ".repeat(2000);
-  await assert.rejects(f.run(), error => nativeFailureDiagnostic(error).code === "provider-context-exceeded");
+  await assert.rejects(f.run(), error => error instanceof NativeDiagnosticError
+    && error.code === "provider-newest-input-too-large"
+    && nativeFailureDiagnostic(error).code === "provider-newest-input-too-large");
   assert.equal(f.bodies.length, 0);
 });
 

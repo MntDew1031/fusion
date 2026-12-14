@@ -64,6 +64,7 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
     @ObservationIgnored private var cells: [NativeChatModelSelectionKey: NativeChatModelChoiceCell] = [:]
     private var volatileCells: [NativeChatModelSelectionKey: NativeChatModelChoiceCell] = [:]
     private let defaultCell = NativeChatModelChoiceCell(nil)
+    private var modelLimitsRevision = UUID()
     @ObservationIgnored private var saved: SavedChoices?
     @ObservationIgnored private weak var localStore: NativeModelConnectionStore?
     @ObservationIgnored private var preferencesFailed = false
@@ -219,11 +220,26 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         }
     }
 
-    func prepareNewChat(ownerID: LocalProfileID) throws -> @MainActor (UUID) throws -> Void {
-        guard !preferencesFailed, let value = defaultCell.value else { throw NativeModelConnectionError.preferencesUnavailable }
+    func prepareNewChat(ownerID: LocalProfileID, copying source: NativeChatModelSelectionKey? = nil)
+        throws -> @MainActor (UUID) throws -> Void {
+        guard !preferencesFailed, let defaultChoice = defaultCell.value else {
+            throw NativeModelConnectionError.preferencesUnavailable
+        }
+        let admittedSource: (key: NativeChatModelSelectionKey, choices: NativeChatModelChoices)?
+        if let source, source.ownerID == ownerID, !source.isVolatile,
+           let routeLocal = localStore, let choices = choices(for: source),
+           routeAvailable(for: source, local: routeLocal) {
+            admittedSource = (source, choices)
+        } else { admittedSource = nil }
         return { [weak self] id in
             guard let self else { throw NativeModelConnectionError.preferencesUnavailable }
             try Task.checkCancellation()
+            let value: NativeChatModelChoices
+            if let admittedSource, let routeLocal = self.localStore,
+               self.choices(for: admittedSource.key) == admittedSource.choices,
+               self.routeAvailable(for: admittedSource.key, local: routeLocal) {
+                value = admittedSource.choices
+            } else { value = defaultChoice }
             try self.insert(value, for: .init(ownerID: ownerID, threadID: id))
         }
     }
@@ -431,7 +447,8 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
     }
     func modelLimitOverride(kind: NativeLocalProviderKind, endpoint: String,
                             modelID: String) -> NativeModelLimitOverride? {
-        saved?.modelLimitOverrides?.first {
+        _ = modelLimitsRevision
+        return saved?.modelLimitOverrides?.first {
             $0.kind == kind && $0.endpoint == endpoint && $0.modelID.utf8.elementsEqual(modelID.utf8)
         }
     }
@@ -465,6 +482,7 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         next.modelLimitOverrides = entries.isEmpty ? nil : entries
         guard next != saved else { return }
         try persist(next)
+        modelLimitsRevision = UUID()
     }
     func setReasoningEffort(_ effort: String?, for key: NativeChatModelSelectionKey?) throws {
         guard isLoaded, !preferencesFailed, var next = choices(for: key), var route = next.selected,

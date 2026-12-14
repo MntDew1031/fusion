@@ -33,8 +33,11 @@ struct MemoryGalaxySnapshotV2: Encodable, Sendable {
 
 struct NativeMemoryGalaxyCapture: Sendable {
     let input: MemoryGalaxySnapshotV2
-    fileprivate let witness: [Data: ProjectContentMetadata]
-    fileprivate let skipped: MemoryGalaxyResultV2.Skipped
+    let revisionWitness: NativeMemoryGalaxyRevisionWitness
+}
+
+struct NativeMemoryGalaxyRevisionWitness: Sendable {
+    fileprivate let admitted: [Data: ProjectContentMetadata]
 }
 
 struct NativeMemoryGalaxySnapshotReader: Sendable {
@@ -45,13 +48,13 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
         self.directories = directories; self.content = content
     }
 
-    func capture(_ selection: NativeMemoryGalaxySelection, operation: NativeMemoryGalaxyOperation,
+    func capture(_ selection: NativeMemoryGalaxySelection, operation: NativeMemoryGalaxyOperation, verifyStable: Bool = true,
                  progress: @Sendable (NativeMemoryGalaxyProgress) -> Void = { _ in }) throws -> NativeMemoryGalaxyCapture {
         try operation.check(); try selection.validate()
         let activity = try selection.budget.reserve([.init(.activeEnumeration), .init(.activeContentRead)], windowID: selection.windowID)
         defer { activity.release() }
         progress(.init(stage: .inventory, completed: 0, total: nil))
-        let initial = try inventory(selection, operation: operation, progress: progress)
+        let initial = try observingPaths { try inventory(selection, operation: operation, progress: progress) }
         let notes = initial.admitted.filter { $0.value.identity.fileType == S_IFREG }.sorted { $0.key.lexicographicallyPrecedes($1.key) }
         let folders = initial.admitted.filter { !$0.key.isEmpty && $0.value.identity.isDirectory }.map { String(decoding: $0.key, as: UTF8.self) }.sorted(by: utf8Less)
         var summaries: [MemoryGalaxySnapshotV2.Summary] = [], documents: [MemoryGalaxySnapshotV2.Document] = []
@@ -74,7 +77,9 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
             let reason: String?
             if summary.size > NativeMemoryGalaxyLimits.maximumNoteBytes { tooLarge += 1; reason = "fileTooLarge" }
             else {
-                let bytes = try read(entry.key, expected: entry.value, selection: selection, operation: operation)
+                let bytes = try observingPaths {
+                    try read(entry.key, expected: entry.value, admitted: initial.admitted, selection: selection, operation: operation)
+                }
                 readBytes += bytes.count
                 if let text = String(data: bytes, encoding: .utf8) {
                     documents.append(.init(path: summary.path, content: text, size: bytes.count, updatedAt: summary.updatedAt))
@@ -87,9 +92,11 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
             }
         }
         try selection.validate(); try operation.check()
-        let final = try inventory(selection, operation: operation)
-        guard final.witness == initial.witness, final.skipped == initial.skipped else { throw NativeMemoryGalaxyError.stale }
-        let layout: MemoryGalaxyResultV2.VaultLayout = selection.vaultTypes || Self.isFusionLayout(notes: summaries.map(\.path), directories: folders) ? .fusion : .markdown
+        if verifyStable {
+            try validateInventory(initial.admitted, selection: selection, operation: operation)
+        }
+        let layout: MemoryGalaxyResultV2.VaultLayout = selection.vaultTypes ||
+            Self.isFusionLayout(notes: summaries.map(\.path), directories: folders) ? .fusion : .markdown
         let input = MemoryGalaxySnapshotV2(snapshotId: UUID().uuidString.lowercased(),
             generatedAt: Int(Date().timeIntervalSince1970 * 1000), inventory: summaries, directories: folders,
             documents: documents, parse: .init(eligibleDocuments: summaries.count, parsedDocuments: documents.count,
@@ -99,40 +106,89 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
         _ = try input.encoded()
         try operation.check()
         progress(.init(stage: .building, completed: 0, total: nil))
-        return .init(input: input, witness: initial.witness, skipped: initial.skipped)
+        return .init(input: input, revisionWitness: .init(admitted: initial.admitted))
     }
 
     func validate(_ capture: NativeMemoryGalaxyCapture, selection: NativeMemoryGalaxySelection,
                   operation: NativeMemoryGalaxyOperation) throws {
+        try validate(capture.revisionWitness, selection: selection, operation: operation)
+    }
+
+    func validate(_ witness: NativeMemoryGalaxyRevisionWitness, selection: NativeMemoryGalaxySelection,
+                  operation: NativeMemoryGalaxyOperation) throws {
         try operation.check(); try selection.validate()
         let activity = try selection.budget.reserve([.init(.activeEnumeration)], windowID: selection.windowID)
         defer { activity.release() }
-        let current = try inventory(selection, operation: operation)
-        guard current.witness == capture.witness, current.skipped == capture.skipped else { throw NativeMemoryGalaxyError.stale }
+        try validateInventory(witness.admitted, selection: selection, operation: operation)
         try selection.validate(); try operation.check()
+    }
+
+    /// The Vault tree uses the same ordinary admission and limits without opening notes.
+    /// The caller owns and revalidates the root descriptor and its picker lease.
+    func markdownPaths(rootDescriptor: Int32, rootIdentity: ProjectDescriptorIdentity,
+                       budget: ProjectResourceBudget, operation: NativeMemoryGalaxyOperation = .init()) throws
+        -> [(path: String, isDirectory: Bool)] {
+        try operation.check()
+        let paths = try observingPaths {
+            try inventory(rootDescriptor: rootDescriptor, rootIdentity: rootIdentity, vaultTypes: false,
+                          budget: budget, operation: operation)
+        }.admitted
+        try operation.check()
+        return paths.lazy.filter { !$0.key.isEmpty }.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map { entry in
+            (String(decoding: entry.key, as: UTF8.self), entry.value.identity.isDirectory)
+        }
+    }
+
+    private func validateInventory(_ captured: [Data: ProjectContentMetadata], selection: NativeMemoryGalaxySelection,
+                                   operation: NativeMemoryGalaxyOperation) throws {
+        let current = try observingPaths { try inventory(selection, operation: operation) }.admitted
+        guard current.count == captured.count else { throw NativeMemoryGalaxyError.stale }
+        for (path, expected) in captured {
+            try operation.check()
+            guard let observed = current[path],
+                  expected.identity.isDirectory ? observed.identity == expected.identity : observed == expected else {
+                throw NativeMemoryGalaxyError.stale
+            }
+        }
+    }
+
+    private func observingPaths<T>(_ read: () throws -> T) throws -> T {
+        do { return try read() }
+        catch ProjectFileContentError.changed { throw NativeMemoryGalaxyError.stale }
+        catch ProjectError.directoryChanged { throw NativeMemoryGalaxyError.stale }
     }
 
     private struct Inventory {
         var admitted: [Data: ProjectContentMetadata] = [:]
-        var witness: [Data: ProjectContentMetadata] = [:]
         var skipped = MemoryGalaxyResultV2.Skipped()
     }
 
     private func inventory(_ selection: NativeMemoryGalaxySelection, operation: NativeMemoryGalaxyOperation,
                            progress: @Sendable (NativeMemoryGalaxyProgress) -> Void = { _ in }) throws -> Inventory {
+        try inventory(rootDescriptor: selection.root.descriptor, rootIdentity: selection.root.identity,
+                      vaultTypes: selection.vaultTypes, budget: selection.budget, operation: operation, progress: progress)
+    }
+
+    private func inventory(rootDescriptor: Int32, rootIdentity: ProjectDescriptorIdentity, vaultTypes: Bool,
+                           budget: ProjectResourceBudget, operation: NativeMemoryGalaxyOperation,
+                           progress: @Sendable (NativeMemoryGalaxyProgress) -> Void = { _ in }) throws -> Inventory {
         var result = Inventory(), visited = 0, noteCount = 0
         var lastProgress = ContinuousClock.now
-        let root = try content.metadata(of: selection.root.descriptor)
-        guard root.identity == selection.root.identity, try content.isLocalAPFS(selection.root.descriptor) else { throw NativeMemoryGalaxyError.unsafeRoot }
-        let vaultTypes = selection.vaultTypes
-        result.admitted[Data()] = root; result.witness[Data()] = root
-        func walk(_ fd: Int32, path: [String], expected: ProjectContentMetadata,
+        let root = try content.metadata(of: rootDescriptor)
+        guard root.identity == rootIdentity, try content.isLocalAPFS(rootDescriptor) else { throw NativeMemoryGalaxyError.unsafeRoot }
+        result.admitted[Data()] = root
+        func walk(_ fd: Int32, path: [String], expected: ProjectDescriptorIdentity,
                   slot: ProjectResourceBudget.Reservation) throws {
             let stream: any ReaderDirectoryStream
             do { stream = try directories.makeStream(owning: fd) }
             catch { directories.close(fd); slot.release(); throw error }
             defer { stream.close(); slot.release() }
-            guard try content.metadata(of: fd) == expected, try content.isLocalAPFS(fd) else { throw NativeMemoryGalaxyError.stale }
+            let opened = try content.metadata(of: fd).identity
+            guard opened.device == root.identity.device, try content.isLocalAPFS(fd) else { throw NativeMemoryGalaxyError.unsafeRoot }
+            guard opened == expected else { throw NativeMemoryGalaxyError.stale }
+            // Child activity changes a directory's stat fields. Identity proves
+            // continuity; only admitted paths and note metadata witness freshness.
+            let prefix = path.isEmpty ? Data() : Data((path.joined(separator: "/") + "/").utf8)
             while let raw = try stream.nextName() {
                 try operation.check()
                 if raw == Data([46]) || raw == Data([46, 46]) { continue }
@@ -142,23 +198,22 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
                 }
                 if raw.first == 46 { result.skipped.hiddenEntries += 1; continue }
                 if raw == Data("node_modules".utf8) { result.skipped.nodeModules += 1; continue }
-                if vaultTypes, path.isEmpty, !NativeMemoryVault.scopes.contains(String(decoding: raw, as: UTF8.self)) { continue }
+                if vaultTypes, path.isEmpty,
+                   !NativeMemoryVault.scopes.contains(String(decoding: raw, as: UTF8.self)) { continue }
                 _ = try ProjectRawName(bytes: raw)
-                let metadata = try content.metadata(at: raw, in: fd)
-                let prefix = path.isEmpty ? Data() : Data((path.joined(separator: "/") + "/").utf8)
-                let key = prefix + raw
-                result.witness[key] = metadata
+                guard let metadata = try content.metadataIfPresent(at: raw, in: fd) else { continue }
                 if metadata.identity.fileType == S_IFLNK { result.skipped.symlinks += 1; continue }
                 guard metadata.identity.device == root.identity.device else { throw NativeMemoryGalaxyError.unsafeRoot }
                 guard let name = String(data: raw, encoding: .utf8), Data(name.utf8) == raw else {
                     result.skipped.unsupportedEntries += 1; continue
                 }
                 let isDirectory = metadata.identity.isDirectory
-                let ext = (name as NSString).pathExtension.lowercased()
-                let isNote = ext == "md" || vaultTypes && NativeMemoryVaultPortability.supportedFileExtensions.contains(ext)
                 if !isDirectory, metadata.identity.fileType == S_IFREG {
-                    if isNote && metadata.linkCount != 1 { result.skipped.hardLinkedMarkdown += 1; continue }
-                    if !isNote { result.skipped.nonMarkdownFiles += 1; continue }
+                    let ext = (name as NSString).pathExtension.lowercased()
+                    guard ext == "md" || vaultTypes && NativeMemoryVaultPortability.supportedFileExtensions.contains(ext) else {
+                        result.skipped.nonMarkdownFiles += 1; continue
+                    }
+                    guard metadata.linkCount == 1 else { result.skipped.hardLinkedMarkdown += 1; continue }
                 }
                 guard isDirectory || metadata.identity.fileType == S_IFREG else {
                     result.skipped.unsupportedEntries += 1; continue
@@ -173,6 +228,7 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
                         continue
                     }
                 }
+                let key = prefix + raw
                 guard components.count <= NativeMemoryGalaxyLimits.maximumDepth,
                       key.count <= NativeMemoryGalaxyLimits.maximumPathBytes else { throw NativeMemoryGalaxyError.tooLarge }
                 do { try Self.validatePath(components, directory: isDirectory, vaultTypes: vaultTypes) }
@@ -184,38 +240,51 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
                 }
                 result.admitted[key] = metadata
                 if isDirectory {
-                    let childSlot = try selection.budget.reserve([.init(.fileDescriptor)])
+                    let childSlot = try budget.reserve([.init(.fileDescriptor)])
                     let child: Int32
                     do { child = try content.openDirectory(at: raw, in: fd) }
                     catch { childSlot.release(); throw error }
-                    try walk(child, path: components, expected: metadata, slot: childSlot)
-                    guard try content.metadata(at: raw, in: fd) == metadata else { throw NativeMemoryGalaxyError.stale }
+                    try walk(child, path: components, expected: metadata.identity, slot: childSlot)
+                    guard try content.metadataIfPresent(at: raw, in: fd)?.identity == metadata.identity else {
+                        throw NativeMemoryGalaxyError.stale
+                    }
                 }
             }
-            guard try content.metadata(of: fd) == expected else { throw NativeMemoryGalaxyError.stale }
+            guard try content.metadata(of: fd).identity == expected else { throw NativeMemoryGalaxyError.stale }
         }
-        let rootSlot = try selection.budget.reserve([.init(.fileDescriptor)])
+        let rootSlot = try budget.reserve([.init(.fileDescriptor)])
         let rootFD: Int32
-        do { rootFD = try directories.openDirectory(at: Data([46]), in: selection.root.descriptor) }
+        do { rootFD = try directories.openDirectory(at: Data([46]), in: rootDescriptor) }
         catch { rootSlot.release(); throw error }
-        try walk(rootFD, path: [], expected: root, slot: rootSlot)
+        try walk(rootFD, path: [], expected: root.identity, slot: rootSlot)
         return result
     }
 
-    private func read(_ path: Data, expected: ProjectContentMetadata, selection: NativeMemoryGalaxySelection,
+    private func read(_ path: Data, expected: ProjectContentMetadata, admitted: [Data: ProjectContentMetadata],
+                      selection: NativeMemoryGalaxySelection,
                       operation: NativeMemoryGalaxyOperation) throws -> Data {
         let names = path.split(separator: 47).map { Data($0) }
         var fd = selection.root.descriptor
         var owned: [(Int32, ProjectResourceBudget.Reservation)] = []
+        var ancestors: [(parent: Int32, name: Data, identity: ProjectDescriptorIdentity)] = []
+        var prefix = Data()
         defer { for (child, slot) in owned.reversed() { content.close(child); slot.release() } }
         for name in names.dropLast() {
             try operation.check()
+            if !prefix.isEmpty { prefix.append(47) }
+            prefix.append(name)
             let slot = try selection.budget.reserve([.init(.fileDescriptor)])
-            do {
-                let next = try content.openDirectory(at: name, in: fd)
-                owned.append((next, slot)); fd = next
-                guard try content.isLocalAPFS(fd), try content.metadata(of: fd).identity.device == selection.root.identity.device else { throw NativeMemoryGalaxyError.unsafeRoot }
-            } catch { slot.release(); throw error }
+            let next: Int32
+            do { next = try content.openDirectory(at: name, in: fd) }
+            catch { slot.release(); throw error }
+            owned.append((next, slot))
+            let opened = try content.metadata(of: next).identity
+            guard opened.device == selection.root.identity.device, try content.isLocalAPFS(next) else {
+                throw NativeMemoryGalaxyError.unsafeRoot
+            }
+            guard opened == admitted[prefix]?.identity else { throw NativeMemoryGalaxyError.stale }
+            ancestors.append((fd, name, opened))
+            fd = next
         }
         guard let leaf = names.last else { throw NativeMemoryGalaxyError.invalidSnapshot }
         let slot = try selection.budget.reserve([.init(.fileDescriptor)])
@@ -238,6 +307,11 @@ struct NativeMemoryGalaxySnapshotReader: Sendable {
         // never by reading a byte outside the admitted file/aggregate budget.
         guard Int64(bytes.count) == expected.byteCount, try content.metadata(of: file) == expected,
               try content.metadata(at: leaf, in: fd) == expected else { throw NativeMemoryGalaxyError.stale }
+        for ancestor in ancestors.reversed() {
+            guard try content.metadataIfPresent(at: ancestor.name, in: ancestor.parent)?.identity == ancestor.identity else {
+                throw NativeMemoryGalaxyError.stale
+            }
+        }
         return bytes
     }
 

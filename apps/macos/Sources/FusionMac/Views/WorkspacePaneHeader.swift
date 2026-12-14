@@ -15,10 +15,12 @@ struct WorkspacePaneHeader: View {
     private var hasKeyboardFocus: Bool { keyboardFocus.wrappedValue == .header(pane.id) }
 
     var body: some View {
+        let title = workspace.label(for: pane)
+        let isFocused = self.isFocused
         VStack(spacing: 0) {
             HStack(spacing: Spectrum.Space.sm) {
                 Button { workspace.focus(pane.id) } label: {
-                    Label(workspace.label(for: pane), systemImage: pane.kind.symbol)
+                    Label(title, systemImage: pane.kind.symbol)
                         .font(.system(size: Spectrum.TypeSize.control, weight: .medium))
                         .foregroundStyle(isFocused ? Spectrum.text : Spectrum.secondary)
                         .lineLimit(1)
@@ -36,7 +38,7 @@ struct WorkspacePaneHeader: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                .accessibilityLabel("Focus \(workspace.label(for: pane)) pane")
+                .accessibilityLabel(Text(verbatim: "Focus \(title) pane"))
                 .accessibilityValue(isFocused ? "Focused" : "Not focused")
                 .help("Focus this pane")
 

@@ -38,6 +38,9 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         var outputBytes = 0
         var reportedModelID: String?
         var accumulatedText = ""
+        var pendingReplyToolBoundary = false
+        // Keep the exact wire text for terminal validation once display text diverges.
+        var accumulatedWireText: String?
         var sessionKey: Data?
         var sessionID: String?
         var authenticationSubmitted = false
@@ -80,6 +83,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         var browserResultBytes = 0
         var seenToolCallIDs: Set<String> = []
         var toolCallCount = 0
+        var invalidToolCallCount = 0
         var toolResultBytes = 0
         var readContextBytes = 0
 
@@ -107,12 +111,15 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
 
     private let locator: any NativeRuntimeExecutableLocating
     private let localNetworkProbe: NativeLocalNetworkProbe?
+    private let invalidToolCalls: NativeInvalidToolCallStore
     private var starting: NativeRuntimeRunAdmission?
     private var active: Run?
     private nonisolated let registrations = NativeRuntimeRunRegistry()
 
-    init(locator: any NativeRuntimeExecutableLocating, localNetworkProbe: NativeLocalNetworkProbe? = nil) {
+    init(locator: any NativeRuntimeExecutableLocating, localNetworkProbe: NativeLocalNetworkProbe? = nil,
+         invalidToolCalls: NativeInvalidToolCallStore = .shared) {
         self.locator = locator
+        self.invalidToolCalls = invalidToolCalls
         self.localNetworkProbe = localNetworkProbe
     }
 
@@ -653,6 +660,13 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
                 finish(run, error: .unexpectedEvent(envelope.type)); return
             }
             Self.lifecycleLogger.notice("Model request path=\(path, privacy: .public) trigger=\(trigger, privacy: .public)")
+        case "invalid-tool-call":
+            guard run.accepted, !run.terminal, run.invalidToolCallCount < 3,
+                  let diagnostic = envelope.invalidToolCall else {
+                finish(run, error: .unexpectedEvent(envelope.type)); return
+            }
+            run.invalidToolCallCount += 1
+            invalidToolCalls.append(diagnostic)
         case "model-progress":
             guard run.accepted, run.request.usesGenerationIdleTimeout,
                   run.pendingToolCall == nil, run.pendingBrowserCall == nil,
@@ -667,13 +681,23 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             }
             guard generationProgress(run) else { return }
             let firstText = run.accumulatedText.isEmpty
-            guard addOutput(text, run: run, isReasoning: envelope.type == "reasoning-delta") else { return }
+            let reasoning = envelope.type == "reasoning-delta"
+            var visibleText = text
+            if !reasoning {
+                if run.pendingReplyToolBoundary, !firstText, run.accumulatedText.utf8.last != 0x0A {
+                    if run.accumulatedWireText == nil { run.accumulatedWireText = run.accumulatedText }
+                    visibleText = "\n\n" + text
+                }
+                run.pendingReplyToolBoundary = false
+                run.accumulatedWireText?.append(text)
+            }
+            guard addOutput(visibleText, run: run, isReasoning: reasoning) else { return }
             if firstText, let submittedAt = run.submittedAt {
                 let elapsed = submittedAt.duration(to: .now).components
                 let milliseconds = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
                 Self.lifecycleLogger.notice("native first text request=\(run.request.requestID, privacy: .public) elapsedMs=\(milliseconds, privacy: .public)")
             }
-            yield(envelope.type == "reasoning-delta" ? .reasoningDelta(text) : .delta(text), run: run)
+            yield(reasoning ? .reasoningDelta(text) : .delta(visibleText), run: run)
         case "browser-tool-call":
             handleBrowserCall(envelope, run: run)
         case "memory-tool-call":
@@ -723,8 +747,8 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
                 finalText = text
             } else if text.isEmpty {
                 finalText = run.accumulatedText
-            } else if text.utf8.elementsEqual(run.accumulatedText.utf8) {
-                finalText = text
+            } else if text.utf8.elementsEqual((run.accumulatedWireText ?? run.accumulatedText).utf8) {
+                finalText = run.accumulatedText
             } else {
                 finish(run, error: NativeRuntimeError.malformedResponse); return
             }
@@ -774,6 +798,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         run.browserCallCount += 1
         guard generationProgress(run) else { return }
         run.pendingBrowserCall = call
+        run.pendingReplyToolBoundary = true
         yield(.toolActivity(toolName: toolName, path: binding.configuration.origin), run: run)
         guard active === run, !run.terminal else { return }
         let previousHistoryDelivery = run.historyDelivery
@@ -811,6 +836,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         run.extensionCallCount += 1
         guard generationProgress(run) else { return }
         run.pendingExtensionCall = call
+        run.pendingReplyToolBoundary = true
         yield(.toolActivity(toolName: tool.toolName, path: "MCP · " + tool.serverName), run: run)
         let prior = run.historyDelivery
         let task = Task { [weak self] in
@@ -861,6 +887,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         run.memoryCallCount += 1
         guard generationProgress(run) else { return }
         run.pendingMemoryCall = call
+        run.pendingReplyToolBoundary = true
         yield(.toolActivity(toolName: toolName, path: "Memory vault"), run: run)
         let task = Task { [weak self] in
             let result = await binding.execute(call)
@@ -1038,6 +1065,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         run.toolCallCount += 1
         guard generationProgress(run) else { return }
         run.pendingToolCall = call
+        run.pendingReplyToolBoundary = true
         run.approvalPhase = .unused
         run.executionPhase = .unused
         yield(.workspaceToolActivity(

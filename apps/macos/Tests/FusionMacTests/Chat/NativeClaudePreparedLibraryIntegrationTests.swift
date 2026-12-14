@@ -818,7 +818,7 @@ final class NativeClaudePreparedLibraryIntegrationTests: XCTestCase {
         for text in [status, fixture.pane.errorMessage ?? "", String(reflecting: fixture.store.state)] {
             XCTAssertFalse(Self.secretMarkers.contains(where: text.contains))
         }
-        // A new Send is refused until Tyler signs in again; nothing reaches the account.
+        // A new Send is refused until the user signs in again; nothing reaches the account.
         fixture.pane.draft = "Second attempt"
         _ = fixture.pane.send()
         try await Task.sleep(for: .milliseconds(150))

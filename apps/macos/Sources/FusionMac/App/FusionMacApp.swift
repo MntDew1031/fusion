@@ -28,6 +28,14 @@ struct FusionMacApp: App {
     @State private var chatModels = NativeChatModelSelectionStore()
     @State private var subscriptionStartup = NativeSubscriptionStartupRestorer()
     @State private var settingsRouter = NativeSettingsWorkspaceRouter()
+#if FUSION_QA_PROFILE
+    @State private var chatNotifications = NativeChatNotificationCoordinator(
+        center: NativeInertChatNotificationCenter(), isActive: { true }, isEnabled: { _ in false })
+#else
+    @State private var chatNotifications = NativeChatNotificationCoordinator(
+        center: NativeSystemChatNotificationCenter(), isActive: { NSApp.isActive },
+        isEnabled: { NativeChatNotificationPreferences.enabled($0) })
+#endif
     @State private var agentRunStop = NativeAgentRunStopCoordinator()
     @State private var agentWorkerStopID: UUID?
     @State private var updates = NativeUpdateController.shared
@@ -86,6 +94,27 @@ struct FusionMacApp: App {
             .environment(\.agentRunStopCoordinator, agentRunStop)
             .environment(updates)
             .environment(settingsRouter)
+            .environment(\.chatNotifications, chatNotifications)
+#if !FUSION_QA_PROFILE
+            .task(id: deviceServices.state == .ready) {
+                guard Bundle.main.bundleURL.pathExtension == "app",
+                      deviceServices.state == .ready, let library = deviceServices.chats else { return }
+                NativeSystemNotificationDelegate.setOpenChat { [weak settingsRouter, weak deviceServices] ownerID, threadID in
+                    guard let settingsRouter, let deviceServices, let library = deviceServices.chats,
+                          library.state == .ready, library.ownerID == ownerID,
+                          library.thread(id: threadID) != nil else { return }
+                    settingsRouter.openNotificationChat(ownerID: ownerID, threadID: threadID,
+                        currentOwnerID: deviceServices.profileID)
+                }
+                NativeSystemNotificationDelegate.installIfNeeded()
+                library.onCompletedReply = { [weak chatNotifications] ownerID, threadID, eventID in
+                    Task { @MainActor in
+                        await chatNotifications?.notify(kind: .reply, ownerID: ownerID,
+                            threadID: threadID, eventID: eventID)
+                    }
+                }
+            }
+#endif
             .modifier(NativeSetupGuideAutomaticPresentation(device: deviceServices))
 #if FUSION_RECOVERY_74C_QA_PROFILE
             .task { Native74CRecoveryQA.start() }

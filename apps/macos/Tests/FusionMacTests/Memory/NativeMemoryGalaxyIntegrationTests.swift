@@ -199,23 +199,23 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testAuthorizedRealVaultThroughPackagedGalaxyServiceOnly() async throws {
+    func testOptInSyntheticVaultThroughPackagedGalaxyServiceOnly() async throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let selectedRoot = environment["FUSION_GALAXY_REAL_VAULT"] else {
-            throw XCTSkip("Real-vault proof requires the explicit packaged root selector.")
+        guard let selectedRoot = environment["FUSION_GALAXY_PACKAGED_FIXTURE"] else {
+            throw XCTSkip("Synthetic-vault proof requires the explicit packaged root selector.")
         }
         var repository = URL(fileURLWithPath: #filePath)
         for _ in 0..<6 { repository.deleteLastPathComponent() }
         let sourceInfo = try Data(contentsOf: repository.appendingPathComponent("apps/macos/Support/Info.plist"))
-        let expectedBundle = RealVaultPackagedSelector.expectedBundle(repository: repository, sourceInfo: sourceInfo)
+        let expectedBundle = PackagedVaultFixtureSelector.expectedBundle(repository: repository, sourceInfo: sourceInfo)
         guard let selectedBundle = environment["FUSION_TEST_NATIVE_CLI_BUNDLE"],
-              RealVaultPackagedSelector.accepts(selectedRoot: selectedRoot, selectedBundle: selectedBundle,
+              PackagedVaultFixtureSelector.accepts(selectedRoot: selectedRoot, selectedBundle: selectedBundle,
                                                 expectedBundle: expectedBundle),
               let expectedNotesText = environment["FUSION_GALAXY_EXPECTED_NOTES"],
               let expectedFoldersText = environment["FUSION_GALAXY_EXPECTED_FOLDERS"],
               let expectedNotes = Int(expectedNotesText), (0...10_000).contains(expectedNotes),
               let expectedFolders = Int(expectedFoldersText), (0...32_768).contains(expectedFolders) else {
-            XCTFail("Real-vault proof selectors or independent counts are invalid.")
+            XCTFail("Synthetic-vault proof selectors or independent counts are invalid.")
             return
         }
         let bundle = URL(fileURLWithPath: selectedBundle)
@@ -229,7 +229,7 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
               (try FileManager.default.attributesOfItem(atPath: helperPath)[.type] as? FileAttributeType) == .typeRegular,
               SHA256.hash(data: try Data(contentsOf: URL(fileURLWithPath: helperPath))).map({ String(format: "%02x", $0) }).joined()
                 == "a5826345de212a363c090a20e6adb02ef49add08a147bc9abd7d50a2dc4e33ba" else {
-            XCTFail("Real-vault aggregate diagnostic selector or immutable helper does not match")
+            XCTFail("Synthetic-vault aggregate diagnostic selector or immutable helper does not match")
             return
         }
         let probe = Galaxy261CauseProbeRuntime(base: NativeMemoryGalaxyRuntime(locator: locator),
@@ -238,7 +238,7 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
             runtime: probe)
         let start = ContinuousClock.now
         do {
-            try await session.select(URL(fileURLWithPath: RealVaultPackagedSelector.expectedRoot, isDirectory: true))
+            try await session.select(URL(fileURLWithPath: PackagedVaultFixtureSelector.expectedRoot, isDirectory: true))
             let result = try await session.load(selectionGeneration: 1)
             XCTAssertEqual(result.layout, .markdown)
             XCTAssertEqual(result.noteCount, expectedNotes)
@@ -257,10 +257,10 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
                 "skippedUnsupported": result.skipped.unsupportedEntries,
                 "wallTimeMs": milliseconds]
             let encoded = try JSONSerialization.data(withJSONObject: aggregate, options: [.sortedKeys])
-            print("GALAXY-REAL-AGGREGATE: " + String(decoding: encoded, as: UTF8.self))
+            print("GALAXY-FIXTURE-AGGREGATE: " + String(decoding: encoded, as: UTF8.self))
             let causes = await probe.aggregate
             let actualCauses = try XCTUnwrap(causes, "Packaged proof succeeded but the separate cause diagnostic is unavailable")
-            print("GALAXY-REAL-CAUSES: " + (try actualCauses.json()))
+            print("GALAXY-FIXTURE-CAUSES: " + (try actualCauses.json()))
             let metricTask = Task.detached(priority: .userInitiated) { () throws -> Galaxy262MetricOracle.Report in
                 let clock = ContinuousClock()
                 let baselineStart = clock.now
@@ -276,14 +276,14 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
             let metricReport = try await withTaskCancellationHandler {
                 try await metricTask.value
             } onCancel: { metricTask.cancel() }
-            print("GALAXY262-REAL-METRICS: " + metricReport.json)
+            print("GALAXY262-FIXTURE-METRICS: " + metricReport.json)
             XCTAssertNotNil(metricReport.baselineRatio, "Shared community metric is undefined")
             XCTAssertNotNil(metricReport.candidateRatio, "Shared community metric is undefined")
             if let baselineRatio = metricReport.baselineRatio, let candidateRatio = metricReport.candidateRatio {
                 XCTAssertLessThan(candidateRatio, baselineRatio, "262 must lower the same-cohort spatial ratio")
             }
             if environment["FUSION_GALAXY261_CAPTURES"] != nil {
-                _ = try await Galaxy261HostedProof.observe(result, name: "real-vault")
+                _ = try await Galaxy261HostedProof.observe(result, name: "synthetic-vault")
             }
             await session.clearSelection()
             let settled = await session.cleanup()
@@ -295,42 +295,42 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
         }
     }
 
-    func testRealVaultPackagedSelectorTracksSourceIdentityAndRepositoryRoot() throws {
+    func testPackagedVaultFixtureSelectorTracksSourceIdentityAndRepositoryRoot() throws {
         let firstRoot = URL(fileURLWithPath: "/tmp/selector-source-a", isDirectory: true)
         let secondRoot = URL(fileURLWithPath: "/tmp/selector-source-b", isDirectory: true)
         let first = try selectorInfo(version: "0.1.257", build: "272")
         let second = try selectorInfo(version: "0.1.258", build: "273")
-        let firstBundle = try XCTUnwrap(RealVaultPackagedSelector.expectedBundle(repository: firstRoot, sourceInfo: first))
-        let secondBundle = try XCTUnwrap(RealVaultPackagedSelector.expectedBundle(repository: secondRoot, sourceInfo: second))
+        let firstBundle = try XCTUnwrap(PackagedVaultFixtureSelector.expectedBundle(repository: firstRoot, sourceInfo: first))
+        let secondBundle = try XCTUnwrap(PackagedVaultFixtureSelector.expectedBundle(repository: secondRoot, sourceInfo: second))
         XCTAssertEqual(firstBundle, "/tmp/selector-source-a/apps/macos/dist/candidates.noindex/0.1.257-272/Fusion.app/Contents/Resources/fusion-native-runtime.cjs")
         XCTAssertEqual(secondBundle, "/tmp/selector-source-b/apps/macos/dist/candidates.noindex/0.1.258-273/Fusion.app/Contents/Resources/fusion-native-runtime.cjs")
-        XCTAssertTrue(RealVaultPackagedSelector.accepts(selectedRoot: RealVaultPackagedSelector.expectedRoot,
+        XCTAssertTrue(PackagedVaultFixtureSelector.accepts(selectedRoot: PackagedVaultFixtureSelector.expectedRoot,
                                                        selectedBundle: firstBundle, expectedBundle: firstBundle))
-        XCTAssertFalse(RealVaultPackagedSelector.accepts(selectedRoot: RealVaultPackagedSelector.expectedRoot,
+        XCTAssertFalse(PackagedVaultFixtureSelector.accepts(selectedRoot: PackagedVaultFixtureSelector.expectedRoot,
                                                         selectedBundle: secondBundle, expectedBundle: firstBundle))
     }
 
-    func testRealVaultPackagedSelectorRejectsForeignAndMalformedInputs() throws {
+    func testPackagedVaultFixtureSelectorRejectsForeignAndMalformedInputs() throws {
         let repository = URL(fileURLWithPath: "/tmp/selector-source-a", isDirectory: true)
-        let expected = try XCTUnwrap(RealVaultPackagedSelector.expectedBundle(
+        let expected = try XCTUnwrap(PackagedVaultFixtureSelector.expectedBundle(
             repository: repository, sourceInfo: selectorInfo(version: "0.1.257", build: "272")))
         let legacy = expected.replacingOccurrences(of: "0.1.257-272", with: "0.1.255-270")
-        XCTAssertFalse(RealVaultPackagedSelector.accepts(selectedRoot: RealVaultPackagedSelector.expectedRoot,
+        XCTAssertFalse(PackagedVaultFixtureSelector.accepts(selectedRoot: PackagedVaultFixtureSelector.expectedRoot,
                                                         selectedBundle: legacy, expectedBundle: expected))
-        XCTAssertFalse(RealVaultPackagedSelector.accepts(selectedRoot: "/tmp/foreign-vault",
+        XCTAssertFalse(PackagedVaultFixtureSelector.accepts(selectedRoot: "/tmp/foreign-vault",
                                                         selectedBundle: expected, expectedBundle: expected))
-        XCTAssertFalse(RealVaultPackagedSelector.accepts(selectedRoot: RealVaultPackagedSelector.expectedRoot,
+        XCTAssertFalse(PackagedVaultFixtureSelector.accepts(selectedRoot: PackagedVaultFixtureSelector.expectedRoot,
                                                         selectedBundle: expected + "/../fusion-native-runtime.cjs",
                                                         expectedBundle: expected))
-        XCTAssertFalse(RealVaultPackagedSelector.accepts(selectedRoot: RealVaultPackagedSelector.expectedRoot,
+        XCTAssertFalse(PackagedVaultFixtureSelector.accepts(selectedRoot: PackagedVaultFixtureSelector.expectedRoot,
                                                         selectedBundle: nil, expectedBundle: expected))
         for (version, build) in [("0.1.257/..", "272"), ("0.1.257", "272/other"),
                                  ("0.1.", "272"), ("0.1.257", "") ] {
-            XCTAssertNil(RealVaultPackagedSelector.expectedBundle(
+            XCTAssertNil(PackagedVaultFixtureSelector.expectedBundle(
                 repository: repository, sourceInfo: try selectorInfo(version: version, build: build)))
         }
-        XCTAssertNil(RealVaultPackagedSelector.expectedBundle(repository: repository, sourceInfo: Data("bad plist".utf8)))
-        XCTAssertNil(RealVaultPackagedSelector.expectedBundle(repository: repository,
+        XCTAssertNil(PackagedVaultFixtureSelector.expectedBundle(repository: repository, sourceInfo: Data("bad plist".utf8)))
+        XCTAssertNil(PackagedVaultFixtureSelector.expectedBundle(repository: repository,
             sourceInfo: try selectorInfo(version: "0.1.257", build: "272", bundleID: "other.app")))
     }
 
@@ -344,9 +344,8 @@ final class NativeMemoryGalaxyIntegrationTests: XCTestCase {
     }
 }
 
-private enum RealVaultPackagedSelector {
-    static let expectedRoot = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Documents/Obsidian Vault", isDirectory: true).path
+private enum PackagedVaultFixtureSelector {
+    static let expectedRoot = "/private/tmp/fusion-packaged-vault-fixture"
 
     static func expectedBundle(repository: URL, sourceInfo: Data) -> String? {
         guard repository.isFileURL, repository.path.hasPrefix("/"),

@@ -286,6 +286,11 @@ final class NativeAgentWorkspaceAccessStore {
     @ObservationIgnored private var durableApprovalContinuation: CheckedContinuation<DurableReviewResult, Never>?
     private(set) var isSavingReviewDecision = false
     @ObservationIgnored private var durableReview: DurableReview?
+    var pendingChatReviewNotification: (id: UUID, ownerID: LocalProfileID, threadID: UUID)? {
+        guard let live = durableReview, live.isCurrent(), ContinuousClock.now < live.deadline,
+              pendingReview?.id == live.saved.id || pendingCommandReview?.id == live.saved.id else { return nil }
+        return (live.saved.id, live.saved.binding.profileID, live.saved.binding.threadID)
+    }
 
     private enum DurableReviewResult: Equatable {
         case accepted, declined, unavailable, expired, cancelled
@@ -468,7 +473,8 @@ final class NativeAgentWorkspaceAccessStore {
         guard !Task.isCancelled, source.isCurrent(), isCurrent(), host == nil,
               !isApplying, !isChoosing, !isPreparingProjectAccess else { return }
         do {
-            let candidate = try NativeAgentWorkspaceHost(rootURL: source.url, allowsEditing: source.editing)
+            let candidate = try NativeAgentWorkspaceHost(rootURL: source.url, allowsEditing: source.editing,
+                recoveryLocation: .applicationSupport)
             guard candidate.rootIdentity == source.selection.rootIdentity else {
                 await candidate.revoke()
                 return
@@ -578,7 +584,8 @@ final class NativeAgentWorkspaceAccessStore {
                 return
             }
             do {
-                let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: capabilities.editing)
+                let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: capabilities.editing,
+                    recoveryLocation: .applicationSupport)
                 guard candidate.rootIdentity == selected.rootIdentity, self.epoch == expectedEpoch, isCurrent() else {
                     if self.epoch == expectedEpoch, isCurrent() {
                         self.errorMessage = "The project opened, but agent reading could not start. Use Agent Access to try again."
@@ -637,7 +644,8 @@ final class NativeAgentWorkspaceAccessStore {
                         rememberedReading = true
                     }
                     guard self.epoch == choice, isCurrent() else { return }
-                    let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: allowEditing || allowCommands)
+                    let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: allowEditing || allowCommands,
+                        recoveryLocation: .applicationSupport)
                     guard candidate.rootIdentity == selected.rootIdentity, isCurrent() else {
                         await candidate.revoke()
                         self.errorMessage = "Select the currently open project folder."

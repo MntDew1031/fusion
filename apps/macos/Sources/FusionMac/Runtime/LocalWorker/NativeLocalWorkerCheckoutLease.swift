@@ -425,7 +425,8 @@ actor NativeLocalWorkerCheckoutLease: NativeLocalWorkerWorktreeLease {
 
             let host = try NativeAgentWorkspaceHost(
                 rootURL: checkout.root,
-                allowsEditing: orderedToolNames.contains(where: NativeAgentMutationOperation.toolNames.contains)
+                allowsEditing: orderedToolNames.contains(where: NativeAgentMutationOperation.toolNames.contains),
+                recoveryLocation: .applicationSupport
             )
             openedHost = host
             guard try hostMatchesCheckout(host),

@@ -153,9 +153,10 @@ struct ChatPaneView: View {
         }
         let composerPolicy = selectedProvider.isSubscription ? nil :
             try? NativeChatContextBudgetPolicy.resolve(contextCapacity, purpose: .conversation)
+        let currentHistory = measuredComposerHistory == composerHistoryRevision ? composerHistoryPreview : nil
         let composerContextPreview = NativeComposerContextPreview(prompt: chat.composerPrompt,
             attachments: chat.composerAttachments,
-            history: measuredComposerHistory == composerHistoryRevision ? composerHistoryPreview : nil,
+            history: currentHistory,
             policy: composerPolicy,
             toolDefinitions: workspace.composerToolDefinitions(paneID: paneID, provider: selectedProvider))
         let selectedRouteMatches = selectedChoice?.provider == chat.activeProvider?.kind &&
@@ -171,14 +172,19 @@ struct ChatPaneView: View {
             group: chat.subscriptionDispatchGroup, threadID: chat.selectedThreadID,
             selectionGeneration: chat.selectionGeneration, selectedModelID: selectedChoice?.modelID,
             selectedConnectionID: selectedCodexAdmissionID(for: modelSelectionKey(chat))) : nil
-        let rollingMarker = chat.selectedThreadID.flatMap { chats.folderRollingCheckpoints[$0] }
-            .map(ChatCompactionMarker.init)
+        let rollingCheckpoint = chat.selectedThreadID.flatMap { chats.folderRollingCheckpoints[$0] }
+        let rollingMarker = rollingCheckpoint.map(ChatCompactionMarker.init)
         let checkpoints = rollingMarker.map { [$0] } ??
             (chat.selectedThreadID.map { chats.contextCheckpoints(for: $0).map(ChatCompactionMarker.init) } ?? [])
-        let canCompact = ChatCompactionEligibility.hasContent(
-            thread: selectedThread, checkpointMessageID: checkpoints.last?.throughMessageID) &&
-            ChatCompactionEligibility.reachedManualThreshold(provider: selectedProvider,
-                historyTokens: composerContextPreview.history, capacity: composerContextPreview.capacity)
+        let checkpointInTail = ChatCompactionEligibility.checkpointInLoadedTail(
+            checkpoints.last?.throughMessageID, coveredMessages: rollingCheckpoint?.cursor.messageCount,
+            totalMessages: chat.selectedThreadID.flatMap(chats.folderMessageCount(threadID:)),
+            loadedMessages: selectedThread?.messages.count ?? 0)
+        let canCompact = ChatCompactionEligibility.canOfferManualCompact(
+            thread: selectedThread, checkpointMessageID: checkpointInTail, provider: selectedProvider,
+            historyTokens: composerContextPreview.history,
+            capacity: composerContextPreview.capacity,
+            historyRequiresPreparation: currentHistory?.requiresPreparation == true)
         let contextMemoryUnavailable = chats.contextMemoryUnavailable
         let projectToolPresentation = workspace.projectToolPresentation(paneID: paneID)
         let lineage = selectedThread.flatMap {
@@ -742,18 +748,7 @@ struct ChatPaneView: View {
                 }
 
               }
-              .padding(.horizontal, 15)
-              .padding(.top, 15)
-              .padding(.bottom, Spectrum.Space.sm)
-              .frame(maxWidth: .infinity)
-              .background(Spectrum.composer, in: RoundedRectangle(cornerRadius: Spectrum.Radius.composer))
-              .overlay {
-                  RoundedRectangle(cornerRadius: Spectrum.Radius.composer)
-                      .strokeBorder(Spectrum.composerBorder, lineWidth: 1)
-                      .allowsHitTesting(false)
-              }
-              .shadow(color: Spectrum.composerShadow, radius: Spectrum.Metric.composerShadowBlur, y: Spectrum.Metric.composerShadowOffset)
-              .shadow(color: Spectrum.composerAmbientShadow, radius: Spectrum.Metric.composerAmbientBlur, y: Spectrum.Space.xs)
+              .chatComposerSurface()
 
             }
             .frame(maxWidth: Spectrum.Metric.threadWidth)
@@ -829,45 +824,23 @@ struct ChatPaneView: View {
 #endif
         let text = draft(chat)
         let font = Font.system(size: proseSize, design: monospacedComposer ? .monospaced : .default)
-        // Measure with the same font and width, cap at eight lines, then let the
-        // existing native text editor scroll. No geometry/state feedback loop.
-        return Text(text.wrappedValue.isEmpty ? " " : text.wrappedValue + "\n")
-            .font(font)
-            .lineLimit(8)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
-            .padding(.horizontal, 5)
-            .hidden()
-            .accessibilityHidden(true)
-            .overlay {
-                TextEditor(text: text)
-                    .font(font)
-                    .scrollContentBackground(.hidden)
-                    .disabled(workspace.isInputFrozen || chat.state == .closed)
-                    .focused(keyboardFocus, equals: .composer(paneID))
-                    .accessibilityLabel("Message to the agent")
-                    .overlay(alignment: .topLeading) {
-                        if text.wrappedValue.isEmpty {
-                            Text("Message the agent…")
-                                .font(.system(size: proseSize))
-                                .foregroundStyle(Spectrum.secondary)
-                                .padding(.leading, 12)
-                                .padding(.top, 2)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .background {
-                        ChatComposerReturnMonitor(
-                            isActive: {
-                                !workspace.quickOpen.isPresented && workspace.isPaneVisible(paneID) &&
-                                workspace.layout.focusedPaneID == paneID && workspace.chatStore(for: paneID) === chat
-                            },
-                            onFocus: { workspace.recordKeyboardFocus(paneID) },
-                            send: { send(chat) }
-                        )
-                    }
-            }
+        return ChatComposerEditor(text: text, font: font, placeholder: "Message the agent…",
+            placeholderFont: .system(size: proseSize)) { editor in
+            editor
+                .disabled(workspace.isInputFrozen || chat.state == .closed)
+                .focused(keyboardFocus, equals: .composer(paneID))
+                .accessibilityLabel("Message to the agent")
+                .background {
+                    ChatComposerReturnMonitor(
+                        isActive: {
+                            !workspace.quickOpen.isPresented && workspace.isPaneVisible(paneID) &&
+                            workspace.layout.focusedPaneID == paneID && workspace.chatStore(for: paneID) === chat
+                        },
+                        onFocus: { workspace.recordKeyboardFocus(paneID) },
+                        send: { send(chat) }
+                    )
+                }
+        }
     }
 
     private func emptyState(_ chat: NativeChatPaneStore) -> some View {
@@ -1766,8 +1739,44 @@ struct ChatPaneView: View {
 }
 
 enum ChatCompactionEligibility {
-    static func reachedManualThreshold(provider: NativeLocalProviderKind, historyTokens: Int?, capacity: Int?) -> Bool {
-        guard !provider.isSubscription, let historyTokens, let capacity, capacity > 0 else { return false }
+    /// A rolling checkpoint can precede the mounted message page in a long chat.
+    static func checkpointInLoadedTail(_ id: UUID?, coveredMessages: Int?, totalMessages: Int?,
+                                       loadedMessages: Int) -> UUID? {
+        if let coveredMessages, let totalMessages, coveredMessages <= totalMessages - loadedMessages {
+            return nil
+        }
+        return id
+    }
+
+    static func canOfferManualCompact(thread: NativeChatThreadRecord?, checkpointMessageID: UUID?,
+                                      provider: NativeLocalProviderKind, historyTokens: Int?, capacity: Int?,
+                                      historyRequiresPreparation: Bool = false) -> Bool {
+        guard !provider.isSubscription else { return false }
+        if hasLatestInvalidToolFailure(thread: thread, checkpointMessageID: checkpointMessageID) { return true }
+        return hasContent(thread: thread, checkpointMessageID: checkpointMessageID) &&
+            reachedManualThreshold(provider: provider, historyTokens: historyTokens, capacity: capacity,
+                historyRequiresPreparation: historyRequiresPreparation)
+    }
+
+    /// Only the latest terminal failure can bypass stale context telemetry.
+    /// Its exact prompt must still be uncovered by the selected checkpoint.
+    static func hasLatestInvalidToolFailure(thread: NativeChatThreadRecord?, checkpointMessageID: UUID?) -> Bool {
+        guard let thread, let latest = thread.executions.last, latest.status == .error,
+              latest.failureCode == .toolArgumentsInvalid || latest.failureCode == .toolInvalidStreak,
+              let promptIndex = thread.messages.firstIndex(where: { $0.id == latest.userMessageID && $0.role == .user })
+        else { return false }
+        guard let checkpointMessageID else { return true }
+        guard let checkpointIndex = thread.messages.firstIndex(where: { $0.id == checkpointMessageID }) else {
+            return false
+        }
+        return promptIndex > checkpointIndex
+    }
+
+    static func reachedManualThreshold(provider: NativeLocalProviderKind, historyTokens: Int?, capacity: Int?,
+                                       historyRequiresPreparation: Bool = false) -> Bool {
+        guard !provider.isSubscription, let capacity, capacity > 0 else { return false }
+        if historyRequiresPreparation { return true }
+        guard let historyTokens else { return false }
         return Double(historyTokens) / Double(capacity) >= 0.60
     }
 
@@ -1780,7 +1789,18 @@ enum ChatCompactionEligibility {
         } else {
             start = 0
         }
-        return thread.messages.dropFirst(start).contains { $0.role == .assistant }
+        let tail = thread.messages.dropFirst(start)
+        if tail.contains(where: { $0.role == .assistant }) { return true }
+        if let records = thread.toolHistory?.records, !records.isEmpty {
+            let messageIDs = Set(tail.map(\.id))
+            let executionIDs = Set(thread.executions.lazy.filter {
+                $0.status != .running && messageIDs.contains($0.userMessageID)
+            }.map(\.executionID))
+            if records.contains(where: { $0.outcome != nil && executionIDs.contains($0.executionID) }) {
+                return true
+            }
+        }
+        return hasLatestInvalidToolFailure(thread: thread, checkpointMessageID: checkpointMessageID)
     }
 }
 
@@ -1866,6 +1886,60 @@ private struct NativeSentAttachmentCard: View {
     }
 }
 
+struct ChatComposerEditor<ConfiguredEditor: View>: View {
+    let text: Binding<String>
+    let font: Font
+    let placeholder: String
+    let placeholderFont: Font
+    let configure: (TextEditor) -> ConfiguredEditor
+
+    var body: some View {
+        // Measure with the same font and width, cap at eight lines, then let the
+        // native text editor scroll without a geometry/state feedback loop.
+        Text(text.wrappedValue.isEmpty ? " " : text.wrappedValue + "\n")
+            .font(font)
+            .lineLimit(8)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
+            .padding(.horizontal, 5)
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay {
+                configure(TextEditor(text: text))
+                    .font(font)
+                    .scrollContentBackground(.hidden)
+                    .overlay(alignment: .topLeading) {
+                        if text.wrappedValue.isEmpty {
+                            Text(placeholder)
+                                .font(placeholderFont)
+                                .foregroundStyle(Spectrum.secondary)
+                                .padding(.leading, 12)
+                                .padding(.top, 2)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+    }
+}
+
+extension View {
+    func chatComposerSurface() -> some View {
+        padding(.horizontal, 15)
+            .padding(.top, 15)
+            .padding(.bottom, Spectrum.Space.sm)
+            .frame(maxWidth: .infinity)
+            .background(Spectrum.composer, in: RoundedRectangle(cornerRadius: Spectrum.Radius.composer))
+            .overlay {
+                RoundedRectangle(cornerRadius: Spectrum.Radius.composer)
+                    .strokeBorder(Spectrum.composerBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: Spectrum.composerShadow, radius: Spectrum.Metric.composerShadowBlur, y: Spectrum.Metric.composerShadowOffset)
+            .shadow(color: Spectrum.composerAmbientShadow, radius: Spectrum.Metric.composerAmbientBlur, y: Spectrum.Space.xs)
+    }
+}
+
 /// One stable hit target in the composer's existing trailing control slot.
 struct ChatComposerPrimaryAction: View {
     enum Mode: Equatable { case stop, continueResponse, send }
@@ -1876,12 +1950,14 @@ struct ChatComposerPrimaryAction: View {
     let canSend: Bool
     let continueIsEnabled: Bool
     let unavailableReason: String?
+    let accessibilityID: String
     let stop: () -> Void
     let continueResponse: () -> Void
     let send: () -> Void
 
     init(isRunning: Bool, canContinue: Bool, draftIsEmpty: Bool, canSend: Bool,
          continueIsEnabled: Bool = true, unavailableReason: String? = nil,
+         accessibilityID: String = "chat.composer.primaryAction",
          stop: @escaping () -> Void,
          continueResponse: @escaping () -> Void, send: @escaping () -> Void) {
         self.isRunning = isRunning
@@ -1890,6 +1966,7 @@ struct ChatComposerPrimaryAction: View {
         self.canSend = canSend
         self.continueIsEnabled = continueIsEnabled
         self.unavailableReason = unavailableReason
+        self.accessibilityID = accessibilityID
         self.stop = stop
         self.continueResponse = continueResponse
         self.send = send
@@ -1954,7 +2031,7 @@ struct ChatComposerPrimaryAction: View {
         .disabled(!isEnabled)
         .focusable()
         .accessibilityLabel(accessibilityTitle)
-        .accessibilityIdentifier("chat.composer.primaryAction")
+        .accessibilityIdentifier(accessibilityID)
         .help(mode == .send && !isEnabled ? unavailableReason ?? helpText : helpText)
         .accessibilityHint(mode == .send && !isEnabled ? unavailableReason ?? helpText : helpText)
     }

@@ -11,11 +11,13 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
     private let budget: ProjectResourceBudget
     private let rootOpener: any ProjectSelectedRootOpening
     private(set) var isRetired = false
+    private(set) var vaultChangedDuringScan = false
+    private var retainedSnapshot: LoadOutcome?
     private var selection: NativeMemoryGalaxySelection?
     private var selectionEpoch = UUID()
     private var publicationEpoch = UUID()
     private var opening = 0
-    private var activeTask: Task<MemoryGalaxyResultV2, Error>?
+    private var activeTask: Task<LoadOutcome, Error>?
     private var operation: NativeMemoryGalaxyOperation?
     private var quitID: UUID?
     var progressHandler: (@MainActor (UInt64, NativeMemoryGalaxyProgress) -> Void)?
@@ -40,7 +42,8 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
         defer { opening -= 1 }
         let profileID = profileID, windowID = windowID, budget = budget, rootOpener = rootOpener
         let selected = try await Task.detached(priority: .utility) {
-            try NativeMemoryGalaxySelection.open(url, profileID: profileID, windowID: windowID, budget: budget, opener: rootOpener, vaultTypes: vaultTypes)
+            try NativeMemoryGalaxySelection.open(url, profileID: profileID, windowID: windowID,
+                budget: budget, opener: rootOpener, vaultTypes: vaultTypes)
         }.value
         guard !isRetired, quitID == nil, selectionEpoch == epoch, !Task.isCancelled else {
             selected.revoke(); throw NativeMemoryGalaxyError.cancelled
@@ -54,7 +57,8 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
         let epoch = UUID(), selectedEpoch = selectionEpoch
         publicationEpoch = epoch
         let operation = NativeMemoryGalaxyOperation(); self.operation = operation
-        let reader = reader, runtime = runtime
+        let reader = reader, runtime = runtime, retainedSnapshot = retainedSnapshot
+        vaultChangedDuringScan = false
         let progress: @Sendable (NativeMemoryGalaxyProgress) -> Void = { [weak self] value in
             Task { @MainActor [weak self] in
                 guard let self, !self.isRetired, self.quitID == nil,
@@ -64,30 +68,108 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
             }
         }
         let task = Task.detached(priority: .utility) {
-            let capture = try reader.capture(selection, operation: operation, progress: progress)
-            progress(.init(stage: .building, completed: capture.input.inventory.count, total: capture.input.inventory.count))
-            let bytes = try await runtime.build(capture.input, operation: operation)
-            let result = try MemoryGalaxyResultV2.decode(bytes)
-            try Self.validateResult(result, against: capture.input)
-            try reader.validate(capture, selection: selection, operation: operation)
-            return result
+            var candidate: NativeMemoryGalaxyCapture?
+            var candidateResult: MemoryGalaxyResultV2?
+            for attempt in 0..<3 {
+                if attempt > 0 {
+                    // All attempts share cancellation, the absolute deadline and
+                    // physical process ownership; only the read charge is fresh.
+                    try await Task.sleep(for: .milliseconds(50 * attempt))
+                    try operation.resetReadBudgetForRetry()
+                }
+                try operation.check()
+                let capture: NativeMemoryGalaxyCapture
+                do {
+                    capture = try reader.capture(selection, operation: operation,
+                        verifyStable: false, progress: progress)
+                } catch NativeMemoryGalaxyError.stale { continue }
+                candidate = capture
+                candidateResult = nil
+                // A complete per-file-verified capture is usable as a fallback,
+                // but do not launch a runtime for an already known stale attempt.
+                do { try reader.validate(capture, selection: selection, operation: operation) }
+                catch NativeMemoryGalaxyError.stale { continue }
+                let result = try await Self.buildResult(capture, runtime: runtime,
+                    operation: operation, progress: progress)
+                candidateResult = result
+                do { try reader.validate(capture, selection: selection, operation: operation) }
+                catch NativeMemoryGalaxyError.stale { continue }
+                return LoadOutcome(result: result, revisionWitness: capture.revisionWitness, vaultChanged: false)
+            }
+            // Only reader-reported inventory drift reaches this fallback. An
+            // authority, budget, runtime or malformed-result failure never does.
+            try operation.check(); try selection.validate()
+            guard operation.physicallySettled else { throw NativeMemoryGalaxyError.unavailable }
+            let result: MemoryGalaxyResultV2
+            let witness: NativeMemoryGalaxyRevisionWitness
+            if let candidate {
+                if let candidateResult { result = candidateResult }
+                else {
+                    result = try await Self.buildResult(candidate, runtime: runtime,
+                        operation: operation, progress: progress)
+                }
+                witness = candidate.revisionWitness
+            } else if let retainedSnapshot {
+                result = retainedSnapshot.result
+                witness = retainedSnapshot.revisionWitness
+            } else { throw NativeMemoryGalaxyError.stale }
+            try selection.validate(); try operation.check()
+            return LoadOutcome(result: result, revisionWitness: witness, vaultChanged: true)
         }
         activeTask = task
         defer { activeTask = nil }
         do {
-            let result = try await withTaskCancellationHandler { try await task.value } onCancel: { operation.cancel(); task.cancel() }
+            let outcome = try await withTaskCancellationHandler { try await task.value } onCancel: { operation.cancel(); task.cancel() }
+            try operation.check()
             guard !isRetired, quitID == nil, publicationEpoch == epoch, selectionEpoch == selectedEpoch,
                   self.selection === selection, !Task.isCancelled else { throw NativeMemoryGalaxyError.cancelled }
             // The caller's generation is captured by this invocation; the independent
             // publication epoch rejects every superseded load, even repeated UI numbers.
             _ = selectionGeneration
-            return result
+            self.retainedSnapshot = outcome
+            vaultChangedDuringScan = outcome.vaultChanged
+            return outcome.result
         } catch {
             operation.cancel()
             if let typed = error as? NativeMemoryGalaxyError { throw typed }
             if error is CancellationError { throw NativeMemoryGalaxyError.cancelled }
             throw NativeMemoryGalaxyError.unavailable
         }
+    }
+
+    /// Reuse the reader's admitted-path comparison without opening notes or running the graph builder.
+    func retainedSnapshotChanged() async throws -> Bool {
+        guard !isRetired, quitID == nil, !isBusy,
+              let selection, let retainedSnapshot else { return false }
+        let selectedEpoch = selectionEpoch, publishedEpoch = publicationEpoch
+        let operation = NativeMemoryGalaxyOperation()
+        self.operation = operation
+        opening += 1
+        defer { opening -= 1 }
+        let reader = reader, witness = retainedSnapshot.revisionWitness
+        let task = Task.detached(priority: .utility) {
+            do {
+                try reader.validate(witness, selection: selection, operation: operation)
+                return false
+            } catch NativeMemoryGalaxyError.stale {
+                return true
+            } catch ProjectError.permissionLost {
+                throw NativeMemoryGalaxyError.permissionLost
+            } catch ProjectError.rootMissing, ProjectError.rootContinuityUnproven,
+                    ProjectError.unsupportedVolume, ProjectError.invalidPath {
+                throw NativeMemoryGalaxyError.savedVaultUnavailable
+            }
+        }
+        let changed = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            operation.cancel()
+            task.cancel()
+        }
+        try operation.check()
+        guard !isRetired, quitID == nil, selectionEpoch == selectedEpoch, publicationEpoch == publishedEpoch,
+              self.selection === selection, !Task.isCancelled else { throw NativeMemoryGalaxyError.cancelled }
+        return changed
     }
 
     func validateSelection() async throws {
@@ -118,9 +200,7 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
     func retire() {
         guard !isRetired else { return }
         isRetired = true
-        selectionEpoch = UUID(); publicationEpoch = UUID()
-        selection?.revoke(); selection = nil
-        operation?.cancel(); activeTask?.cancel()
+        invalidateSelection()
     }
 
     func cancel() async {
@@ -131,6 +211,7 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
     func invalidateSelection() {
         selectionEpoch = UUID(); publicationEpoch = UUID()
         selection?.revoke(); selection = nil
+        retainedSnapshot = nil; vaultChangedDuringScan = false
         operation?.cancel(); activeTask?.cancel()
     }
 
@@ -173,6 +254,27 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
                 let settled = await self.cleanup()
                 return settled && self.quitID == token && !attempt.cancelled
             })
+    }
+
+    private struct LoadOutcome: Sendable {
+        let result: MemoryGalaxyResultV2
+        let revisionWitness: NativeMemoryGalaxyRevisionWitness
+        let vaultChanged: Bool
+    }
+
+    nonisolated private static func buildResult(_ capture: NativeMemoryGalaxyCapture,
+        runtime: any NativeMemoryGalaxyBuilding, operation: NativeMemoryGalaxyOperation,
+        progress: @Sendable (NativeMemoryGalaxyProgress) -> Void) async throws -> MemoryGalaxyResultV2 {
+        try operation.check()
+        // A retry must not replace the sole retained owner of a live child.
+        guard operation.physicallySettled else { throw NativeMemoryGalaxyError.unavailable }
+        progress(.init(stage: .building, completed: capture.input.inventory.count, total: capture.input.inventory.count))
+        let bytes = try await runtime.build(capture.input, operation: operation)
+        try operation.check()
+        guard operation.physicallySettled else { throw NativeMemoryGalaxyError.unavailable }
+        let result = try MemoryGalaxyResultV2.decode(bytes)
+        try validateResult(result, against: capture.input)
+        return result
     }
 
     nonisolated private static func validateResult(_ result: MemoryGalaxyResultV2, against input: MemoryGalaxySnapshotV2) throws {

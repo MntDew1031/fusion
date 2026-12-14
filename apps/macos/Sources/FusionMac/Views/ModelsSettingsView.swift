@@ -1,10 +1,39 @@
 import CryptoKit
 import SwiftUI
 
+/// A Settings-only choice. vLLM uses the existing OpenAI-compatible provider
+/// kind, so it adds no persisted provider flavor or runtime wire value.
+enum NativeModelSettingsConnectionPreset: Hashable {
+    case provider(NativeLocalProviderKind)
+    case vllm
+
+    static let vllmDefaultURL = "http://localhost:8000/v1"
+    static let vllmToolHelp = "Tools require vLLM to start with --enable-auto-tool-choice --tool-call-parser <parser>."
+    static var pickerCases: [Self] { NativeLocalProviderKind.localCases.map(Self.provider) + [.vllm] }
+
+    var kind: NativeLocalProviderKind {
+        switch self {
+        case .provider(let kind): kind
+        case .vllm: .custom
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .provider(let kind): kind.connectionPickerName
+        case .vllm: "vLLM"
+        }
+    }
+}
+
 /// Transient editing state only. Credentials are never encoded or read back
 /// into the form; an empty secure field preserves the saved endpoint-bound key.
 struct NativeModelSettingsDraft {
-    var kind: NativeLocalProviderKind = .ollama
+    var preset: NativeModelSettingsConnectionPreset = .provider(.ollama)
+    var kind: NativeLocalProviderKind {
+        get { preset.kind }
+        set { preset = .provider(newValue) }
+    }
     var baseURL = ""
     var modelID = ""
     var apiKey = ""
@@ -20,13 +49,6 @@ struct NativeModelSettingsDraft {
     }
     var usesPlainHTTP: Bool { URLComponents(string: baseURL)?.scheme?.lowercased() == "http" }
 
-    var contextLimitPrompt: String {
-        if let advertised = advertisedContextLimit {
-            return "Automatic (\(advertised.formatted()) tokens advertised)"
-        }
-        return "Automatic (\(NativeModelEndpoint.defaultFallbackContextLimit.formatted()) tokens fallback)"
-    }
-
     mutating func updateModelID(_ value: String) {
         guard modelID != value else { return }
         modelID = value
@@ -39,6 +61,18 @@ struct NativeModelSettingsDraft {
     mutating func changeKind(_ nextKind: NativeLocalProviderKind, connections: [NativeModelConnection] = []) {
         guard kind != nextKind else { return }
         load(kind: nextKind, connections: connections)
+    }
+
+    mutating func changePreset(_ nextPreset: NativeModelSettingsConnectionPreset,
+                               connections: [NativeModelConnection] = []) {
+        guard preset != nextPreset else { return }
+        if nextPreset == .vllm {
+            load(kind: .custom, connections: [])
+            baseURL = NativeModelSettingsConnectionPreset.vllmDefaultURL
+            preset = .vllm
+        } else {
+            load(kind: nextPreset.kind, connections: connections)
+        }
     }
 
     mutating func changeEndpoint(_ value: String) {
@@ -61,7 +95,7 @@ struct NativeModelSettingsDraft {
     }
 
     mutating func load(kind: NativeLocalProviderKind, connections: [NativeModelConnection]) {
-        self.kind = kind
+        preset = .provider(kind)
         let saved = connections.first { $0.kind == kind }
         baseURL = kind.publicAPIEndpoint ?? saved?.baseURL ?? (kind == .litellm ? "http://127.0.0.1:4000/v1" : "")
         modelID = saved?.modelID ?? ""
@@ -80,6 +114,56 @@ struct NativeModelSettingsDraft {
             throw NativeModelConnectionError.invalidContextLimit
         }
         return value
+    }
+}
+
+enum NativeModelSettingsSaveResult: Equatable {
+    case saved
+    case replyLimitNotSaved
+
+    var message: String {
+        switch self {
+        case .saved: "Connection saved and selected."
+        case .replyLimitNotSaved:
+            "Connection saved, but the reply limit was not saved for this model. Check the value, then save again."
+        }
+    }
+}
+
+extension NativeModelSettingsDraft {
+    var canonicalEndpoint: String? { try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind) }
+    var exactModelID: String { modelID.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    @MainActor
+    func savedModelLimits(in selection: NativeChatModelSelectionStore?) -> NativeModelLimitOverride? {
+        guard let canonicalEndpoint else { return nil }
+        return selection?.modelLimitOverride(kind: kind, endpoint: canonicalEndpoint, modelID: exactModelID)
+    }
+
+    @MainActor
+    func clearModelContextLimit(in selection: NativeChatModelSelectionStore) throws {
+        guard let limits = savedModelLimits(in: selection), limits.contextLimit != nil else { return }
+        try selection.setModelLimitOverride(kind: limits.kind, endpoint: limits.endpoint,
+            modelID: limits.modelID, contextLimitText: "",
+            requestedReplyLimitText: limits.requestedReplyLimitTokens.map(String.init) ?? "")
+    }
+
+    @MainActor
+    func save(replyLimitText: String, connections: NativeModelConnectionStore,
+              selection: NativeChatModelSelectionStore?) async throws -> NativeModelSettingsSaveResult {
+        try await connections.save(kind: kind, baseURL: baseURL, modelID: modelID,
+                                   customContextLimit: try parseCustomContextLimit(),
+                                   advertisedContextLimit: advertisedContextLimit, apiKeyUpdate: apiKeyUpdate)
+        guard let selection else { return .saved }
+        guard let canonicalEndpoint else { return .replyLimitNotSaved }
+        do {
+            let context = savedModelLimits(in: selection)?.contextLimit.map(String.init) ?? ""
+            try selection.setModelLimitOverride(kind: kind, endpoint: canonicalEndpoint, modelID: exactModelID,
+                                                contextLimitText: context, requestedReplyLimitText: replyLimitText)
+            return .saved
+        } catch {
+            return .replyLimitNotSaved
+        }
     }
 }
 
@@ -198,7 +282,7 @@ struct ModelsSettingsView: View {
     @State private var homeSaveError: String?
     @State private var models: [String] = []
     @State private var discoveredModelsList: [NativeDiscoveredModel] = []
-    @State private var modelContextOverrideText = ""
+    @State private var showsLimitPrecedenceHelp = false
     @State private var modelReplyOverrideText = ""
     @State private var search = ""
     @State private var catalogWasLoaded = false
@@ -210,6 +294,7 @@ struct ModelsSettingsView: View {
     @State private var operationDescription = "Connecting and loading models…"
     @State private var status: String?
     @State private var failed = false
+    @State private var saveFeedbackRouteID: UUID?
     @State private var operationID = UUID()
     @State private var operation: Task<Void, Never>?
 
@@ -217,34 +302,75 @@ struct ModelsSettingsView: View {
         search.isEmpty ? models : models.filter { $0.localizedCaseInsensitiveContains(search) }
     }
 
-    private var selectedDiscoveredModel: NativeDiscoveredModel? {
-        discoveredModelsList.first { $0.id.utf8.elementsEqual(draft.modelID.utf8) }
-    }
-
-    private var canSaveModelLimits: Bool {
-        !isWorking && modelSelection?.isLoaded == true && NativeModelEndpoint.validModelID(draft.modelID) &&
-            connections.connections.contains { $0.kind == draft.kind && $0.baseURL == draft.baseURL }
-    }
+    private var savedModelLimits: NativeModelLimitOverride? { draft.savedModelLimits(in: modelSelection) }
 
     private func loadModelLimits() {
-        let value = modelSelection?.modelLimitOverride(kind: draft.kind,
-            endpoint: draft.baseURL, modelID: draft.modelID)
-        modelContextOverrideText = value?.contextLimit.map(String.init) ?? ""
-        modelReplyOverrideText = value?.requestedReplyLimitTokens.map(String.init) ?? ""
+        modelReplyOverrideText = savedModelLimits?.requestedReplyLimitTokens.map(String.init) ?? ""
     }
 
-    private func saveModelLimits() {
-        guard let modelSelection else { return }
+    private func clearModelContext() {
+        guard !isWorking, let modelSelection else { return }
         do {
-            try modelSelection.setModelLimitOverride(kind: draft.kind, endpoint: draft.baseURL,
-                modelID: draft.modelID, contextLimitText: modelContextOverrideText,
-                requestedReplyLimitText: modelReplyOverrideText)
-            status = "Model limits saved for this exact connection and model."
-            failed = false
+            try draft.clearModelContextLimit(in: modelSelection)
+            status = "Model context limit cleared."; failed = false
         } catch {
-            status = (error as? NativeModelConnectionError)?.localizedDescription ?? "Model limits could not be saved."
-            failed = true
+            status = "The model context limit could not be cleared."; failed = true
         }
+    }
+
+    private var limitLabels: (context: String, reply: String) {
+        let endpoint = draft.canonicalEndpoint
+        let model = draft.exactModelID
+        let matchingConnection = connections.connections.first { $0.kind == draft.kind && $0.baseURL == endpoint }
+        let catalogModel = matchingConnection.flatMap { _ in
+            modelSelection?.currentCatalog(for: draft.kind, local: connections)?.first { $0.id.utf8.elementsEqual(model.utf8) }
+        }
+        let pendingConnection = matchingConnection?.modelID.utf8.elementsEqual(model.utf8) != true
+        let providerReply = catalogModel?.providerMaximumOutputTokens
+        let manualContext = try? draft.parseCustomContextLimit()
+        let invalidContext = manualContext == nil && !draft.contextLimitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let modelContext = catalogModel?.contextAdvertisement.limit == nil ? savedModelLimits?.contextLimit : nil
+        let prospective = NativeModelContextCapacity.resolve(manual: manualContext ?? modelContext,
+            advertised: pendingConnection ? nil : matchingConnection?.advertisedContextLimit)
+        let configured = endpoint.flatMap { endpoint in
+            try? connections.chatConfiguration(choice: .init(provider: draft.kind, endpoint: endpoint, modelID: model,
+                manualContextLimit: manualContext), refreshNetwork: false, settingsContextLimit: modelContext)
+        }
+        let capacity = configured?.contextCapacity ?? prospective
+        let context: String
+        switch capacity.source {
+        case .liveProven: context = "Verified · \(capacity.limit.formatted()) tokens"
+        case .manualConfigured:
+            if manualContext == nil, let modelContext {
+                context = "Set for this model: \(modelContext.formatted()) tokens"
+            } else {
+                context = "Set by you"
+            }
+        case .serverAdvertised: context = "Auto · \(capacity.limit.formatted()) tokens (from server)"
+        case .fallback: context = "Fusion default · \(capacity.limit.formatted()) tokens"
+        }
+        let replyText = modelReplyOverrideText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedReply = replyText.utf8.allSatisfy { (48...57).contains($0) } ? Int(replyText) : nil
+        let validReply = parsedReply.flatMap { (64...NativeRuntimeProtocolV3.maximumContextOutputTokens).contains($0) ? $0 : nil }
+        let replyOverride = providerReply == nil ? validReply : nil
+        let replyLimit = try? NativeChatContextBudgetPolicy.resolve(capacity, purpose: .conversation,
+            providerMaximumOutputTokens: providerReply, requestedOutputOverrideTokens: replyOverride).maximumOutputTokens
+        let reply: String
+        if !replyText.isEmpty && validReply == nil {
+            reply = "Enter a valid reply limit"
+        } else if let replyLimit {
+            let tokens = "\(replyLimit.formatted()) tokens"
+            if let providerReply {
+                reply = "Auto · \(tokens)" + (replyLimit == providerReply ? " (from server)" : " (server and Fusion limits)")
+            } else if let replyOverride {
+                reply = replyLimit == replyOverride ? "Set by you · \(tokens)" : "Set by you · capped at \(tokens)"
+            } else {
+                reply = "Fusion default · \(tokens)"
+            }
+        } else {
+            reply = "Automatic"
+        }
+        return (invalidContext ? "Enter 1,000–2,000,000 tokens" : context, reply)
     }
 
     private var keyPrompt: String {
@@ -278,7 +404,10 @@ struct ModelsSettingsView: View {
     }
 
     private var savedPrivateConnection: NativeModelConnection? {
-        connections.connections.first { $0.kind == draft.kind && NativeAwayRouting.isHomeAddress($0.baseURL) }
+        connections.connections.first {
+            $0.kind == draft.kind && NativeAwayRouting.isHomeAddress($0.baseURL) &&
+                (draft.preset != .vllm || $0.baseURL == draft.baseURL)
+        }
     }
 
     private var awayRouteLabel: String {
@@ -335,12 +464,17 @@ struct ModelsSettingsView: View {
                 Text("Connect Ollama, LiteLLM or an OpenAI-compatible server for chat and project tools.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Picker("Connection", selection: Binding(get: { draft.kind }, set: changeKind)) {
-                    ForEach(NativeLocalProviderKind.localCases, id: \.self) { kind in
-                        Text(kind.connectionPickerName).tag(kind)
+                Picker("Connection", selection: Binding(get: { draft.preset }, set: changePreset)) {
+                    ForEach(NativeModelSettingsConnectionPreset.pickerCases, id: \.self) { preset in
+                        Text(preset.name).tag(preset)
                     }
                 }
                 .disabled(isWorking)
+                if draft.preset == .vllm {
+                    Text(NativeModelSettingsConnectionPreset.vllmToolHelp)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 #endif
                 if let endpoint = draft.kind.publicAPIEndpoint {
                     LabeledContent("API endpoint", value: endpoint)
@@ -459,52 +593,72 @@ struct ModelsSettingsView: View {
                 }
             }
             Section("Model") {
+                let labels = limitLabels
+                let modelContext = savedModelLimits?.contextLimit.map { "Set for this model: \($0.formatted()) tokens" }
                 TextField("Exact model ID", text: Binding(get: { draft.modelID }, set: { draft.updateModelID($0) }), prompt: Text("Enter an ID or choose a discovered model"))
                     .font(.system(.body, design: .monospaced))
                     .autocorrectionDisabled()
                     .disabled(isWorking)
 
-                TextField("Context limit (tokens)", text: $draft.contextLimitText, prompt: Text(draft.contextLimitPrompt))
-                    .font(.system(.body, design: .monospaced))
-                    .autocorrectionDisabled()
-                    .disabled(isWorking)
-                    .accessibilityLabel("Context limit in tokens")
-
-                VStack(alignment: .leading, spacing: 4) {
-                    if let advertised = draft.advertisedContextLimit {
-                        Text("Advertised context capacity: \(advertised.formatted()) tokens (reported by server).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    TextField("Context window (tokens)", text: $draft.contextLimitText, prompt: Text("Automatic"))
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .disabled(isWorking)
+                        .accessibilityLabel("Context window in tokens")
+                    Button {
+                        showsLimitPrecedenceHelp.toggle()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
                     }
-                    Text("Leave blank for automatic capacity. A manual value overrides advertised metadata and controls future context planning without altering the model server.")
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("How context and reply limits are chosen")
+                    .popover(isPresented: $showsLimitPrecedenceHelp, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Context window")
+                                .font(.headline)
+                            Text("A chat’s saved manual limit comes first. Fusion copies the connection limit when it sets up the chat’s model route. With no manual limit, Fusion uses the saved limit for this model if the catalog reports no context limit. Otherwise Fusion uses a verified server value or its \(NativeModelContextCapacity.fallbackLimit.formatted())-token default.")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Longest reply")
+                                .font(.headline)
+                            Text("Fusion uses the server’s reply limit when available, then your saved limit for this model, then its automatic budget. The context window and each chat’s reply allowance can lower that cap.")
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding()
+                        .frame(width: 340)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(modelContext.map { $0 == labels.context ? $0 : "\(labels.context) · \($0)" } ?? labels.context)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                if modelSelection != nil {
-                    GroupBox("Per-model request limits") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Use these fallbacks when the provider does not report a limit for this model. They apply to this exact connection address and model ID. A chat or connection manual context takes precedence.")
-                                .font(.caption).foregroundStyle(.secondary)
-                            TextField("Context window override (tokens)", text: $modelContextOverrideText,
-                                      prompt: Text("Provider reported or Fusion default"))
-                                .font(.system(.body, design: .monospaced))
-                                .accessibilityIdentifier("models.modelContextOverride")
-                            Text(selectedDiscoveredModel?.contextLimit.map { "Provider reports \($0.formatted()) context tokens; that report takes precedence when trusted for this route." }
-                                ?? "Blank uses provider metadata when available, then Fusion’s labeled fallback.")
-                                .font(.caption).foregroundStyle(.secondary)
-                            TextField("Requested reply limit override (tokens)", text: $modelReplyOverrideText,
-                                      prompt: Text("Provider reported or Fusion default"))
-                                .font(.system(.body, design: .monospaced))
-                                .accessibilityIdentifier("models.modelReplyOverride")
-                            Text(selectedDiscoveredModel?.maxOutputTokens.map { "Provider reports \($0.formatted()) output tokens; its cap takes precedence." }
-                                ?? "Blank uses provider metadata when available, then Fusion’s default. Enter 64–32,768 tokens; this is a per-request reply limit, separate from the chat’s total generation allowance.")
-                                .font(.caption).foregroundStyle(.secondary)
-                            Button("Save model limits", action: saveModelLimits)
-                                .disabled(!canSaveModelLimits)
-                                .accessibilityIdentifier("models.saveModelLimits")
-                        }
+                        .accessibilityIdentifier("models.contextSource")
+                    if let savedModelLimits, savedModelLimits.contextLimit != nil {
+                        Button("Clear", action: clearModelContext)
+                            .controlSize(.small)
+                            .disabled(isWorking || !connections.connections.contains {
+                                $0.kind == savedModelLimits.kind && $0.baseURL == savedModelLimits.endpoint
+                            })
+                            .accessibilityLabel("Clear per-model context limit")
                     }
+                }
+
+                if modelSelection != nil {
+                    TextField("Longest reply (tokens)", text: $modelReplyOverrideText, prompt: Text("Automatic"))
+                        .font(.system(.body, design: .monospaced))
+                        .autocorrectionDisabled()
+                        .disabled(isWorking)
+                        .accessibilityIdentifier("models.modelReplyOverride")
+                    Text("\(labels.reply). Blank = automatic. 64–32,768.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("models.replySource")
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
@@ -527,10 +681,8 @@ struct ModelsSettingsView: View {
                         .foregroundStyle(failed ? Spectrum.warning : Spectrum.success)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                        .accessibilityIdentifier("models.operationStatus")
                 }
-                Text("Save stores this provider’s connection and model. Choose the provider in chat. A running response keeps its original model.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
                 if catalogWasLoaded {
                     if models.isEmpty {
                         Text("The server returned no models. Save is unavailable until a successful test lists the model.")
@@ -601,8 +753,11 @@ struct ModelsSettingsView: View {
         .onChange(of: draft.kind) { _, _ in loadModelLimits() }
         .onChange(of: draft.baseURL) { _, _ in loadModelLimits() }
         .onChange(of: draft.modelID) { _, _ in loadModelLimits() }
-        .onChange(of: connections.catalogRouteID(for: draft.kind)) {
+        .onChange(of: connections.catalogRouteID(for: draft.kind)) { _, routeID in
             guard !isSaving else { return }
+            if let saveFeedbackRouteID, saveFeedbackRouteID == routeID {
+                return
+            }
             cancelOperation()
             clearCatalog()
         }
@@ -624,8 +779,9 @@ struct ModelsSettingsView: View {
     }
 
     @ViewBuilder private var modelActions: some View {
-        Button("Save Connection", action: save)
+        Button("Save", action: save)
             .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("models.saveConnection")
             .disabled(isWorking || !NativeModelSettingsSaveDecision.allowsSave(
                 draft: draft, savedConnection: connections.connections.first { $0.kind == draft.kind },
                 tested: testedConnection) ||
@@ -651,10 +807,10 @@ struct ModelsSettingsView: View {
         }
     }
 
-    private func changeKind(_ kind: NativeLocalProviderKind) {
+    private func changePreset(_ preset: NativeModelSettingsConnectionPreset) {
         cancelOperation()
-        draft.changeKind(kind, connections: connections.connections)
-        loadAwaySettings(for: kind)
+        draft.changePreset(preset, connections: connections.connections)
+        loadAwaySettings(for: draft.kind)
         clearCatalog()
     }
     private func loadAwaySettings(for kind: NativeLocalProviderKind) {
@@ -737,7 +893,8 @@ struct ModelsSettingsView: View {
     }
     private func save() {
         cancelOperation()
-        let id = operationID, snapshot = draft
+        let id = operationID, snapshot = draft, replyLimitText = modelReplyOverrideText
+        let previousRouteID = connections.catalogRouteID(for: snapshot.kind)
         guard NativeModelSettingsSaveDecision.allowsSave(
             draft: snapshot, savedConnection: connections.connections.first { $0.kind == snapshot.kind },
             tested: testedConnection) else {
@@ -747,26 +904,29 @@ struct ModelsSettingsView: View {
         }
         isWorking = true; isSaving = true; operationDescription = "Saving connection…"; status = nil; failed = false
         operation = Task {
+            let message: String
+            let saveFailed: Bool
             do {
-                let customLimit = try snapshot.parseCustomContextLimit()
-                try await connections.save(
-                    kind: snapshot.kind,
-                    baseURL: snapshot.baseURL,
-                    modelID: snapshot.modelID,
-                    customContextLimit: customLimit,
-                    advertisedContextLimit: snapshot.advertisedContextLimit,
-                    apiKeyUpdate: snapshot.apiKeyUpdate
-                )
+                let result = try await snapshot.save(replyLimitText: replyLimitText,
+                    connections: connections, selection: modelSelection)
                 guard !Task.isCancelled, operationID == id else { return }
                 draft.load(kind: snapshot.kind, connections: connections.connections)
+                if snapshot.preset == .vllm { draft.preset = .vllm }
                 testedConnection = nil
-                status = "Connection saved and selected."; failed = false
+                message = result.message
+                saveFailed = result == .replyLimitNotSaved
             } catch {
                 guard !Task.isCancelled, operationID == id else { return }
-                status = (error as? NativeModelConnectionError)?.errorDescription ?? "The connection could not be saved. Try again."
-                failed = true
+                message = (error as? NativeModelConnectionError)?.errorDescription ?? "The connection could not be saved. Try again."
+                saveFailed = true
             }
-            guard operationID == id else { return }
+            let routeID = connections.catalogRouteID(for: snapshot.kind)
+            if routeID != previousRouteID {
+                clearCatalog()
+                // The route observer may run after this Save finishes.
+                saveFeedbackRouteID = routeID
+            }
+            status = message; failed = saveFailed
             isWorking = false; isSaving = false; operation = nil
         }
     }

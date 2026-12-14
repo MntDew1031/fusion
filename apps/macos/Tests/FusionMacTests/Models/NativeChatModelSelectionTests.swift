@@ -13,6 +13,69 @@ import XCTest
         selection.load(local: local)
         return (local, selection, defaults)
     }
+    func testNewChatCopiesLiveSameOwnerSourceWithoutChangingDefault() async throws {
+        let f = try await PerChatSelectionFixture.make()
+        try f.selection.initializeLibrary(f.library)
+        let source = f.key(f.a)
+        try f.selection.updateCatalog([
+            .init(id: "model-a", displayName: "Default"),
+            .init(id: "model-b", displayName: "Chat A")
+        ], for: .litellm, routeID: f.local.catalogRouteID(for: .litellm))
+        try f.selection.selectModel("model-b", local: f.local, chat: source)
+        let defaultChoices = try XCTUnwrap(f.selection.choices(for: nil))
+        let sourceChoices = try XCTUnwrap(f.selection.choices(for: source))
+        let created = try await f.library.createThread(initializeSelection:
+            f.selection.prepareNewChat(ownerID: f.library.ownerID, copying: source))
+        XCTAssertEqual(f.selection.choices(for: f.key(created.id)), sourceChoices)
+        XCTAssertEqual(f.selection.choices(for: nil), defaultChoices)
+        XCTAssertNotEqual(sourceChoices, defaultChoices)
+    }
+
+    func testNewChatFallsBackToExactDefaultWhenCapturedSourceRouteDisappears() async throws {
+        let f = try await PerChatSelectionFixture.make()
+        try f.selection.initializeLibrary(f.library)
+        let source = f.key(f.a)
+        let defaultChoices = try XCTUnwrap(f.selection.choices(for: nil))
+        try await f.local.save(kind: .custom, baseURL: "http://127.0.0.1:41031/v1",
+                               modelID: "custom-a", apiKeyUpdate: .unchanged)
+        try f.selection.selectProvider(.custom, for: source)
+        XCTAssertTrue(f.selection.routeAvailable(for: source, local: f.local))
+        XCTAssertNotEqual(f.selection.choices(for: source), defaultChoices)
+        let create = try f.selection.prepareNewChat(ownerID: f.library.ownerID,
+            copying: source)
+        try await f.local.save(kind: .custom, baseURL: "http://127.0.0.1:41032/v1",
+                               modelID: "custom-b", apiKeyUpdate: .unchanged)
+        XCTAssertFalse(f.selection.routeAvailable(for: source, local: f.local))
+        let created = try await f.library.createThread(initializeSelection: create)
+        XCTAssertEqual(f.selection.choices(for: f.key(created.id)), defaultChoices)
+        XCTAssertEqual(f.selection.choices(for: source)?.provider, .custom,
+                       "Fallback must not rewrite the source chat")
+    }
+
+    func testNewChatIgnoresVolatileAndOtherOwnerSourceChoices() async throws {
+        let f = try await PerChatSelectionFixture.make()
+        let other = try await PerChatSelectionFixture.make()
+        try f.selection.initializeLibrary(f.library)
+        try f.selection.initializeLibrary(other.library)
+        let ownSource = f.key(f.a)
+        let otherSource = NativeChatModelSelectionKey(ownerID: other.library.ownerID, threadID: other.a)
+        try f.selection.updateCatalog([
+            .init(id: "model-a", displayName: "Default"),
+            .init(id: "model-b", displayName: "Source")
+        ], for: .litellm, routeID: f.local.catalogRouteID(for: .litellm))
+        try f.selection.selectModel("model-b", local: f.local, chat: ownSource)
+        try f.selection.selectModel("model-b", local: f.local, chat: otherSource)
+        let volatile = NativeChatModelSelectionKey(ownerID: f.library.ownerID,
+            threadID: UUID(), isVolatile: true)
+        f.selection.beginVolatileSelection(volatile, copying: ownSource)
+        defer { f.selection.endVolatileSelection(volatile) }
+        let expected = try XCTUnwrap(f.selection.choices(for: nil))
+        for source in [volatile, otherSource] {
+            let created = try await f.library.createThread(initializeSelection:
+                f.selection.prepareNewChat(ownerID: f.library.ownerID, copying: source))
+            XCTAssertEqual(f.selection.choices(for: f.key(created.id)), expected)
+        }
+    }
     func testSeparateProviderAndRealModelIdentifiersSurviveRelaunch() async throws {
         let (local, selection, defaults) = try await fixture()
         XCTAssertEqual(selection.selectedProvider, .litellm)

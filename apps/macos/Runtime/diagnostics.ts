@@ -1,16 +1,19 @@
 import { NativeTurnOutputBudgetError } from "../../../src/mastra/native-turn-output-budget";
 import { NativeCriticalStateWitnessError } from "../../../src/mastra/native-critical-state-witness";
+import { NativeContextError } from "../../../src/mastra/native-context-cycles";
 import { NativeProviderStreamDisconnectedError } from "../../../src/mastra/native-reasoning-response";
 import { isNativeModelCertificateCode, NativePreRequestConnectionError } from "../../../src/mastra/native-away-transport";
+import { NativeToolsUnsupportedError } from "../../../src/mastra/native-compatible-tools";
 /** Fixed diagnostics only. Provider messages, bodies, URLs, headers and request
  * objects never enter IPC or the native UI through this boundary. */
 export const NATIVE_FAILURE_MESSAGES = Object.freeze({
-  "provider-tool-invalid-streak": "Fusion stopped this turn: the model sent 3 invalid tool calls in a row.",
+  "provider-tool-invalid-streak": "Fusion stopped this turn after the model sent 3 invalid tool calls.",
   "provider-output-budget-exhausted": "This generation’s output allowance is exhausted. Further model calls stopped; review any recorded actions before continuing.",
   "provider-output-budget-overrun": "The model server reported output beyond its reserved allowance. Further model calls stopped; review any recorded actions before continuing.",
   "provider-authentication": "The model server refused authentication. Check the API key and model access in Models settings.",
   "provider-request-rejected": "The model server rejected the request. Check the selected model and its support for the requested tools or images.",
   "provider-context-exceeded": "The request exceeded this model's context window. Reduce the prompt or attached context, or increase the model's configured context limit.",
+  "provider-newest-input-too-large": "Your newest message and attachments are too large for this model’s input budget. Shorten them and try again. Your chat history is kept.",
   "provider-model-unavailable": "The model or chat endpoint was not found. Check the model ID and server address in Models settings.",
   "provider-rate-limited": "The model server is busy or rate limited. Wait briefly and try again.",
   "provider-unavailable": "The model server returned a server error. Check the server and try again.",
@@ -27,6 +30,7 @@ export const NATIVE_FAILURE_MESSAGES = Object.freeze({
   "tool-call-arguments-invalid": "The model returned invalid arguments for a granted workspace tool.",
   "provider-tool-schema-rejected": "The model server rejected the workspace tool schemas. Check model support for function declarations.",
   "provider-tool-choice-rejected": "The model server rejected tool choice or parallel tool call settings. Check OpenAI-compatible tool calling support.",
+  "provider-tools-unsupported": "This server doesn't support tools. Turn on tool calling or use chat only.",
   "provider-prompt-rejected": "The model server rejected the prompt or instructions. Check message formatting for this model.",
   "provider-critical-state-unverified": "The critical tool history could not be verified in the outgoing model request. Generation stopped before a result was accepted.",
   "provider-tool-use-unavailable": "The model completed this Local Worker task without using a granted workspace tool.",
@@ -34,6 +38,39 @@ export const NATIVE_FAILURE_MESSAGES = Object.freeze({
 });
 
 export type NativeFailureCode = keyof typeof NATIVE_FAILURE_MESSAGES;
+
+export type NativeInvalidToolCallDiagnostic = {
+  readonly reason: "invalid-json" | "unknown-tool" | "invalid-arguments";
+  readonly preview: string;
+};
+
+/** Retain the shape of even truncated JSON without retaining any names or values. */
+export function invalidToolArgumentPreview(input: string): string {
+  let preview = "";
+  let quoted = false;
+  let bare = false;
+  for (let index = 0; index < input.length && preview.length < 512; index++) {
+    const character = input[index];
+    if (quoted) {
+      if (character === "\\") index++;
+      else if (character === '"') { preview += '"'; quoted = false; }
+    } else if (character === '"') {
+      preview += '"x';
+      quoted = true;
+      bare = false;
+    } else if ("[]{}:,".includes(character)) {
+      preview += character;
+      bare = false;
+    } else if (/\s/.test(character)) {
+      if (preview && !preview.endsWith(" ")) preview += " ";
+      bare = false;
+    } else if (!bare) {
+      preview += "x";
+      bare = true;
+    }
+  }
+  return preview.trim().slice(0, 512) || "x";
+}
 
 type ReasoningStop = { tokens: number; estimated: boolean };
 
@@ -260,6 +297,8 @@ export function nativeFailureDiagnostic(error: unknown): { code: NativeFailureCo
     seen.add(current);
     if (current instanceof NativeTurnOutputBudgetError) { code = current.code === "overrun" ? "provider-output-budget-overrun" : "provider-output-budget-exhausted"; break; }
     if (current instanceof NativeCriticalStateWitnessError) { code = "provider-critical-state-unverified"; break; }
+    if (current instanceof NativeToolsUnsupportedError) { code = "provider-tools-unsupported"; break; }
+    if (current instanceof NativeContextError && current.code === "newest-input-too-large") { code = "provider-newest-input-too-large"; break; }
     if (current instanceof NativeProviderStreamDisconnectedError) { code = "provider-stream-disconnected"; break; }
     if (current instanceof NativePreRequestConnectionError) {
       code = current.beforeFirstRequest ? "provider-connection-failed-before-request" : "provider-unreachable";

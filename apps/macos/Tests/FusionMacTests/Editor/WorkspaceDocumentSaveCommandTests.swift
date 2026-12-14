@@ -206,6 +206,31 @@ final class WorkspaceDocumentSaveCommandTests: XCTestCase {
         }
     }
 
+    func test77BUpdateReviewListsTheEditedFileAndSavesToItsProject() async throws {
+        let workspace = makeWorkspace(), paneID = workspace.layout.focusedPaneID
+        let fixture = try await NativeSourceSaveUIFixture(paneID: paneID)
+        defer { fixture.files.remove() }
+        workspace.projects = fixture.owner
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        workspace.chatStore(for: chatID)?.draft = "Keep this unpublished text"
+        try fixture.buffer.session.replaceText("save from the update sheet")
+
+        let preparation = try XCTUnwrap(workspace.prepareForNativeUpdate())
+        XCTAssertEqual(preparation.updateItems().count, 1)
+        let file = try XCTUnwrap(preparation.updateItems().first)
+        XCTAssertEqual(file.kind, .file)
+        XCTAssertEqual(file.name, fixture.buffer.displayName)
+        XCTAssertEqual(file.detail, try XCTUnwrap(fixture.owner.selection?.displayName))
+        let saved = await file.perform()
+        XCTAssertTrue(saved)
+        XCTAssertTrue(preparation.isCurrent())
+        XCTAssertTrue(preparation.updateItems().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fixture.files.source), Data("save from the update sheet".utf8))
+        XCTAssertEqual(workspace.chatStore(for: chatID)?.draft, "Keep this unpublished text")
+        preparation.cancel()
+        _ = await workspace.finishNativeClose()?.value
+    }
+
     func testCloseSaveUsesVerifiedSourceWriterBeforeDiscardingBuffer() async throws {
         let workspace = makeWorkspace(), paneID = workspace.layout.focusedPaneID
         let fixture = try await NativeSourceSaveUIFixture(paneID: paneID)

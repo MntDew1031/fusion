@@ -1,17 +1,32 @@
 import AppKit
+import SwiftUI
 
 /// SwiftUI installs this through NSApplicationDelegateAdaptor. No global
 /// delegate assignment or menu-only Quit override replaces its lifecycle.
 @MainActor
 final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
+#if !FUSION_QA_PROFILE
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        NativeSystemNotificationDelegate.installIfNeeded()
+    }
+#endif
     private var systemAppearanceObserver: NSObjectProtocol?
     private var quitReviewAlert: NSAlert?
     private var quitReviewCompletion: ((NativeQuitDecision) -> Void)?
+    private var updateReviewAlert: NSAlert?
+    private var updateReviewAttemptID: UUID?
+    private var updateReviewCompletion: ((NativeUpdateRestartDecision) -> Void)?
+    private var updateReviewHost: NSHostingView<NativeUpdateRestartList>?
     var updateController = NativeUpdateController.shared
     private var updateQuitInProgress = false
-    lazy var quitCoordinator = NativeQuitCoordinator { [weak self] _, completion in
+    lazy var quitCoordinator = NativeQuitCoordinator(present: { [weak self] _, completion in
         self?.presentQuitReview(completion: completion)
-    }
+    }, presentUpdate: { [weak self] id, items, completion in
+        self?.presentUpdateReview(id: id, items: items, completion: completion)
+    }, dismissUpdate: { [weak self] id in
+        self?.dismissUpdateReview(id: id)
+    })
 
     static func quitReviewParent(for keyWindow: NSWindow?, mainWindow: NSWindow?) -> NSWindow? {
         let window = keyWindow?.sheetParent ?? keyWindow ?? mainWindow
@@ -41,6 +56,91 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
             alert.layout()
             alert.window.center()
             alert.window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func presentUpdateReview(id: UUID, items: [NativeUpdateRestartItem],
+                                     completion: @escaping (NativeUpdateRestartDecision) -> Void) {
+        updateReviewCompletion = completion
+        let inlineError = quitCoordinator.updateReviewError
+        let height = CGFloat(min(300, max(96, items.count * 76 + (inlineError == nil ? 0 : 48))))
+        let list = NativeUpdateRestartList(items: items, error: inlineError) { [weak self] itemID in
+            self?.updateReviewAlert?.buttons.forEach { $0.isEnabled = false }
+            self?.updateReviewCompletion?(.perform(itemID))
+        }
+        if updateReviewAttemptID == id, let alert = updateReviewAlert, let host = updateReviewHost {
+            host.rootView = list
+            host.frame.size.height = height
+            alert.buttons.forEach { $0.isEnabled = true }
+            alert.layout()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Restart Fusion to update?"
+        alert.informativeText = "Restart Anyway loses unsaved file changes and stops running terminals. Save or stop individual items first, or choose Save All and Restart."
+        let host = NSHostingView(rootView: list)
+        host.frame = NSRect(x: 0, y: 0, width: 440, height: height)
+        alert.accessoryView = host
+        alert.addButton(withTitle: "Save All and Restart")
+        alert.addButton(withTitle: "Restart Anyway")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].keyEquivalent = ""
+        alert.buttons[1].keyEquivalent = ""
+        alert.buttons[2].keyEquivalent = "\r"
+        alert.buttons[2].keyEquivalentModifierMask = []
+        alert.window.defaultButtonCell = alert.buttons[2].cell as? NSButtonCell
+        updateReviewAlert = alert
+        updateReviewHost = host
+        updateReviewAttemptID = id
+        let parent = Self.quitReviewParent(for: NSApp.keyWindow, mainWindow: NSApp.mainWindow)
+            ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain && $0 !== alert.window })
+        if let parent, parent.attachedSheet == nil {
+            alert.beginSheetModal(for: parent) { [weak self] response in
+                self?.clearUpdateReview(id: id)
+                DispatchQueue.main.async { completion(Self.updateDecision(response)) }
+            }
+        } else {
+            for (index, button) in alert.buttons.enumerated() {
+                button.tag = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index
+                button.target = self
+                button.action = #selector(resolveWindowedUpdateReview(_:))
+            }
+            alert.layout()
+            alert.window.center()
+            alert.window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func clearUpdateReview(id: UUID) {
+        guard updateReviewAttemptID == id else { return }
+        updateReviewAlert = nil
+        updateReviewHost = nil
+        updateReviewCompletion = nil
+        updateReviewAttemptID = nil
+    }
+
+    private func dismissUpdateReview(id: UUID) {
+        guard updateReviewAttemptID == id, let alert = updateReviewAlert else { return }
+        clearUpdateReview(id: id)
+        if let parent = alert.window.sheetParent { parent.endSheet(alert.window, returnCode: .alertThirdButtonReturn) }
+        else { alert.window.orderOut(nil) }
+    }
+
+    @objc private func resolveWindowedUpdateReview(_ sender: NSButton) {
+        guard let id = updateReviewAttemptID, let alert = updateReviewAlert,
+              alert.buttons.contains(where: { $0 === sender }),
+              let completion = updateReviewCompletion else { return }
+        clearUpdateReview(id: id)
+        alert.window.orderOut(nil)
+        completion(Self.updateDecision(.init(rawValue: sender.tag)))
+    }
+
+    private static func updateDecision(_ response: NSApplication.ModalResponse) -> NativeUpdateRestartDecision {
+        switch response {
+        case .alertFirstButtonReturn: .saveAllAndRestart
+        case .alertSecondButtonReturn: .restartAnyway
+        default: .cancel
         }
     }
 
@@ -101,6 +201,7 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
     private var chatGPTQuitRegistrationID: UUID?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NativeSwiftFormatAvailability.shared.startIfNeeded()
         NativeAppIcon.applyCurrent()
         systemAppearanceObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -161,7 +262,6 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
             id: chatQuitParticipantID,
             owner: library,
             refusalReason: { [weak library] in library?.nativeQuitRefusalReason },
-            updateRefusalReason: { [weak library] in library?.updateRestartRefusalReason },
             prepare: { [weak library] in library?.prepareForNativeQuit() }
         )
     }
@@ -212,7 +312,6 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
         deviceServices = services
         deviceQuitRegistrationID = quitCoordinator.register(id: deviceQuitParticipantID, owner: services,
             refusalReason: { [weak services] in services?.nativeQuitRefusalReason },
-            updateRefusalReason: { [weak services] in services?.localWorker?.updateRestartRefusalReason },
             prepare: { [weak services] in services?.prepareForNativeQuit() })
     }
     func applicationWillTerminate(_ notification: Notification) {
@@ -222,4 +321,55 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
         quitCoordinator.applicationWillTerminate()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+@MainActor
+private struct NativeUpdateRestartList: View {
+    let items: [NativeUpdateRestartItem]
+    let error: String?
+    let perform: (UUID) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+                if items.isEmpty {
+                    Text("All listed items are saved or stopped.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(items) { item in
+                    NativeUpdateRestartRow(item: item, perform: perform)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+        }
+        .frame(width: 440)
+    }
+}
+
+@MainActor
+private struct NativeUpdateRestartRow: View {
+    let item: NativeUpdateRestartItem
+    let perform: (UUID) -> Void
+    @State private var resolvedDetail: String?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name).font(.body.weight(.medium)).lineLimit(1)
+                Text(resolvedDetail ?? item.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button(item.kind == .file ? "Save" : "Stop") { perform(item.id) }
+        }
+        .padding(.vertical, 5)
+        .task(id: item.id) {
+            if let detail = await item.readDetail?(), !detail.isEmpty { resolvedDetail = detail }
+        }
+    }
 }

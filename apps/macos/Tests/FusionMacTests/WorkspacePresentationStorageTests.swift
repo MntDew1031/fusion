@@ -5,6 +5,239 @@ import XCTest
 @testable import FusionMac
 
 final class WorkspacePresentationStorageTests: XCTestCase {
+    func testComposerSidecarsExceedCombinedDocumentLimitAndRoundtripPrivately() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), budget = ProjectResourceBudget()
+        let storage = WorkspacePresentationFileStorage(rootURL: root, budget: budget)
+        let ids = [UUID(), UUID(), UUID()]
+        let payloads = Dictionary(uniqueKeysWithValues: ids.enumerated().map { index, id in
+            (id, Data(repeating: UInt8(index + 1), count: 2 * 1_024 * 1_024 - 64))
+        })
+        XCTAssertGreaterThan(payloads.values.reduce(0) { $0 + $1.count }, WorkspacePresentationDocument.maximumBytes)
+        let original = try attachmentDocument(ids: ids)
+        let saved = try await storage.replace(original, expecting: nil, composerAttachments: payloads)
+        XCTAssertTrue(saved)
+        let restored = try await WorkspacePresentationFileStorage(rootURL: root).loadComposerAttachments(snapshotIDs: Set(ids))
+        XCTAssertEqual(restored, payloads)
+        for id in ids {
+            let file = root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(id).value)
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        }
+        XCTAssertLessThan(try Data(contentsOf: root.appendingPathComponent("workspace-presentation.json")).count,
+                          WorkspacePresentationDocument.maximumBytes)
+        XCTAssertEqual(budget.snapshot().count(.fileDescriptor), 0)
+    }
+
+    func testComposerSidecarFailuresKeepPrimaryAndRecoveryPayloadsReachable() async throws {
+        for interruptedRename in 1...3 {
+            let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+            let root = fixture.root.appendingPathComponent("presentation")
+            let storage = WorkspacePresentationFileStorage(rootURL: root)
+            let oldID = UUID(), newID = UUID(), oldBytes = Data("old attachment".utf8), newBytes = Data("new attachment".utf8)
+            let original = try attachmentDocument(ids: [oldID])
+            _ = try await storage.replace(original, expecting: nil, composerAttachments: [oldID: oldBytes])
+            let next = try attachmentDocument(ids: [newID], owner: original.profileID, revision: 2)
+            let counter = AttachmentCheckpointCounter()
+            let failing = WorkspacePresentationFileStorage(rootURL: root) { point in
+                if case .renamed = point, counter.increment() == interruptedRename { throw Injected.failure }
+            }
+            do {
+                _ = try await failing.replace(next, expecting: original, composerAttachments: [newID: newBytes])
+                XCTFail("Interrupted sidecar/reference publication was acknowledged")
+            } catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .commitUncertain) }
+            let loadedPrimary = try await storage.load()
+            let primary = try XCTUnwrap(loadedPrimary)
+            let recovery = try WorkspacePresentationDocument.decode(Data(contentsOf: root.appendingPathComponent("workspace-drafts.json")))
+            XCTAssertEqual(primary, interruptedRename == 1 ? original : next)
+            XCTAssertEqual(recovery.attachmentSnapshotIDs, interruptedRename < 3 ? [oldID] : [newID])
+            let referenced = primary.attachmentSnapshotIDs.union(recovery.attachmentSnapshotIDs)
+            let loaded = try await storage.loadComposerAttachments(snapshotIDs: referenced)
+            XCTAssertEqual(Set(loaded.keys), referenced)
+            let allPayloads = try await storage.loadComposerAttachments(snapshotIDs: [oldID, newID])
+            XCTAssertEqual(allPayloads, [oldID: oldBytes, newID: newBytes])
+            let restarted = try await storage.loadForStartup(ownerID: original.profileID)
+            XCTAssertEqual(restarted.document, primary)
+            XCTAssertFalse(restarted.recoveryUnavailable)
+        }
+    }
+
+    func testComposerSidecarPrepublicationFailureAndCASCannotPublishReferences() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let original = try document()
+        _ = try await storage.replace(original, expecting: nil)
+        let id = UUID(), next = try attachmentDocument(ids: [id], owner: original.profileID, revision: 2)
+        let failing = WorkspacePresentationFileStorage(rootURL: root) { point in
+            if case .temporarySynced = point { throw Injected.failure }
+        }
+        do {
+            _ = try await failing.replace(next, expecting: original, composerAttachments: [id: Data([1])])
+            XCTFail("Reference published before payload")
+        } catch { }
+        let afterFailure = try await storage.load()
+        XCTAssertEqual(afterFailure, original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(id).value).path))
+        let advanced = try document(owner: original.profileID, revision: 2)
+        _ = try await storage.replace(advanced, expecting: original)
+        let stale = try await storage.replace(next, expecting: original, composerAttachments: [id: Data([1])])
+        XCTAssertFalse(stale)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(id).value).path))
+    }
+
+    func testMissingComposerSidecarRetainsDraftAndAllowsUnrelatedSave() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let id = UUID(), other = UUID(), original = try attachmentDocument(ids: [id])
+        _ = try await storage.replace(original, expecting: nil, composerAttachments: [id: Data([1])])
+        try FileManager.default.removeItem(at: root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(id).value))
+        let restarted = try await storage.loadForStartup(ownerID: original.profileID)
+        XCTAssertEqual(restarted.document, original)
+        XCTAssertFalse(restarted.recoveryUnavailable)
+        let missing = try await storage.loadComposerAttachments(snapshotIDs: [id])
+        XCTAssertTrue(missing.isEmpty)
+        XCTAssertEqual(restarted.document?.scenes.first?.composerDrafts.first?.text, "draft 0")
+        XCTAssertEqual(restarted.document?.scenes.first?.composerDrafts.first?.hasAttachments, true)
+        let next = try attachmentDocument(ids: [id, other], owner: original.profileID, revision: 2)
+        let saved = try await storage.replace(next, expecting: original, composerAttachments: [other: Data([2])])
+        XCTAssertTrue(saved)
+        let available = try await storage.loadComposerAttachments(snapshotIDs: [id, other])
+        XCTAssertEqual(available, [other: Data([2])])
+    }
+
+    func testComposerSidecarsAreImmutableBoundedAndRequiredForNewReferences() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let id = UUID(), original = try attachmentDocument(ids: [id])
+        for payloads in [[:], [id: Data(repeating: 1, count: 2 * 1_024 * 1_024 + 1)]] as [[UUID: Data]] {
+            do { _ = try await storage.replace(original, expecting: nil, composerAttachments: payloads); XCTFail("Unbacked or oversized reference accepted") }
+            catch { }
+        }
+        let absent = try await storage.load()
+        XCTAssertNil(absent)
+        _ = try await storage.replace(original, expecting: nil, composerAttachments: [id: Data([1])])
+        let next = try attachmentDocument(ids: [id], owner: original.profileID, revision: 2)
+        do { _ = try await storage.replace(next, expecting: original, composerAttachments: [id: Data([2])]); XCTFail("Immutable UUID replaced") }
+        catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .unsafeStorage) }
+        let loaded = try await storage.loadComposerAttachments(snapshotIDs: [id])
+        XCTAssertEqual(loaded, [id: Data([1])])
+        let after = try await storage.load()
+        XCTAssertEqual(after, original)
+    }
+
+    func testComposerPruningPreservesPreviousGenerationAndOnlyRemovesExactOwnedNames() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let oldID = UUID(), newID = UUID(), original = try attachmentDocument(ids: [oldID])
+        _ = try await storage.replace(original, expecting: nil, composerAttachments: [oldID: Data([1])])
+        let unrelated = root.appendingPathComponent("workspace-composer-attachments-not-owned.snapshot")
+        try Data([9]).write(to: unrelated)
+        let next = try attachmentDocument(ids: [newID], owner: original.profileID, revision: 2)
+        _ = try await storage.replace(next, expecting: original, composerAttachments: [newID: Data([2])])
+        let before = try await storage.loadComposerAttachments(snapshotIDs: [oldID, newID])
+        XCTAssertEqual(before.count, 2)
+        let third = try attachmentDocument(ids: [newID], owner: original.profileID, revision: 3)
+        _ = try await storage.replace(third, expecting: next)
+        let after = try await storage.loadComposerAttachments(snapshotIDs: [oldID, newID])
+        XCTAssertEqual(after, [newID: Data([2])])
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data([9]))
+    }
+
+    func testComposerSidecarLinksAreNotLoadedOverwrittenOrPruned() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let original = try document()
+        _ = try await storage.replace(original, expecting: nil)
+        let outside = fixture.root.appendingPathComponent("outside")
+        try Data([7]).write(to: outside)
+        XCTAssertEqual(chmod(outside.path, mode_t(0o600)), 0)
+        let symlinkID = UUID(), hardlinkID = UUID()
+        let symlink = root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(symlinkID).value)
+        let hardlink = root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(hardlinkID).value)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: outside)
+        XCTAssertEqual(link(outside.path, hardlink.path), 0)
+        let loaded = try await storage.loadComposerAttachments(snapshotIDs: [symlinkID, hardlinkID])
+        XCTAssertTrue(loaded.isEmpty)
+        for id in [symlinkID, hardlinkID] {
+            let bad = try attachmentDocument(ids: [id], owner: original.profileID, revision: 2)
+            do { _ = try await storage.replace(bad, expecting: original, composerAttachments: [id: Data([8])]); XCTFail("Linked payload accepted") }
+            catch { }
+        }
+        _ = try await storage.replace(document(owner: original.profileID, revision: 2), expecting: original)
+        XCTAssertEqual(try Data(contentsOf: outside), Data([7]))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlink.path), outside.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hardlink.path))
+    }
+
+    func testLegacyStorageDefaultRejectsAttachmentPayloadRatherThanDroppingIt() async throws {
+        let storage: any WorkspacePresentationStoring = LegacyAttachmentStorage()
+        let doc = try document(), id = UUID()
+        let empty = try await storage.replace(doc, expecting: nil, composerAttachments: [:])
+        XCTAssertTrue(empty)
+        do { _ = try await storage.replace(doc, expecting: nil, composerAttachments: [id: Data([1])]); XCTFail("Unsupported payload silently dropped") }
+        catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .unavailable) }
+    }
+
+    func testDamagedUncertainPrimaryCanRecoverPreviousAttachmentPayload() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let oldID = UUID(), newID = UUID(), original = try attachmentDocument(ids: [oldID])
+        _ = try await storage.replace(original, expecting: nil, composerAttachments: [oldID: Data([1])])
+        let next = try attachmentDocument(ids: [newID], owner: original.profileID, revision: 2)
+        let counter = AttachmentCheckpointCounter()
+        let failing = WorkspacePresentationFileStorage(rootURL: root) { point in
+            if case .renamed = point, counter.increment() == 2 { throw Injected.failure }
+        }
+        do { _ = try await failing.replace(next, expecting: original, composerAttachments: [newID: Data([2])]); XCTFail("Uncertain primary acknowledged") }
+        catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .commitUncertain) }
+        try Data("damaged after interrupted publication".utf8).write(to: root.appendingPathComponent("workspace-presentation.json"))
+        let recovered = try await storage.loadForStartup(ownerID: original.profileID)
+        XCTAssertTrue(recovered.recovered)
+        XCTAssertEqual(recovered.document?.attachmentSnapshotIDs, [oldID])
+        let payloads = try await storage.loadComposerAttachments(snapshotIDs: [oldID])
+        XCTAssertEqual(payloads, [oldID: Data([1])])
+    }
+
+    func testOrphanComposerSidecarStillProtectsMissingCoordination() async throws {
+        let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
+        let root = fixture.root.appendingPathComponent("presentation"), storage = WorkspacePresentationFileStorage(rootURL: root)
+        let id = UUID(), original = try attachmentDocument(ids: [id])
+        let failing = WorkspacePresentationFileStorage(rootURL: root) { point in
+            if case .renamed = point { throw Injected.failure }
+        }
+        do { _ = try await failing.replace(original, expecting: nil, composerAttachments: [id: Data([1])]); XCTFail("Interrupted sidecar acknowledged") }
+        catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .commitUncertain) }
+        let lock = root.appendingPathComponent(".workspace-presentation.lock")
+        try FileManager.default.removeItem(at: lock)
+        do { _ = try await storage.replace(document(owner: original.profileID), expecting: nil); XCTFail("Recreated coordination beside sidecar state") }
+        catch { XCTAssertEqual(error as? WorkspacePresentationStorageError, .unsafeStorage) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lock.path))
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(WorkspaceSnapshotName.composerAttachments(id).value)), Data([1]))
+    }
+
+    private struct LegacyAttachmentStorage: WorkspacePresentationStoring {
+        func load() async throws -> WorkspacePresentationDocument? { nil }
+        func replace(_ document: WorkspacePresentationDocument, expecting prior: WorkspacePresentationDocument?) async throws -> Bool { true }
+    }
+
+    private final class AttachmentCheckpointCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() -> Int { lock.lock(); defer { lock.unlock() }; count += 1; return count }
+    }
+
+    private func attachmentDocument(ids: [UUID], owner: LocalProfileID = LocalProfileID(),
+                                    revision: UInt64 = 1) throws -> WorkspacePresentationDocument {
+        let scenes = try ids.enumerated().map { index, id in
+            let layout = WorkspaceLayout(), sceneID = UUID(), pane = try XCTUnwrap(layout.panes.first?.id)
+            let draft = try WorkspaceComposerDraft(ownerID: owner, paneID: pane, threadID: nil, revision: UUID(),
+                text: "draft \(index)", hasAttachments: true, attachmentSnapshotID: id)
+            return try WorkspaceScenePresentation(sceneID: sceneID, revision: revision, layout: layout,
+                chatSelections: [.init(paneID: pane, threadID: nil)], composerDrafts: [draft])
+        }
+        return try WorkspacePresentationDocument(profileID: owner, revision: revision, preferredSceneID: scenes.first?.sceneID, scenes: scenes)
+    }
+
     @MainActor
     func testCorruptLayoutKeepsBytesRestoresDraftsAndAcceptsFurtherSaves() async throws {
         let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
@@ -293,8 +526,11 @@ final class WorkspacePresentationStorageTests: XCTestCase {
         let storage = WorkspacePresentationFileStorage(rootURL: root)
         _ = try await storage.replace(first, expecting: nil)
         let file = root.appendingPathComponent("workspace-presentation.json")
-        let valid = String(decoding: try first.encoded(), as: UTF8.self)
-        let schema = "\"schemaVersion\":\(WorkspacePresentationDocument.currentSchemaVersion)"
+        let validBytes = try first.encoded()
+        let valid = String(decoding: validBytes, as: UTF8.self)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: validBytes) as? [String: Any])
+        let version = try XCTUnwrap(fields["schemaVersion"] as? Int)
+        let schema = "\"schemaVersion\":\(version)"
         let inputs = [Data("broken".utf8),
             Data(valid.replacingOccurrences(of: schema, with: "\"schemaVersion\":99").utf8),
             Data(valid.replacingOccurrences(of: schema, with: "\(schema),\(schema)").utf8),

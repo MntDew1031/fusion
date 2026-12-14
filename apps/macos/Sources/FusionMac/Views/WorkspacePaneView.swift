@@ -9,6 +9,7 @@ struct WorkspacePaneView: View {
     var localWorker: NativeLocalWorkerTaskCoordinator? = nil
 
     var body: some View {
+        let title = workspace.label(for: pane)
         VStack(spacing: 0) {
             if pane.kind != .chat {
                 WorkspacePaneHeader(workspace: workspace, pane: pane, keyboardFocus: keyboardFocus)
@@ -18,7 +19,7 @@ struct WorkspacePaneView: View {
         }
         .background(paneRole.background)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(workspace.label(for: pane)) pane")
+        .accessibilityLabel(Text(verbatim: "\(title) pane"))
     }
 }
 

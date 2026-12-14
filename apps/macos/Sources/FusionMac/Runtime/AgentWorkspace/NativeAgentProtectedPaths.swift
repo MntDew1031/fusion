@@ -33,7 +33,7 @@ struct NativeAgentProtectedPaths: Sendable {
     private static func defaultRecoveryRoots() -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let support = home.appendingPathComponent("Library/Application Support", isDirectory: true)
-        var roots = [NativeProjectCheckpointStore.defaultRootURL, NativeProjectCheckpointStore.defaultTrashStagingURL,
+        var roots = [NativeAgentRecoveryLocation.applicationSupportRoot, NativeProjectCheckpointStore.defaultRootURL, NativeProjectCheckpointStore.defaultTrashStagingURL,
             support.appendingPathComponent("com.obsidian-raven.fusion.mac.dev/source-saving", isDirectory: true),
             support.appendingPathComponent("com.obsidian-raven.fusion.mac.dev.git-index", isDirectory: true),
             home.appendingPathComponent("Fusion-Recovery-Backups.noindex", isDirectory: true)]
@@ -52,6 +52,7 @@ struct NativeAgentProtectedPaths: Sendable {
         let groupContainers = home.appendingPathComponent("Library/Group Containers", isDirectory: true)
         let preferences = home.appendingPathComponent("Library/Preferences", isDirectory: true)
         var roots: [URL] = [
+            NativeAgentRecoveryLocation.applicationSupportRoot,
             appSupport.appendingPathComponent("Fusion", isDirectory: true),
             appSupport.appendingPathComponent("Fusion/Subscriptions", isDirectory: true),
             appSupport.appendingPathComponent("com.obsidian-raven.fusion.mac.dev", isDirectory: true),

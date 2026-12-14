@@ -105,7 +105,8 @@ enum NativeChatToolHistoryContext {
         let content: String
     }
 
-    static func projections(_ thread: NativeChatThreadRecord, throughMessageID: UUID? = nil) throws -> [Projection] {
+    static func projections(_ thread: NativeChatThreadRecord, throughMessageID: UUID? = nil,
+                            compactToolOutput: Bool = false) throws -> [Projection] {
         guard let records = thread.toolHistory?.records, !records.isEmpty else { return [] }
         let messages: ArraySlice<NativeChatMessageRecord>
         if let throughMessageID {
@@ -122,7 +123,8 @@ enum NativeChatToolHistoryContext {
                   execution.status != .running else { return nil }
             let owned = records.filter { $0.executionID == execution.executionID }
             guard !owned.isEmpty else { return nil }
-            let envelope = Envelope(executionStatus: execution.status.rawValue, records: owned.map(Record.init))
+            let envelope = Envelope(executionStatus: execution.status.rawValue,
+                records: owned.map { Record($0, compactToolOutput: compactToolOutput) })
             let text = preface + String(decoding: try encoder.encode(envelope), as: UTF8.self)
             return Projection(userMessageID: message.id, content: text)
         }
@@ -145,14 +147,15 @@ enum NativeChatToolHistoryContext {
         let delivery: String
         let reviewDisposition: NativeChatToolReviewDisposition?
         let output: Output?
-        init(_ record: NativeChatToolRecord) {
+        init(_ record: NativeChatToolRecord, compactToolOutput: Bool) {
             sequence = record.sequence; toolName = record.toolName; relativePath = record.relativePath
             outcomeStatus = record.outcome?.status.rawValue ?? "unknown"
             observedAtMilliseconds = record.outcome?.observedAtMilliseconds
             exitCode = record.outcome?.exitCode; delivery = record.delivery.rawValue
             reviewDisposition = record.review?.disposition
             // Older screenshot receipts may contain image bytes in their excerpt.
-            output = record.outcome?.output.map { Output($0, includeExcerpt: record.toolName != "browser_take_screenshot") }
+            output = record.outcome?.output.map { Output($0, includeExcerpt: record.toolName != "browser_take_screenshot",
+                                                         compactToolOutput: compactToolOutput) }
         }
     }
 
@@ -162,8 +165,18 @@ enum NativeChatToolHistoryContext {
         let totalByteCount: Int
         let isTruncated: Bool
         let sourceTruncated: Bool
-        init(_ output: NativeChatToolOutput, includeExcerpt: Bool) {
-            excerpt = includeExcerpt ? output.excerpt : nil
+        let projectionTruncated: Bool?
+        init(_ output: NativeChatToolOutput, includeExcerpt: Bool, compactToolOutput: Bool) {
+            if includeExcerpt && compactToolOutput && output.excerpt.utf8.count > 512 {
+                var bytes = output.excerpt.utf8.prefix(512)
+                while let last = bytes.last, last >= 0x80,
+                      String(bytes: bytes, encoding: .utf8) == nil { bytes = bytes.dropLast() }
+                excerpt = String(decoding: bytes, as: UTF8.self)
+                projectionTruncated = true
+            } else {
+                excerpt = includeExcerpt ? output.excerpt : nil
+                projectionTruncated = nil
+            }
             sha256 = output.sha256.map { String(format: "%02x", $0) }.joined()
             totalByteCount = output.totalByteCount; isTruncated = output.isTruncated
             sourceTruncated = output.sourceTruncated

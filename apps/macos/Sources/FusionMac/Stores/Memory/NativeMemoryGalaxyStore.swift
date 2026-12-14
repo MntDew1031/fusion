@@ -2,8 +2,13 @@ import Foundation
 import Observation
 
 @MainActor protocol NativeMemoryGalaxyLoading: AnyObject {
+    var vaultChangedDuringScan: Bool { get }
     func load(selectionGeneration: UInt64) async throws -> MemoryGalaxyResultV2
     func cancel() async
+}
+
+extension NativeMemoryGalaxyLoading {
+    var vaultChangedDuringScan: Bool { false }
 }
 
 @MainActor @Observable final class NativeMemoryGalaxyStore {
@@ -13,6 +18,7 @@ import Observation
     private let loader: any NativeMemoryGalaxyLoading
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var cleanup: Task<Void, Never>?
+    @ObservationIgnored private var needsReloadAfterWrite = false
     private(set) var selectionGeneration: UInt64 = 0
     private(set) var phase: Phase = .choose
     private(set) var hasSelection = false
@@ -22,6 +28,7 @@ import Observation
     @ObservationIgnored private var incomingIDs = [Data: [String]]()
     @ObservationIgnored private var outgoingIDs = [Data: [String]]()
     private(set) var previousSnapshot = false
+    private(set) var vaultChangedDuringScan = false
     var search = ""
     var scopeFilter: MemoryGalaxyResultV2.Scope?
     var workspaceFilter: String?
@@ -39,6 +46,7 @@ import Observation
         didSet { if forceSpacing != oldValue { layout3DCache = nil } }
     }
     @ObservationIgnored var layout3DCache: (snapshotID: String, layout: NativeMemoryGalaxy3DLayout)?
+    @ObservationIgnored var camera3D: (snapshotID: String, pose: NativeMemoryGalaxy3DCameraPose)?
     var showReferences = true
     var camera = NativeMemoryGalaxyCamera()
     private var selectedBytes: Data?
@@ -65,8 +73,10 @@ import Observation
     func cancelLoading() {
         guard phase == .loading else { return }
         selectionGeneration &+= 1
+        needsReloadAfterWrite = false
         scheduleCancellation(); progress = nil
         previousSnapshot = result != nil
+        vaultChangedDuringScan = false
         phase = .failed(.cancelled)
     }
     func isSelected(_ id: String) -> Bool { selectedID.map { Data($0.utf8) == Data(id.utf8) } ?? false }
@@ -76,10 +86,12 @@ import Observation
 
     @discardableResult func beginSelection() -> UInt64 {
         selectionGeneration &+= 1
+        needsReloadAfterWrite = false
         scheduleCancellation()
         hasSelection = true
         result = nil
         layout3DCache = nil
+        camera3D = nil
         layout = NativeMemoryGalaxyLayout([MemoryGalaxyResultV2.Node]())
         byID = [:]; incomingIDs = [:]; outgoingIDs = [:]; orderedNodes = []; searchTerms = [:]; visibleCache = nil; referenceLinkCount = 0
         selectedID = nil
@@ -89,6 +101,7 @@ import Observation
         workspaceFilter = nil
         onlyNoObservedReferences = false
         previousSnapshot = false
+        vaultChangedDuringScan = false
         progress = nil
         phase = .loading
         startLoad(selectionGeneration)
@@ -96,11 +109,15 @@ import Observation
     }
 
     func refresh(afterWrite: Bool = false) {
-        guard hasSelection, phase != .loading || afterWrite else { return }
+        guard hasSelection else { return }
+        if phase == .loading {
+            if afterWrite { needsReloadAfterWrite = true }
+            return
+        }
         selectionGeneration &+= 1
         scheduleCancellation()
-        layout3DCache = nil
         previousSnapshot = result != nil
+        vaultChangedDuringScan = false
         progress = nil
         phase = .loading
         startLoad(selectionGeneration)
@@ -108,14 +125,17 @@ import Observation
 
     func clearSelection() {
         selectionGeneration &+= 1
+        needsReloadAfterWrite = false
         scheduleCancellation()
         hasSelection = false
         result = nil
         layout3DCache = nil
+        camera3D = nil
         layout = NativeMemoryGalaxyLayout([MemoryGalaxyResultV2.Node]())
         byID = [:]; incomingIDs = [:]; outgoingIDs = [:]; orderedNodes = []; searchTerms = [:]; visibleCache = nil; referenceLinkCount = 0
         selectedID = nil
         previousSnapshot = false
+        vaultChangedDuringScan = false
         progress = nil
         phase = .choose
     }
@@ -139,9 +159,11 @@ import Observation
         work = Task { [loader] in
             await pendingCleanup?.value
             guard !Task.isCancelled, generation == selectionGeneration else { return }
+            defer { finishLoad(generation) }
             do {
                 let response = try await loader.load(selectionGeneration: generation)
                 guard !Task.isCancelled, generation == selectionGeneration else { return }
+                let vaultChanged = loader.vaultChangedDuringScan
                 let indexing = Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
                     try response.validate()
@@ -158,6 +180,8 @@ import Observation
                 }
                 let indexed = try await withTaskCancellationHandler { try await indexing.value } onCancel: { indexing.cancel() }
                 guard !Task.isCancelled, generation == selectionGeneration else { return }
+                if layout3DCache?.snapshotID != response.snapshotId { layout3DCache = nil }
+                if camera3D?.snapshotID != response.snapshotId { camera3D = nil }
                 result = response
                 layout = indexed.0
                 byID = indexed.1
@@ -169,6 +193,7 @@ import Observation
                 lastLoadedAt = Date(); progress = nil
                 if let selectedBytes, byID[selectedBytes] == nil { selectedID = nil }
                 previousSnapshot = false
+                vaultChangedDuringScan = vaultChanged
                 phase = .ready
             } catch {
                 guard !Task.isCancelled, generation == selectionGeneration else { return }
@@ -176,6 +201,7 @@ import Observation
                 if failure != .stale {
                     result = nil
                     layout3DCache = nil
+                    camera3D = nil
                     layout = NativeMemoryGalaxyLayout([MemoryGalaxyResultV2.Node]())
                     byID = [:]; incomingIDs = [:]; outgoingIDs = [:]; orderedNodes = []; searchTerms = [:]; visibleCache = nil; referenceLinkCount = 0
                     previousSnapshot = false
@@ -184,6 +210,15 @@ import Observation
                 }
                 phase = .failed(failure)
             }
+        }
+    }
+
+    private func finishLoad(_ generation: UInt64) {
+        guard !Task.isCancelled, generation == selectionGeneration else { return }
+        work = nil
+        if needsReloadAfterWrite {
+            needsReloadAfterWrite = false
+            refresh()
         }
     }
 

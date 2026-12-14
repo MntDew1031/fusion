@@ -8,9 +8,16 @@ struct NativeSideChatView: View {
     var chatModels: NativeChatModelSelectionStore?
     var codex: NativeCodexSubscriptionStore?
     var claude: NativeClaudeSubscriptionStore?
+    @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
+    @ScaledMetric(relativeTo: .body) private var proseSize = Spectrum.TypeSize.body
+#if DEBUG
+    @MainActor static var messageFrameDidChange: ((UUID, CGRect) -> Void)?
+#endif
 
     private var connectionNotice: String? { workspace.sideChatConnectionNotice(for: modelKey) }
     private var inputDisabled: Bool { workspace.sideChatKeeping || workspace.isInputFrozen || workspace.isStoppingAgentRuns }
+    private var isPresented: Bool { workspace.isPanelSideChatPresented && workspace.sideChat?.pane === chat }
+    private var canSend: Bool { isPresented && !inputDisabled && connectionNotice == nil && chat.canSend }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,36 +34,24 @@ struct NativeSideChatView: View {
                 .disabled(workspace.sideChatKeeping || workspace.isInputFrozen)
                 .help("Close Side Chat")
             }
-            .padding(12)
+            .padding(Spectrum.Space.md)
             Divider()
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(chat.messages) { message in
-                        if message.role == .user {
-                            Text(message.content).textSelection(.enabled)
-                            let attempts = chat.sideChatPreviousAttempts(for: message.id)
-                            if !attempts.isEmpty {
-                                ChatPreviousAttemptsView(attempts: attempts)
-                            }
-                        } else {
-                            if let model = chat.answeringModel(for: message.id) {
-                                Text(model).font(.caption).foregroundStyle(Spectrum.secondary)
-                            }
-                            ChatMessageContentView(source: message.content, isStreaming: false)
-                        }
-                    }
+                LazyVStack(alignment: .leading, spacing: Spectrum.Space.lg) {
+                    ForEach(chat.messages, content: messageRow)
                     if !chat.streamingResponse.isEmpty {
                         ChatMessageContentView(source: chat.streamingResponse, isStreaming: true)
+                            .font(.system(size: proseSize))
                     }
                     if chat.isRunning, let waiting = chat.connectionQueueMessage {
-                        HStack(spacing: 8) {
+                        HStack(spacing: Spectrum.Space.sm) {
                             ProgressView().controlSize(.small)
                             Text(waiting).foregroundStyle(Spectrum.secondary)
                         }
                         .accessibilityElement(children: .combine)
                     }
                     if let error = chat.errorMessage {
-                        Text(error).foregroundStyle(.secondary)
+                        Text(error).foregroundStyle(Spectrum.secondary)
                     }
                     if chat.isRetryLastResponseAvailable {
                         Button("Retry") {
@@ -67,49 +62,112 @@ struct NativeSideChatView: View {
                         .help("Retry in this side chat")
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+                .frame(maxWidth: Spectrum.Metric.threadWidth, alignment: .leading)
+                .padding(Spectrum.Space.lg)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            Divider()
-            NativeModelLimitNotice(chat: chat)
-                .padding(.horizontal, 12)
-            if let connectionNotice {
-                NativeDismissibleNoticeStrip(identity: "sideChatConnection:\(connectionNotice)") {
-                Text(connectionNotice).font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("chat.sideChatConnectionNotice")
-                    .padding(.horizontal, 12)
+            composer
+        }
+        .background(Spectrum.canvas, in: UnevenRoundedRectangle(
+            bottomLeadingRadius: Spectrum.Radius.panel, bottomTrailingRadius: Spectrum.Radius.panel))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Side Chat")
+        .reviewingExtensionCalls(chat.extensionApproval)
+    }
+
+    private func messageRow(_ message: NativeChatPaneMessage) -> some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+            if message.role == .user {
+                HStack(alignment: .top, spacing: 0) {
+                    Spacer(minLength: 0)
+                        .containerRelativeFrame(.horizontal) { width, _ in
+                            min(Spectrum.Metric.threadWidth, max(0, width - Spectrum.Space.xxl)) * 0.3
+                        }
+                    messageContent(message)
+                }
+                let attempts = chat.sideChatPreviousAttempts(for: message.id)
+                if !attempts.isEmpty {
+                    ChatPreviousAttemptsView(attempts: attempts)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+                    if let model = chat.answeringModel(for: message.id) {
+                        Text(model)
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("chat.reply.answeringModel")
+                    }
+                    if let reasoning = message.reasoning {
+                        ChatThinkingView(reasoning: reasoning, defaultExpansion: false)
+                    }
+                    messageContent(message)
                 }
             }
-            HStack(alignment: .bottom) {
-                TextField("Ask in Side Chat", text: $chat.draft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .accessibilityIdentifier("chat.sideChatComposer")
+        }
+    }
+
+    private func messageContent(_ message: NativeChatPaneMessage) -> some View {
+        let isUser = message.role == .user
+        return ChatMessageContentView(source: message.content, isStreaming: false)
+            .font(.system(size: proseSize))
+            .padding(.horizontal, isUser ? Spectrum.Space.lg : 0)
+            .padding(.vertical, isUser ? 10 : 0)
+            .background(isUser ? Spectrum.raised : Color.clear, in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(isUser ? "chat.sideChatUserMessage" : "chat.sideChatAssistantMessage")
+#if DEBUG
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                Self.messageFrameDidChange?(message.id, $0)
+            }
+#endif
+    }
+
+    private var composer: some View {
+        let font = Font.system(size: proseSize, design: monospacedComposer ? .monospaced : .default)
+        return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+            NativeModelLimitNotice(chat: chat)
+            if let connectionNotice {
+                NativeDismissibleNoticeStrip(identity: "sideChatConnection:\(connectionNotice)") {
+                    Text(connectionNotice).font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("chat.sideChatConnectionNotice")
+                }
+            }
+            ChatComposerEditor(text: $chat.draft, font: font, placeholder: "Ask in Side Chat…",
+                placeholderFont: .system(size: proseSize)) { editor in
+                editor
                     .disabled(inputDisabled)
+                    .accessibilityLabel("Ask in Side Chat")
+                    .accessibilityIdentifier("chat.sideChatComposer")
+                    .background {
+                        ChatComposerReturnMonitor(
+                            isActive: { isPresented && !workspace.quickOpen.isPresented },
+                            send: send
+                        )
+                    }
+            }
+            HStack(spacing: Spectrum.Space.xs) {
+                Spacer(minLength: Spectrum.Space.xs)
                 if let models, let chatModels, let codex, let claude {
                     ChatModelPicker(disabled: inputDisabled || chat.isRunning || chat.sideChatRuntimeOwner != nil,
                         chatKey: modelKey)
                         .environment(models).environment(chatModels).environment(codex).environment(claude)
                         .environment(\.chatGPTConnections, workspace.sideChatChatGPT)
                 }
-                if chat.isRunning {
-                    Button("Stop") { chat.cancel() }
-                } else {
-                    Button {
-                        guard !inputDisabled else { return }
-                        _ = chat.send()
-                    } label: {
-                        Label("Send to Side Chat", systemImage: "arrow.up").labelStyle(.iconOnly)
-                    }
-                    .disabled(!chat.canSend || inputDisabled || connectionNotice != nil)
-                    .help(connectionNotice ?? "Send to Side Chat")
-                    .accessibilityHint(connectionNotice ?? "Send to Side Chat")
-                }
+                ChatComposerPrimaryAction(isRunning: chat.isRunning, canContinue: false,
+                    draftIsEmpty: chat.draft.isEmpty, canSend: canSend, unavailableReason: connectionNotice,
+                    accessibilityID: "chat.sideChatPrimaryAction", stop: { chat.cancel() },
+                    continueResponse: {}, send: send)
             }
-            .padding(12)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Side Chat")
-        .reviewingExtensionCalls(chat.extensionApproval)
+        .chatComposerSurface()
+        .frame(maxWidth: Spectrum.Metric.threadWidth)
+        .padding(.horizontal, Spectrum.Space.md)
+        .padding(.bottom, Spectrum.Space.lg)
+    }
+
+    private func send() {
+        guard canSend, workspace.nativeCompositionIsClear() else { return }
+        chat.send()
     }
 }

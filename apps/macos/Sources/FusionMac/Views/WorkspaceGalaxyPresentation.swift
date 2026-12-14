@@ -29,7 +29,6 @@ struct WorkspaceGalaxyHost: View {
         if let content = presentation.visibleContent {
             content.makeView()
                 .id(content.id)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

@@ -108,7 +108,7 @@ import XCTest
         // must never sit above the tab bar in AppKit hit testing.
         XCTAssertEqual(workspace.layout.workPanel.selectedTabID, browserID)
         let tabBar = container.workPanelTabBar
-        let tabPoint = tabBar.convert(NSPoint(x: 32, y: tabBar.bounds.midY), to: container)
+        let tabPoint = tabBar.convert(NSPoint(x: 32, y: tabBar.bounds.midY), to: container.superview)
         let hit = try XCTUnwrap(container.hitTest(tabPoint))
         let button = try XCTUnwrap(hit as? NSButton)
         XCTAssertTrue(button.isDescendant(of: tabBar),
@@ -149,8 +149,8 @@ import XCTest
                 NSPoint(x: frame.maxX - 42, y: frame.midY),
             ]
             for point in points {
-                let containerPoint = tabBar.convert(point, to: container)
-                let hit = try XCTUnwrap(container.hitTest(containerPoint))
+                let parentPoint = tabBar.convert(point, to: container.superview)
+                let hit = try XCTUnwrap(container.hitTest(parentPoint))
                 let button = try XCTUnwrap(hit as? NSButton)
                 XCTAssertTrue(button.isDescendant(of: tabBar),
                               "Every visible tab-body point must hit its native button")
@@ -167,7 +167,7 @@ import XCTest
             NSPoint(x: newFrame.midX, y: newFrame.midY),
             NSPoint(x: newFrame.maxX - 4, y: newFrame.midY),
         ] {
-            let hit = try XCTUnwrap(container.hitTest(tabBar.convert(newPoint, to: container)))
+            let hit = try XCTUnwrap(container.hitTest(tabBar.convert(newPoint, to: container.superview)))
             let button = try XCTUnwrap(hit as? NSButton)
             XCTAssertTrue(button.isDescendant(of: tabBar),
                           "Every New-surface point must hit the native New button")

@@ -5,6 +5,210 @@ import XCTest
 
 @MainActor
 final class NativeQuitCoordinatorTests: XCTestCase {
+    func testUpdateWithChatDraftOnlySkipsQuitReviewAndDrains() async {
+        let owner = QuitOwner(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Chat drafts alone need no update review") }
+        owner.dirty = true
+        coordinator.register(id: id(1), owner: owner, prepare: { owner.prepare() })
+        let result = coordinator.requestTermination(forUpdate: true, reply: replies.receive)
+        XCTAssertEqual(result, .terminateLater)
+        guard result == .terminateLater else { return }
+        await assertReply(replies, equals: true)
+        XCTAssertEqual(owner.saveCount, 0)
+        XCTAssertEqual(owner.freezeCount, 1)
+        XCTAssertEqual(owner.drainCount, 1)
+    }
+
+    func testUpdateCapturedActiveRunUsesQuiesceAndDrain() async {
+        let owner = QuitOwner(), replies = QuitReplies()
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("No file or terminal items to review") }
+        coordinator.register(id: id(1), owner: owner, prepare: { owner.prepare() })
+        owner.dirty = false
+        let result = coordinator.requestTermination(forUpdate: true, reply: replies.receive)
+        XCTAssertEqual(result, .terminateLater)
+        guard result == .terminateLater else { return }
+        await assertReply(replies, equals: true)
+        XCTAssertEqual(owner.quiesceCount, 1)
+        XCTAssertEqual(owner.drainCount, 1)
+    }
+
+    func testUpdateReviewSavesAndStopsExactItemsBeforeExistingCloseBarriers() async {
+        let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+        let fileID = UUID(), terminalID = UUID()
+        var pending: Set<UUID> = [fileID, terminalID]
+        var stage: [String] = []
+        let items = [
+            NativeUpdateRestartItem(id: fileID, kind: .file, name: "Draft.swift", detail: "Project A",
+                perform: { stage.append("save file"); pending.remove(fileID); return true }),
+            NativeUpdateRestartItem(id: terminalID, kind: .terminal, name: "Build", detail: "swift build",
+                perform: { stage.append("stop terminal"); pending.remove(terminalID); return true })
+        ]
+        let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Ordinary Quit review is separate") },
+            presentUpdate: prompt.present)
+        coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                freeze: { stage.append("freeze"); return true }, cancel: {},
+                drain: { stage.append("drain"); return true },
+                quiesce: { stage.append("quiesce"); return true },
+                commitClose: { stage.append("commit") },
+                updateItems: { items.filter { pending.contains($0.id) } })
+        }, prepare: { XCTFail("Update must use its exact preparation"); return nil })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
+            prepareToAccept: { stage.append("accept"); return true }, reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation(count: 1)
+        XCTAssertEqual(prompt.items[0].map(\.id), [fileID, terminalID])
+        prompt.callbacks[0](.perform(fileID))
+        await prompt.waitForPresentation(count: 2)
+        XCTAssertEqual(prompt.items[1].map(\.id), [terminalID])
+        prompt.callbacks[1](.saveAllAndRestart)
+        await assertReply(replies, equals: true)
+        XCTAssertEqual(stage, ["save file", "stop terminal", "freeze", "quiesce", "drain", "commit", "accept"])
+    }
+
+    func testUpdateReviewCancelAndRestartAnywayKeepDistinctOutcomes() async {
+        for decision in [NativeUpdateRestartDecision.cancel, .restartAnyway] {
+            let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+            let item = NativeUpdateRestartItem(id: UUID(), kind: .file, name: "Draft", detail: "Project",
+                perform: { XCTFail("Only explicit Save may write"); return false })
+            var freeze = 0, drain = 0, cancel = 0
+            let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Wrong review") },
+                presentUpdate: prompt.present)
+            coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+                NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                    freeze: { freeze += 1; return true }, cancel: { cancel += 1 },
+                    drain: { drain += 1; return true }, updateItems: { [item] })
+            }, prepare: { nil })
+            XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: replies.receive), .terminateLater)
+            await prompt.waitForPresentation()
+            prompt.callbacks[0](decision)
+            await assertReply(replies, equals: decision == .restartAnyway)
+            XCTAssertEqual(freeze, decision == .restartAnyway ? 1 : 0)
+            XCTAssertEqual(drain, decision == .restartAnyway ? 1 : 0)
+            XCTAssertEqual(cancel, decision == .restartAnyway ? 0 : 1)
+        }
+    }
+
+    func testUpdateItemReceiptChangeRejectsBeforeFreezeOrDrain() async {
+        let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+        let itemID = UUID()
+        var current = true, pending = true, frozen = false, drained = false
+        let item = NativeUpdateRestartItem(id: itemID, kind: .file, name: "Draft", detail: "Project",
+            perform: { pending = false; current = false; return true })
+        let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Wrong review") },
+            presentUpdate: prompt.present)
+        coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { current },
+                freeze: { frozen = true; return true }, cancel: {},
+                drain: { drained = true; return true },
+                updateItems: { pending ? [item] : [] })
+        }, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation()
+        prompt.callbacks[0](.perform(itemID))
+        await assertReply(replies, equals: false)
+        XCTAssertFalse(frozen)
+        XCTAssertFalse(drained)
+        XCTAssertEqual(coordinator.errorMessage, "Work changed. Review it and try the update again.")
+    }
+
+    func testUpdateAcrossWindowsSeparatesActiveRunDrainFromUnsafeWindowPreflight() {
+        let active = QuitOwner(), unsafe = QuitOwner()
+        var cancelled = false, quiesced = false, drained = false
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Unsafe window must block review") }
+        coordinator.register(id: id(1), owner: active,
+            prepareForUpdate: {
+                NativeQuitPreparation(hasUnsavedChanges: false, isCurrent: { true },
+                    freeze: { true }, cancel: { cancelled = true },
+                    drain: { drained = true; return true },
+                    quiesce: { quiesced = true; return true })
+            }, prepare: { nil })
+        coordinator.register(id: id(2), owner: unsafe,
+            prepareForUpdate: { nil }, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
+            reply: { _ in XCTFail("Preflight refusal is synchronous") }), .terminateCancel)
+        XCTAssertTrue(cancelled)
+        XCTAssertFalse(quiesced)
+        XCTAssertFalse(drained)
+        XCTAssertEqual(coordinator.errorMessage, "A workspace is busy. Try the update again.")
+    }
+
+    func testUpdateAllowsOnlyIndependentTerminalDisappearanceDuringReviewAndSaveAll() async {
+        for exitDuringSave in [false, true] {
+            let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+            let fileID = UUID(), terminalID = UUID()
+            var fileDirty = exitDuringSave, terminalRunning = true
+            var fileSaves = 0, terminalStops = 0
+            let file = NativeUpdateRestartItem(id: fileID, kind: .file, name: "Draft", detail: "Project",
+                perform: {
+                    fileSaves += 1
+                    fileDirty = false
+                    if exitDuringSave { terminalRunning = false }
+                    return true
+                })
+            let terminal = NativeUpdateRestartItem(id: terminalID, kind: .terminal,
+                name: "Terminal", detail: "shell", perform: {
+                    terminalStops += 1; terminalRunning = false; return true
+                })
+            let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Wrong review") },
+                presentUpdate: prompt.present)
+            coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+                NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                    freeze: { true }, cancel: {}, drain: { true },
+                    updateItems: { (fileDirty ? [file] : []) + (terminalRunning ? [terminal] : []) })
+            }, prepare: { nil })
+            XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: replies.receive), .terminateLater)
+            await prompt.waitForPresentation()
+            if !exitDuringSave { terminalRunning = false }
+            prompt.callbacks[0](.saveAllAndRestart)
+            await assertReply(replies, equals: true)
+            XCTAssertEqual(fileSaves, exitDuringSave ? 1 : 0)
+            XCTAssertEqual(terminalStops, 0)
+        }
+    }
+
+    func testFailedItemKeepsUpdateReviewOpenWithInlineErrorAndRestartAnyway() async {
+        let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+        let itemID = UUID()
+        var attempts = 0
+        let item = NativeUpdateRestartItem(id: itemID, kind: .file, name: "Draft", detail: "Project",
+            perform: { attempts += 1; return false })
+        let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Wrong review") },
+            presentUpdate: prompt.present)
+        coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                freeze: { true }, cancel: {}, drain: { true }, updateItems: { [item] })
+        }, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation()
+        prompt.callbacks[0](.perform(itemID))
+        await prompt.waitForPresentation(count: 2)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(coordinator.updateReviewError,
+            "Could not save or stop that item. Try again or choose Restart Anyway.")
+        XCTAssertTrue(replies.values.isEmpty)
+        prompt.callbacks[1](.restartAnyway)
+        await assertReply(replies, equals: true)
+    }
+
+    func testUnapprovedFileDisappearanceRejectsUpdateReview() async {
+        let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()
+        var dirty = true
+        let item = NativeUpdateRestartItem(id: UUID(), kind: .file, name: "Draft", detail: "Project",
+            perform: { XCTFail("Unapproved Save must not run"); return false })
+        let coordinator = NativeQuitCoordinator(present: { _, _ in XCTFail("Wrong review") },
+            presentUpdate: prompt.present)
+        coordinator.register(id: id(1), owner: owner, prepareForUpdate: {
+            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                freeze: { true }, cancel: {}, drain: { true }, updateItems: { dirty ? [item] : [] })
+        }, prepare: { nil })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: replies.receive), .terminateLater)
+        await prompt.waitForPresentation()
+        dirty = false
+        prompt.callbacks[0](.saveAllAndRestart)
+        await assertReply(replies, equals: false)
+        XCTAssertEqual(coordinator.errorMessage, "Work changed. Review it and try the update again.")
+    }
+
     func testCommitCloseWaitsForEveryOwnerAndNeverRunsAfterRefusal() async {
         for success in [false, true] {
             let first = QuitOwner(), second = QuitOwner(), replies = QuitReplies()
@@ -615,6 +819,25 @@ private final class QuitPrompt {
         await withCheckedContinuation { waits.append((count, $0)) }
     }
     func answer(_ answer: Bool, index: Int = 0) { callbacks[index](answer ? .dontSave : .cancel) }
+}
+
+@MainActor
+private final class UpdatePrompt {
+    var items: [[NativeUpdateRestartItem]] = []
+    var callbacks: [@MainActor (NativeUpdateRestartDecision) -> Void] = []
+    private var waits: [(Int, CheckedContinuation<Void, Never>)] = []
+    func present(_ id: UUID, items: [NativeUpdateRestartItem],
+                 completion: @escaping @MainActor (NativeUpdateRestartDecision) -> Void) {
+        self.items.append(items)
+        callbacks.append(completion)
+        let ready = waits.filter { callbacks.count >= $0.0 }
+        waits.removeAll { callbacks.count >= $0.0 }
+        ready.forEach { $0.1.resume() }
+    }
+    func waitForPresentation(count: Int = 1) async {
+        if callbacks.count >= count { return }
+        await withCheckedContinuation { waits.append((count, $0)) }
+    }
 }
 
 @MainActor

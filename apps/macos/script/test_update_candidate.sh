@@ -88,6 +88,43 @@ fixture() {
   updater_target "$version" "$new_build"
   installer_previous_identity=""
 }
+
+# Stage from a real mounted image. A decoy app behind the shortcut makes
+# following the sibling link fail the updater's exactly-one-app check.
+(
+  fixture applications-shortcut
+  work="$case_root/work"
+  payload="$case_root/source"
+  shortcut_target="$case_root/shortcut-target"
+  /bin/mkdir -p "$payload" "$shortcut_target/Decoy.app"
+  /bin/mv "$work/Fusion.app" "$payload/Fusion.app"
+  printf 'outside the image\n' > "$shortcut_target/sentinel"
+  /bin/ln -s "$shortcut_target" "$payload/Applications"
+  /usr/bin/hdiutil create -fs HFS+ -format UDZO -volname Fusion-Shortcut-Test \
+    -srcfolder "$payload" "$work/update.dmg" >/dev/null
+  size="$(/usr/bin/stat -f '%z' "$work/update.dmg")"
+  digest="$(/usr/bin/shasum -a 256 "$work/update.dmg")"
+
+  updater_native() {
+    [[ "$1" == --mount-active && "$2" == "$work/mount" ]] || return 2
+    /sbin/mount | /usr/bin/grep -F " on $2 (" >/dev/null
+  }
+  updater_pin_resources() { :; }
+  eval "$(declare -f updater_verify_candidate | /usr/bin/sed '1s/updater_verify_candidate/fixture_real_verify_candidate/')"
+  updater_verify_candidate() {
+    if [[ "$1" == "$work/mount/Fusion.app" ]]; then
+      [[ -L "$work/mount/Applications" && "$(/usr/bin/readlink "$work/mount/Applications")" == "$shortcut_target" ]] ||
+        packaging_fail "fixture image is missing the Applications symlink"
+    fi
+    fixture_real_verify_candidate "$@"
+  }
+  updater_verify "$work" "$version" "$new_build" "$size" "${digest%% *}"
+  /usr/bin/diff -qr "$payload/Fusion.app" "$work/Fusion.app"
+  [[ ! -e "$work/Applications" && ! -L "$work/Applications" && ! -e "$work/Decoy.app" ]]
+  [[ "$(cat "$shortcut_target/sentinel")" == 'outside the image' ]]
+  printf 'PASS updater stages only Fusion.app from an image with an Applications symlink\n'
+)
+
 fixture metadata
 updater_verify_candidate "$case_root/work/Fusion.app" > "$case_root/valid.log"
 refused old-build updater_verify_candidate "$FUSION_INSTALL_PATH"

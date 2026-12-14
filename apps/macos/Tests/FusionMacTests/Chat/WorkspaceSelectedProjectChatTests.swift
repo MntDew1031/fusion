@@ -613,7 +613,7 @@ private actor SelectedProjectProfile: NativeDeviceProfileProviding {
 
 /// Reuses the established metadata fixture, substituting the actual disposable
 /// root identity. Agent reads still go through the real newly granted host.
-private actor SelectedProjectMetadataAccess: ProjectAccessServing {
+actor SelectedProjectMetadataAccess: ProjectAccessServing {
     let base: RecoveryAccessStub
     private var rememberedProjects: [String: (url: URL, allowsAgentReading: Bool)] = [:]
     private var projectURLs: [ProjectGrantID: URL] = [:]

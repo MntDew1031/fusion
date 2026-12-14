@@ -6,6 +6,87 @@ import XCTest
 
 @MainActor
 final class Native75CSendSettlementTests: XCTestCase {
+    func test77FOneQueuedSendAfterInvalidToolFailureCompactsThroughLoopbackAndContinues() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/Fusion77F-compact-loopback-" + UUID().uuidString,
+            isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let profile = SettlementProfile()
+        let library = NativeChatLibraryService(ownerID: profile.owner, profile: profile,
+            storage: NativeChatFolderThreadStorage(rootURL: root, owner: profile.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        // Between the independently resolved conversation and summary budgets:
+        // this requires one summary, without manufacturing a summary-limit failure.
+        let partial = String(repeating: "Synthetic inspection evidence. ", count: 900)
+        let server = try await SettlementServer { _, index in
+            index == 1 ? partial : "Loopback compacted answer"
+        }
+        let runtime = SettlementRuntime(url: server.url, previous: .normal,
+            failFirstToolRequest: true, holdingSummaries: true)
+        defer { server.stop(); runtime.releaseCleanup(); runtime.releaseHeldResponses() }
+        let model = NativeModelConfiguration(provider: .init(kind: .litellm, providerId: "litellm",
+            modelId: "synthetic", baseUrl: server.url.deletingLastPathComponent().absoluteString),
+            contextCapacity: .init(limit: 16_384, provenance: .manual))
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: model.provider,
+            chatConfiguration: { model })
+        workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library); workspace.selectChat(threadID: thread.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: workspace.layout.focusedPaneID))
+        pane.draft = "Inspect synthetic source"
+        try await eventually { pane.canSend }
+        workspace.sendChat(from: pane.paneID)
+        try await eventually("failed request awaits cleanup") {
+            !pane.isRunning && library.runtimeCleanupState(threadID: thread.id) == .pending
+        }
+        let failed = try XCTUnwrap(library.thread(id: thread.id))
+        XCTAssertEqual(failed.executions.last?.failureCode, .toolArgumentsInvalid)
+        XCTAssertEqual(failed.responseStates.last?.content, partial)
+        XCTAssertEqual(server.prompts, ["Inspect synthetic source"])
+
+        let draft = "  Continue the exact loopback review.\n"
+        let attachments = try NativeComposerAttachment.admittingProjectText(name: "fixture.txt",
+            bytes: Data("Exact loopback attachment".utf8), existing: [])
+        pane.draft = draft; pane.restoreComposerAttachments(attachments)
+        workspace.sendChat(from: pane.paneID) // the only follow-up Send
+        XCTAssertEqual(pane.draft, draft)
+        XCTAssertEqual(pane.composerAttachments, attachments)
+        XCTAssertNotNil(pane.queuedSendMessage)
+        XCTAssertEqual(server.prompts.count, 1)
+        runtime.releaseCleanup()
+        try await eventually("summary reached the local server") { runtime.heldResponseCount == 1 }
+        XCTAssertEqual(runtime.requests.last?.inferenceProfile, .contextSummary)
+        XCTAssertEqual(pane.compactionStatus, .compacting)
+        XCTAssertEqual(pane.draft, draft)
+        XCTAssertEqual(pane.composerAttachments, attachments)
+        XCTAssertEqual(library.thread(id: thread.id), failed)
+        runtime.releaseHeldResponses()
+        try await eventually("same Send admitted the continued answer") {
+            !pane.isRunning && library.canStartRun(threadID: thread.id) && server.prompts.count == 3
+        }
+        XCTAssertNil(pane.errorMessage)
+        let requests = runtime.requests
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests.filter { $0.inferenceProfile == .contextSummary }.count, 1)
+        XCTAssertEqual(server.prompts, requests.map(\.prompt))
+        let continued = try XCTUnwrap(requests.last)
+        XCTAssertNil(continued.inferenceProfile)
+        XCTAssertEqual(continued.prompt, draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(continued.attachments.map(\.bytes), [Data("Exact loopback attachment".utf8)])
+        let policy = try XCTUnwrap(continued.contextPolicy)
+        let inputBytes = continued.history.reduce(continued.prompt.utf8.count) { $0 + $1.content.utf8.count }
+        XCTAssertLessThanOrEqual((inputBytes + 3) / 4, policy.capacityTokens - policy.outputReserveTokens)
+        XCTAssertEqual(library.threads.map(\.id), [thread.id])
+        let saved = try XCTUnwrap(library.thread(id: thread.id))
+        XCTAssertEqual(saved.executions.first, failed.executions.first)
+        XCTAssertEqual(saved.responseStates.first?.content, partial)
+        XCTAssertEqual(saved.messages.filter { $0.content == continued.prompt }.count, 1)
+        XCTAssertEqual(saved.messages.last?.content, "Loopback compacted answer")
+        XCTAssertNotNil(library.folderRollingCheckpoints[thread.id])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
     func test75MRetryImmediatelyAfterStopQueuesExactlyOnceOnItsChat() async throws {
         let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
         defer { server.stop(); runtime.releaseCleanup() }
@@ -355,14 +436,20 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
     private let url: URL
     private let previous: Previous
     private let holdingFirstRequests: Int
+    private let failFirstToolRequest: Bool
+    private let holdingSummaries: Bool
+    private var capturedRequests: [NativeRuntimeGenerateRequest] = []
+    var requests: [NativeRuntimeGenerateRequest] { lock.withLock { capturedRequests } }
     private var heldResponses: [String: (AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation, String)] = [:]
     var heldResponseCount: Int { lock.withLock { heldResponses.count } }
     private var sequence = 0
     private var projectRequests: [String: (String, NativeWorkspaceToolHandler)] = [:]
     private var cleanupState: NativeRuntimeCleanupState = .pending
     private var streams: [String: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation] = [:]
-    init(url: URL, previous: Previous, holdingFirstRequests: Int = 0) {
+    init(url: URL, previous: Previous, holdingFirstRequests: Int = 0,
+         failFirstToolRequest: Bool = false, holdingSummaries: Bool = false) {
         self.url = url; self.previous = previous; self.holdingFirstRequests = holdingFirstRequests
+        self.failFirstToolRequest = failFirstToolRequest; self.holdingSummaries = holdingSummaries
     }
     func releaseHeldResponses() {
         let responses = lock.withLock { let values = Array(heldResponses.values); heldResponses.removeAll(); return values }
@@ -382,6 +469,7 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
     func prepareRun(for request: NativeRuntimeGenerateRequest, toolHandler: NativeWorkspaceToolHandler?,
                     subscriptionBinding: NativeSubscriptionRunBinding?, workspaceBinding: NativeWorkspaceRunBinding?) throws -> NativePreparedRuntimeRun {
         let number = lock.withLock {
+            capturedRequests.append(request)
             if let grant = request.workspace?.grantId, let toolHandler {
                 projectRequests[request.prompt] = (grant, toolHandler)
             }
@@ -390,7 +478,8 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
         }
         let first = number == 1
         return NativePreparedRuntimeRun(requestID: request.requestID,
-            start: { [self] in stream(request, first: first, hold: number <= holdingFirstRequests) },
+            start: { [self] in stream(request, first: first,
+                hold: number <= holdingFirstRequests || (holdingSummaries && request.inferenceProfile == .contextSummary)) },
             cancel: { [self] in lock.withLock { streams.removeValue(forKey: request.requestID) }?.finish(throwing: NativeRuntimeError.cancelled) },
             cleanup: { [self] _ in lock.withLock { !first ? .settled : cleanupState } },
             acknowledge: { [self] in lock.withLock { !first || cleanupState == .settled } })
@@ -406,9 +495,16 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
                     post.httpBody = try JSONSerialization.data(withJSONObject: ["prompt": request.prompt])
                     post.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     let (bytes, _) = try await URLSession.shared.data(for: post)
+                    if first && failFirstToolRequest {
+                        continuation.yield(.delta(String(decoding: bytes, as: UTF8.self)))
+                        throw NativeRuntimeError.runtimeFailure(code: "tool-call-invalid",
+                            message: "Synthetic invalid tool request")
+                    }
                     if hold {
-                        lock.withLock { heldResponses[request.requestID] = (continuation, String(decoding: bytes, as: UTF8.self)) }
-                        continuation.yield(.delta("Partial loopback answer"))
+                        let text = String(decoding: bytes, as: UTF8.self)
+                        let delta = request.inferenceProfile == .contextSummary ? text : "Partial loopback answer"
+                        continuation.yield(.delta(delta))
+                        lock.withLock { heldResponses[request.requestID] = (continuation, text) }
                         return
                     }
                     if first && previous == .tool { continuation.yield(.workspaceToolActivity(toolName: "readFile", path: "fixture.txt", usedCalls: 1, remainingCalls: 9)) }
@@ -431,10 +527,12 @@ private final class SettlementServer: @unchecked Sendable {
     private let listener: NWListener
     private let lock = NSLock()
     private var captured: [String] = []
+    private let reply: @Sendable (String, Int) -> String
     private var port: UInt16 = 0
     var url: URL { URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")! }
     var prompts: [String] { lock.withLock { captured } }
-    init() async throws {
+    init(reply: @escaping @Sendable (String, Int) -> String = { _, _ in "Loopback answer" }) async throws {
+        self.reply = reply
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -469,8 +567,8 @@ private final class SettlementServer: @unchecked Sendable {
             guard head.hasPrefix("POST /v1/chat/completions "),
                   let body = try? JSONSerialization.jsonObject(with: bytes[end.upperBound..<(end.upperBound + length)]) as? [String: String],
                   let prompt = body["prompt"] else { connection.cancel(); return }
-            self.lock.withLock { self.captured.append(prompt) }
-            let reply = "Loopback answer"
+            let index = self.lock.withLock { self.captured.append(prompt); return self.captured.count }
+            let reply = self.reply(prompt, index)
             let response = "HTTP/1.1 200 OK\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n" + reply
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
         }

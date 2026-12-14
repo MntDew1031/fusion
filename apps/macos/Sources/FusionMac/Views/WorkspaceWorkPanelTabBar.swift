@@ -44,9 +44,11 @@ struct WorkspaceWorkPanelTabBar: View {
     }
 
     private func tab(_ pane: PaneInstance) -> some View {
-        HStack(spacing: 0) {
+        let title = workspace.label(for: pane)
+        let isSelected = workspace.layout.workPanel.selectedTabID == pane.id
+        return HStack(spacing: 0) {
             Button { workspace.selectWorkTab(id: pane.id) } label: {
-                Label(workspace.label(for: pane), systemImage: pane.kind.symbol)
+                Label(title, systemImage: pane.kind.symbol)
                     .font(.system(size: Spectrum.TypeSize.control))
                     .lineLimit(1)
                     .padding(.horizontal, 10)
@@ -54,15 +56,15 @@ struct WorkspaceWorkPanelTabBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(workspace.label(for: pane))
-            .accessibilityValue(workspace.layout.workPanel.selectedTabID == pane.id ? "Selected work tab" : "Work tab")
-            .accessibilityAddTraits(workspace.layout.workPanel.selectedTabID == pane.id ? .isSelected : [])
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityValue(isSelected ? "Selected work tab" : "Work tab")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
             .disabled(!workspace.canInteractWithWorkPanel)
-            .help(workspace.canInteractWithWorkPanel ? "Show \(workspace.label(for: pane)) work tab" : workspace.workPanelInteractionMessage)
+            .help(workspace.canInteractWithWorkPanel ? "Show \(title) work tab" : workspace.workPanelInteractionMessage)
             close(pane)
                 .frame(minWidth: 28, minHeight: 30)
         }
-        .background(workspace.layout.workPanel.selectedTabID == pane.id ? Spectrum.selection : .clear,
+        .background(isSelected ? Spectrum.selection : .clear,
                     in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
         .contextMenu {
             Button("Use as Main Pane") { workspace.usePaneAsPrimary(pane.id) }
@@ -74,7 +76,9 @@ struct WorkspaceWorkPanelTabBar: View {
     }
 
     private var overflowSelection: some View {
-        HStack(spacing: 5) {
+        let selected = self.selected
+        let title = selected.map { workspace.label(for: $0) }
+        return HStack(spacing: 5) {
             Menu {
                 ForEach(workspace.layout.workTabs) { pane in
                     Button { workspace.selectWorkTab(id: pane.id) } label: {
@@ -86,13 +90,13 @@ struct WorkspaceWorkPanelTabBar: View {
                     Button("Use as Main Pane") { workspace.usePaneAsPrimary(selected.id) }
                 }
             } label: {
-                Label(selected.map { workspace.label(for: $0) } ?? "Work tabs", systemImage: selected?.kind.symbol ?? "square.stack")
+                Label(title ?? "Work tabs", systemImage: selected?.kind.symbol ?? "square.stack")
                     .lineLimit(1)
             }
             .menuStyle(.borderlessButton)
             .disabled(!workspace.canInteractWithWorkPanel)
             .accessibilityLabel("Work tabs")
-            .accessibilityValue(selected.map { workspace.label(for: $0) } ?? "None")
+            .accessibilityValue(Text(verbatim: title ?? "None"))
             if let selected { close(selected) }
         }
     }
@@ -108,10 +112,11 @@ struct WorkspaceWorkPanelTabBar: View {
     }
 
     private func close(_ pane: PaneInstance) -> some View {
-        Button { workspace.requestClose(pane.id) } label: { Image(systemName: "xmark").font(.caption) }
+        let title = workspace.label(for: pane)
+        return Button { workspace.requestClose(pane.id) } label: { Image(systemName: "xmark").font(.caption) }
             .buttonStyle(.borderless)
-            .accessibilityLabel("Close \(workspace.label(for: pane)) work tab")
-            .help("Close \(workspace.label(for: pane))")
+            .accessibilityLabel(Text(verbatim: "Close \(title) work tab"))
+            .help("Close \(title)")
             .disabled(!workspace.canChangeWorkPanelPresentation)
     }
 }
@@ -119,13 +124,14 @@ struct WorkspaceWorkPanelTabBar: View {
 struct WorkspaceCompactPanelSwitcher: View {
     let workspace: WorkspaceStore
     var body: some View {
+        let isMainSelected = workspace.layout.focusedPaneID == workspace.layout.workPanel.primaryPaneID
         HStack(spacing: 8) {
             Button("Main pane", systemImage: "rectangle") { workspace.focus(workspace.layout.workPanel.primaryPaneID) }
-                .accessibilityValue(workspace.layout.focusedPaneID == workspace.layout.workPanel.primaryPaneID ? "Selected" : "Not selected")
+                .accessibilityValue(isMainSelected ? "Selected" : "Not selected")
             Button("Work panel", systemImage: "sidebar.right") {
                 if let id = workspace.layout.workPanel.selectedTabID { workspace.selectWorkTab(id: id) }
             }
-            .accessibilityValue(workspace.layout.focusedPaneID != workspace.layout.workPanel.primaryPaneID ? "Selected" : "Not selected")
+            .accessibilityValue(isMainSelected ? "Not selected" : "Selected")
             Spacer(minLength: 0)
         }
         .buttonStyle(.borderless)

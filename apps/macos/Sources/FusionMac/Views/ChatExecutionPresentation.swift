@@ -168,7 +168,7 @@ enum ChatSavedFailurePresentation {
         case .providerFailure: NativeRuntimeFailurePresentation.genericFailure
         case .providerFailedWithoutOutput: "Fusion stopped this turn before it received a reply. Retry replaces it in the same chat."
         case .providerFailedWithoutReplayableContext: "Fusion stopped this turn before it received a reply. Attach the original files or notes again and resend here."
-        case .toolArgumentsInvalid: NativeRuntimeFailurePresentation.invalidToolArguments
+        case .toolArgumentsInvalid: NativeRuntimeFailurePresentation.message(code: "tool-call-invalid")
         case .toolInvalidStreak: NativeRuntimeFailurePresentation.invalidToolStreak
         case .userStopped: NativeRuntimeFailurePresentation.userStopped
         case .storageFailure: "Fusion could not save the response. Check the chat storage notice before retrying."

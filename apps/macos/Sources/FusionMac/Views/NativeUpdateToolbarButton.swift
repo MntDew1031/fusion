@@ -1,5 +1,19 @@
 import SwiftUI
 
+struct NativeUpdateProblemLabel: View {
+    let problem: NativeUpdateProblem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: problem.message)
+                .accessibilityIdentifier("fusion.update.problem")
+            Link(problem.downloadTitle, destination: problem.downloadURL)
+                .accessibilityIdentifier("fusion.update.download")
+        }
+        .font(.callout)
+    }
+}
+
 struct NativeUpdateToolbarButton: View {
     let updates: NativeUpdateController
     let ready: NativeUpdateReadyPresentation

@@ -74,6 +74,16 @@ struct WorkspaceRootView: View {
                     .font(.callout)
                     .padding(10)
                 }
+                if let updates, let problem = updates.updateProblem {
+                    HStack(alignment: .top) {
+                        NativeUpdateProblemLabel(problem: problem)
+                        Spacer()
+                        Button("Dismiss update notice", systemImage: "xmark") { updates.dismissUpdateProblem() }
+                            .labelStyle(.iconOnly)
+                            .frame(width: 24, height: 24)
+                    }
+                    .padding(10)
+                }
                 presentationNoticeBanner
                 if chatStorageIsLow, workspace.destination == .chat {
                     NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
@@ -166,6 +176,7 @@ struct WorkspaceRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             deviceServices.chats?.modelUsage?.refreshCalendar()
+            if let updates, !updates.isRestartPending { updates.recheckStagedInstallation() }
         }
         .environment(\.memoryCitationOwner, deviceServices.profileID)
         .environment(\.openMemoryCitation, { request in
@@ -249,6 +260,7 @@ struct WorkspaceRootView: View {
             ChatPortabilityView(request: request) { workspace.selectChat(threadID: $0) }
         }
         .frame(minWidth: 760, minHeight: 540)
+        .modifier(NativeChatNotificationObserver(workspace: workspace))
         .focusedSceneValue(\.workspaceStore, workspace)
         .focusedSceneValue(\.workspaceSidebarVisibility, $sidebarVisibility)
         .background {
@@ -279,7 +291,8 @@ struct WorkspaceRootView: View {
                     }
                 }
             }, onAttachWindow: { window in
-                settingsRouter?.register(window: window, workspace: workspace)
+                settingsRouter?.register(window: window, workspace: workspace,
+                    openWorkspace: { [openWindow] in openWindow(id: "workspace", value: UUID()) })
                 workspace.attachSourceSaveWindow(window)
                 Self.configureWindowChrome(window)
                 WorkspaceSidebarAccessory.install(in: window, visibility: $sidebarVisibility,
@@ -405,6 +418,7 @@ struct WorkspaceRootView: View {
         // Local projects, history and native quit ownership must be ready before
         // a model credential read can wait for macOS authorization.
         workspace.bindChatLibrary(chatServices)
+        settingsRouter?.retryPendingNotificationChat(currentOwnerID: deviceServices.profileID)
         if workspace.projects == nil {
             let projects = projectServices.makeWindow()
             projects.reviewedFileCheckpoints = workspace.projectCheckpoints
@@ -413,7 +427,7 @@ struct WorkspaceRootView: View {
         if quitRegistration == nil, let projects = workspace.projects {
             let registrationID = quitCoordinator.register(id: projects.windowID, owner: workspace,
                 refusalReason: { [weak workspace] in workspace?.nativeQuitRefusalReason },
-                updateRefusalReason: { [weak workspace] in workspace?.updateRestartRefusalReason },
+                prepareForUpdate: { [weak workspace] in workspace?.prepareForNativeUpdate() },
                 prepare: { [weak workspace] in workspace?.prepareForNativeQuit() })
             quitRegistration = QuitRegistration(windowID: projects.windowID, id: registrationID)
             workspace.setTerminalQuitRegistration(registrationID, windowID: projects.windowID)
@@ -463,12 +477,13 @@ struct WorkspaceRootView: View {
     }
 
     private var workspaceNavigationTitle: some View {
-        HStack(spacing: 8) {
+        let title = workspaceContextTitle
+        return HStack(spacing: 8) {
             Image(systemName: "folder")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .help(workspaceFolderName)
-            Text(workspaceContextTitle)
+            Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -476,7 +491,7 @@ struct WorkspaceRootView: View {
                 .frame(maxWidth: 320, alignment: .leading)
         }
         .accessibilityLabel("Workspace")
-        .accessibilityValue(workspaceContextTitle)
+        .accessibilityValue(Text(verbatim: title))
         .accessibilityIdentifier("workspace.titlebar.context")
     }
 
@@ -518,11 +533,12 @@ struct WorkspaceRootView: View {
                 Label("More Workspace Actions", systemImage: "ellipsis").labelStyle(.iconOnly)
             }
             .accessibilityIdentifier("workspace.titlebar.more")
+            let toolsActionTitle = toolsAreVisible ? "Hide Tools" : "Show Tools"
             Button("Tools", systemImage: "sidebar.right", action: toggleTools)
                 .labelStyle(.iconOnly)
                 .disabled(!canUseToolbarTools)
-                .accessibilityLabel(toolsAreVisible ? "Hide Tools" : "Show Tools")
-                .help(toolsAreVisible ? "Hide Tools" : "Show Tools")
+                .accessibilityLabel(Text(verbatim: toolsActionTitle))
+                .help(toolsActionTitle)
                 .accessibilityIdentifier("workspace.titlebar.tools")
         }
     }
@@ -681,6 +697,36 @@ private struct WorkspaceWindowTitleVisibility: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+private struct NativeChatNotificationObserver: ViewModifier {
+    let workspace: WorkspaceStore
+    @Environment(NativeDeviceServices.self) private var deviceServices
+    @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
+    @Environment(\.chatNotifications) private var chatNotifications
+
+    func body(content: Content) -> some View {
+        let reviewAccess = workspace.agentAccess
+        let reviewID = reviewAccess.pendingReview?.id
+            ?? reviewAccess.pendingCommandReview?.id
+            ?? reviewAccess.pendingExternalActionReview?.id
+        content
+            .onChange(of: reviewID) { _, _ in
+                guard let pending = reviewAccess.pendingChatReviewNotification,
+                      let chatNotifications else { return }
+                Task { @MainActor [weak reviewAccess] in
+                    await chatNotifications.notify(kind: .approval, ownerID: pending.ownerID,
+                        threadID: pending.threadID, eventID: pending.id.uuidString.lowercased(),
+                        stillCurrent: { reviewAccess?.pendingChatReviewNotification?.id == pending.id })
+                }
+            }
+            .onChange(of: workspace.notificationSelectedChatIDs) { _, _ in
+                settingsRouter?.retryPendingNotificationChat(currentOwnerID: deviceServices.profileID)
+            }
+            .onChange(of: workspace.hasPendingConfirmation) { _, pending in
+                if !pending { settingsRouter?.retryPendingNotificationChat(currentOwnerID: deviceServices.profileID) }
+            }
     }
 }
 

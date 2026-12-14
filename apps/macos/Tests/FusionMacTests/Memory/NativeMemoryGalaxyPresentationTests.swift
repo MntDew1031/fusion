@@ -168,6 +168,39 @@ import XCTest
         XCTAssertEqual(store.result?.snapshotId, secondResult.snapshotId)
     }
 
+    func testContentChangesCoalesceWithoutCancellingTheCurrentLoad() async throws {
+        let result = try MemoryGalaxyResultV2.decode(Data(fixture().utf8))
+        let loader = SuspendedGalaxyLoader()
+        let store = NativeMemoryGalaxyStore(loader: loader)
+        let initial = store.beginSelection()
+        try await waitForLoad(initial, in: loader)
+        let cancellations = loader.cancellationCount
+
+        store.refresh(afterWrite: true)
+        store.refresh(afterWrite: true)
+        store.refresh(afterWrite: true)
+        XCTAssertEqual(store.selectionGeneration, initial)
+        XCTAssertEqual(loader.started, [initial])
+        XCTAssertEqual(loader.cancellationCount, cancellations)
+
+        loader.finish(result, generation: initial)
+        let replay = initial &+ 1
+        try await waitForLoad(replay, in: loader)
+        XCTAssertEqual(loader.started, [initial, replay])
+        loader.finish(result, generation: replay)
+        try await waitUntilReady(store)
+        XCTAssertEqual(store.selectionGeneration, replay)
+        XCTAssertEqual(loader.started, [initial, replay])
+    }
+
+    private func waitForLoad(_ generation: UInt64, in loader: SuspendedGalaxyLoader) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !loader.started.contains(generation) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = try XCTUnwrap(loader.started.first { $0 == generation }, "Expected load \(generation)")
+    }
+
     func testHostedPartialViewRendersNarrowAndWideInBothAppearances() async throws {
         let result = try MemoryGalaxyResultV2.decode(Data(fixture().utf8))
         let store = NativeMemoryGalaxyStore(loader: FixtureGalaxyLoader(result))
@@ -231,6 +264,7 @@ import XCTest
 
 @MainActor private final class SuspendedGalaxyLoader: NativeMemoryGalaxyLoading {
     private(set) var started = Set<UInt64>()
+    private(set) var cancellationCount = 0
     private var continuations = [UInt64: CheckedContinuation<MemoryGalaxyResultV2, Error>]()
     func load(selectionGeneration: UInt64) async throws -> MemoryGalaxyResultV2 {
         try await withCheckedThrowingContinuation {
@@ -238,7 +272,7 @@ import XCTest
             started.insert(selectionGeneration)
         }
     }
-    func cancel() async {}
+    func cancel() async { cancellationCount += 1 }
     func finish(_ result: MemoryGalaxyResultV2, generation: UInt64) {
         continuations.removeValue(forKey: generation)?.resume(returning: result)
     }

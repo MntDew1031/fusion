@@ -59,8 +59,10 @@ final class NativeMemoryVaultImportTransaction {
     private var retained: String { "retained-" + manifest.token }
     private var journal: String { Self.home + "/import-journal-" + manifest.token + ".json" }
 
-    private static func witnessDirectory(_ url: URL) throws -> AgentWorkspaceDescriptor {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    private static func witnessDirectory(_ url: URL, create: Bool = true) throws -> AgentWorkspaceDescriptor {
+        if create {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
         let fd = try AgentWorkspaceRoot.openAbsoluteDirectory(url.path)
         var s = stat()
         guard fstat(fd.value, &s) == 0, s.st_uid == getuid(), s.st_mode & 0o077 == 0 else {
@@ -313,6 +315,16 @@ final class NativeMemoryVaultImportTransaction {
         self.retentionReady = witness.retentionReady
         self.committed = witness.committed; self.journalBytes = witness.manifest; self.hook = hook
     }
+
+    /// Preparation can leave a private witness before its first vault entry appears.
+    static func hasPendingRecovery(root: AgentWorkspaceRoot, witnessDirectory: URL) throws -> Bool {
+        let local: AgentWorkspaceDescriptor
+        do { local = try Self.witnessDirectory(witnessDirectory, create: false) }
+        catch AgentWorkspaceFailure.unavailable, NativeMemoryVault.Failure.unavailable { return false }
+        let key = root.mutationHash(try identity(root.descriptor)) + ".json"
+        return try ProjectContentPOSIXFileSystem().metadataIfPresent(at: Data(key.utf8), in: local.value) != nil
+    }
+
     static func recover(root: AgentWorkspaceRoot, witnessDirectory: URL, hook: Hook? = nil) throws -> [String] {
         let local = try Self.witnessDirectory(witnessDirectory)
         let key = root.mutationHash(try identity(root.descriptor)) + ".json"

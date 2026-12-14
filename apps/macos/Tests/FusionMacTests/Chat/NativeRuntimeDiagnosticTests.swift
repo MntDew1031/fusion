@@ -3,9 +3,17 @@ import FusionCore
 @testable import FusionMac
 
 final class NativeRuntimeDiagnosticTests: XCTestCase {
+    func test77A2RuntimeReportsOversizedNewestInputPlainly() {
+        let code = "provider-newest-input-too-large"
+        XCTAssertEqual(NativeRuntimeFailurePresentation.message(code: code),
+                       "Your newest message and attachments are too large for this model’s input budget. Shorten them and try again. Your chat history is kept.")
+        XCTAssertEqual(NativeRuntimeFailurePresentation.savedDiagnostic(for:
+            NativeRuntimeError.runtimeFailure(code: code, message: "Untrusted failure"))?.category, .contextExceeded)
+    }
+
     func test75BStopMessagesIdentifyTheActor() {
         XCTAssertEqual(NativeRuntimeFailurePresentation.message(code: "provider-tool-invalid-streak"),
-                       "Fusion stopped this turn: the model sent 3 invalid tool calls in a row.")
+                       "Fusion stopped this turn after the model sent 3 invalid tool calls.")
         XCTAssertEqual(NativeRuntimeFailurePresentation.message(code: "provider-output-budget-overrun"),
                        "The model server sent an invalid response.")
     }

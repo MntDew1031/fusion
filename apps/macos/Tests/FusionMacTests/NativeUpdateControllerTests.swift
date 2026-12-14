@@ -194,7 +194,8 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(download.requestCount, 1)
         XCTAssertNil(updates.readyPresentation)
         XCTAssertNil(updates.lastCheck)
-        XCTAssertEqual(updates.status, "Update check failed. Try again later.")
+        XCTAssertEqual(updates.updateProblem?.message, "Fusion couldn't verify the update.")
+        XCTAssertEqual(updates.updateProblem?.downloadTitle, "Download the update")
 
         try """
         [[ "$1" == --verify && "$(/bin/cat "$2/update.dmg")" == dmg ]] || exit 1
@@ -229,49 +230,49 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(checkController(server: manifest, defaults: suite).lastCheck, recorded)
     }
 
-    func testUpdateQuitPassesThroughActiveRunAndDialogReasons() async throws {
-        let streaming = "Wait for the active response to finish before restarting to update."
-        let dialog = "A workspace decision is pending. Cancel or resolve its dialog, then try Quit again."
+    func testUpdateQuitRefusesUnsafeExactPreparation() async throws {
         let owner = NSObject()
         let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refused update must not enter review") }
-        var runIsActive = true
         coordinator.register(id: UUID(), owner: owner,
-            refusalReason: { dialog }, updateRefusalReason: { runIsActive ? streaming : nil },
-            prepare: { XCTAssertFalse(runIsActive); return nil })
-        for reason in [streaming, dialog] {
-            XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
-                prepareToAccept: { XCTFail("Must not launch updater"); return false },
-                reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
-            XCTAssertEqual(coordinator.errorMessage, reason)
-            runIsActive = false
-        }
-    }
-
-    func testUpdateQuitRefusesUnsavedWorkBeforeReviewOrDrain() async {
-        let owner = NSObject()
-        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Update must leave unsaved work open") }
-        var cancelled = false
-        coordinator.register(id: UUID(), owner: owner, prepare: {
-            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
-                freeze: { XCTFail("Must not freeze unsaved work"); return false },
-                cancel: { cancelled = true }, drain: { XCTFail("Must not drain"); return false })
-        })
+            refusalReason: { "Ordinary Quit refusal" },
+            prepareForUpdate: { nil },
+            prepare: { XCTFail("Unsafe update preparation must not fall back"); return nil })
         XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
             prepareToAccept: { XCTFail("Must not launch updater"); return false },
             reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
-        XCTAssertEqual(coordinator.errorMessage, "Save your unsaved work before restarting to update.")
-        XCTAssertEqual(coordinator.state, .idle)
-        XCTAssertTrue(cancelled)
+        XCTAssertEqual(coordinator.errorMessage, "A workspace is busy. Try the update again.")
+    }
+
+    func testUpdateQuitWithOnlyUnsentChatDraftDrainsWithoutReview() async {
+        let owner = NSObject()
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Chat draft alone does not need update review") }
+        var cancelled = false, frozen = false, drained = false
+        coordinator.register(id: UUID(), owner: owner, prepare: {
+            NativeQuitPreparation(hasUnsavedChanges: true, isCurrent: { true },
+                freeze: { frozen = true; return true },
+                cancel: { cancelled = true }, drain: { drained = true; return true })
+        })
+        let accepted = expectation(description: "update close accepted")
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
+            prepareToAccept: { true },
+            reply: { value in XCTAssertTrue(value); accepted.fulfill() }), .terminateLater)
+        await fulfillment(of: [accepted], timeout: 2)
+        XCTAssertTrue(frozen)
+        XCTAssertTrue(drained)
+        XCTAssertFalse(cancelled)
     }
 
     func testDuplicateNativeQuitPreservesPendingUpdate() async throws {
         let suiteName = "FusionUpdateTest-\(UUID())"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let root = FileManager.default.temporaryDirectory
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FusionUpdateTest-\(UUID())")
+        let app = root.appendingPathComponent("Fusion.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
         let manifest = try NativeUpdateFeed.parse(Data(#"{"version":"1.2.3","build":999999,"dmg_url":"https://example.com/update.dmg","dmg_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dmg_size":1,"minimum_macos":"14.0","release_notes":"Ready"}"#.utf8))
         let updates = NativeUpdateController(feed: NativeUpdateFeed(), feedURL: nil,
-            installedAppURL: root, stagingParent: root, updaterScript: nil, defaults: suite, terminate: {})
+            installedAppURL: app, stagingParent: root, updaterScript: nil, defaults: suite, terminate: {})
         let delegate = NativeApplicationDelegate()
         delegate.updateController = updates
         let owner = NSObject()
@@ -318,6 +319,7 @@ final class NativeUpdateControllerTests: XCTestCase {
         let app = root.appendingPathComponent("Fusion.app")
         let installedScript = app.appendingPathComponent("Contents/Resources/Updater/script/update_candidate.sh")
         let stagedScript = work.appendingPathComponent("Updater/script/update_candidate.sh")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: stagedScript.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "#!/bin/bash\nexit 0\n".write(to: stagedScript, atomically: true, encoding: .utf8)
         let manifest = try NativeUpdateFeed.parse(Data(#"{"version":"1.2.3","build":999999,"dmg_url":"https://example.com/update.dmg","dmg_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dmg_size":1,"minimum_macos":"14.0","release_notes":"Ready"}"#.utf8))
@@ -363,11 +365,18 @@ final class NativeUpdateControllerTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         let arguments = try String(contentsOf: receipt, encoding: .utf8).split(separator: "\n").map(String.init)
-        XCTAssertEqual(arguments, ["--apply", work.path, "1.2.3", "999999", String(ProcessInfo.processInfo.processIdentifier)])
-        XCTAssertEqual(NativeUpdateController.consumeRestartTarget(defaults: suite, version: "1.2.3", build: 999999),
-                       "1.2.3")
-        XCTAssertNil(NativeUpdateController.consumeRestartTarget(defaults: suite, version: "1.2.3", build: 999999))
-
+        let target = try XCTUnwrap(suite.dictionary(forKey: NativeUpdateRestartResult.targetKey))
+        let attempt = try XCTUnwrap(target["attempt"] as? String)
+        XCTAssertEqual(UUID(uuidString: attempt)?.uuidString.lowercased(), attempt)
+        XCTAssertEqual(arguments, ["--apply", work.path, "1.2.3", "999999",
+                                   String(ProcessInfo.processInfo.processIdentifier), attempt])
+        let relaunched = NativeUpdateController(feed: NativeUpdateFeed(), feedURL: nil,
+            installedAppURL: app, stagingParent: root, updaterScript: installedScript, defaults: suite,
+            currentBuild: 999999, currentVersion: "1.2.3", terminate: {})
+        XCTAssertEqual(relaunched.takeUpdatedVersion(), "1.2.3")
+        XCTAssertNil(relaunched.takeUpdatedVersion())
+        XCTAssertNil(relaunched.updateProblem)
+        XCTAssertNil(suite.dictionary(forKey: NativeUpdateRestartResult.targetKey))
     }
 
     func testRejectedRestartKeepsStageAndCannotLaunchHandoff() async throws {

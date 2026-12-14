@@ -194,12 +194,41 @@ final class WorkspaceTerminalStore {
         let captured = registry?.capture(paneIDs: paneIDs)
         // Exited is final for this exact generation. This skips only the live
         // job prompt; actual actor settlement still gates drain and removal.
-        let needsReview = captured?.bindings.contains { binding in
-            if binding.sshHostID != nil, registry?.failedBeforeOwningSession(paneID: binding.paneID) == true { return false }
-            guard let renderer = renderers[binding.paneID], renderer.identity == binding.identity else { return true }
-            return renderer.state != .exited
-        } ?? false
+        let needsReview = captured?.bindings.contains(where: needsStopReview) ?? false
         return Receipt(storeID: storeID, registry: captured, requiresStopReview: needsReview)
+    }
+
+    private func needsStopReview(_ binding: WorkspaceTerminalRegistry.Binding) -> Bool {
+        if binding.sshHostID != nil, registry?.failedBeforeOwningSession(paneID: binding.paneID) == true { return false }
+        guard let renderer = renderers[binding.paneID], renderer.identity == binding.identity else { return true }
+        return renderer.state != .exited
+    }
+
+    func terminalsForUpdate(_ receipt: Receipt) -> [WorkspaceTerminalRegistry.Binding] {
+        guard matches(receipt) else { return [] }
+        return receipt.registry?.bindings.filter {
+            registry?.failedBeforeOwningSession(paneID: $0.paneID) != true && needsStopReview($0)
+        } ?? []
+    }
+
+    func sessionForUpdate(_ binding: WorkspaceTerminalRegistry.Binding) -> NativeTerminalSession? {
+        try? registry?.session(for: binding)
+    }
+
+    func stopForUpdate(_ binding: WorkspaceTerminalRegistry.Binding, receipt: Receipt) async -> Bool {
+        guard hold == nil, !permanentlyClosed, !hasMarkedText, matches(receipt),
+              receipt.registry?.bindings.contains(binding) == true, let registry else { return false }
+        do {
+            var status = try await registry.stop(binding: binding)
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !status.isSettled, status.session?.state != .ownershipUnknown, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+                guard matches(receipt) else { return false }
+                status = try await registry.status(for: binding)
+            }
+            adoptRenderers()
+            return status.isSettled && matches(receipt)
+        } catch { return false }
     }
 
     func matches(_ receipt: Receipt) -> Bool {

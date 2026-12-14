@@ -58,7 +58,7 @@ final class WorkspaceStore {
     @ObservationIgnored private var composerTargets: [UUID: ComposerTarget] = [:]
     @ObservationIgnored private var composerDrafts: [WorkspaceComposerDraft] = []
     @ObservationIgnored private var composerAttachmentsByThread: [UUID: [NativeComposerAttachment]] = [:]
-    @ObservationIgnored private var restoredMissingAttachmentThreads: Set<UUID> = []
+    @ObservationIgnored private var pendingAttachmentSnapshots: [UUID: Data] = [:]
     @ObservationIgnored private var creatingChatPanes: Set<UUID> = []
     var hasPendingChatCreation: Bool { !creatingChatPanes.isEmpty }
     @ObservationIgnored private var ownedNewEmptyChatIDs: Set<UUID> = []
@@ -305,6 +305,23 @@ final class WorkspaceStore {
         guard let library = chatLibrary, let threadID = chat.selectedThreadID,
               library.thread(id: threadID) != nil else { return nil }
         return .init(ownerID: library.ownerID, threadID: threadID)
+    }
+
+    var notificationOwnerID: LocalProfileID? { chatLibrary?.ownerID }
+
+    func canOpenNotificationChat(ownerID: LocalProfileID, threadID: UUID) -> Bool {
+        !isClosed && chatLibrary?.ownerID == ownerID &&
+            chatLibrary?.state == .ready && chatLibrary?.thread(id: threadID) != nil
+    }
+
+    func isShowingNotificationChat(_ threadID: UUID) -> Bool {
+        chatStoreStorage.contains { paneID, chat in
+            chat.selectedThreadID == threadID && isPaneVisible(paneID)
+        }
+    }
+
+    var notificationSelectedChatIDs: Set<UUID> {
+        Set(chatStoreStorage.values.compactMap(\.selectedThreadID))
     }
 
     private(set) var pendingFullAccessConfirmation: FullAccessConfirmationRequest?
@@ -1771,9 +1788,6 @@ final class WorkspaceStore {
         if let restored = presentationSession?.initialPresentation {
             layout = restored.layout.restoringLegacyTaskPanesAsChats()
             composerDrafts = restored.composerDrafts
-            restoredMissingAttachmentThreads = Set(restored.composerDrafts.compactMap {
-                $0.hasAttachments ? $0.threadID : nil
-            })
             retainedEditorDrafts = restored.retainedEditorDrafts
             sceneProjectSelection = restored.projectSelection
             restoredComposerThreads = Dictionary(uniqueKeysWithValues: restored.chatSelections.compactMap {
@@ -2038,16 +2052,28 @@ final class WorkspaceStore {
 #endif
     }
 
-    private func newChatSelection(_ library: NativeChatLibraryService) throws -> @MainActor (UUID) throws -> Void {
+    private func newChatSelection(_ library: NativeChatLibraryService,
+                                  sourceThreadID: UUID? = nil) throws -> @MainActor (UUID) throws -> Void {
         let initializeModel: (@MainActor (UUID) throws -> Void)?
+        let initializeDefault: (@MainActor (UUID) throws -> Void)?
+        let source = sourceThreadID.flatMap { id in
+            library.thread(id: id).map { _ in NativeChatModelSelectionKey(ownerID: library.ownerID, threadID: id) }
+        }
         if let chatModelChoices {
             try chatModelChoices.initializeLibrary(library)
-            initializeModel = try chatModelChoices.prepareNewChat(ownerID: library.ownerID)
-        } else { initializeModel = nil }
+            initializeModel = try chatModelChoices.prepareNewChat(ownerID: library.ownerID,
+                copying: source)
+            initializeDefault = source == nil ? nil : try chatModelChoices.prepareNewChat(
+                ownerID: library.ownerID)
+        } else { initializeModel = nil; initializeDefault = nil }
         let ownerID = library.ownerID
         let mode = chatAccess.projectReads.approvalSettings.mode
-        return { [chatApprovalPreferences] id in
-            try initializeModel?(id)
+        return { [chatApprovalPreferences, weak library] id in
+            if let sourceThreadID, source != nil, library?.thread(id: sourceThreadID) == nil {
+                try initializeDefault?(id)
+            } else {
+                try initializeModel?(id)
+            }
             chatApprovalPreferences.select(mode, for: .init(ownerID: ownerID, threadID: id))
         }
     }
@@ -2476,9 +2502,6 @@ final class WorkspaceStore {
             dismissRunLedger()
             dismissDeckChatExport()
             composerAttachmentsByThread.removeAll()
-            restoredMissingAttachmentThreads = Set(composerDrafts.compactMap {
-                $0.hasAttachments && $0.ownerID == library.ownerID ? $0.threadID : nil
-            })
             ownedNewEmptyChatIDs.removeAll()
         }
         chatAccess.disconnectAll()
@@ -2831,7 +2854,7 @@ final class WorkspaceStore {
             target = focused
         }
         let paneID = target.paneID
-        let project = selectedChatProject
+        let project = requestedPaneID == nil ? nil : selectedChatProject
         let previousThreadID = target.selectedThreadID
         let previousDraftRevision = target.draftRevision
         let previousAttachments = target.composerAttachments
@@ -2849,7 +2872,8 @@ final class WorkspaceStore {
             defer { self?.creatingChatPanes.remove(paneID) }
             guard let self, let target else { return }
             do {
-                let thread = try await library.createThread(project: project, initializeSelection: self.newChatSelection(library))
+                let thread = try await library.createThread(project: project,
+                    initializeSelection: self.newChatSelection(library, sourceThreadID: previousThreadID))
                 guard !self.isClosed, self.chatLibrary === library,
                       self.chatStoreStorage[paneID] === target,
                       self.layout.focusedPaneID == previousFocus,
@@ -2882,7 +2906,8 @@ final class WorkspaceStore {
             defer { self?.creatingChatPanes.remove(paneID) }
             guard let self, let target else { return }
             do {
-                let thread = try await library.createThread(project: project, initializeSelection: self.newChatSelection(library))
+                let thread = try await library.createThread(project: project,
+                    initializeSelection: self.newChatSelection(library, sourceThreadID: previousThreadID))
                 guard !self.isClosed, self.chatStoreStorage[paneID] === target,
                       self.layout.focusedPaneID == paneID, self.destination == .chat,
                       target.selectedThreadID == previousThreadID else {
@@ -3021,7 +3046,6 @@ final class WorkspaceStore {
             target.detachRunningPresentation(preservingWorkspaceAuthority: true)
         guard detached || resumable != nil else {
             target.select(threadID: threadID)
-            restoreComposerAttachments(paneID: id, threadID: threadID)
             if let previousThreadID { cleanupLeftEmptyChat(previousThreadID) }
             return
         }
@@ -3041,14 +3065,7 @@ final class WorkspaceStore {
             ensureChatPanes()
             chatStoreStorage[id]?.preserveComposerPreferences(from: target)
         }
-        restoreComposerAttachments(paneID: id, threadID: threadID)
         if let previousThreadID { cleanupLeftEmptyChat(previousThreadID) }
-    }
-
-    private func restoreComposerAttachments(paneID: UUID, threadID: UUID) {
-        guard let chat = chatStoreStorage[paneID], chat.selectedThreadID == threadID,
-              let attachments = composerAttachmentsByThread[threadID] else { return }
-        chat.replaceComposerAttachments(attachments, generation: chat.selectionGeneration)
     }
 
     var protectedEmptyChatThreadIDs: Set<UUID> {
@@ -4789,6 +4806,7 @@ final class WorkspaceStore {
             chat.composerAttachmentsDidChange = { [weak self] in
                 self?.noteComposerAttachmentsChanged(paneID: id)
             }
+            chat.composerAttachmentAdmission = { [weak self] in self?.canAcceptChatDraftMutation == true }
             chat.inputBlockWillBegin = { [weak self, weak chat] in
                 guard let self, let chat, self.chatStoreStorage[id] === chat else { return }
                 self.clearBrowserInputFocusRequests()
@@ -4839,7 +4857,10 @@ final class WorkspaceStore {
         let rememberLayout = admittedGrantID != nil && projects?.selection?.grantID == admittedGrantID &&
             layout.projectArrangement != projectedProjectLayout
         if rememberLayout { projectedProjectLayout = nil }
+        let attachmentIDs = Set(composerDrafts.compactMap(\.attachmentSnapshotID))
+        pendingAttachmentSnapshots = pendingAttachmentSnapshots.filter { attachmentIDs.contains($0.key) }
         presentationSession.update(layout: layout, chatSelections: selections, composerDrafts: composerDrafts,
+                                   attachmentSnapshots: pendingAttachmentSnapshots,
                                    retainedEditorDrafts: retainedEditorDrafts,
                                    projectSelection: sceneProjectSelection, hasUnrecordedDrafts: !unrecordedComposerPanes.isEmpty,
                                    rememberProjectLayout: rememberLayout)
@@ -4962,21 +4983,28 @@ final class WorkspaceStore {
         return true
     }
 
-    private func rememberComposer(paneID: UUID) {
+    private func rememberComposer(paneID: UUID, attachmentsChanged: Bool = false) {
         guard let chat = chatStoreStorage[paneID], let target = composerTargets[paneID] else {
-            if !(draftStorage[paneID] ?? "").isEmpty { unrecordedComposerPanes.insert(paneID) }
+            if !(draftStorage[paneID] ?? "").isEmpty || chatStoreStorage[paneID]?.composerAttachments.isEmpty == false {
+                unrecordedComposerPanes.insert(paneID)
+            }
             else { unrecordedComposerPanes.remove(paneID) }
             return
         }
         let old = composerDrafts.first { $0.paneID == paneID && $0.ownerID == target.ownerID && $0.threadID == target.threadID }
-        let hasAttachments = !chat.composerAttachments.isEmpty ||
-            target.threadID.flatMap { composerAttachmentsByThread[$0] }?.isEmpty == false ||
-            (old?.hasAttachments == true && target.threadID.map(restoredMissingAttachmentThreads.contains) == true)
+        let attachments = chat.composerAttachments
+        let hasAttachments = !attachments.isEmpty || (!attachmentsChanged && old?.hasAttachments == true)
         do {
+            var snapshotID = attachmentsChanged ? nil : old?.attachmentSnapshotID
+            if presentationSession != nil, snapshotID == nil, !attachments.isEmpty {
+                let id = UUID()
+                pendingAttachmentSnapshots[id] = try NativeComposerAttachment.encodeDraft(attachments)
+                snapshotID = id
+            }
             let record: WorkspaceComposerDraft? = chat.draft.isEmpty && !hasAttachments ? nil : try .init(
                 ownerID: target.ownerID, paneID: paneID, threadID: target.threadID, revision: chat.draftRevision,
                 text: chat.draft, pendingUserMessageID: old?.revision == chat.draftRevision ? old?.pendingUserMessageID : nil,
-                hasAttachments: hasAttachments)
+                hasAttachments: hasAttachments, attachmentSnapshotID: snapshotID)
             composerDrafts.removeAll { $0.paneID == paneID && $0.ownerID == target.ownerID && $0.threadID == target.threadID }
             if let record { composerDrafts.append(record) }
             unrecordedComposerPanes.remove(paneID)
@@ -4988,14 +5016,12 @@ final class WorkspaceStore {
 
     private func noteComposerAttachmentsChanged(paneID: UUID) {
         guard let chat = chatStoreStorage[paneID] else { return }
+        if canAcceptChatDraftMutation { draftRevisions[paneID] = UUID() }
         if let threadID = chat.selectedThreadID {
             if chat.composerAttachments.isEmpty { composerAttachmentsByThread.removeValue(forKey: threadID) }
-            else {
-                composerAttachmentsByThread[threadID] = chat.composerAttachments
-                restoredMissingAttachmentThreads.remove(threadID)
-            }
+            else { composerAttachmentsByThread[threadID] = chat.composerAttachments }
         }
-        rememberComposer(paneID: paneID)
+        rememberComposer(paneID: paneID, attachmentsChanged: true)
         schedulePresentationUpdate()
     }
 
@@ -5031,18 +5057,33 @@ final class WorkspaceStore {
         restoreRememberedProjectAccess(paneID: paneID)
         if missing != nil { errorMessage = "This draft's original chat is unavailable. Its text is retained and will not be sent to another chat." }
         if previous == target { schedulePresentationUpdate(); return }
-        let record = composerDrafts.first { $0.ownerID == target.ownerID && $0.paneID == paneID && $0.threadID == target.threadID }
-        var text = record?.text ?? "", revision = record?.revision ?? UUID()
-        if let record, let messageID = record.pendingUserMessageID, let threadID = record.threadID,
+        var recoveredRecord = composerDrafts.first { $0.ownerID == target.ownerID && $0.paneID == paneID && $0.threadID == target.threadID }
+        var text = recoveredRecord?.text ?? "", revision = recoveredRecord?.revision ?? UUID()
+        if let record = recoveredRecord, let messageID = record.pendingUserMessageID, let threadID = record.threadID,
            let original = library.thread(id: threadID)?.messages.first(where: { $0.id == messageID }),
            original.role == .user,
            original.content.utf8.elementsEqual(record.text.trimmingCharacters(in: .whitespacesAndNewlines).utf8) {
             composerDrafts.removeAll { $0.key == record.key && $0.revision == record.revision }
             text = ""; revision = UUID()
-        } else if record == nil, previous == nil, let existing = draftStorage[paneID] {
+            composerAttachmentsByThread.removeValue(forKey: threadID)
+            recoveredRecord = nil
+        } else if recoveredRecord == nil, previous == nil, let existing = draftStorage[paneID] {
             text = existing; revision = chat.draftRevision
         }
         chat.restoreComposerDraft(text, revision: revision)
+        if missing == nil, let record = recoveredRecord, record.hasAttachments {
+            let data = record.attachmentSnapshotID.flatMap { pendingAttachmentSnapshots[$0] ?? presentationSession?.attachmentSnapshot($0) }
+            if let data, let attachments = try? NativeComposerAttachment.restoreDraft(data, ownerID: target.ownerID) {
+                chat.restoreComposerAttachments(attachments)
+            } else if let threadID = target.threadID, let attachments = composerAttachmentsByThread[threadID],
+                      record.attachmentSnapshotID == nil {
+                chat.restoreComposerAttachments(attachments)
+            } else {
+                chat.queuedSendMessage = "Fusion kept your draft. Attach its files again before sending."
+            }
+        } else if recoveredRecord == nil, let threadID = target.threadID, let attachments = composerAttachmentsByThread[threadID] {
+            chat.restoreComposerAttachments(attachments)
+        }
         var visible = draftStorage
         if text.isEmpty { visible.removeValue(forKey: paneID) } else { visible[paneID] = text }
         replaceDraftStorage(visible)
@@ -5054,7 +5095,8 @@ final class WorkspaceStore {
         guard let target = composerTargets[paneID], target.threadID == nil,
               let record = composerDrafts.first(where: { $0.ownerID == target.ownerID && $0.paneID == paneID && $0.threadID == nil }),
               let moved = try? WorkspaceComposerDraft(ownerID: target.ownerID, paneID: paneID, threadID: threadID,
-                  revision: record.revision, text: record.text, hasAttachments: record.hasAttachments) else { return }
+                  revision: record.revision, text: record.text, hasAttachments: record.hasAttachments,
+                  attachmentSnapshotID: record.attachmentSnapshotID) else { return }
         composerDrafts.removeAll { $0.key == record.key }
         composerDrafts.append(moved)
         // Prevent the selection callback from recreating the old fresh key.
@@ -5072,7 +5114,8 @@ final class WorkspaceStore {
             composerDrafts[index] = try .init(ownerID: submission.ownerID, paneID: paneID,
                 threadID: submission.threadID, revision: submission.revision, text: submission.rawText,
                 pendingUserMessageID: submission.userMessageID,
-                hasAttachments: composerDrafts[index].hasAttachments)
+                hasAttachments: composerDrafts[index].hasAttachments,
+                attachmentSnapshotID: composerDrafts[index].attachmentSnapshotID)
         }
         guard let presentationSession else { return }
         recordPresentation()
@@ -5337,6 +5380,8 @@ final class WorkspaceStore {
         focusedDraftTarget() == nil ? "Save" : "Create File…"
     }
 
+    var swiftFormatAvailability: NativeSwiftFormatAvailability = .shared
+
     var focusedDocumentFormatUnavailableReason: String? {
         guard isPaneVisible(layout.focusedPaneID),
               layout.panes.contains(where: { $0.id == layout.focusedPaneID && $0.kind == .code }),
@@ -5348,7 +5393,8 @@ final class WorkspaceStore {
             return "Finish the current editor action before formatting."
         }
         return NativeDocumentFormatter.unavailableReason(fileName: buffer.displayName,
-                                                        text: buffer.session.document.text)
+                                                        text: buffer.session.document.text,
+                                                        availability: swiftFormatAvailability)
     }
 
     var canFormatFocusedDocument: Bool { focusedDocumentFormatUnavailableReason == nil }
@@ -5848,18 +5894,19 @@ final class WorkspaceStore {
         return true
     }
 
-    var updateRestartRefusalReason: String? {
-        if sideChat?.pane.isRunning == true || chatStoreStorage.values.contains(where: \.isRunning) {
-            return "Wait for the active response to finish before restarting to update."
-        }
-        return nil
-    }
-
     @ObservationIgnored private(set) var nativeQuitRefusalReason: String?
 
     /// Exact process-owned snapshot. Freezing may detach access, so a distinct
     /// post-hold receipt replaces the approved snapshot before the first await.
     func prepareForNativeQuit() -> NativeQuitPreparation? {
+        prepareForNativeQuit(forUpdate: false)
+    }
+
+    func prepareForNativeUpdate() -> NativeQuitPreparation? {
+        prepareForNativeQuit(forUpdate: true)
+    }
+
+    private func prepareForNativeQuit(forUpdate: Bool) -> NativeQuitPreparation? {
         nativeQuitRefusalReason = nil
         if sideChatKeeping {
             nativeQuitRefusalReason = "Fusion is keeping the Side Chat. Try Quit once it finishes."
@@ -5917,6 +5964,17 @@ final class WorkspaceStore {
         var receipt = initial
         var kept = false
         var retiredOnQuit: [WorkspaceRetainedEditorDraft] = []
+        var stoppedForReview = Set<UUID>()
+        func saveForQuit(_ action: PaneChangeAction?) async -> Bool {
+            guard quitReviewID == id, !isSavingUnsavedEditors else { return false }
+            isSavingUnsavedEditors = true
+            defer { isSavingUnsavedEditors = false }
+            guard let saved = await saveEditorsBeforeClosing(receipt, action: action, isCurrent: {
+                self.quitReviewID == id && !self.isClosed && !self.isInputFrozen
+            }) else { return false }
+            receipt = saved
+            return true
+        }
         return NativeQuitPreparation(hasUnsavedChanges: initial.requiresConfirmation,
             isCurrent: { [weak self] in
                 guard let self else { return false }
@@ -5948,7 +6006,7 @@ final class WorkspaceStore {
                 self.isInputFrozen = false; self.quitReviewID = nil
             }, drain: { [weak self] in
                 guard let self, self.quitReviewID == id else { return false }
-                let terminalDrain = await self.terminals.stopAndDrain(initial.terminals, attemptID: id, detachPersistent: true)
+                let terminalDrain = await self.terminals.stopAndDrain(initial.terminals, attemptID: id, detachPersistent: !forUpdate)
                 if !terminalDrain { self.nativeQuitRefusalReason = self.terminals.issue }
                 let gitDrain = await self.git.drain(initial.git, attemptID: id)
                 await self.quickOpen.drainDiscovery()
@@ -5967,6 +6025,13 @@ final class WorkspaceStore {
             }, finish: { [weak self] in _ = self?.finishNativeClose() },
             quiesce: { [weak self] in
                 guard let self, self.quitReviewID == id else { return false }
+                if forUpdate, let session = self.presentationSession {
+                    self.recordPresentation()
+                    guard await session.flush(), self.matches(receipt) else {
+                        self.nativeQuitRefusalReason = "Fusion couldn’t save all drafts for restart. Try Restart to Update again."
+                        return false
+                    }
+                }
                 return await self.terminals.quiesce(initial.terminals, attemptID: id)
             }, cancelQuiescence: { [weak self] in
                 await self?.terminals.release(initial.terminals, attemptID: id)
@@ -5975,21 +6040,12 @@ final class WorkspaceStore {
                     self.recordPresentation()
                     _ = await self.presentationSession?.flush()
                 }
-            }, save: { [weak self] in
-                guard let self, self.quitReviewID == id, !self.isSavingUnsavedEditors else { return false }
-                self.isSavingUnsavedEditors = true
-                defer { self.isSavingUnsavedEditors = false }
-                guard let saved = await self.saveEditorsBeforeClosing(receipt, action: nil, isCurrent: {
-                    self.quitReviewID == id && !self.isClosed && !self.isInputFrozen
-                }) else { return false }
-                receipt = saved
-                return true
-            }, keep: { [weak self] in
+            }, save: { await saveForQuit(nil) }, keep: { [weak self] in
                 guard let self, self.quitReviewID == id, self.matches(receipt) else { return false }
                 kept = await self.keepEditorDrafts()
                 return kept
             }, commitClose: { [weak self] in
-                guard let self, self.quitReviewID == id, !kept else { return }
+                guard let self, self.quitReviewID == id, !kept, !forUpdate else { return }
                 retiredOnQuit = self.retireOpenedKeptDrafts(self.openedEditorDrafts)
                 guard !retiredOnQuit.isEmpty else { return }
                 if await self.presentationSession?.flush() != true {
@@ -5998,6 +6054,38 @@ final class WorkspaceStore {
                     self.recordPresentation()
                     _ = await self.presentationSession?.flush()
                 }
+            }, updateItems: { [weak self] in
+                guard forUpdate, let self, self.quitReviewID == id, self.matches(receipt) else { return [] }
+                let files = receipt.panes.flatMap { pane in
+                    (self.projects?.editors.pane(paneID: pane.id)?.buffers ?? []).filter(\.isModified).map { buffer in
+                        let bufferID = buffer.id
+                        return NativeUpdateRestartItem(id: bufferID, kind: .file,
+                            name: buffer.displayName, detail: self.projectName) {
+                            await saveForQuit(.tab(paneID: pane.id, bufferID: bufferID))
+                        }
+                    }
+                }
+                let terminalRows = self.terminals.terminalsForUpdate(receipt.terminals).compactMap { binding -> NativeUpdateRestartItem? in
+                    guard !stoppedForReview.contains(binding.paneID) else { return nil }
+                    let session = self.terminals.sessionForUpdate(binding)
+                    let name = binding.sshHostID == nil ? "Terminal" : "SSH Terminal"
+                    let project = binding.initialProject?.project?.displayName
+                    let shell = session.map { URL(fileURLWithPath: $0.shellPath).lastPathComponent }
+                    let fallback = shell ?? (binding.sshHostID == nil ? "Starting shell…" : "ssh")
+                    return NativeUpdateRestartItem(id: binding.paneID, kind: .terminal,
+                        name: project.map { "\(name) — \($0)" } ?? name, detail: fallback, readDetail: {
+                            guard let session else { return nil }
+                            let commands = await session.runningCommandNames().sorted()
+                            return commands.isEmpty ? nil : commands.joined(separator: ", ")
+                        }, perform: { [weak self] in
+                            guard let self, self.quitReviewID == id, self.matches(receipt),
+                                  await self.terminals.stopForUpdate(binding, receipt: receipt.terminals),
+                                  self.matches(receipt) else { return false }
+                            stoppedForReview.insert(binding.paneID)
+                            return true
+                        })
+                }
+                return files + terminalRows
             })
     }
 
@@ -6024,7 +6112,7 @@ final class WorkspaceStore {
         let chatDrain = retireAllChatPanes()
         isClosed = true; isInputFrozen = false
         composerAttachmentsByThread.removeAll()
-        restoredMissingAttachmentThreads.removeAll()
+        pendingAttachmentSnapshots.removeAll()
         ownedNewEmptyChatIDs.removeAll()
         linkedGitPrimaryPanel?.cancel(nil)
         linkedGitPrimaryPanel = nil

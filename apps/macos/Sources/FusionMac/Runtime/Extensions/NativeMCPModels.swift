@@ -50,6 +50,12 @@ enum NativeMCPValidation {
     static let responseByteLimit = 262_144
     static let resultByteLimit = 16_384
 
+    static func normalizedServerName(_ value: String) -> String {
+        value.lowercased()
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    }
+
     static func endpoint(_ value: String) throws -> URL {
         guard value.utf16.count <= 2_048, value == value.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.contains("\\"), let parts = URLComponents(string: value),

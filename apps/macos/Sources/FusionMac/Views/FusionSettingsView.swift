@@ -42,8 +42,18 @@ struct FusionSettingsView: View {
     var sshStore: NativeSSHStore? = nil
     var rejectionDiagnostics: NativeClaudeWorkspaceRejectionStore = .shared
     var notificationStatus: @MainActor () async -> UNAuthorizationStatus? = {
+#if FUSION_QA_PROFILE
+        return nil
+#else
         guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
         return await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+#endif
+    }
+    var requestNotificationAuthorization: @MainActor () async -> Void = {
+#if !FUSION_QA_PROFILE
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
+#endif
     }
 
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
@@ -144,7 +154,8 @@ struct FusionSettingsView: View {
         case .connectedServers:
             NativeSSHHostsSheet(store: sshStore ?? .shared)
         case .notifications:
-            NativeNotificationsSettingsView(readStatus: notificationStatus)
+            NativeNotificationsSettingsView(readStatus: notificationStatus,
+                requestAuthorization: requestNotificationAuthorization)
         case .diagnostics:
             NativeDiagnosticsSettingsView(store: rejectionDiagnostics)
 #endif
@@ -258,6 +269,7 @@ private struct NativeUpdatesSettingsSection: View {
                 }
             }
             if let status = updates.status { Text(status).foregroundStyle(.secondary) }
+            if let problem = updates.updateProblem { NativeUpdateProblemLabel(problem: problem) }
             if let available = updates.availablePresentation {
                 Text(available.title)
                     .accessibilityIdentifier("fusion.update.settings.available")
@@ -292,6 +304,9 @@ private struct NativeUpdatesSettingsSection: View {
 
 private struct NativeNotificationsSettingsView: View {
     let readStatus: @MainActor () async -> UNAuthorizationStatus?
+    let requestAuthorization: @MainActor () async -> Void
+    @AppStorage(NativeChatNotificationPreferences.repliesKey) private var completedReplies = true
+    @AppStorage(NativeChatNotificationPreferences.approvalsKey) private var pendingApprovals = true
     @State private var loaded = false
     @State private var status: UNAuthorizationStatus?
 
@@ -299,7 +314,25 @@ private struct NativeNotificationsSettingsView: View {
         Form {
             Section("Notification permission") {
                 Text(authorizationSummary)
-                Text("Manage Fusion notifications in macOS System Settings → Notifications.")
+                if status == .notDetermined {
+                    Button("Allow Notifications") {
+                        Task {
+                            await requestAuthorization()
+                            status = await readStatus()
+                        }
+                    }
+                    .accessibilityIdentifier("settings.notifications.allow")
+                } else if status == .denied {
+                    Text("Manage Fusion notifications in macOS System Settings → Notifications.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Section("Chat notifications") {
+                Toggle("Completed replies", isOn: $completedReplies)
+                    .accessibilityIdentifier("settings.notifications.completedReplies")
+                Toggle("Pending approvals", isOn: $pendingApprovals)
+                    .accessibilityIdentifier("settings.notifications.pendingApprovals")
+                Text("Fusion notifies you while the app is inactive.")
                     .foregroundStyle(.secondary)
             }
         }

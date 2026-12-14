@@ -107,6 +107,33 @@ import Observation
         guard (try? requireCurrent(record, profile: record.profileID)) != nil else { return }
         contentRevisions[record.profileID, default: 0] &+= 1
     }
+
+    /// Only an explicit folder-picker result may create or upgrade write authority.
+    /// Keep a usable grant for the exact same folder so editor leases and citations survive.
+    func rememberPickedFolder(_ url: URL, profile: LocalProfileID, intent: UUID) async throws -> Record {
+        guard isCurrentIntent(intent, profile: profile), url.isFileURL,
+              url.host == nil || url.host == "", url.query == nil, url.fragment == nil else {
+            throw NativeMemoryGalaxyError.cancelled
+        }
+        load(profile)
+        if let current = records[profile], current.version == 2,
+           Data(current.path.utf8) == Data(url.standardizedFileURL.path.utf8),
+           (try? await restoreURL(current, profile: profile)) != nil {
+            guard isCurrentIntent(intent, profile: profile), !Task.isCancelled else {
+                throw NativeMemoryGalaxyError.cancelled
+            }
+            try requireCurrent(current, profile: profile)
+            return current
+        }
+        // Pass the selection itself, never its parent, a common ancestor, or a resolved alias.
+        return try await remember(url, profile: profile, intent: intent, writable: true)
+    }
+
+    /// A picker hint is not a grant and never upgrades a legacy read-only bookmark.
+    func pickerDirectory(_ profile: LocalProfileID) -> URL? {
+        records[profile].map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    }
+
     func remember(_ url: URL, profile: LocalProfileID, intent: UUID, writable: Bool = false) async throws -> Record {
         guard isCurrentIntent(intent, profile: profile), url.isFileURL, url.host == nil || url.host == "",
               url.query == nil, url.fragment == nil, url.path.utf8.count <= 4_096 else { throw NativeMemoryGalaxyError.cancelled }

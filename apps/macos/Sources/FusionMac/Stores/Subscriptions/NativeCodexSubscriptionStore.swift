@@ -777,7 +777,7 @@ final class NativeCodexSubscriptionStore {
                 } else if case .runtimeFailure(NativeCodexChatRuntime.signedOutCode, _, _)? = NativeCodexChatRuntime.failure(error) as? NativeRuntimeError,
                           let self, self.generation == token {
                     // Settings shows this message and the picker shows Not connected.
-                    // Nothing is retried; only Tyler can sign in again.
+                    // Nothing is retried; only example can sign in again.
                     self.fail(token: token, message: "Codex reported that you are signed out. Sign in again to use this subscription.",
                               diagnostic: .init(phase: .reply, category: .authorizationRejected))
                 } else if !runSettled, textStarted || error as? NativeCodexTransportError == .sessionExhausted,

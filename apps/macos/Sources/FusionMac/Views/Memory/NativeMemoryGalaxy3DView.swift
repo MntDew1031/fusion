@@ -4,10 +4,18 @@ import SceneKit
 import SwiftUI
 import simd
 
+struct NativeMemoryGalaxy3DCameraPose: Equatable {
+    var yaw: Float = 0
+    var pitch: Float = 0
+    var distance: Float = 440
+    var target: SIMD3<Float> = .zero
+}
+
 @MainActor struct NativeMemoryGalaxy3DView: View {
     private enum ArrangementPhase { case idle, arranging, ready, cancelled, failed }
     let store: NativeMemoryGalaxyStore
     var reduceMotionOverride: Bool? = nil
+    var isActive = true
     var onSelectNode: ((String) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var effectiveReduceMotion: Bool { reduceMotionOverride ?? reduceMotion }
@@ -57,11 +65,16 @@ import simd
                     showReferences: store.showReferences, showLabels: store.showLabels,
                     colorMode: store.colorMode, folderDepth: store.folderColorDepth,
                     resetGeneration: resetGeneration,
-                    reduceMotion: effectiveReduceMotion, sampler: sampler,
+                    reduceMotion: effectiveReduceMotion, isActive: isActive, sampler: sampler,
+                    cameraPose: store.camera3D?.snapshotID == result.snapshotId ? store.camera3D?.pose : nil,
+                    onCameraChange: { pose in
+                        guard store.result?.snapshotId == result.snapshotId else { return }
+                        store.camera3D = (result.snapshotId, pose)
+                    },
                     onSelect: { id in
                         if let onSelectNode { onSelectNode(id) } else { store.select(id) }
                     })
-                    .id("\(store.selectionGeneration):\(result.snapshotId)")
+                    .id(result.snapshotId)
                     .background(Color(red: 0.012, green: 0.018, blue: 0.035))
                     .accessibilityLabel("3D Memory Galaxy graph; use the adjacent list to navigate notes")
                     .accessibilityAddTraits(.isImage)
@@ -84,7 +97,7 @@ import simd
         }
         .task(id: "\(store.selectionGeneration):\(store.phase == .ready):\(store.result?.snapshotId ?? ""):\(arrangeGeneration):\(effectiveReduceMotion):\(store.forceSpacing.rawValue)") { await arrange() }
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-            fps = sampler.fps
+            if isActive { fps = sampler.fps }
         }
         }
     }
@@ -97,22 +110,24 @@ import simd
     private func arrange() async {
         activeRunToken &+= 1
         workerTask?.cancel(); workerTask = nil
+        let spacing = store.forceSpacing
+        if let result = store.result, let cached = store.layout3DCache,
+           cached.snapshotID == result.snapshotId, cached.layout.spacing == spacing {
+            if generation.identity != result.snapshotId { generation.begin(result.snapshotId) }
+            generation.publish(cached.layout, for: result.snapshotId)
+            progress = 1
+            arrangementPhase = .ready
+            return
+        }
         generation.cancel(); progress = 0; fps = 0
         arrangementPhase = store.result == nil || store.phase != .ready ? .idle : .arranging
         sampler = NativeMemoryGalaxy3DFrameSampler()
         guard store.phase == .ready, let result = store.result else { return }
         let identity = result.snapshotId
         let selection = store.selectionGeneration
-        let spacing = store.forceSpacing
         let attempt = activeRunToken
         let wantsReducedMotion = effectiveReduceMotion
         generation.begin(identity)
-        if let cached = store.layout3DCache, cached.snapshotID == identity, cached.layout.spacing == spacing {
-            generation.publish(cached.layout, for: identity)
-            progress = 1
-            arrangementPhase = .ready
-            return
-        }
         let mailbox = NativeMemoryGalaxy3DPreviewMailbox()
         let worker = Task.detached(priority: .userInitiated) {
             try NativeMemoryGalaxy3DLayout.compute(nodes: result.nodes, edges: result.edges, spacing: spacing,
@@ -456,7 +471,10 @@ private struct NativeMemoryGalaxy3DSceneView: NSViewRepresentable {
     let folderDepth: Int
     let resetGeneration: Int
     let reduceMotion: Bool
+    let isActive: Bool
     let sampler: NativeMemoryGalaxy3DFrameSampler
+    let cameraPose: NativeMemoryGalaxy3DCameraPose?
+    let onCameraChange: (NativeMemoryGalaxy3DCameraPose) -> Void
     let onSelect: (String) -> Void
 
     func makeNSView(context: Context) -> NativeMemoryGalaxy3DSceneKitView {
@@ -465,8 +483,8 @@ private struct NativeMemoryGalaxy3DSceneView: NSViewRepresentable {
         view.backgroundColor = NSColor(calibratedRed: 0.012, green: 0.018, blue: 0.035, alpha: 1)
         view.antialiasingMode = .multisampling2X
         view.autoenablesDefaultLighting = false
-        view.isPlaying = true
-        view.rendersContinuously = true
+        view.isPlaying = isActive
+        view.rendersContinuously = isActive
         view.delegate = sampler
         let camera = SCNNode()
         camera.camera = SCNCamera()
@@ -490,6 +508,9 @@ private struct NativeMemoryGalaxy3DSceneView: NSViewRepresentable {
 
     func updateNSView(_ view: NativeMemoryGalaxy3DSceneKitView, context: Context) {
         view.onSelect = onSelect
+        view.onCameraChange = onCameraChange
+        if view.isPlaying != isActive { view.isPlaying = isActive }
+        if view.rendersContinuously != isActive { view.rendersContinuously = isActive }
         let ids = nodes.map { Data($0.id.utf8) }
         let edgeIDs = edges.map { Data($0.id.utf8) }
         let selectedBytes = selectedID.map { Data($0.utf8) }
@@ -513,7 +534,10 @@ private struct NativeMemoryGalaxy3DSceneView: NSViewRepresentable {
             view.selectedBytes = selectedBytes; view.showFolders = showFolders
             view.showHierarchy = showHierarchy; view.showReferences = showReferences
             view.layoutTick = layout.tick; view.colorMode = colorMode; view.folderDepth = folderDepth
-            if initialGeometry { view.resetCamera() }
+            if initialGeometry {
+                if let cameraPose { view.restoreCamera(cameraPose) }
+                else { view.resetCamera() }
+            }
         }
         view.showLabels = showLabels
         if !showLabels { view.toolTip = nil }
@@ -533,6 +557,7 @@ final class NativeMemoryGalaxy3DSceneKitView: SCNView {
     var colorMode: NativeMemoryGalaxyStore.ColorMode = .cluster
     var folderDepth = 1
     var onSelect: ((String) -> Void)?
+    var onCameraChange: ((NativeMemoryGalaxy3DCameraPose) -> Void)?
     var renderedIDs = [Data]()
     var renderedEdgeIDs = [Data]()
     var hitIDs = [String]()
@@ -548,11 +573,8 @@ final class NativeMemoryGalaxy3DSceneKitView: SCNView {
     var showReferences = true
     var showLabels = true
     var resetGeneration = 0
-    private var yaw: Float = 0
-    private var pitch: Float = 0
     var sceneRadius: Float = 175
-    private var distance: Float = 440
-    private var target = SIMD3<Float>.zero
+    private var cameraPose = NativeMemoryGalaxy3DCameraPose()
     private var lastDrag: NSPoint?
     private var dragTravel: CGFloat = 0
     private var galaxyTrackingArea: NSTrackingArea?
@@ -572,15 +594,20 @@ final class NativeMemoryGalaxy3DSceneKitView: SCNView {
     }
 
     func resetCamera() {
-        yaw = 0; pitch = 0; target = .zero
         cameraFitted = bounds.width > 0 && bounds.height > 0
         let aspect = min(1, max(0.1, Float(bounds.width / max(1, bounds.height))))
-        distance = max(220, sceneRadius * 1.15 / (tan(27.5 * .pi / 180) * aspect))
+        cameraPose = .init(distance: max(220, sceneRadius * 1.15 / (tan(27.5 * .pi / 180) * aspect)))
+        applyCamera()
+    }
+
+    func restoreCamera(_ pose: NativeMemoryGalaxy3DCameraPose) {
+        cameraPose = pose
+        cameraFitted = true
         applyCamera()
     }
 
     func focus(on point: SIMD3<Float>, animated: Bool) {
-        target = point
+        cameraPose.target = point
         SCNTransaction.begin()
         SCNTransaction.animationDuration = animated ? 0.35 : 0
         applyCamera()
@@ -601,15 +628,17 @@ final class NativeMemoryGalaxy3DSceneKitView: SCNView {
 
     func orbit(deltaX: CGFloat, deltaY: CGFloat) {
         manualCameraRevision &+= 1
-        yaw += Float(deltaX) * 0.008
-        pitch = min(1.45, max(-1.45, pitch + Float(deltaY) * 0.008))
+        cameraPose.yaw += Float(deltaX) * 0.008
+        cameraPose.pitch = min(1.45, max(-1.45, cameraPose.pitch + Float(deltaY) * 0.008))
         applyCamera()
     }
 
     private func applyCamera() {
+        let yaw = cameraPose.yaw, pitch = cameraPose.pitch
         let direction = SIMD3<Float>(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
-        pointOfView?.simdPosition = target + direction * distance
-        pointOfView?.simdLook(at: target)
+        pointOfView?.simdPosition = cameraPose.target + direction * cameraPose.distance
+        pointOfView?.simdLook(at: cameraPose.target)
+        onCameraChange?(cameraPose)
     }
 
     override func mouseDown(with event: NSEvent) { lastDrag = convert(event.locationInWindow, from: nil); dragTravel = 0 }
@@ -633,17 +662,18 @@ final class NativeMemoryGalaxy3DSceneKitView: SCNView {
 
     func pan(deltaX: CGFloat, deltaY: CGFloat) {
         manualCameraRevision &+= 1
-        let scale = distance / 550
+        let scale = cameraPose.distance / 550
+        let yaw = cameraPose.yaw, pitch = cameraPose.pitch
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
         let up = SIMD3<Float>(-sin(yaw) * sin(pitch), cos(pitch), -cos(yaw) * sin(pitch))
-        target -= right * Float(deltaX) * scale
-        target -= up * Float(deltaY) * scale
+        cameraPose.target -= right * Float(deltaX) * scale
+        cameraPose.target -= up * Float(deltaY) * scale
         applyCamera()
     }
 
     func zoom(delta: CGFloat) {
         manualCameraRevision &+= 1
-        distance = min(1800, max(35, distance * exp(Float(delta) * 0.012)))
+        cameraPose.distance = min(1800, max(35, cameraPose.distance * exp(Float(delta) * 0.012)))
         applyCamera()
     }
     override func mouseMoved(with event: NSEvent) {

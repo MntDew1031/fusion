@@ -212,6 +212,75 @@ final class NativeMemoryGalaxySessionTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testStaleReadsRetryToStableGraphWithoutFallbackWarning() async throws {
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let io = GalaxyRetryReadFileSystem()
+        io.failNextReads(2, error: NativeMemoryGalaxyError.stale)
+        let session = sourceSession(reader: .init(content: io))
+        try await session.select(root)
+        let result = try await session.load(selectionGeneration: 1)
+        XCTAssertEqual(result.noteCount, 1)
+        XCTAssertEqual(io.readCount, 3)
+        XCTAssertFalse(session.vaultChangedDuringScan)
+        await session.clearSelection()
+        XCTAssertFalse(session.isBusy)
+    }
+
+    @MainActor
+    func testStaleReadsRetainPublishedGraphOnlyForCurrentSelection() async throws {
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let io = GalaxyRetryReadFileSystem()
+        let session = sourceSession(reader: .init(content: io))
+        try await session.select(root)
+        let published = try await session.load(selectionGeneration: 1)
+        io.failNextReads(3, error: NativeMemoryGalaxyError.stale)
+        let retained = try await session.load(selectionGeneration: 2)
+        XCTAssertEqual(retained.snapshotId, published.snapshotId)
+        XCTAssertEqual(io.readCount, 4)
+        XCTAssertTrue(session.vaultChangedDuringScan)
+        // A later stable refresh replaces the retained result and clears warning.
+        let refreshed = try await session.load(selectionGeneration: 3)
+        XCTAssertNotEqual(refreshed.snapshotId, published.snapshotId)
+        XCTAssertFalse(session.vaultChangedDuringScan)
+        await session.clearSelection()
+        XCTAssertFalse(session.isBusy)
+    }
+
+    @MainActor
+    func testReselectingSameURLCannotReusePreviousSelectionGraph() async throws {
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let io = GalaxyRetryReadFileSystem()
+        let session = sourceSession(reader: .init(content: io))
+        try await session.select(root)
+        _ = try await session.load(selectionGeneration: 1)
+        // Even the same URL is a new authority, not a continuation of the cache.
+        try await session.select(root)
+        io.failNextReads(3, error: NativeMemoryGalaxyError.stale)
+        do { _ = try await session.load(selectionGeneration: 1); XCTFail("A previous selection graph leaked") }
+        catch { XCTAssertEqual(error as? NativeMemoryGalaxyError, .stale) }
+        XCTAssertEqual(io.readCount, 4)
+        XCTAssertFalse(session.vaultChangedDuringScan)
+        await session.clearSelection()
+        XCTAssertFalse(session.isBusy)
+    }
+
+    @MainActor
+    func testPermissionFailureCannotRetryOrReturnRetainedGraph() async throws {
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let io = GalaxyRetryReadFileSystem()
+        let session = sourceSession(reader: .init(content: io))
+        try await session.select(root)
+        _ = try await session.load(selectionGeneration: 1)
+        io.failNextReads(3, error: ProjectError.permissionLost)
+        do { _ = try await session.load(selectionGeneration: 2); XCTFail("Permission failure returned a retained graph") }
+        catch { XCTAssertEqual(error as? NativeMemoryGalaxyError, .unavailable) }
+        XCTAssertEqual(io.readCount, 2, "Only stale reads may be retried")
+        XCTAssertFalse(session.vaultChangedDuringScan)
+        await session.clearSelection()
+        XCTAssertFalse(session.isBusy)
+    }
+
     @MainActor private static var unsettledSessions = [NativeMemoryGalaxySession]()
 
     @MainActor private func withLoadedGalaxy(
@@ -236,7 +305,7 @@ final class NativeMemoryGalaxySessionTests: XCTestCase {
         if let failure { throw failure }
     }
 
-    @MainActor private func sourceSession() -> NativeMemoryGalaxySession {
+    @MainActor private func sourceSession(reader: NativeMemoryGalaxySnapshotReader = .init()) -> NativeMemoryGalaxySession {
         var repository = URL(fileURLWithPath: #filePath)
         for _ in 0..<6 { repository.deleteLastPathComponent() }
         let locator = StaticNativeRuntimeExecutableLocator(location: .init(
@@ -244,7 +313,7 @@ final class NativeMemoryGalaxySessionTests: XCTestCase {
             arguments: ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--experimental-strip-types",
                         "--import=./scripts/register-ts-test-loader.mjs", "apps/macos/Runtime/cli.ts"],
             currentDirectoryURL: repository))
-        return NativeMemoryGalaxySession(profileID: LocalProfileID(), windowID: UUID(),
+        return NativeMemoryGalaxySession(profileID: LocalProfileID(), windowID: UUID(), reader: reader,
                                          runtime: NativeMemoryGalaxyRuntime(locator: locator))
     }
 
@@ -323,5 +392,36 @@ private struct GalaxySessionBookmarkScope: SecurityScopedBookmarking {
     func createReadWrite(_ url: URL) throws -> Data { throw NativeMemoryGalaxyError.unsafeRoot }
     func resolve(_ data: Data) throws -> ProjectBookmarkResolution {
         .init(url: URL(fileURLWithPath: String(decoding: data, as: UTF8.self)), isStale: false)
+    }
+}
+
+/// Injects bounded per-file read failures while preserving actual fixture metadata
+/// and descriptor ownership. It never accesses anything outside the test vault.
+private final class GalaxyRetryReadFileSystem: ProjectContentFileSystem, @unchecked Sendable {
+    private let base = ProjectContentPOSIXFileSystem()
+    private let lock = NSLock()
+    private var remainingFailures = 0
+    private var failure: (any Error)?
+    private var count = 0
+    var readCount: Int { lock.withLock { count } }
+    func failNextReads(_ count: Int, error: any Error) {
+        lock.withLock { remainingFailures = count; failure = error }
+    }
+    func metadata(of fd: Int32) throws -> ProjectContentMetadata { try base.metadata(of: fd) }
+    func metadata(at name: Data, in fd: Int32) throws -> ProjectContentMetadata { try base.metadata(at: name, in: fd) }
+    func metadataIfPresent(at name: Data, in fd: Int32) throws -> ProjectContentMetadata? { try base.metadataIfPresent(at: name, in: fd) }
+    func isLocalAPFS(_ fd: Int32) throws -> Bool { try base.isLocalAPFS(fd) }
+    func openDirectory(at name: Data, in fd: Int32) throws -> Int32 { try base.openDirectory(at: name, in: fd) }
+    func openFile(at name: Data, in fd: Int32) throws -> Int32 { try base.openFile(at: name, in: fd) }
+    func close(_ fd: Int32) { base.close(fd) }
+    func read(_ fd: Int32, offset: Int, count: Int) throws -> Data {
+        let failure: (any Error)? = lock.withLock {
+            self.count += 1
+            guard remainingFailures > 0 else { return nil }
+            remainingFailures -= 1
+            return self.failure
+        }
+        if let failure { throw failure }
+        return try base.read(fd, offset: offset, count: count)
     }
 }

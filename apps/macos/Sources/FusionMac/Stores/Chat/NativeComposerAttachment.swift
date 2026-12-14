@@ -61,7 +61,7 @@ struct NativeComposerAttachment: Sendable, Equatable, Identifiable {
         }
     }
 
-    struct MemoryScope: Sendable, Equatable {
+    struct MemoryScope: Codable, Sendable, Equatable {
         let ownerID: LocalProfileID
         let vaultID: UUID
         let path: String
@@ -72,11 +72,60 @@ struct NativeComposerAttachment: Sendable, Equatable, Identifiable {
     let content: Content
     let memory: MemoryScope?
 
-    private init(name: String, content: Content, memory: MemoryScope? = nil) {
-        id = UUID()
+    private init(name: String, content: Content, memory: MemoryScope? = nil, id: UUID = UUID()) {
+        self.id = id
         self.name = name
         self.content = content
         self.memory = memory
+    }
+
+    private struct DraftAttachment: Codable {
+        let id: UUID
+        let name: String
+        let bytes: Data
+        let imageType: String?
+        let memory: MemoryScope?
+    }
+
+    static func encodeDraft(_ attachments: [Self]) throws -> Data {
+        let entries = attachments.map { attachment in
+            switch attachment.content {
+            case .text(let text):
+                DraftAttachment(id: attachment.id, name: attachment.name, bytes: Data(text.utf8),
+                                imageType: nil, memory: attachment.memory)
+            case .image(let bytes, let type):
+                DraftAttachment(id: attachment.id, name: attachment.name, bytes: bytes, imageType: type, memory: nil)
+            }
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        return try encoder.encode(entries)
+    }
+
+    static func restoreDraft(_ data: Data, ownerID: LocalProfileID) throws -> [Self] {
+        let entries = try PropertyListDecoder().decode([DraftAttachment].self, from: data)
+        guard !entries.isEmpty, entries.count <= Limits.maxFiles,
+              Set(entries.map(\.id)).count == entries.count,
+              Set(entries.map { $0.name.lowercased() }).count == entries.count else { throw AdmissionError.tooManyFiles }
+        guard entries.filter({ $0.imageType != nil }).count <= Limits.maxImages,
+              entries.reduce(0, { $0 + $1.bytes.count }) <= Limits.maxTotalBytes else { throw AdmissionError.totalTooLarge }
+        return try entries.map { entry in
+            guard validRelativeName(entry.name) else { throw AdmissionError.invalidName }
+            if let type = entry.imageType {
+                guard entry.memory == nil, imageMediaTypes[fileExtension(entry.name)] == type,
+                      entry.bytes.count <= Limits.maxImageBytes, hasImageSignature(entry.bytes, mediaType: type)
+                else { throw AdmissionError.invalidImage }
+                return .init(name: entry.name, content: .image(entry.bytes, mediaType: type), id: entry.id)
+            }
+            let text = String(decoding: entry.bytes, as: UTF8.self)
+            guard entry.bytes.count <= Limits.maxTextBytes, !entry.bytes.contains(0),
+                  entry.bytes.elementsEqual(text.utf8) else { throw AdmissionError.invalidText }
+            if let scope = entry.memory {
+                guard scope.ownerID == ownerID, validRelativeName(scope.path),
+                      String(scope.path.split(separator: "/").last ?? "") == entry.name else { throw SendError.staleVault }
+            } else if !textExtensions.contains(fileExtension(entry.name)) { throw AdmissionError.unsupportedFormat }
+            return .init(name: entry.name, content: .text(text), memory: entry.memory, id: entry.id)
+        }
     }
 
     var isImage: Bool {

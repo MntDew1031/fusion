@@ -304,7 +304,7 @@ export function WorkspaceSettings({
               <label className="wide"><span>Connection label</span><input required value={connectionDraft.label} onChange={(event) => invalidateConnectionTest({ label: event.target.value })} placeholder="example-compute-5 development" /></label>
               <label className="wide"><span>Host or IP address</span><input required value={connectionDraft.host} onChange={(event) => invalidateConnectionTest({ host: event.target.value })} placeholder="192.0.2.105" autoCapitalize="none" autoCorrect="off" /></label>
               <label><span>SSH port</span><input required inputMode="numeric" min={1} max={65_535} value={connectionDraft.port} onChange={(event) => invalidateConnectionTest({ port: event.target.value })} /></label>
-              <label><span>Username</span><input required value={connectionDraft.username} onChange={(event) => invalidateConnectionTest({ username: event.target.value })} placeholder="tyler" autoCapitalize="none" /></label>
+              <label><span>Username</span><input required value={connectionDraft.username} onChange={(event) => invalidateConnectionTest({ username: event.target.value })} placeholder="example" autoCapitalize="none" /></label>
               <label className="wide"><span>Workspace directory</span><input required value={connectionDraft.rootPath} onChange={(event) => invalidateConnectionTest({ rootPath: event.target.value })} placeholder="/srv/projects/my-app" autoCapitalize="none" /></label>
             </div>
             <fieldset className="ssh-auth-method">

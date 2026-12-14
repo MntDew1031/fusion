@@ -5,6 +5,70 @@ import XCTest
 
 @MainActor
 final class WorkspaceComposerRecoveryTests: XCTestCase {
+    func test77BHiddenRestoredDraftDoesNotBlockRestartToUpdate() async throws {
+        let f = try await ComposerFixture.make()
+        addTeardownBlock { await f.close() }
+        let hidden = try await f.library.createThread(), visible = try await f.library.createThread()
+        f.pane.select(threadID: hidden.id)
+        f.pane.draft = "Unsent in another chat"
+        f.pane.select(threadID: visible.id)
+        let saved = try await f.save()
+        let restarted = try await ComposerFixture.make(owner: f.owner, chats: f.storage.snapshot(f.owner), presentation: saved)
+        addTeardownBlock { await restarted.close() }
+        XCTAssertEqual(restarted.pane.selectedThreadID, visible.id)
+        XCTAssertEqual(restarted.pane.draft, "")
+        let quit = NativeQuitCoordinator { _, _ in XCTFail("An unsent chat does not need restart review") }
+        quit.register(id: UUID(), owner: restarted.workspace, prepareForUpdate: restarted.workspace.prepareForNativeUpdate,
+            prepare: restarted.workspace.prepareForNativeQuit)
+        var accepted: Bool?
+        let result = quit.requestTermination(forUpdate: true) { accepted = $0 }
+        XCTAssertEqual(result, .terminateLater, quit.errorMessage ?? "Restart should proceed")
+        guard result == .terminateLater else { return }
+        try await eventually { accepted != nil }
+        XCTAssertEqual(accepted, true)
+        quit.applicationWillTerminate()
+    }
+
+    func test77BTwoChatDraftsKeepExactAttachmentBytesAcrossRestart() async throws {
+        let f = try await ComposerFixture.make()
+        addTeardownBlock { await f.close() }
+        let first = try await f.library.createThread(), second = try await f.library.createThread()
+        let inputs = [(first.id, "First unsent question", "first.txt", "first \u{301}\r\n"),
+                      (second.id, "Second unsent question", "second.txt", "second\n")]
+        for (threadID, text, name, body) in inputs {
+            f.workspace.selectChat(threadID: threadID)
+            f.pane.draft = text
+            let attachments = try NativeComposerAttachment.admittingProjectText(name: name, bytes: Data(body.utf8), existing: [])
+            f.pane.replaceComposerAttachments(attachments, generation: f.pane.selectionGeneration)
+        }
+        let quit = NativeQuitCoordinator { _, _ in XCTFail("Drafts and attachments do not need restart review") }
+        quit.register(id: UUID(), owner: f.workspace, prepareForUpdate: f.workspace.prepareForNativeUpdate,
+            prepare: f.workspace.prepareForNativeQuit)
+        var accepted: Bool?
+        XCTAssertEqual(quit.requestTermination(forUpdate: true) { accepted = $0 }, .terminateLater)
+        try await eventually { accepted != nil }
+        XCTAssertEqual(accepted, true)
+        quit.applicationWillTerminate()
+        _ = await f.workspace.finishNativeClose()?.value
+        let stored = await f.presentation.load()
+        let saved = try WorkspacePresentationDocument.decode(XCTUnwrap(stored).encoded())
+        let snapshots = await f.presentation.loadComposerAttachments(snapshotIDs: saved.attachmentSnapshotIDs)
+        XCTAssertEqual(snapshots.count, 2)
+        let restarted = try await ComposerFixture.make(owner: f.owner, chats: f.storage.snapshot(f.owner), presentation: saved,
+            attachmentSnapshots: snapshots)
+        addTeardownBlock { await restarted.close() }
+        for (threadID, text, name, body) in inputs {
+            restarted.workspace.selectChat(threadID: threadID)
+            XCTAssertEqual(restarted.pane.draft, text)
+            let attachment = try XCTUnwrap(restarted.pane.composerAttachments.first)
+            XCTAssertEqual(attachment.name, name)
+            guard case .text(let attachmentText) = attachment.content else { return XCTFail("Expected the original text file") }
+            XCTAssertEqual(Array(attachmentText.utf8), Array(body.utf8))
+        }
+        let calls = await restarted.runtime.count()
+        XCTAssertEqual(calls, 0)
+    }
+
     func testChatSwitchAndTwoPanesRestoreIndependentExactDraftsWithoutSend() async throws {
         let f = try await ComposerFixture.make()
         addTeardownBlock { await f.close() }
@@ -441,14 +505,14 @@ private final class ComposerFixture {
 
     static func make(owner: LocalProfileID = LocalProfileID(),
                      chats: NativeChatLibraryDocument? = nil,
-                     presentation: WorkspacePresentationDocument? = nil,
+                     presentation: WorkspacePresentationDocument? = nil, attachmentSnapshots: [UUID: Data] = [:],
                      bindLibrary: Bool = true, loadLibrary: Bool = true) async throws -> ComposerFixture {
         let storage = ComposerChatStorage(chats)
         let library = NativeChatLibraryService(ownerID: owner,
             profile: ComposerProfile(owner, sequence: chats?.mutationReceipts.last?.mutationID.sequence ?? 0),
             storage: storage)
         if loadLibrary { await library.load() }
-        let disk = ComposerPresentationStorage(presentation)
+        let disk = ComposerPresentationStorage(presentation, attachmentSnapshots: attachmentSnapshots)
         let coordinator = WorkspacePresentationCoordinator(ownerID: owner, storage: disk)
         await coordinator.load()
         return try ComposerFixture(owner, storage, library, disk, coordinator.claim(sceneID: nil), bindLibrary: bindLibrary)
@@ -489,13 +553,26 @@ private final class ComposerFixture {
 
 private actor ComposerPresentationStorage: WorkspacePresentationStoring {
     private var stored: WorkspacePresentationDocument?
+    private var attachmentSnapshots: [UUID: Data]
     private var fails = false
-    init(_ document: WorkspacePresentationDocument?) { stored = document }
+    init(_ document: WorkspacePresentationDocument?, attachmentSnapshots: [UUID: Data] = [:]) {
+        stored = document
+        self.attachmentSnapshots = attachmentSnapshots
+    }
     func load() -> WorkspacePresentationDocument? { stored }
+    func loadComposerAttachments(snapshotIDs: Set<UUID>) async -> [UUID: Data] {
+        attachmentSnapshots.filter { snapshotIDs.contains($0.key) }
+    }
     func replace(_ document: WorkspacePresentationDocument, expecting prior: WorkspacePresentationDocument?) throws -> Bool {
+        try replace(document, expecting: prior, composerAttachments: [:])
+    }
+    func replace(_ document: WorkspacePresentationDocument, expecting prior: WorkspacePresentationDocument?,
+                 composerAttachments: [UUID: Data]) throws -> Bool {
         guard !fails else { throw ComposerFixtureFailure.writeRefused }
         guard stored == prior else { return false }
         stored = document
+        attachmentSnapshots.merge(composerAttachments) { existing, _ in existing }
+        attachmentSnapshots = attachmentSnapshots.filter { document.attachmentSnapshotIDs.contains($0.key) }
         return true
     }
     func setFailure(_ value: Bool) { fails = value }

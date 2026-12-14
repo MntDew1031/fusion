@@ -105,6 +105,97 @@ import XCTest
         XCTAssertEqual(headerButton.midY, railButton.midY)
     }
 
+    func test76ANewChatActionsUseChatsWithProjectSelected() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let root = URL(fileURLWithPath: "/private/tmp/Fusion76A-\(UUID())")
+        let folder = root.appendingPathComponent("trail-notes")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let (window, _, workspace, _) = try await hostedSidebar { workspace in
+            workspace.nativeCloseIsProtected = { true }
+            let gates = RecoveryTestGates()
+            let owner = ProjectWindowStore(access: SelectedProjectMetadataAccess(gates: gates),
+                reader: RecoveryReaderStub(label: "76a", gates: gates), budget: ProjectResourceBudget())
+            workspace.projects = owner
+            owner.pickerCompleted(.success([folder]), request: try XCTUnwrap(owner.chooseFolder()))
+            owner.rememberAccess = false
+            owner.confirmConsent()
+            await owner.waitForOpening()
+            XCTAssertEqual(owner.selection?.displayName, "trail-notes", owner.errorMessage ?? "")
+        }
+        defer { window.orderOut(nil); window.close() }
+        let project = try XCTUnwrap(workspace.selectedChatProject)
+        XCTAssertEqual(project.displayName, "trail-notes")
+        let buttons = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "New chat", role: kAXButtonRole)
+            .map { (button: $0, top: try sidebarCleanupAXPosition($0).y) }
+            .sorted { $0.top < $1.top }
+        XCTAssertEqual(buttons.count, 2)
+        let pencil = try XCTUnwrap(buttons.first?.button)
+        let row = try XCTUnwrap(buttons.dropFirst().first?.button)
+        let projectCompose = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+            label: "New chat in trail-notes", role: kAXButtonRole))
+        let newChatCommand = try XCTUnwrap(WorkspaceCommands.commandDeckActions(for: workspace,
+            openSettings: { _ in }, openNewWindow: {}).first { $0.title == "New Chat" && $0.shortcut == "⌘N" })
+        XCTAssertTrue(newChatCommand.isEnabled)
+
+        func press(_ button: AXUIElement) {
+            XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
+        }
+        func selectUsing(_ action: () -> Void) async throws -> NativeChatThreadRecord {
+            action()
+            for _ in 0..<300 where workspace.hasPendingChatCreation {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertFalse(workspace.hasPendingChatCreation)
+            let id = try XCTUnwrap(workspace.focusedChatThreadID)
+            return try XCTUnwrap(workspace.recentChats.first { $0.id == id })
+        }
+        func positionRelativeToChats(of thread: NativeChatThreadRecord) async throws -> CGFloat {
+            for _ in 0..<100 {
+                let rows = try sidebarCleanupMatchingAX(windowTitle: window.title,
+                    label: "Chat: \(thread.title)", role: kAXButtonRole)
+                for row in rows {
+                    var value: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(row, kAXValueAttribute as CFString, &value) == .success,
+                       value as? String == "Current chat" {
+                        let headings = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "Chats")
+                            .map { try sidebarCleanupAXPosition($0) }
+                        // The similarly named rail button lies to the left of the list heading.
+                        let heading = try XCTUnwrap(headings.max { $0.x < $1.x })
+                        return try sidebarCleanupAXPosition(row).y - heading.y
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("The new chat must have a selected sidebar row")
+            throw NativeRuntimeError.timedOut
+        }
+
+        let actions: [(String, () -> Void)] = [("Sidebar pencil", { press(pencil) }),
+            ("Sidebar New chat row", { press(row) }), ("⌘N command", newChatCommand.run)]
+        for (name, action) in actions {
+            let projectChat = try await selectUsing { press(projectCompose) }
+            XCTAssertEqual(projectChat.project, project)
+            let projectY = try await positionRelativeToChats(of: projectChat)
+            XCTAssertLessThan(projectY, 0)
+
+            let chat = try await selectUsing(action)
+            XCTAssertNotEqual(chat.id, projectChat.id, "\(name) must not reuse the project's empty chat")
+            XCTAssertNil(chat.project, "\(name) must create a chat outside the selected project")
+            let chatY = try await positionRelativeToChats(of: chat)
+            XCTAssertGreaterThan(chatY, 0, "\(name) must list the selected chat under Chats")
+        }
+        let current = try XCTUnwrap(workspace.focusedChatThreadID)
+        let reused = try await selectUsing { press(pencil) }
+        XCTAssertEqual(reused.id, current, "New chat can reuse the untouched chat outside the project")
+        _ = try await selectUsing { press(projectCompose) }
+        for _ in 0..<300 where workspace.recentChats.contains(where: { $0.id == current }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(workspace.recentChats.contains { $0.id == current }, "Leaving the untouched chat removes its row")
+    }
+
     func testNonFullSizeWindowKeepsTrafficLightsClearOfFirstControls() async throws {
         let (window, host, _, frames) = try await hostedSidebar(fullSize: false)
         defer { window.orderOut(nil); window.close() }
@@ -167,13 +258,16 @@ import XCTest
 
     private func hostedSidebar(fullSize: Bool = true, sidebarWidth: CGFloat = Spectrum.Metric.sidebarWidth,
                                appearance: NSAppearance.Name = .darkAqua,
-                               minimumTitlebarHeight: CGFloat = 0) async throws -> (NSWindow, NSHostingView<AnyView>, WorkspaceStore, SidebarDesignFrames) {
+                               minimumTitlebarHeight: CGFloat = 0,
+                               configure: (WorkspaceStore) async throws -> Void = { _ in }) async throws
+        -> (NSWindow, NSHostingView<AnyView>, WorkspaceStore, SidebarDesignFrames) {
         let owner = LocalProfileID()
         let library = NativeChatLibraryService(ownerID: owner,
             profile: DesignVisualProfile(owner), storage: NativeChatThreadMemoryStorage())
         await library.load()
         let workspace = WorkspaceStore(makeChatRuntime: { DesignVisualRuntime() })
         workspace.bindChatLibrary(library)
+        try await configure(workspace)
         let frames = SidebarDesignFrames()
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 700, height: 700),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false)

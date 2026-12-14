@@ -7,6 +7,9 @@ protocol WorkspacePresentationStoring: Sendable {
     func loadForStartup(ownerID: LocalProfileID) async throws -> WorkspacePresentationStartup
     func replace(_ document: WorkspacePresentationDocument,
                  expecting prior: WorkspacePresentationDocument?) async throws -> Bool
+    func loadComposerAttachments(snapshotIDs: Set<UUID>) async throws -> [UUID: Data]
+    func replace(_ document: WorkspacePresentationDocument,
+                 expecting prior: WorkspacePresentationDocument?, composerAttachments: [UUID: Data]) async throws -> Bool
 }
 
 struct WorkspacePresentationStartup: Sendable {
@@ -18,6 +21,14 @@ struct WorkspacePresentationStartup: Sendable {
 extension WorkspacePresentationStoring {
     func loadForStartup(ownerID: LocalProfileID) async throws -> WorkspacePresentationStartup {
         .init(document: try await load())
+    }
+
+    func loadComposerAttachments(snapshotIDs: Set<UUID>) async throws -> [UUID: Data] { [:] }
+
+    func replace(_ document: WorkspacePresentationDocument,
+                 expecting prior: WorkspacePresentationDocument?, composerAttachments: [UUID: Data]) async throws -> Bool {
+        guard composerAttachments.isEmpty else { throw WorkspacePresentationStorageError.unavailable }
+        return try await replace(document, expecting: prior)
     }
 }
 
@@ -48,6 +59,20 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
     func load() async throws -> WorkspacePresentationDocument? {
         try io.transaction(create: false) { directory, _ in
             try io.read(.presentation, directory: directory).map(WorkspacePresentationDocument.decode)
+        }
+    }
+
+    func loadComposerAttachments(snapshotIDs: Set<UUID>) async throws -> [UUID: Data] {
+        guard !snapshotIDs.isEmpty else { return [:] }
+        return try io.transaction(create: false) { directory, _ in
+            var result: [UUID: Data] = [:]
+            for id in snapshotIDs {
+                try Task.checkCancellation()
+                do { result[id] = try io.read(.composerAttachments(id), directory: directory) }
+                catch is CancellationError { throw CancellationError() }
+                catch { /* Keep the draft and its missing-attachment warning usable. */ }
+            }
+            return result
         }
     }
 
@@ -219,8 +244,17 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
 
     func replace(_ document: WorkspacePresentationDocument,
                  expecting prior: WorkspacePresentationDocument?) async throws -> Bool {
+        try await replace(document, expecting: prior, composerAttachments: [:])
+    }
+
+    func replace(_ document: WorkspacePresentationDocument,
+                 expecting prior: WorkspacePresentationDocument?, composerAttachments: [UUID: Data]) async throws -> Bool {
         let data = try document.encoded()
         _ = try WorkspacePresentationDocument.decode(data)
+        guard Set(composerAttachments.keys).isSubset(of: document.attachmentSnapshotIDs),
+              composerAttachments.allSatisfy({ $0.value.count <= WorkspaceSnapshotName.composerAttachments($0.key).maximumBytes }) else {
+            throw WorkspacePresentationStorageError.unavailable
+        }
         if let prior {
             guard document.profileID == prior.profileID else { throw WorkspacePresentationStorageError.ownerConflict }
             guard prior.revision < UInt64.max, document.revision == prior.revision + 1 else {
@@ -234,14 +268,56 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
             if let current, current.profileID != document.profileID { throw WorkspacePresentationStorageError.ownerConflict }
             guard current == prior else { return false }
             let backup = try io.read(.drafts, directory: directory)
-            if let backup {
-                guard try WorkspacePresentationDocument.decode(backup).profileID == document.profileID else {
+            let recovery = try backup.map(WorkspacePresentationDocument.decode)
+            if let recovery {
+                guard recovery.profileID == document.profileID else {
                     throw WorkspacePresentationStorageError.ownerConflict
                 }
                 guard current != nil else { throw WorkspacePresentationStorageError.commitUncertain }
             }
-            try io.commit(data, to: .presentation, prior: bytes, directory: directory, lock: lock)
+            let previousIDs = (current?.attachmentSnapshotIDs ?? []).union(recovery?.attachmentSnapshotIDs ?? [])
+            let revalidateReferences = {
+                guard try self.io.read(.presentation, directory: directory) == bytes,
+                      try self.io.read(.drafts, directory: directory) == backup else {
+                    throw WorkspacePresentationStorageError.commitUncertain
+                }
+            }
+            // UUID payloads are immutable. Missing old payloads remain a local warning,
+            // while a newly introduced reference must be backed by verified bytes.
+            let requiredIDs = document.attachmentSnapshotIDs.subtracting(previousIDs).union(composerAttachments.keys)
+            for id in requiredIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                let name = WorkspaceSnapshotName.composerAttachments(id)
+                let existing = try io.read(name, directory: directory)
+                if let payload = composerAttachments[id] {
+                    if let existing {
+                        guard existing == payload else { throw WorkspacePresentationStorageError.unsafeStorage }
+                    } else {
+                        try io.commit(payload, to: name, prior: nil, directory: directory, lock: lock,
+                                      revalidate: revalidateReferences)
+                    }
+                } else if existing == nil { throw WorkspacePresentationStorageError.unavailable }
+            }
+            try io.commit(data, to: .presentation, prior: bytes, directory: directory, lock: lock) {
+                try revalidateReferences()
+                for id in requiredIDs {
+                    guard let stored = try self.io.read(.composerAttachments(id), directory: directory),
+                          composerAttachments[id].map({ $0 == stored }) ?? true else {
+                        throw WorkspacePresentationStorageError.commitUncertain
+                    }
+                }
+            }
             try syncDrafts(document, primary: data, backup: backup, directory: directory, lock: lock)
+            // Keep the preceding generation too: an uncertain earlier publication
+            // or recovery retry must not lose its only attachment payload.
+            guard try io.read(.presentation, directory: directory) == data else {
+                throw WorkspacePresentationStorageError.commitUncertain
+            }
+            let actualRecovery = try io.read(.drafts, directory: directory).map(WorkspacePresentationDocument.decode)
+            guard actualRecovery == nil || actualRecovery?.profileID == document.profileID else {
+                throw WorkspacePresentationStorageError.commitUncertain
+            }
+            let retained = document.attachmentSnapshotIDs.union(previousIDs).union(actualRecovery?.attachmentSnapshotIDs ?? [])
+            try? io.pruneComposerAttachments(keeping: retained, directory: directory, lock: lock)
             return true
         }
     }

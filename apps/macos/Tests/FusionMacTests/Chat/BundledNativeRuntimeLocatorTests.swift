@@ -5,6 +5,86 @@ import XCTest
 @testable import FusionMac
 
 final class BundledNativeRuntimeLocatorTests: XCTestCase {
+    func testvLLMPresetKeepsCustomConnectionUntilExplicitSave() {
+        let saved = NativeModelConnection(kind: .custom,
+            baseURL: "http://127.0.0.1:41001/v1", modelID: "saved-model")
+        var draft = NativeModelSettingsDraft()
+        draft.load(kind: .custom, connections: [saved])
+        draft.apiKey = "test"
+        draft.changePreset(.vllm, connections: [saved])
+
+        XCTAssertEqual(NativeModelSettingsConnectionPreset.pickerCases.filter { $0 == .vllm }.count, 1)
+        XCTAssertEqual(NativeModelSettingsConnectionPreset.vllmToolHelp,
+            "Tools require vLLM to start with --enable-auto-tool-choice --tool-call-parser <parser>.")
+        XCTAssertEqual(draft.preset, .vllm)
+        XCTAssertEqual(draft.kind, .custom)
+        XCTAssertEqual(draft.baseURL, "http://localhost:8000/v1")
+        XCTAssertTrue(draft.modelID.isEmpty)
+        XCTAssertTrue(draft.apiKey.isEmpty)
+        XCTAssertEqual(saved.baseURL, "http://127.0.0.1:41001/v1")
+        XCTAssertFalse(NativeModelSettingsSaveDecision.allowsSave(draft: draft, savedConnection: saved))
+
+        draft.changePreset(.provider(.custom), connections: [saved])
+        XCTAssertEqual(draft.baseURL, saved.baseURL)
+        XCTAssertEqual(draft.modelID, saved.modelID)
+        XCTAssertEqual(draft.preset, .provider(.custom))
+        draft.kind = .litellm
+        XCTAssertEqual(draft.preset, .provider(.litellm))
+    }
+
+    func testvLLMCatalogUsesExistingCustomModelsEndpointOnLoopback() async throws {
+        let server = try await RuntimeLocatorLoopbackServer()
+        defer { server.stop() }
+        let models = try await NativeModelCatalogClient().discoveredModels(
+            kind: NativeModelSettingsConnectionPreset.vllm.kind,
+            baseURL: "http://127.0.0.1:\(server.port)/v1", apiKey: nil)
+        XCTAssertEqual(models.map(\.id), ["fusion-vllm-fixture"])
+        XCTAssertEqual(server.requestMethods, ["GET"])
+        XCTAssertEqual(server.requestPaths, ["/v1/models"])
+    }
+
+    func testvLLMUsesTheSameLoopbackCatalogAndBundledChatEndpoints() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let nodePath = environment["FUSION_73G_TEST_NODE"],
+              let runtimePath = environment["FUSION_73G_TEST_RUNTIME"] else {
+            throw XCTSkip("Set FUSION_73G_TEST_NODE and FUSION_73G_TEST_RUNTIME to reviewed disposable artifacts.")
+        }
+        let fixture = try RuntimeLocatorFixture(
+            bundledNodeSource: URL(fileURLWithPath: nodePath),
+            runtimeSource: URL(fileURLWithPath: runtimePath)
+        )
+        defer { fixture.remove() }
+        let server = try await RuntimeLocatorLoopbackServer()
+        defer { server.stop() }
+        let endpoint = "http://127.0.0.1:\(server.port)/v1"
+        let models = try await NativeModelCatalogClient().discoveredModels(
+            kind: NativeModelSettingsConnectionPreset.vllm.kind, baseURL: endpoint, apiKey: nil)
+        XCTAssertEqual(models.map(\.id), ["fusion-vllm-fixture"])
+
+        let provider = NativeLocalModelProvider(kind: .custom, providerId: "custom",
+            modelId: "fusion-vllm-fixture", baseUrl: endpoint)
+        let request = try NativeRuntimeGenerateRequest(
+            requestID: "vllm-\(UUID().uuidString.lowercased())", prompt: "Reply with fixture text.",
+            provider: provider, timeout: .seconds(10))
+        let supervisor = NativeRuntimeProcessSupervisor(locator: BundledNativeRuntimeExecutableLocator(
+            resourcesURL: fixture.resources, nodeCandidates: []))
+        let prepared = try supervisor.prepareRun(
+            for: request, toolHandler: nil, subscriptionBinding: nil, workspaceBinding: nil)
+        var events: [NativeRuntimeEvent] = []
+        for try await event in prepared.events() { events.append(event) }
+        XCTAssertTrue(events.contains(.accepted))
+        XCTAssertTrue(events.contains(.delta(RuntimeLocatorLoopbackServer.reply)))
+        XCTAssertEqual(server.requestMethods, ["GET", "POST"])
+        XCTAssertEqual(server.requestPaths, ["/v1/models", "/v1/chat/completions"])
+        var cleanup = await prepared.cleanup(.finish)
+        for _ in 0..<100 where cleanup == .pending {
+            try await Task.sleep(for: .milliseconds(20))
+            cleanup = await prepared.cleanup(.finish)
+        }
+        XCTAssertEqual(cleanup, .settled)
+        XCTAssertTrue(prepared.acknowledgeCleanup())
+    }
+
     func testBundledNodeRunsLocalChatWithDeveloperCandidatesHidden() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let nodePath = environment["FUSION_73G_TEST_NODE"],
@@ -168,7 +248,8 @@ private final class RuntimeLocatorLoopbackServer: @unchecked Sendable {
     private let listener: NWListener
     private let lock = NSLock()
     private var requests = 0
-    private var path = ""
+    private var methods: [String] = []
+    private var paths: [String] = []
     private(set) var port: UInt16 = 0
 
     init() async throws {
@@ -192,7 +273,9 @@ private final class RuntimeLocatorLoopbackServer: @unchecked Sendable {
 
     func stop() { listener.cancel() }
     var requestCount: Int { lock.withLock { requests } }
-    var lastPath: String { lock.withLock { path } }
+    var lastPath: String { lock.withLock { paths.last ?? "" } }
+    var requestMethods: [String] { lock.withLock { methods } }
+    var requestPaths: [String] { lock.withLock { paths } }
 
     private func accept(_ connection: NWConnection) {
         lock.withLock { requests += 1 }
@@ -218,7 +301,17 @@ private final class RuntimeLocatorLoopbackServer: @unchecked Sendable {
             }
             let requestLine = head.components(separatedBy: "\r\n").first ?? ""
             let parts = requestLine.split(separator: " ")
-            self.lock.withLock { self.path = parts.count > 1 ? String(parts[1]) : "" }
+            let path = parts.count > 1 ? String(parts[1]) : ""
+            self.lock.withLock {
+                self.methods.append(parts.first.map { String($0) } ?? "")
+                self.paths.append(path)
+            }
+            if path == "/v1/models" {
+                let body = #"{"data":[{"id":"fusion-vllm-fixture"}]}"#
+                let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n" + body
+                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             let chunk = { (delta: [String: String], finish: String?) -> String in
                 let body: [String: Any] = [
                     "id": "73g", "object": "chat.completion.chunk", "created": 1,

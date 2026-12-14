@@ -6,7 +6,7 @@ import { cloneBrowserWorkspaceSnapshot, createServerWorkspaceQuery, isTransientS
 assert.equal(createServerWorkspaceQuery("mounted", "."), "");
 assert.equal(createServerWorkspaceQuery("ssh-example-compute-5", "."), "?connectionId=ssh-example-compute-5");
 assert.equal(
-  createServerWorkspaceQuery("ssh-example-compute-5", "/home/tyler/Fusion Project"),
+  createServerWorkspaceQuery("ssh-example-compute-5", "/home/example/Fusion Project"),
   "?connectionId=ssh-example-compute-5&workspaceRoot=%2Fhome%2Ftyler%2FFusion+Project",
 );
 assert.equal(isTransientServerWorkspaceFailure(503, { code: "network-unreachable" }), true);
@@ -53,7 +53,7 @@ const payload = {
   enabled: true,
   connectionId: "ssh-example-compute-5",
   connectionKind: "ssh" as const,
-  workspaceRoot: "/home/tyler/dev_env",
+  workspaceRoot: "/home/example/dev_env",
   label: "example-compute-5 API label",
   mountLabel: "example-compute-5",
   files: [{ path: "src/index.ts", language: "typescript", content: "export const ready = true;", version: 1 }],
@@ -69,7 +69,7 @@ const result = projectServerWorkspaceLoad(payload, {
 assert.equal(result.workspace.label, "example-compute-5 worktree");
 assert.equal(result.workspace.connectionId, "ssh-example-compute-5");
 assert.equal(result.workspace.connectionKind, "ssh");
-assert.equal(result.workspace.workspaceRoot, "/home/tyler/dev_env");
+assert.equal(result.workspace.workspaceRoot, "/home/example/dev_env");
 assert.equal(result.workspace.gitRepository, true);
 assert.equal(result.workspace.gitBranch, "main");
 assert.equal(result.activePath, "src/index.ts");

@@ -12,8 +12,12 @@ enum NativeRuntimeFailurePresentation {
         case .timedOut: return try? .init(category: .timeout)
         case .runtimeFailure(let code, _, let provider):
             if code == "provider-tool-invalid-streak" { return nil }
-            let category = code == "provider-output-budget-overrun" ? .invalidResponse
-                : NativeChatFailureDiagnostic.Category(rawValue: code) ?? .unknown
+            let category: NativeChatFailureDiagnostic.Category = switch code {
+            case "provider-output-budget-overrun": .invalidResponse
+            case "provider-newest-input-too-large": .contextExceeded
+            case "provider-tools-unsupported": .toolChoice
+            default: .init(rawValue: code) ?? .unknown
+            }
             return try? .init(category: category,
                 httpStatus: provider?.httpStatus,
                 transport: provider?.transportCode.flatMap(NativeChatFailureDiagnostic.Transport.init(rawValue:)),
@@ -25,7 +29,7 @@ enum NativeRuntimeFailurePresentation {
         }
     }
 
-    static let invalidToolStreak = "Fusion stopped this turn: the model sent 3 invalid tool calls in a row."
+    static let invalidToolStreak = "Fusion stopped this turn after the model sent 3 invalid tool calls."
     static let genericFailure = "Fusion stopped this turn because the model request failed."
     static let timedOut = "Fusion stopped this turn because the model server took too long to respond."
     static let responseStorageLimit = "Fusion stopped this turn because it could not store a larger response."
@@ -48,6 +52,8 @@ enum NativeRuntimeFailurePresentation {
             "The model server rejected the request. Check the selected model and its support for the requested tools or images."
         case "provider-context-exceeded":
             "The request exceeded this model's context window. Reduce the prompt or attached context, or increase the model's configured context limit."
+        case "provider-newest-input-too-large":
+            "Your newest message and attachments are too large for this model’s input budget. Shorten them and try again. Your chat history is kept."
         case "provider-model-unavailable":
             "The model or chat endpoint was not found. Check the model ID and server address in Models settings."
         case "provider-rate-limited":
@@ -84,6 +90,8 @@ enum NativeRuntimeFailurePresentation {
             "The model server rejected the tool schemas. Check whether this model supports tools."
         case "provider-tool-choice-rejected":
             "The model server rejected the requested tool mode. Choose a model that supports tools."
+        case "provider-tools-unsupported":
+            "This server doesn't support tools. Turn on tool calling or use chat only."
         case "tool-call-invalid":
             "The model returned an invalid or incomplete tool request. Check tool-calling support for the selected model and try again."
         case "tool-call-arguments-invalid":

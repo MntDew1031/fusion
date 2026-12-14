@@ -1448,7 +1448,7 @@ final class ProjectWindowStoreTests: XCTestCase {
             try await waitForChat { workspace.focusedChatThreadID != unassigned.id }
             XCTAssertEqual(library.threads.count, 2, "Blocked requests must not queue a later chat creation")
             let created = try XCTUnwrap(library.thread(id: XCTUnwrap(workspace.focusedChatThreadID)))
-            XCTAssertEqual(created.project, expected)
+            XCTAssertNil(created.project)
             XCTAssertEqual(store.selection?.persistence, .remembered)
             _ = await workspace.finishNativeClose()?.value
         }
@@ -1494,9 +1494,13 @@ final class ProjectWindowStoreTests: XCTestCase {
         XCTAssertFalse(workspace.agentAccess.isEnabled(for: store.selection))
         XCTAssertEqual(library.thread(id: unassigned.id), unassigned)
         workspace.createChat()
-        try await waitForChat { workspace.focusedChatThreadID != unassigned.id }
-        XCTAssertEqual(library.threads.count, 2)
-        XCTAssertEqual(library.thread(id: try XCTUnwrap(workspace.focusedChatThreadID))?.project, previousProject)
+        try await waitForChat {
+            guard let focusedID = workspace.focusedChatThreadID else { return false }
+            return library.threads.count == 2 && focusedID != unassigned.id
+        }
+        let globalID = try XCTUnwrap(workspace.focusedChatThreadID)
+        let globalChat = try XCTUnwrap(library.thread(id: globalID))
+        XCTAssertNil(globalChat.project)
         _ = await workspace.finishNativeClose()?.value
     }
 

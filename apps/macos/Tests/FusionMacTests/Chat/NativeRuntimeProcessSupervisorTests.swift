@@ -4,6 +4,56 @@ import XCTest
 @testable import FusionMac
 
 final class NativeRuntimeProcessSupervisorTests: XCTestCase {
+    func test77A3ReplyDeltaAndFinalTextUseOneSeparatorAfterTool() async throws {
+        for (mode, first, second) in [("reply-with-tool", "A.", "\n\nB"),
+                                      ("reply-without-tool", "A.", "B"),
+                                      ("reply-with-tool-after-newline", "A.\n", "B")] {
+            let fixture = try NativeRuntimePythonFixture(mode: mode)
+            defer { fixture.remove() }
+            let supervisor = NativeRuntimeProcessSupervisor(locator: fixture.locator)
+            let workspace: NativeWorkspaceConfiguration?
+            let handler: NativeWorkspaceToolHandler?
+            if mode == "reply-without-tool" {
+                workspace = nil; handler = nil
+            } else {
+                let grant = try NativeWorkspaceConfiguration(grantID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    tools: ["listDirectory"])
+                workspace = grant
+                let fence = NativeWorkspacePublicationFence(configuration: grant)
+                handler = { call, _ in
+                    XCTAssertEqual(call.toolName, "listDirectory")
+                    return .init(success: true, output: "Synthetic listing", publicationFence: fence)
+                }
+            }
+            let generated = try NativeRuntimeGenerateRequest(requestID: mode, prompt: "Use synthetic data",
+                provider: .developerDefault, workspace: workspace)
+            var answerEvents: [NativeRuntimeEvent] = []
+            for try await event in supervisor.events(for: generated, toolHandler: handler) {
+                switch event {
+                case .delta, .reasoningDelta, .completed: answerEvents.append(event)
+                default: break
+                }
+            }
+            XCTAssertEqual(answerEvents, [.delta(first), .reasoningDelta("Thought"), .delta(second), .delta("."),
+                .completed(text: first + second + ".", finishReason: "stop", usage: nil)], mode)
+            try await fixture.waitForChildLifetimeRelease()
+        }
+    }
+
+    func testAuthenticatedInvalidToolCallsAreRecordedWithoutStoppingTurn() async throws {
+        let fixture = try NativeRuntimePythonFixture(mode: "invalid-tool-calls")
+        defer { fixture.remove() }
+        let diagnostics = NativeInvalidToolCallStore()
+        let supervisor = NativeRuntimeProcessSupervisor(locator: fixture.locator, invalidToolCalls: diagnostics)
+        var events: [NativeRuntimeEvent] = []
+        for try await event in supervisor.events(for: try request("invalid-tool-calls")) { events.append(event) }
+        XCTAssertEqual(events, [.accepted, .delta("Answer"),
+            .completed(text: "Answer", finishReason: "stop", usage: nil)])
+        XCTAssertEqual(diagnostics.records.map(\.reason), [.invalidJSON, .unknownTool, .invalidArguments])
+        XCTAssertEqual(diagnostics.records.map(\.preview), [#"{"x":x}"#, "[x]", "{x}"])
+        try await fixture.waitForChildLifetimeRelease()
+    }
+
     func testAuthenticatedReasoningDeltasStaySeparateAndShareOutputLimit() async throws {
         for mode in ["reasoning-success", "reasoning-overflow"] {
             let fixture = try NativeRuntimePythonFixture(mode: mode)
@@ -1436,7 +1486,8 @@ if mode in ("stdin-starvation", "immediate-exit-success"):
 with open(sys.argv[2], "xb"):
     pass
 reasoning_modes = ("reasoning-success", "reasoning-overflow")
-if mode in ("stdin-starvation", "immediate-exit-success", "success-with-lifetime") or mode in context_policy_modes + turn_budget_modes + witness_modes + reasoning_modes:
+reply_modes = ("reply-with-tool", "reply-without-tool", "reply-with-tool-after-newline")
+if mode in ("stdin-starvation", "immediate-exit-success", "success-with-lifetime", "invalid-tool-calls") or mode in context_policy_modes + turn_budget_modes + witness_modes + reasoning_modes + reply_modes:
     lifetime = open(sys.argv[2] + ".lifetime", "x+")
     fcntl.flock(lifetime.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 if len(sys.argv) > 3:
@@ -1835,6 +1886,35 @@ elif mode in reasoning_modes:
     sequence = 3 + len(thoughts)
     emit(response({"type":"delta", "requestId":request_id, "text":"Answer"}, sequence, session_id, session_key))
     emit(response({"type":"result", "requestId":request_id, "text":"Answer", "finishReason":"stop"}, sequence + 1, session_id, session_key))
+    time.sleep(5)
+elif mode in reply_modes:
+    first = "A.\n" if mode == "reply-with-tool-after-newline" else "A."
+    emit(response({"type":"accepted", "requestId":request_id}, 2, session_id, session_key))
+    emit(response({"type":"delta", "requestId":request_id, "text":first}, 3, session_id, session_key))
+    sequence = 4
+    if mode != "reply-without-tool":
+        call_id = "11111111-2222-3333-4444-555555555555"
+        emit(response({"type":"tool-call", "requestId":request_id, "callId":call_id,
+                       "grantId":request["workspace"]["grantId"], "toolName":"listDirectory",
+                       "arguments":{"path":"fixture"}}, sequence, session_id, session_key))
+        received = json.loads(unb64(json.loads(sys.stdin.readline())["payload"]))
+        if received.get("type") != "tool-result" or received.get("callId") != call_id:
+            os._exit(18)
+        sequence += 1
+    emit(response({"type":"reasoning-delta", "requestId":request_id, "text":"Thought"}, sequence, session_id, session_key))
+    emit(response({"type":"delta", "requestId":request_id, "text":"B"}, sequence + 1, session_id, session_key))
+    emit(response({"type":"delta", "requestId":request_id, "text":"."}, sequence + 2, session_id, session_key))
+    emit(response({"type":"result", "requestId":request_id, "text":first + "B.", "finishReason":"stop"}, sequence + 3, session_id, session_key))
+    time.sleep(5)
+elif mode == "invalid-tool-calls":
+    emit(response({"type":"accepted", "requestId":request_id}, 2, session_id, session_key))
+    for sequence, (reason, preview) in enumerate((("invalid-json", '{"x":x}'),
+                                                  ("unknown-tool", "[x]"),
+                                                  ("invalid-arguments", "{x}")), 3):
+        emit(response({"type":"invalid-tool-call", "requestId":request_id,
+                       "reason":reason, "preview":preview}, sequence, session_id, session_key))
+    emit(response({"type":"delta", "requestId":request_id, "text":"Answer"}, 6, session_id, session_key))
+    emit(response({"type":"result", "requestId":request_id, "text":"Answer", "finishReason":"stop"}, 7, session_id, session_key))
     time.sleep(5)
 elif mode == "context-policy-missing-receipt":
     emit(response({"type":"accepted", "requestId":request_id}, 2, session_id, session_key))

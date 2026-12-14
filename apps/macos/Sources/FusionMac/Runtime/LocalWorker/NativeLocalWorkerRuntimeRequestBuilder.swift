@@ -652,7 +652,7 @@ actor NativeLocalWorkerRuntimeOwner {
         case "provider-context-exceeded": .providerContextExceeded
         case "provider-request-rejected": .providerRequestRejected
         case "provider-tool-schema-rejected": .providerToolSchemaRejected
-        case "provider-tool-choice-rejected": .providerToolChoiceRejected
+        case "provider-tool-choice-rejected", "provider-tools-unsupported": .providerToolChoiceRejected
         case "provider-prompt-rejected": .providerPromptRejected
         case "provider-tool-use-unavailable": .providerToolUseUnavailable
         case "provider-output-incomplete": .providerOutputIncomplete

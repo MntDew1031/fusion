@@ -85,7 +85,8 @@ enum NativeChatRequestHistoryProjector {
         preserveCompletedTurns: Bool = false,
         maximumMessageUTF16Units: Int? = nil,
         requireComplete: Bool = false,
-        includingMessageIDs: Set<UUID>? = nil
+        includingMessageIDs: Set<UUID>? = nil,
+        compactToolOutput: Bool = false
     ) throws -> [NativeChatHistoryMessage] {
         let maximumPromptUTF16Units = maximumMessageUTF16Units ?? (
             budget == .nativeDefault
@@ -106,7 +107,8 @@ enum NativeChatRequestHistoryProjector {
         }
 
         let units = try historyUnits(from: thread, excludingPromptMessageID: excludingPromptMessageID,
-            includingMessageIDs: includingMessageIDs, preserveCompletedTurns: preserveCompletedTurns)
+            includingMessageIDs: includingMessageIDs, preserveCompletedTurns: preserveCompletedTurns,
+            compactToolOutput: compactToolOutput)
 
         let latestDraftIndex = units.lastIndex(where: \.containsDraft)
         let protectedLatestDraftIndex: Int? = latestDraftIndex.flatMap { index in
@@ -155,13 +157,16 @@ enum NativeChatRequestHistoryProjector {
     }
 
     /// The validated source unit will be paged through scalar fragments before dispatch.
-    static func scalarSource(from thread: NativeChatThreadRecord, messageID: UUID) throws -> [NativeChatHistoryMessage] {
+    static func scalarSource(from thread: NativeChatThreadRecord, messageID: UUID,
+                             compactToolOutput: Bool = false) throws -> [NativeChatHistoryMessage] {
         try historyUnits(from: thread, excludingPromptMessageID: nil,
-            includingMessageIDs: [messageID], preserveCompletedTurns: false).flatMap(\.messages)
+            includingMessageIDs: [messageID], preserveCompletedTurns: false,
+            compactToolOutput: compactToolOutput).flatMap(\.messages)
     }
 
     private static func historyUnits(from thread: NativeChatThreadRecord, excludingPromptMessageID: UUID?,
-                                     includingMessageIDs: Set<UUID>?, preserveCompletedTurns: Bool) throws -> [Unit] {
+                                     includingMessageIDs: Set<UUID>?, preserveCompletedTurns: Bool,
+                                     compactToolOutput: Bool) throws -> [Unit] {
         let responseStates = Dictionary(uniqueKeysWithValues: thread.responseStates.map { ($0.executionID, $0) })
         let localDrafts: [UUID: Draft] = Dictionary(
             uniqueKeysWithValues: thread.executions.compactMap { execution -> (UUID, Draft)? in
@@ -191,7 +196,8 @@ enum NativeChatRequestHistoryProjector {
             }
         )
 
-        let toolContext = Dictionary(uniqueKeysWithValues: try NativeChatToolHistoryContext.projections(thread).map { ($0.userMessageID, $0.content) })
+        let observations = try NativeChatToolHistoryContext.projections(thread, compactToolOutput: compactToolOutput)
+        let toolContext = Dictionary(uniqueKeysWithValues: observations.map { ($0.userMessageID, $0.content) })
         var units: [Unit] = []
         let replaced = thread.replacedRetryPromptIDs
         for message in thread.messages where !replaced.contains(message.id) && message.id != excludingPromptMessageID &&

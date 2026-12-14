@@ -16,6 +16,7 @@ public struct WorkspaceComposerDraft: Codable, Equatable, Sendable {
     public let revision: UUID
     public let text: String
     public let hasAttachments: Bool
+    public let attachmentSnapshotID: UUID?
     public let pendingUserMessageID: UUID?
 
     public var key: String {
@@ -23,27 +24,31 @@ public struct WorkspaceComposerDraft: Codable, Equatable, Sendable {
     }
 
     public init(ownerID: LocalProfileID, paneID: UUID, threadID: UUID?, revision: UUID,
-                text: String, pendingUserMessageID: UUID? = nil, hasAttachments: Bool = false) throws {
+                text: String, pendingUserMessageID: UUID? = nil, hasAttachments: Bool = false,
+                attachmentSnapshotID: UUID? = nil) throws {
         guard (!text.isEmpty || hasAttachments), text.utf8.count <= Self.maximumTextBytes,
-              pendingUserMessageID == nil || threadID != nil else { throw WorkspacePresentationError.invalid }
+              pendingUserMessageID == nil || threadID != nil,
+              attachmentSnapshotID == nil || hasAttachments else { throw WorkspacePresentationError.invalid }
         self.ownerID = ownerID; self.paneID = paneID; self.threadID = threadID
         self.revision = revision; self.text = text; self.pendingUserMessageID = pendingUserMessageID
         self.hasAttachments = hasAttachments
+        self.attachmentSnapshotID = attachmentSnapshotID
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.ownerID == rhs.ownerID && lhs.paneID == rhs.paneID && lhs.threadID == rhs.threadID &&
             lhs.revision == rhs.revision && lhs.pendingUserMessageID == rhs.pendingUserMessageID &&
-            lhs.text.utf8.elementsEqual(rhs.text.utf8) && lhs.hasAttachments == rhs.hasAttachments
+            lhs.text.utf8.elementsEqual(rhs.text.utf8) && lhs.hasAttachments == rhs.hasAttachments &&
+            lhs.attachmentSnapshotID == rhs.attachmentSnapshotID
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ownerID, paneID, threadID, revision, text, pendingUserMessageID, hasAttachments
+        case ownerID, paneID, threadID, revision, text, pendingUserMessageID, hasAttachments, attachmentSnapshotID
     }
 
     public init(from decoder: Decoder) throws {
         try rejectUnexpectedKeys(in: decoder,
-            allowing: ["ownerID", "paneID", "threadID", "revision", "text", "pendingUserMessageID", "hasAttachments"])
+            allowing: ["ownerID", "paneID", "threadID", "revision", "text", "pendingUserMessageID", "hasAttachments", "attachmentSnapshotID"])
         let values = try decoder.container(keyedBy: CodingKeys.self)
         guard values.contains(.threadID), values.contains(.pendingUserMessageID) else {
             throw WorkspacePresentationError.invalid
@@ -54,7 +59,8 @@ public struct WorkspaceComposerDraft: Codable, Equatable, Sendable {
             revision: values.decode(UUID.self, forKey: .revision),
             text: values.decode(String.self, forKey: .text),
             pendingUserMessageID: values.decodeIfPresent(UUID.self, forKey: .pendingUserMessageID),
-            hasAttachments: values.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? false)
+            hasAttachments: values.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? false,
+            attachmentSnapshotID: values.decodeIfPresent(UUID.self, forKey: .attachmentSnapshotID))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -64,6 +70,7 @@ public struct WorkspaceComposerDraft: Codable, Equatable, Sendable {
         try values.encode(text, forKey: .text)
         try values.encode(pendingUserMessageID, forKey: .pendingUserMessageID)
         if hasAttachments { try values.encode(true, forKey: .hasAttachments) }
+        try values.encodeIfPresent(attachmentSnapshotID, forKey: .attachmentSnapshotID)
     }
 }
 
@@ -255,7 +262,8 @@ public struct WorkspaceScenePresentation: Codable, Equatable, Sendable {
 }
 
 public struct WorkspacePresentationDocument: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 6
+    public static let currentSchemaVersion = 7
+    private static let schemaBeforeAttachments = 6
     public static let maximumBytes = 4 * 1_024 * 1_024
     public static let maximumScenes = 64
     public static let maximumProjectLayouts = 128
@@ -267,6 +275,10 @@ public struct WorkspacePresentationDocument: Codable, Equatable, Sendable {
     public let preferredSceneID: UUID?
     public let scenes: [WorkspaceScenePresentation]
     public let projectLayouts: [ProjectGrantID: WorkspaceLayout]
+
+    public var attachmentSnapshotIDs: Set<UUID> {
+        Set(scenes.flatMap { $0.composerDrafts.compactMap(\.attachmentSnapshotID) })
+    }
 
     public init(
         profileID: LocalProfileID,
@@ -331,7 +343,8 @@ public struct WorkspacePresentationDocument: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(schemaVersion, forKey: .schemaVersion)
+        // Keep files without sidecar references readable by build 474.
+        try values.encode(attachmentSnapshotIDs.isEmpty ? Self.schemaBeforeAttachments : schemaVersion, forKey: .schemaVersion)
         try values.encode(profileID, forKey: .profileID)
         try values.encode(revision, forKey: .revision)
         try values.encodeIfPresent(preferredSceneID, forKey: .preferredSceneID)
@@ -360,6 +373,9 @@ public struct WorkspacePresentationDocument: Codable, Equatable, Sendable {
                 guard scenes.count < Self.maximumScenes else { throw WorkspacePresentationError.invalid }
                 scenes.append(try WorkspaceScenePresentation(from: records.superDecoder(), schema: schema))
             }
+            if schema <= Self.schemaBeforeAttachments, scenes.contains(where: {
+                $0.composerDrafts.contains(where: { $0.attachmentSnapshotID != nil })
+            }) { throw WorkspacePresentationError.invalid }
             let keyedLayouts = try values.decodeIfPresent([String: WorkspaceLayout].self, forKey: .projectLayouts) ?? [:]
             guard keyedLayouts.count <= Self.maximumProjectLayouts else { throw WorkspacePresentationError.invalid }
             var projectLayouts: [ProjectGrantID: WorkspaceLayout] = [:]

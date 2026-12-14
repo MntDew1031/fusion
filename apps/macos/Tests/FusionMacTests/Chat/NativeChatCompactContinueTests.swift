@@ -5,6 +5,86 @@ import XCTest
 
 @MainActor
 final class NativeChatCompactContinueTests: XCTestCase {
+    func test77FInvalidToolFailureKeepsTypedRecoveryAndOneSendCompactsThenContinues() async throws {
+        let fixture = try await Fixture.make(messageCount: 0)
+        defer { fixture.remove() }
+        let failure = AutomaticMemoryRunProbe(events: [], holdEvents: true)
+        let summary = AutomaticMemoryRunProbe(events: [.completed(text: "Retained synthetic inspection.",
+            finishReason: "stop", usage: nil)], holdEvents: true)
+        let answer = AutomaticMemoryRunProbe(events: [.completed(text: "Continued exactly once.",
+            finishReason: "stop", usage: nil)])
+        let runtime = AutomaticMemoryRuntime(probes: [failure, summary, answer])
+        let pane = fixture.pane(runtime)
+        pane.draft = "Inspect the synthetic history"
+        try await eventually { pane.canSend }
+        XCTAssertTrue(pane.send())
+        await fulfillment(of: [failure.started], timeout: 3)
+        let partial = String(repeating: "Synthetic inspection evidence. ", count: 900)
+        failure.emit(.delta(partial))
+        try await eventually { pane.streamingResponse == partial }
+        failure.releaseFailure(NativeRuntimeError.runtimeFailure(code: "tool-call-invalid",
+            message: "Synthetic invalid tool request"))
+        try await eventually { !pane.isRunning && fixture.library.canStartRun(threadID: fixture.threadID) }
+        let original = try XCTUnwrap(fixture.library.thread(id: fixture.threadID))
+        XCTAssertEqual(original.executions.last?.failureCode, .toolArgumentsInvalid,
+            "The exact invalid-tool runtime code must retain its typed recovery signal")
+        XCTAssertEqual(original.responseStates.last?.content, partial)
+
+        let draft = "  Continue this exact synthetic review.\n"
+        let attachments = try NativeComposerAttachment.admittingProjectText(name: "fixture.txt",
+            bytes: Data("Exact synthetic attachment".utf8), existing: [])
+        pane.draft = draft
+        pane.restoreComposerAttachments(attachments)
+        XCTAssertTrue(pane.send(), "One ordinary Send owns preparation and continuation")
+        await fulfillment(of: [summary.started], timeout: 3)
+        XCTAssertEqual(pane.draft, draft)
+        XCTAssertEqual(pane.composerAttachments, attachments)
+        XCTAssertFalse(pane.send(), "A second Send cannot queue a duplicate while compacting")
+        XCTAssertEqual(fixture.library.thread(id: fixture.threadID), original)
+        summary.releaseEvents()
+        try await eventually { !pane.isRunning && fixture.library.canStartRun(threadID: fixture.threadID) }
+        XCTAssertNil(pane.errorMessage)
+        let requests = runtime.preparations.map(\.request)
+        XCTAssertEqual(requests.filter { $0.inferenceProfile == .contextSummary }.count, 1)
+        let continued = requests.filter { $0.inferenceProfile != .contextSummary }.dropFirst()
+        XCTAssertEqual(continued.count, 1)
+        let request = try XCTUnwrap(continued.first)
+        XCTAssertEqual(request.prompt, draft.trimmingCharacters(in: .whitespacesAndNewlines))
+        XCTAssertEqual(request.attachments.map(\.bytes), [Data("Exact synthetic attachment".utf8)])
+        XCTAssertEqual(pane.selectedThreadID, fixture.threadID)
+        XCTAssertEqual(pane.messages.last?.content, "Continued exactly once.")
+        let saved = try XCTUnwrap(fixture.library.thread(id: fixture.threadID))
+        XCTAssertEqual(saved.responseStates.first?.content, partial)
+        XCTAssertEqual(saved.executions.first, original.executions.first)
+        XCTAssertEqual(saved.messages.filter { $0.content == request.prompt }.count, 1)
+        XCTAssertNotNil(fixture.library.folderRollingCheckpoints[fixture.threadID])
+        await pane.retire().value
+    }
+
+    func test77FTypedToolFailureMappingDoesNotBroadenUnrelatedProviderErrors() async throws {
+        let cases: [(String, NativeChatExecutionFailureCode)] = [
+            ("tool-call-invalid", .toolArgumentsInvalid),
+            ("tool-call-arguments-invalid", .toolArgumentsInvalid),
+            ("provider-tool-invalid-streak", .toolInvalidStreak),
+            ("provider-unavailable", .providerFailure),
+            ("tool-call-identity-invalid", .providerFailure)
+        ]
+        for (code, expected) in cases {
+            let fixture = try await Fixture.make(messageCount: 0)
+            defer { fixture.remove() }
+            let failure = AutomaticMemoryRunProbe(events: [], holdEvents: true)
+            let pane = fixture.pane(AutomaticMemoryRuntime(probes: [failure]))
+            pane.draft = "Synthetic failure classification"
+            try await eventually { pane.canSend }
+            XCTAssertTrue(pane.send())
+            await fulfillment(of: [failure.started], timeout: 3)
+            failure.releaseFailure(NativeRuntimeError.runtimeFailure(code: code, message: "Synthetic failure"))
+            try await eventually { !pane.isRunning && fixture.library.canStartRun(threadID: fixture.threadID) }
+            XCTAssertEqual(fixture.library.thread(id: fixture.threadID)?.executions.last?.failureCode, expected, code)
+            await pane.retire().value
+        }
+    }
+
     func test75MSubscriptionsNeverCompactOnManualSendOrRetry() async throws {
         for kind: NativeLocalProviderKind in [.codex, .claude] {
           for messageCount in [20, 600] {

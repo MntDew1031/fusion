@@ -21,10 +21,11 @@ actor NativeAgentWorkspaceHost {
     private let mutationCheckpoint: @Sendable (NativeAgentMutationBoundary) throws -> Void
 
     init(rootURL: URL, allowsEditing: Bool = false,
+         recoveryLocation: NativeAgentRecoveryLocation = .project,
          protectedPaths: NativeAgentProtectedPaths = .fusionPrivateStorage,
          mutationCheckpoint: @escaping @Sendable (NativeAgentMutationBoundary) throws -> Void = { _ in }) throws {
         try protectedPaths.validateGrantRoot(rootURL)
-        let grant = try AgentWorkspaceRoot(url: rootURL, recoveryProtection: protectedPaths.recoveryOnly)
+        let grant = try AgentWorkspaceRoot(url: rootURL, recoveryProtection: protectedPaths.recoveryOnly, recoveryLocation: recoveryLocation)
         try protectedPaths.validateGrantRoot(rootURL, openedRootDescriptor: grant.descriptor.value)
         root = grant
         self.rootURL = rootURL
@@ -348,6 +349,9 @@ final class AgentWorkspaceDescriptor {
 struct AgentWorkspaceMetadata: Equatable {
     let device: dev_t
     let inode: ino_t
+    let generation: UInt32
+    let birthSeconds: Int
+    let birthNanos: Int
     let mode: mode_t
     let size: off_t
     let links: nlink_t
@@ -359,6 +363,7 @@ struct AgentWorkspaceMetadata: Equatable {
     let changedNanos: Int
     init(_ value: stat) {
         device = value.st_dev; inode = value.st_ino; mode = value.st_mode
+        generation = value.st_gen; birthSeconds = value.st_birthtimespec.tv_sec; birthNanos = value.st_birthtimespec.tv_nsec
         size = value.st_size; links = value.st_nlink
         owner = value.st_uid; group = value.st_gid
         modifiedSeconds = value.st_mtimespec.tv_sec; modifiedNanos = value.st_mtimespec.tv_nsec
@@ -391,6 +396,7 @@ final class AgentWorkspaceRoot {
     let descriptor: AgentWorkspaceDescriptor
     let identity: AgentWorkspaceMetadata
     private let recoveryProtection: NativeAgentProtectedPaths?
+    let recoveryLocation: NativeAgentRecoveryLocation
     static func isRecoveryName(_ name: some StringProtocol) -> Bool {
         let normalized = name.lowercased()
         return normalized.hasPrefix(".fusion-agent-recovery-") || normalized.hasPrefix(".fusion-checkpoint-recovery-")
@@ -399,7 +405,9 @@ final class AgentWorkspaceRoot {
     static let resultLimit = 50
     static let directoryScanLimit = 4096
 
-    init(url: URL, recoveryProtection: NativeAgentProtectedPaths? = nil) throws {
+    init(url: URL, recoveryProtection: NativeAgentProtectedPaths? = nil,
+         recoveryLocation: NativeAgentRecoveryLocation = .project) throws {
+        self.recoveryLocation = recoveryLocation
         self.recoveryProtection = recoveryProtection
         guard url.isFileURL, url.path != "/", url.path.hasPrefix("/") else {
             throw AgentWorkspaceFailure.invalidPath

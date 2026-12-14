@@ -11,8 +11,10 @@ struct NativeMemoryGalaxyView: View {
     var revealNote: (String) -> Void = { _ in }
     var createFirstNote: (() -> Void)?
     var opensNotesInVault = false
+    var needsEditingPermission = false
     var canForget = false
     var isOpeningNote = false
+    var isActive = true
 
     var body: some View {
         GeometryReader { geometry in
@@ -21,12 +23,22 @@ struct NativeMemoryGalaxyView: View {
             VStack(spacing: 0) {
                 header(compact: compact)
                 Divider()
-                if store.hasSelection || store.result != nil { controls(compact: compact, narrow: narrow) }
+                if store.hasSelection || store.result != nil { controls(compact: compact) }
                 if let error = store.actionError { banner(error, warning: true) }
                 if let result = store.result {
                     if case .failed(let error) = store.phase { banner(error.message, warning: true) }
                     if result.skipped.total > 0 { banner(skippedDescription(result.skipped), warning: false) }
-                    if store.previousSnapshot {
+                    if store.vaultChangedDuringScan {
+                        HStack(spacing: 4) {
+                            Text("Vault changed —")
+                                .foregroundStyle(Spectrum.secondary)
+                            Button("Refresh", action: refresh).buttonStyle(.link)
+                        }
+                        .font(.caption)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .accessibilityIdentifier("fusion.memory.galaxy.changed")
+                    } else if store.previousSnapshot {
                         banner("Previous snapshot — the vault may have changed. Refresh to try again.", warning: true)
                     }
                     if result.status == .partial { partialBanner(result) }
@@ -47,7 +59,7 @@ struct NativeMemoryGalaxyView: View {
                     stateContent
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Spectrum.canvas)
         }
         .accessibilityIdentifier("fusion.memory.galaxy")
@@ -56,7 +68,10 @@ struct NativeMemoryGalaxyView: View {
     private func header(compact: Bool) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 10) {
-                Label("Memory Galaxy", systemImage: "circle.hexagongrid").font(.headline)
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Memory Galaxy", systemImage: "circle.hexagongrid").font(.headline)
+                    Text("Map of links between notes").font(.caption).foregroundStyle(Spectrum.secondary)
+                }
                 Spacer()
                 if store.phase == .loading { ProgressView().controlSize(.small) }
                 if !compact { headerActions }
@@ -84,32 +99,58 @@ struct NativeMemoryGalaxyView: View {
     }
 
     private var headerActions: some View {
-        Group {
-            Button("Choose vault…", action: chooseVault).disabled(store.phase == .loading)
+        NativeMemoryHeaderActionsLayout(spacing: 8) {
+            Button(needsEditingPermission ? "Allow editing" : "Choose vault…", action: chooseVault)
+                .disabled(store.phase == .loading)
+                .help(needsEditingPermission ? "Choose the saved folder again to allow editing" : "Choose a Memory vault folder")
+                .accessibilityLabel(needsEditingPermission ? "Allow editing" : "Choose vault")
+                .accessibilityIdentifier("fusion.memory.galaxy.choose")
+                .fixedSize()
             Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
                 .disabled(!store.hasSelection || store.phase == .loading)
-            if store.phase == .loading { Button("Cancel", action: cancel) }
-            Button("Forget vault", action: clear).disabled(!canForget && !store.hasSelection)
+                .help("Refresh Memory Galaxy").accessibilityLabel("Refresh")
+                .accessibilityIdentifier("fusion.memory.galaxy.refresh")
+                .fixedSize()
+            if store.phase == .loading { Button("Cancel", action: cancel).fixedSize() }
+            Button("Forget vault", action: clear)
+                .disabled(!canForget && !store.hasSelection)
+                .help("Forget the saved Memory vault folder").accessibilityLabel("Forget vault")
+                .accessibilityIdentifier("fusion.memory.galaxy.forget")
+                .fixedSize()
         }
     }
 
-    private func controls(compact: Bool, narrow: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func controlRows<First: View, Second: View>(_ first: First, _ second: Second,
+                                                       alignment: HorizontalAlignment = .leading) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { first; second }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: alignment, spacing: 6) { first; second }
+        }
+    }
+
+    private func controls(compact: Bool) -> some View {
+        let noReferences = Toggle("No observed references", isOn: Binding(
+            get: { store.onlyNoObservedReferences }, set: { store.onlyNoObservedReferences = $0 }))
+            .toggleStyle(.checkbox)
+        return VStack(alignment: .leading, spacing: 8) {
             if compact {
                 searchField
-                HStack(spacing: 8) {
-                    filterPickers
-                    Spacer(minLength: 0)
-                }
-                Toggle("No observed references", isOn: Binding(get: { store.onlyNoObservedReferences }, set: { store.onlyNoObservedReferences = $0 }))
-                    .toggleStyle(.checkbox)
+                filterPickers
+                noReferences
                 displayControls(compact: true)
             } else {
-                HStack(spacing: 10) {
-                    searchField.frame(minWidth: 180)
-                    filterPickers
-                    Toggle("No observed references", isOn: Binding(get: { store.onlyNoObservedReferences }, set: { store.onlyNoObservedReferences = $0 }))
-                        .toggleStyle(.checkbox)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        searchField.frame(minWidth: 180)
+                        filterPickers
+                        noReferences
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) {
+                        searchField
+                        filterPickers
+                        noReferences
+                    }
                 }
                 displayControls(compact: false)
             }
@@ -126,13 +167,13 @@ struct NativeMemoryGalaxyView: View {
     private var filterPickers: some View {
         Group {
             if store.result?.layout == .fusion {
-                Picker("Scope", selection: Binding(get: { store.scopeFilter }, set: { store.scopeFilter = $0; store.workspaceFilter = nil })) {
+                let scope = Picker("Scope", selection: Binding(get: { store.scopeFilter }, set: { store.scopeFilter = $0; store.workspaceFilter = nil })) {
                     Text("All scopes").tag(MemoryGalaxyResultV2.Scope?.none)
                     Text("Shared").tag(MemoryGalaxyResultV2.Scope?.some(.shared))
                     Text("Workspaces").tag(MemoryGalaxyResultV2.Scope?.some(.workspace))
                     Text("Handoffs").tag(MemoryGalaxyResultV2.Scope?.some(.handoffs))
                 }.frame(width: 150)
-                Picker("Workspace", selection: Binding(get: { store.workspaceFilter }, set: {
+                let workspace = Picker("Workspace", selection: Binding(get: { store.workspaceFilter }, set: {
                     store.workspaceFilter = $0
                     if $0 != nil { store.scopeFilter = .workspace }
                 })) {
@@ -141,59 +182,76 @@ struct NativeMemoryGalaxyView: View {
                 }
                 .frame(width: 180)
                 .disabled(workspaceKeys.isEmpty)
+                controlRows(scope, workspace)
             }
         }
     }
 
     private func displayControls(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Picker("Display", selection: Binding(get: { store.displayMode }, set: { store.displayMode = $0 })) {
-                    ForEach(NativeMemoryGalaxyStore.DisplayMode.allCases, id: \.self) { mode in
+        let is3D = store.effectiveDisplayMode(reduceMotion: reduceMotion) == .graph3D
+        let display = Picker("Display", selection: Binding(get: { store.displayMode }, set: { store.displayMode = $0 })) {
+            ForEach(NativeMemoryGalaxyStore.DisplayMode.allCases, id: \.self) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+        .fixedSize(horizontal: true, vertical: false)
+        let visibility = HStack(spacing: 10) {
+            if is3D {
+                Toggle("Folders", isOn: Binding(get: { store.showFolders }, set: { store.showFolders = $0 })).toggleStyle(.checkbox)
+            }
+            Toggle("Labels", isOn: Binding(get: { store.showLabels }, set: { store.showLabels = $0 })).toggleStyle(.checkbox)
+                .help(is3D ? "Hover a note to show its title. 3D never labels every note at once." : "Dense graphs show group and selected-note labels. Zoom in for all labels.")
+        }
+        let hierarchy = Toggle("Hierarchy links", isOn: Binding(get: { store.showHierarchy }, set: { store.showHierarchy = $0 }))
+            .toggleStyle(.checkbox)
+        let references = Toggle("Reference links", isOn: Binding(get: { store.showReferences }, set: { store.showReferences = $0 }))
+            .toggleStyle(.checkbox)
+        let links = controlRows(hierarchy, references)
+        return VStack(alignment: .leading, spacing: 4) {
+            if compact {
+                controlRows(display, visibility)
+                links
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        display
+                        visibility
+                        links
+                        Spacer(minLength: 0)
+                        countLabel
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) {
+                        controlRows(display, visibility)
+                        links
+                        countLabel
+                    }
+                }
+            }
+            if is3D {
+                let color = Picker("Color by", selection: Binding(get: { store.colorMode }, set: { store.colorMode = $0 })) {
+                    ForEach(NativeMemoryGalaxyStore.ColorMode.allCases, id: \.self) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
-                }.pickerStyle(.segmented).frame(width: 190)
-                if store.effectiveDisplayMode(reduceMotion: reduceMotion) == .graph3D {
-                    Toggle("Folders", isOn: Binding(get: { store.showFolders }, set: { store.showFolders = $0 })).toggleStyle(.checkbox)
                 }
-                Toggle("Labels", isOn: Binding(get: { store.showLabels }, set: { store.showLabels = $0 })).toggleStyle(.checkbox)
-                    .help(store.displayMode == .graph3D ? "Hover a note to show its title. 3D never labels every note at once." : "Dense graphs show group and selected-note labels. Zoom in for all labels.")
-                if !compact {
-                    Toggle("Hierarchy links", isOn: Binding(get: { store.showHierarchy }, set: { store.showHierarchy = $0 })).toggleStyle(.checkbox)
-                    Toggle("Reference links", isOn: Binding(get: { store.showReferences }, set: { store.showReferences = $0 })).toggleStyle(.checkbox)
-                }
-                Spacer(minLength: 0)
-                if !compact { countLabel }
-            }
-            if compact {
-                HStack(spacing: 10) {
-                    Toggle("Hierarchy links", isOn: Binding(get: { store.showHierarchy }, set: { store.showHierarchy = $0 })).toggleStyle(.checkbox)
-                    Toggle("Reference links", isOn: Binding(get: { store.showReferences }, set: { store.showReferences = $0 })).toggleStyle(.checkbox)
-                }
-            }
-            if store.effectiveDisplayMode(reduceMotion: reduceMotion) == .graph3D {
-                HStack(spacing: 10) {
-                    Picker("Color by", selection: Binding(get: { store.colorMode }, set: { store.colorMode = $0 })) {
-                        ForEach(NativeMemoryGalaxyStore.ColorMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented).frame(width: 270)
-                    .accessibilityIdentifier("fusion.memory.galaxy3d.colorMode")
-                    if store.colorMode == .folder {
-                        Stepper("Depth \(store.folderColorDepth)", value: Binding(
-                            get: { store.folderColorDepth }, set: { store.folderColorDepth = $0 }), in: 1...3)
-                            .frame(width: 135)
-                            .accessibilityIdentifier("fusion.memory.galaxy3d.folderDepth")
-                    }
-                    Spacer(minLength: 0)
+                .pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("fusion.memory.galaxy3d.colorMode")
+                if store.colorMode == .folder {
+                    let depth = Stepper("Depth \(store.folderColorDepth)", value: Binding(
+                        get: { store.folderColorDepth }, set: { store.folderColorDepth = $0 }), in: 1...3)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("fusion.memory.galaxy3d.folderDepth")
+                    controlRows(color, depth)
+                } else {
+                    color
                 }
                 Picker("Graph spacing", selection: Binding(get: { store.forceSpacing }, set: { store.forceSpacing = $0 })) {
                     Text("Compact").tag(NativeMemoryGalaxy3DLayout.ForceSpacing.compact)
                     Text("Balanced").tag(NativeMemoryGalaxy3DLayout.ForceSpacing.balanced)
                     Text("Spread").tag(NativeMemoryGalaxy3DLayout.ForceSpacing.spread)
                 }
-                .frame(width: 170)
+                .fixedSize(horizontal: true, vertical: false)
                 .accessibilityIdentifier("fusion.memory.galaxy3d.forceSpacing")
             }
             if compact { countLabel }
@@ -220,7 +278,7 @@ struct NativeMemoryGalaxyView: View {
             VStack(spacing: 12) {
                 ContentUnavailableView(store.vaultName == nil ? "No vault chosen" : "Vault access released",
                     systemImage: "folder.badge.questionmark",
-                    description: Text("Choose a local folder of Markdown (.md) notes. Vault contents stay read-only."))
+                    description: Text("Choose a local folder to browse Markdown notes in Galaxy and edit supported notes in Vault."))
                 Button("Choose vault…", action: chooseVault).buttonStyle(.borderedProminent)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         case .loading:
@@ -285,7 +343,7 @@ struct NativeMemoryGalaxyView: View {
                             .frame(minWidth: 180, idealWidth: 230, maxWidth: 320)
                     }
                     if store.effectiveDisplayMode(reduceMotion: reduceMotion) == .graph3D {
-                        NativeMemoryGalaxy3DView(store: store, onSelectNode: graphSelect)
+                        NativeMemoryGalaxy3DView(store: store, isActive: isActive, onSelectNode: graphSelect)
                             .frame(minWidth: narrow ? 220 : 300, maxWidth: .infinity)
                     } else {
                         NativeMemoryGalaxyCanvasView(store: store, onSelectNode: graphSelect)
@@ -329,7 +387,8 @@ struct NativeMemoryGalaxyView: View {
     func graphSelect(_ id: String) {
         store.select(id)
         guard opensNotesInVault, store.phase == .ready,
-              let node = store.selectedNode, node.kind == .note else { return }
+              let node = store.selectedNode, node.kind == .note,
+              NativeMemoryGalaxySelection.supportsVaultNote(node.path) else { return }
         openNote(node.path)
     }
 }
@@ -339,6 +398,8 @@ private struct NativeMemoryGalaxyListView: View {
 
     var body: some View {
         List(store.visibleNodes, id: \.byteID) { node in
+            let isSelected = store.isSelected(node.id)
+            let accessibilityLabel = store.accessibilityLabel(for: node)
             Button {
                 store.select(node.id)
             } label: {
@@ -350,12 +411,12 @@ private struct NativeMemoryGalaxyListView: View {
                         Text(verbatim: node.path).font(.caption2).foregroundStyle(Spectrum.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    if store.isSelected(node.id) { Image(systemName: "checkmark").accessibilityHidden(true) }
+                    if isSelected { Image(systemName: "checkmark").accessibilityHidden(true) }
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(store.accessibilityLabel(for: node))
-            .accessibilityAddTraits(store.isSelected(node.id) ? .isSelected : [])
+            .accessibilityLabel(Text(verbatim: accessibilityLabel))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
         }
         .listStyle(.inset)
         .accessibilityLabel("Memory notes and folders")

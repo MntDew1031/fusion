@@ -8,6 +8,7 @@ struct NativeEditorFileToolbarActions: View {
     @FocusState private var focused: Focus?
 
     var body: some View {
+        let formatUnavailableReason = workspace.focusedDocumentFormatUnavailableReason
         HStack(spacing: 4) {
             Button("Find…", systemImage: "magnifyingglass") {
                 workspace.recordKeyboardFocus(pane.paneID)
@@ -20,8 +21,8 @@ struct NativeEditorFileToolbarActions: View {
             }
             .labelStyle(.iconOnly)
             .focused($focused, equals: .format)
-            .disabled(!workspace.canFormatFocusedDocument)
-            .help(workspace.focusedDocumentFormatUnavailableReason ?? "Format this document without AI (⇧⌥F)")
+            .disabled(formatUnavailableReason != nil)
+            .help(formatUnavailableReason ?? "Format this document without AI (⇧⌥F)")
             let chatTarget = workspace.projectChatContextTarget
             Button("Ask about selection", systemImage: "text.quote") {
                 guard workspace.canChangeCodeCanvas(paneID: pane.paneID),

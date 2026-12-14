@@ -7,6 +7,7 @@ struct ChatThinkingView: View {
     var expansion: Binding<Bool?>? = nil
     var isStreaming = false
     var startedAt: Date? = nil
+    var defaultExpansion: Bool? = nil
     @AppStorage(Self.defaultExpansionKey) private var expandsByDefault = false
     @State private var localExpansion: Bool?
     @State private var hovered = false
@@ -14,7 +15,7 @@ struct ChatThinkingView: View {
     var body: some View {
         let override = expansion ?? $localExpansion
         let isExpanded = Binding(
-            get: { override.wrappedValue ?? expandsByDefault },
+            get: { override.wrappedValue ?? defaultExpansion ?? expandsByDefault },
             set: { override.wrappedValue = $0 }
         )
         let title = isStreaming ? "Thinking…" : "Thought"

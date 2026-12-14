@@ -1,5 +1,5 @@
 import { createHmac, hkdfSync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { NativeDiagnosticError, nativeFailureDiagnostic, type NativeFailureCode, type NativeProviderFailureDetails } from "./diagnostics";
+import { NativeDiagnosticError, nativeFailureDiagnostic, type NativeFailureCode, type NativeProviderFailureDetails, type NativeInvalidToolCallDiagnostic } from "./diagnostics";
 import { nativeWorkspaceSchema, nativeWorkspaceIDSchema, parseNativeWorkspaceInput, nativeWorkspaceResultSchema, NATIVE_WORKSPACE_TOOL_NAMES, NATIVE_WORKSPACE_APPROVAL_TOOL_NAMES, NATIVE_WORKSPACE_MAX_CALLS, NATIVE_WORKSPACE_TEXT_BYTES, NATIVE_WORKSPACE_FRAGMENT_BYTES, NATIVE_WORKSPACE_RESULT_BYTES, NATIVE_WORKSPACE_READ_CONTEXT_BYTES, NATIVE_WORKSPACE_RESULTS_PER_TURN_BYTES, nativeWorkspaceReadContextBytes, validateNativeWorkspaceResult, type NativeWorkspaceExecute, type NativeWorkspaceCall, type NativeWorkspaceResult } from "../../../src/mastra/tools/native-workspace-tool-schema";
 import { nativeMemorySchema, nativeMemoryResultSchema, validateNativeMemoryCall, NativeMemoryResultBudget, NATIVE_MEMORY_MAX_CALLS, NATIVE_MEMORY_TOOL_NAMES, type NativeMemory, type NativeMemoryExecute, type NativeMemoryCall, type NativeMemoryResult } from "../../../src/mastra/tools/native-memory-tool-schema";
 import { nativeBrowserSchema, nativeBrowserIDSchema, nativeBrowserCallSchema, nativeBrowserResultSchema, BrowserResultBudget, NATIVE_BROWSER_TOOL_NAMES, NATIVE_BROWSER_MAX_CALLS, NATIVE_BROWSER_RESULT_BYTES, NATIVE_BROWSER_RESULTS_PER_TURN_BYTES, validateNativeBrowserCall, type NativeBrowser, type NativeBrowserCall, type NativeBrowserExecute, type NativeBrowserResult } from "../../../src/mastra/tools/native-browser-tool-schema";
@@ -325,6 +325,7 @@ export type NativeGenerate = (
   executeMemory?: NativeMemoryExecute,
   executeExtension?: NativeExtensionExecute,
   onModelProgress?: () => Promise<void>,
+  onInvalidToolCall?: (diagnostic: NativeInvalidToolCallDiagnostic) => Promise<void>,
 ) => Promise<NativeGenerateResult>;
 
 const nativeTokenCountSchema = z.number().int().min(0).max(RUNTIME_LIMITS.maximumTokenCount);
@@ -595,6 +596,7 @@ type ActiveRun = {
   remainingMs: number;
   generationStartedAt: number;
   toolCalls: number;
+  invalidToolCallCount: number;
   witnessInvocation: number;
   workspaceEnabled: boolean;
   settling: boolean;
@@ -1060,6 +1062,7 @@ export class NativeRuntimeProtocol {
       usesGenerationIdleTimeout: usesGenerationIdleTimeout(parsed.data),
       lastProgressAt: -Infinity,
       toolCalls: 0,
+      invalidToolCallCount: 0,
       witnessInvocation: 0,
       workspaceEnabled: Boolean(parsed.data.workspace),
       settling: false,
@@ -1162,6 +1165,7 @@ export class NativeRuntimeProtocol {
         (call) => this.#executeMemory(request, active, call),
         (call) => this.#executeExtension(request, active, call),
         () => this.#modelProgress(request, active),
+        (diagnostic) => this.#invalidToolCall(request, active, diagnostic),
       ));
       if (request.contextPolicy && !active.contextSettled) throw new Error("Context usage did not settle.");
       active.settling = true;
@@ -1438,6 +1442,18 @@ export class NativeRuntimeProtocol {
     if (this.#active !== active || active.settling || this.#rejected) return;
     const emission = this.#emitAuthenticated({ type: "model-route", requestId: request.requestId,
       path: decision.path, trigger: decision.trigger });
+    if (emission) await this.#awaitEmission(emission, active);
+  }
+
+  async #invalidToolCall(request: GenerateRequest, active: ActiveRun, diagnostic: NativeInvalidToolCallDiagnostic) {
+    if (this.#active !== active || active.stoppedBy || active.settling || this.#rejected ||
+        active.invalidToolCallCount >= 3 ||
+        !["invalid-json", "unknown-tool", "invalid-arguments"].includes(diagnostic.reason) ||
+        typeof diagnostic.preview !== "string" ||
+        !/^[\[\]{}:,"x .]{1,512}$/.test(diagnostic.preview)) return;
+    active.invalidToolCallCount += 1;
+    const emission = this.#emitAuthenticated({ type: "invalid-tool-call", requestId: request.requestId,
+      reason: diagnostic.reason, preview: diagnostic.preview });
     if (emission) await this.#awaitEmission(emission, active);
   }
 

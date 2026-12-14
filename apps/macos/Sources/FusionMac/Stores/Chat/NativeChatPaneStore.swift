@@ -190,10 +190,17 @@ final class NativeChatPaneStore {
         return .init(requestHistory())
     }
 
+    @ObservationIgnored var composerAttachmentAdmission: @MainActor () -> Bool = { true }
+
     func replaceComposerAttachments(_ attachments: [NativeComposerAttachment], generation: UInt64) {
-        guard !isRunning, state != .closed, selectionGeneration == generation else { return }
+        guard !isRunning, state != .closed, selectionGeneration == generation,
+              composerAttachmentAdmission() else { return }
         composerAttachments = attachments
         composerAttachmentsDidChange?()
+    }
+
+    func restoreComposerAttachments(_ attachments: [NativeComposerAttachment]) {
+        composerAttachments = attachments
     }
 
     var localImageAttachmentNotice: String? {
@@ -285,18 +292,20 @@ final class NativeChatPaneStore {
     private(set) var messages: [NativeChatPaneMessage] = []
     @ObservationIgnored private var retryLinks: [UUID: UUID] = [:]
     @ObservationIgnored private var rawTranscriptItems: [NativeChatTranscriptItem] = []
-    private var automaticAnswerLabels: [UUID: String] = [:]
+    private var answeringModelLabels: [UUID: String] = [:]
 
-    func answeringModel(for messageID: UUID) -> String? { automaticAnswerLabels[messageID] }
+    func answeringModel(for messageID: UUID) -> String? { answeringModelLabels[messageID] }
 
-    private func rememberAutomaticAnswer(_ modelID: String?, messageID: UUID,
+    private func rememberAnsweringModel(_ modelID: String?, messageID: UUID,
                                         request: NativeRuntimeGenerateRequest) {
-        guard NativeProviderAutomaticModel.isSelected(provider: request.provider.kind,
-                                                       modelID: request.provider.modelId) else { return }
-        if let modelID, NativeProviderAutomaticModel.validReportedID(modelID) {
-            automaticAnswerLabels[messageID] = "Final answer model · \(modelID)"
-        } else {
-            automaticAnswerLabels[messageID] = "Automatic · Answering model unavailable"
+        if NativeProviderAutomaticModel.isSelected(provider: request.provider.kind, modelID: request.provider.modelId) {
+            if let modelID, NativeProviderAutomaticModel.validReportedID(modelID) {
+                answeringModelLabels[messageID] = "Final answer model · \(modelID)"
+            } else {
+                answeringModelLabels[messageID] = "Automatic · Answering model unavailable"
+            }
+        } else if sideChatRoute != nil {
+            answeringModelLabels[messageID] = request.provider.modelId
         }
     }
     private(set) var transcriptItems: [NativeChatTranscriptItem] = []
@@ -1348,7 +1357,7 @@ final class NativeChatPaneStore {
                                 fileAssistance: completion.marker, memoryCitation: memoryCitation(request, text: completion.text), reasoning: completion.reasoning)
                             if !completion.text.isEmpty || completion.reasoning != nil {
                                 append(message)
-                                rememberAutomaticAnswer(reportedModelID, messageID: message.id, request: request)
+                                rememberAnsweringModel(reportedModelID, messageID: message.id, request: request)
                             }
                             if !request.attachments.isEmpty {
                                 composerAttachments = []
@@ -1810,6 +1819,10 @@ final class NativeChatPaneStore {
             state = .idle
         } else {
             state = .failed
+            if let failure = error as? MemoryPreparationFailure, case .newestMessageTooLarge = failure {
+                errorMessage = failure.errorDescription
+                return
+            }
             errorMessage = (attempt.contextRejectionMessage ?? Self.memoryPreparationMessage(error, configuration: attempt.configuration)) +
                 (attempt.configuration.provider.kind.isSubscription ? " Your prompt has been kept." :
                     " Your prompt has been kept. Retry to continue preparing conversation memory.")
@@ -1830,6 +1843,9 @@ final class NativeChatPaneStore {
                 providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                 localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                 requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
+        if let policy, (planningPrompt.utf8.count + 3) / 4 > policy.modelInputAllowance {
+            throw MemoryPreparationFailure.newestMessageTooLarge
+        }
         _ = try preflightFolderContext(history: [], prompt: planningPrompt,
             configuration: configuration, dispatch: dispatch, policy: policy)
         var maximumMessages = NativeRuntimeProtocolV1.maximumHistoryMessages
@@ -1899,7 +1915,8 @@ final class NativeChatPaneStore {
                 do {
                     let history = try NativeChatContextAssembly.folderHistory(prefix,
                         prompt: NativeChatSummaryPrefixPlanner.instruction, budget: summaryBudget,
-                        maximumMessageUTF16Units: NativeRuntimeProtocolV1.maximumPromptCharacters)
+                        maximumMessageUTF16Units: NativeRuntimeProtocolV1.maximumPromptCharacters,
+                        compactToolOutput: true)
                     guard NativeChatContextBudgetPolicy.fits(history: history,
                         prompt: NativeChatSummaryPrefixPlanner.instruction, budget: summaryBudget) else {
                         throw NativeChatContextPlanningError.contextTooLarge
@@ -1957,7 +1974,7 @@ final class NativeChatPaneStore {
         let outputTokens = try archiveSummaryOutputTokens(configuration)
         guard let original = capture.messages.first else { throw MemoryPreparationFailure.noProgress }
         let projected = try NativeChatRequestHistoryProjector.scalarSource(
-            from: capture.contextThread, messageID: original.id)
+            from: capture.contextThread, messageID: original.id, compactToolOutput: true)
         var projectedContents: [UUID: String] = [:]
         if original.role == .user,
            projected.count != 1 || projected.first?.content != original.content {
@@ -2265,13 +2282,14 @@ final class NativeChatPaneStore {
     }
 
     private enum MemoryPreparationFailure: LocalizedError {
-        case unavailable, noProgress, limit, changed
+        case unavailable, noProgress, limit, changed, newestMessageTooLarge
         var errorDescription: String? {
             switch self {
             case .unavailable: "This connection cannot safely prepare conversation memory. Your prompt has been kept."
             case .noProgress: "Conversation memory could not fit this model's context. Increase its context limit or shorten the prompt, then try again."
             case .limit: "Memory preparation reached its limit. Saved memory and your prompt have been kept; try again to continue."
             case .changed: "Memory preparation stopped because the conversation or model changed. Your prompt has been kept."
+            case .newestMessageTooLarge: "This message alone exceeds the model’s input budget. Shorten it and send again."
             }
         }
     }
@@ -2895,7 +2913,7 @@ final class NativeChatPaneStore {
                             }
                             try validateClaudeDelivery(request, binding: workspaceRun)
                             present(committedAssistant)
-                            rememberAutomaticAnswer(reportedModelID, messageID: assistantMessageID, request: request)
+                            rememberAnsweringModel(reportedModelID, messageID: assistantMessageID, request: request)
                             if !request.attachments.isEmpty {
                                 composerAttachments = []
                                 composerAttachmentsDidChange?()
@@ -4063,7 +4081,7 @@ final class NativeChatPaneStore {
                     try validateClaudeDelivery(request, binding: workspaceRun)
                     present(committed)
                     if let assistantID = committed.messages.last?.id {
-                        rememberAutomaticAnswer(reportedModelID, messageID: assistantID, request: request)
+                        rememberAnsweringModel(reportedModelID, messageID: assistantID, request: request)
                     }
                     streamingResponse = ""
                     state = .idle
@@ -4329,7 +4347,13 @@ final class NativeChatPaneStore {
             }
         }
         guard let runtime = error as? NativeRuntimeError else { return .responseFailure }
-        if case .runtimeFailure("provider-tool-invalid-streak", _, _) = runtime { return .toolInvalidStreak }
+        if case .runtimeFailure(let code, _, _) = runtime {
+            switch code {
+            case "tool-call-invalid", "tool-call-arguments-invalid": return .toolArgumentsInvalid
+            case "provider-tool-invalid-streak": return .toolInvalidStreak
+            default: break
+            }
+        }
         if !hadTransientFileContext, case .runtimeFailure(let code, _, let provider) = runtime,
            code == "provider-connection-failed-before-request", provider?.providerOutputObserved == false,
            provider?.localNetworkEndpoint == true {
@@ -4358,7 +4382,6 @@ final class NativeChatPaneStore {
             // child exit, so its partial answer is shown as Interrupted.
             case "codex-text-process-exit", "claude-text-process-exit",
                  "codex-text-connection-dropped", "claude-text-missing-result": .childExit
-            case "tool-call-arguments-invalid": .toolArgumentsInvalid
             default: .providerFailure
             }
         case .cancelled: .responseFailure
@@ -4988,9 +5011,9 @@ final class NativeChatPaneStore {
             })
             self.messages = messages.filter { visible.contains($0.id) }
         }
-        if !automaticAnswerLabels.isEmpty {
+        if !answeringModelLabels.isEmpty {
             let ids = Set(messages.map(\.id))
-            automaticAnswerLabels = automaticAnswerLabels.filter { ids.contains($0.key) }
+            answeringModelLabels = answeringModelLabels.filter { ids.contains($0.key) }
         }
         guard items != transcriptItems else { return }
         memoryCitations = Dictionary(uniqueKeysWithValues: items.compactMap { item in

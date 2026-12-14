@@ -79,12 +79,16 @@ assemble_bundle_payload "$staged_bundle" "$app_executable" "$runtime_source" "$i
   "$app_root/TerminalSpike/renderer/.build-deps/SwiftTerm/Sources/SwiftTerm/Apple/Metal/Shaders.metal" \
   "$app_root/TerminalSpike/renderer/Policy/LICENSE" "$app_build_dir/FusionLanguageServiceHelper" \
   "$icon_source"
+/usr/bin/python3 -B "$app_root/script/normalize_swift_diagnostics.py" \
+  "$staged_bundle/Contents/MacOS/$FUSION_EXECUTABLE_NAME" "$repository_root"
 stage_updater_payload "$staged_bundle" "$app_root/.build/updater-module-cache"
 stage_node_runtime "$staged_bundle"
+/usr/bin/python3 "$app_root/script/normalize_pinned_node.py" "$staged_bundle/Contents/Resources/Updater/fusion-node"
 "$app_root/script/package_remote_helper.sh" --stage "$staged_bundle"
 "$app_root/script/verify_spotlight_candidate.sh" --bundle "$staged_bundle"
 sign_bundle_payload "$staged_bundle" "$codesign_identity"
 "$app_root/script/verify_spotlight_candidate.sh" --signed-bundle "$staged_bundle"
+/usr/bin/python3 "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root"
 
 assert_new_path "$staged_archive"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$staged_bundle" "$staged_archive"

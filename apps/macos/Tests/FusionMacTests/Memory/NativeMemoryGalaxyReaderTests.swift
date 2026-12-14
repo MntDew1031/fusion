@@ -5,6 +5,50 @@ import XCTest
 @testable import FusionMac
 
 final class NativeMemoryGalaxyReaderTests: XCTestCase {
+    func testSharedWritablePickerPreservesOrdinaryAndMixedMarkdownBrowsing() throws {
+        let fixture = try GalaxyReaderFixture(); defer { fixture.remove() }
+        for path in ["Root.md", "Notes/Plain.md", "shared/Managed.md", "workspaces/Space Key/Legacy.md"] {
+            try fixture.note(path, Data("synthetic".utf8))
+        }
+        try fixture.note("shared/Managed.txt", Data("not part of a mixed Markdown snapshot".utf8))
+        try fixture.note("Notes/Other.txt", Data("excluded".utf8))
+        try fixture.note(".hidden/Excluded.md", Data("excluded".utf8))
+        let selection = try fixture.selection()
+        defer { selection.revoke() }
+        let reader = NativeMemoryGalaxySnapshotReader()
+        let capture = try reader.capture(selection, operation: .init())
+        XCTAssertEqual(capture.input.layout, .markdown)
+        XCTAssertEqual(Set(capture.input.inventory.map(\.path)),
+            Set(["Root.md", "Notes/Plain.md", "shared/Managed.md", "workspaces/Space Key/Legacy.md"]))
+        XCTAssertEqual(capture.input.skipped.nonMarkdownFiles, 2)
+        XCTAssertEqual(capture.input.skipped.hiddenEntries, 1)
+        try reader.validate(capture, selection: selection, operation: .init())
+        XCTAssertEqual(try selection.validatedNoteURL(relativePath: "Notes/Plain.md").path,
+            fixture.root.appendingPathComponent("Notes/Plain.md").path)
+        XCTAssertThrowsError(try selection.validatedNoteURL(relativePath: "Notes/Other.txt"))
+        XCTAssertThrowsError(try selection.validatedNoteURL(relativePath: "../Outside.md"))
+        XCTAssertTrue(NativeMemoryGalaxySelection.supportsVaultNote("shared/Managed.md"))
+        XCTAssertFalse(NativeMemoryGalaxySelection.supportsVaultNote("Notes/Plain.md"))
+        XCTAssertFalse(NativeMemoryGalaxySelection.supportsVaultNote("workspaces/Space Key/Legacy.md"))
+    }
+
+    func testGalaxyPickerShowsOnlyMarkdownInFusionFolders() throws {
+        let fixture = try GalaxyReaderFixture(); defer { fixture.remove() }
+        for ext in ["md", "txt", "json", "yaml", "yml"] {
+            try fixture.note("shared/Note.\(ext)", Data("synthetic".utf8))
+        }
+        let selection = try fixture.selection()
+        defer { selection.revoke() }
+        let reader = NativeMemoryGalaxySnapshotReader()
+        let capture = try reader.capture(selection, operation: .init())
+        XCTAssertEqual(capture.input.layout, .fusion)
+        XCTAssertEqual(capture.input.inventory.map(\.path), ["shared/Note.md"])
+        XCTAssertEqual(capture.input.skipped.nonMarkdownFiles, 4)
+        try reader.validate(capture, selection: selection, operation: .init())
+        XCTAssertThrowsError(try selection.validatedNoteURL(relativePath: "shared/Note.txt"))
+        XCTAssertTrue(NativeMemoryGalaxySelection.supportsVaultNote("shared/Note.txt"))
+    }
+
     func testAllWebVaultFileTypesEnterGalaxySnapshot() throws {
         let fixture = try GalaxyReaderFixture(); defer { fixture.remove() }
         for ext in ["md", "txt", "json", "yaml", "yml"] {
@@ -97,6 +141,22 @@ final class NativeMemoryGalaxyReaderTests: XCTestCase {
         XCTAssertThrowsError(try reader.validate(capture, selection: selection, operation: .init()))
         selection.revoke()
         XCTAssertThrowsError(try reader.capture(selection, operation: .init()))
+    }
+
+    func testFreshnessIgnoresUnadmittedPathsAndChecksAdmittedFolders() throws {
+        let fixture = try GalaxyReaderFixture(); defer { fixture.remove() }
+        try fixture.note("shared/Note.md", Data("note".utf8))
+        let selection = try fixture.selection()
+        defer { selection.revoke() }
+        let reader = NativeMemoryGalaxySnapshotReader()
+        let capture = try reader.capture(selection, operation: .init())
+        try fixture.note("shared/Attachment.txt", Data("other".utf8))
+        try fixture.note(".hidden/Private.md", Data("hidden fixture".utf8))
+        try reader.validate(capture, selection: selection, operation: .init())
+        try fixture.folder("shared/Visible")
+        XCTAssertThrowsError(try reader.validate(capture, selection: selection, operation: .init())) {
+            XCTAssertEqual($0 as? NativeMemoryGalaxyError, .stale)
+        }
     }
 
     func testSymlinkAndHardLinkNotesAreCountedWithoutFollowing() throws {

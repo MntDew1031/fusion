@@ -699,7 +699,7 @@ import XCTest
             // then drive the same AppKit press/release route as a user click.
             // Accessibility presses would bypass retained-pane hit testing.
             let localPoint = NSPoint(x: 32, y: tabBar.bounds.midY)
-            let target = try XCTUnwrap(container.hitTest(tabBar.convert(localPoint, to: container)))
+            let target = try XCTUnwrap(container.hitTest(tabBar.convert(localPoint, to: container.superview)))
             let button = try XCTUnwrap(target as? NSButton)
             XCTAssertTrue(button.isDescendant(of: tabBar))
             button.performClick(nil)

@@ -35,6 +35,7 @@ final class WorkspacePresentationCoordinator {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var persisted: WorkspacePresentationDocument?
     @ObservationIgnored private var scenes: [UUID: WorkspaceScenePresentation] = [:]
+    @ObservationIgnored private var composerAttachments: [UUID: Data] = [:]
     @ObservationIgnored private var projectLayouts: [ProjectGrantID: WorkspaceLayout] = [:]
     @ObservationIgnored private var sceneRecency: [UUID] = []
     @ObservationIgnored private var unrecordedScenes: Set<UUID> = []
@@ -91,6 +92,9 @@ final class WorkspacePresentationCoordinator {
             }
             persisted = document
             scenes = Dictionary(uniqueKeysWithValues: (document?.scenes ?? []).map { ($0.sceneID, $0) })
+            if let ids = document?.attachmentSnapshotIDs, !ids.isEmpty {
+                composerAttachments = (try? await storage.loadComposerAttachments(snapshotIDs: ids)) ?? [:]
+            }
             projectLayouts = document?.projectLayouts ?? [:]
             durableScenes = scenes
             if startup.recovered {
@@ -133,6 +137,7 @@ final class WorkspacePresentationCoordinator {
     fileprivate func update(sceneID: UUID, leaseID: UUID, layout: WorkspaceLayout,
                             chatSelections: [WorkspaceChatSelection],
                             composerDrafts: [WorkspaceComposerDraft]? = nil,
+                            attachmentSnapshots: [UUID: Data] = [:],
                             retainedEditorDrafts: [WorkspaceRetainedEditorDraft]? = nil,
                             projectSelection: WorkspaceProjectSelection? = nil,
                             hasUnrecordedDrafts: Bool = false, rememberProjectLayout: Bool = false) {
@@ -183,6 +188,9 @@ final class WorkspacePresentationCoordinator {
                 preferredSceneID: sceneID, scenes: ordered(updated, recency: recency), projectLayouts: remembered).encoded()
             let newGeneration = try next(generation)
             scenes = updated
+            for id in drafts.compactMap(\.attachmentSnapshotID) {
+                if let bytes = attachmentSnapshots[id] { composerAttachments[id] = bytes }
+            }
             projectLayouts = remembered
             sceneRecency = recency
             unrecordedScenes.remove(sceneID)
@@ -195,6 +203,12 @@ final class WorkspacePresentationCoordinator {
             if draftsChanged { unrecordedDraftScenes.insert(sceneID) }
             notice = "Fusion could not save the window layout and drafts. Your current text is retained. Retry saving before closing."
         }
+    }
+
+    fileprivate func attachmentSnapshot(_ id: UUID, sceneID: UUID, leaseID: UUID) -> Data? {
+        guard leases[sceneID] == leaseID,
+              scenes[sceneID]?.composerDrafts.contains(where: { $0.attachmentSnapshotID == id }) == true else { return nil }
+        return composerAttachments[id]
     }
 
     fileprivate func projectLayout(_ grantID: ProjectGrantID, sceneID: UUID, leaseID: UUID) -> WorkspaceLayout? {
@@ -351,7 +365,7 @@ final class WorkspacePresentationCoordinator {
                     revision: next(prior?.revision ?? 0), preferredSceneID: preferredSceneID,
                     scenes: ordered(replacementScenes), projectLayouts: projectLayouts)
                 do {
-                    guard try await storage.replace(document, expecting: prior) else {
+                    guard try await replace(document, expecting: prior) else {
                         throw WorkspacePresentationCoordinatorError.changedOnDisk
                     }
                 } catch {
@@ -374,6 +388,8 @@ final class WorkspacePresentationCoordinator {
                     discard.succeeded = true
                     pendingDiscard = nil
                 }
+                let usedAttachments = Set(scenes.values.flatMap { $0.composerDrafts.compactMap(\.attachmentSnapshotID) })
+                composerAttachments = composerAttachments.filter { usedAttachments.contains($0.key) }
                 discardDurabilityDebt = nil
                 refreshSavedDraftWindow()
                 savedGeneration = capturedGeneration
@@ -412,7 +428,7 @@ final class WorkspacePresentationCoordinator {
             debt.knownCurrent = actual
             debt.attemptedRestoration = retained
             discardDurabilityDebt = debt
-            guard try await storage.replace(retained, expecting: actual) else { return false }
+            guard try await replace(retained, expecting: actual) else { return false }
             persisted = retained
             durableScenes = Dictionary(uniqueKeysWithValues: retained.scenes.map { ($0.sceneID, $0) })
             savedGeneration = capturedGeneration
@@ -424,6 +440,13 @@ final class WorkspacePresentationCoordinator {
             // the ordinary layout generation until a verified retry repairs them.
             return false
         }
+    }
+
+    private func replace(_ document: WorkspacePresentationDocument,
+                         expecting prior: WorkspacePresentationDocument?) async throws -> Bool {
+        let added = document.attachmentSnapshotIDs.subtracting(prior?.attachmentSnapshotIDs ?? [])
+        return try await storage.replace(document, expecting: prior,
+            composerAttachments: composerAttachments.filter { added.contains($0.key) })
     }
 
     private func ordered(_ records: [UUID: WorkspaceScenePresentation], recency: [UUID]? = nil) -> [WorkspaceScenePresentation] {
@@ -488,13 +511,18 @@ final class WorkspacePresentationSession {
     var canContinueWithoutSaving: Bool { coordinator.canContinueWithoutSaving }
     func update(layout: WorkspaceLayout, chatSelections: [WorkspaceChatSelection],
                 composerDrafts: [WorkspaceComposerDraft]? = nil,
+                attachmentSnapshots: [UUID: Data] = [:],
                 retainedEditorDrafts: [WorkspaceRetainedEditorDraft]? = nil,
                 projectSelection: WorkspaceProjectSelection? = nil, hasUnrecordedDrafts: Bool = false,
                 rememberProjectLayout: Bool = false) {
         coordinator.update(sceneID: sceneID, leaseID: leaseID, layout: layout,
-                           chatSelections: chatSelections, composerDrafts: composerDrafts, retainedEditorDrafts: retainedEditorDrafts,
+                           chatSelections: chatSelections, composerDrafts: composerDrafts,
+                           attachmentSnapshots: attachmentSnapshots, retainedEditorDrafts: retainedEditorDrafts,
                            projectSelection: projectSelection,
                            hasUnrecordedDrafts: hasUnrecordedDrafts, rememberProjectLayout: rememberProjectLayout)
+    }
+    func attachmentSnapshot(_ id: UUID) -> Data? {
+        coordinator.attachmentSnapshot(id, sceneID: sceneID, leaseID: leaseID)
     }
     func projectLayout(_ grantID: ProjectGrantID) -> WorkspaceLayout? {
         coordinator.projectLayout(grantID, sceneID: sceneID, leaseID: leaseID)

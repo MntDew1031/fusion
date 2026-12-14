@@ -49,9 +49,41 @@ struct NativePaneScrollView: NSViewRepresentable {
                 needsDisplay = true
             }
         }
-        /// SwiftUI can return an initially zero-height hidden host from hitTest.
-        /// Retained panes own input only inside their visible content rectangle.
-        private final class PaneHostingView: NSHostingView<RetainedWorkspacePaneRoot> {
+        private struct PaneViewportLayout: Layout {
+            func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+                proposal.replacingUnspecifiedDimensions()
+            }
+
+            func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+                // A pane can have a minimum size larger than its slot. Its
+                // top and leading edges still belong at the viewport origin.
+                subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+            }
+        }
+
+        private struct PaneViewport<Content: View>: View {
+            let content: Content
+
+            var body: some View { PaneViewportLayout { content }.clipped() }
+        }
+
+        private final class PaneHostingView<Content: View>: NSHostingView<PaneViewport<Content>> {
+            convenience init(content: Content) { self.init(rootView: PaneViewport(content: content)) }
+
+            required init(rootView: PaneViewport<Content>) {
+                super.init(rootView: rootView)
+                sizingOptions = []
+                // A flexible SwiftUI child can draw beyond its proposed size.
+                // The panel's tab strip must remain outside every host's viewport.
+                clipsToBounds = true
+                wantsLayer = true
+                layer?.masksToBounds = true
+            }
+
+            required init?(coder: NSCoder) { nil }
+
+            func setContent(_ content: Content) { rootView = PaneViewport(content: content) }
+
             override func hitTest(_ point: NSPoint) -> NSView? {
                 guard !isHiddenOrHasHiddenAncestor,
                       bounds.contains(convert(point, from: superview)) else { return nil }
@@ -61,7 +93,7 @@ struct NativePaneScrollView: NSViewRepresentable {
 
         private struct Entry {
             let presentation: RetainedPanePresentation
-            let host: NSHostingView<RetainedWorkspacePaneRoot>
+            let host: PaneHostingView<RetainedWorkspacePaneRoot>
         }
         private var workspace: WorkspaceStore
         private let usesChatToolbar: Bool
@@ -79,11 +111,11 @@ struct NativePaneScrollView: NSViewRepresentable {
         private var lastResizeRequest: UUID?
         private let panelCardBackground = PanelCardBackground()
         private var tabBar: NativeWorkPanelTabBar
-        private var newTabPage: NSHostingView<WorkspaceNewTabPage>
-        private var sideChatHost: NSHostingView<NativeSideChatView>?
-        private var summaryCard: NSHostingView<ConversationSummaryCard>
+        private var newTabPage: PaneHostingView<WorkspaceNewTabPage>
+        private var sideChatHost: PaneHostingView<NativeSideChatView>?
+        private var summaryCard: PaneHostingView<ConversationSummaryCard>
         private let galaxyPresentation = WorkspaceGalaxyPresentation()
-        private lazy var galaxyHost = NSHostingView(rootView: WorkspaceGalaxyHost(presentation: galaxyPresentation))
+        private lazy var galaxyHost = PaneHostingView(content: WorkspaceGalaxyHost(presentation: galaxyPresentation))
         private var compactBar: NSHostingView<WorkspaceCompactPanelSwitcher>
         private var chats: NativeChatLibraryService?
         private var models: NativeModelConnectionStore?
@@ -215,8 +247,8 @@ struct NativePaneScrollView: NSViewRepresentable {
             self.workspace = workspace; self.chats = chats; self.models = models
             self.chatModels = chatModels; self.codex = codex; self.claude = claude; self.localWorker = localWorker
             tabBar = NativeWorkPanelTabBar(workspace: workspace)
-            newTabPage = NSHostingView(rootView: WorkspaceNewTabPage(workspace: workspace, dismiss: {}))
-            summaryCard = NSHostingView(rootView: ConversationSummaryCard(workspace: workspace))
+            newTabPage = PaneHostingView(content: WorkspaceNewTabPage(workspace: workspace, dismiss: {}))
+            summaryCard = PaneHostingView(content: ConversationSummaryCard(workspace: workspace))
             compactBar = NSHostingView(rootView: WorkspaceCompactPanelSwitcher(workspace: workspace))
             super.init(frame: .zero)
             split.isVertical = true; split.dividerStyle = .thin; split.delegate = self
@@ -227,10 +259,10 @@ struct NativePaneScrollView: NSViewRepresentable {
             stackedSplit.addArrangedSubview(upperSlot); stackedSplit.addArrangedSubview(lowerSlot)
             stackedSplit.isHidden = true
             addSubview(stackedSplit)
-            newTabPage.sizingOptions = []; newTabPage.isHidden = true
-            summaryCard.sizingOptions = []; summaryCard.isHidden = true
+            newTabPage.isHidden = true
+            summaryCard.isHidden = true
             addSubview(summaryCard); addSubview(newTabPage)
-            galaxyHost.sizingOptions = []; galaxyHost.isHidden = true
+            galaxyHost.isHidden = true
             addSubview(galaxyHost)
             compactBar.sizingOptions = []
             addSubview(tabBar); addSubview(compactBar)
@@ -278,12 +310,12 @@ struct NativePaneScrollView: NSViewRepresentable {
         var visibleGalaxyFrame: NSRect? { galaxyHost.isHidden ? nil : galaxyHost.frame }
 
         private func configureNewTabPage() {
-            newTabPage.rootView = WorkspaceNewTabPage(workspace: workspace, dismiss: { [weak self] in
+            newTabPage.setContent(WorkspaceNewTabPage(workspace: workspace, dismiss: { [weak self] in
                 self?.tabBar.setNewTabVisible(false)
             }, openGalaxy: { [weak self] in
                 guard let self, self.workspace.canInteractWithWorkPanel else { return }
                 self.tabBar.openGalaxyTab()
-            })
+            }))
         }
 
         func configure(workspace: WorkspaceStore, chats: NativeChatLibraryService? = nil,
@@ -308,7 +340,7 @@ struct NativePaneScrollView: NSViewRepresentable {
                 sideChatHost = nil
                 renderedSideChatID = nil
                 configureNewTabPage()
-                summaryCard.rootView = ConversationSummaryCard(workspace: workspace)
+                summaryCard.setContent(ConversationSummaryCard(workspace: workspace))
                 compactBar.rootView = WorkspaceCompactPanelSwitcher(workspace: workspace)
                 renderedLayout = nil; renderedTabBarLayout = nil; renderedTabBarCanInteract = nil
                 renderedNewWorkTabRequest = nil; lastResizeRequest = nil
@@ -342,9 +374,8 @@ struct NativePaneScrollView: NSViewRepresentable {
                 sideChatHost = nil
                 renderedSideChatID = sideChatID
                 if let side = workspace.sideChat {
-                    let host = NSHostingView(rootView: NativeSideChatView(workspace: workspace, chat: side.pane,
+                    let host = PaneHostingView(content: NativeSideChatView(workspace: workspace, chat: side.pane,
                         modelKey: side.modelKey, models: models, chatModels: chatModels, codex: codex, claude: claude))
-                    host.sizingOptions = []
                     host.isHidden = true
                     addSubview(host)
                     sideChatHost = host
@@ -366,9 +397,8 @@ struct NativePaneScrollView: NSViewRepresentable {
                     state.chats = self.chats; state.models = self.models
                     state.chatModels = self.chatModels; state.codex = self.codex; state.claude = self.claude
                     state.localWorker = self.localWorker
-                    let host = PaneHostingView(rootView: RetainedWorkspacePaneRoot(workspace: workspace, pane: pane, presentation: state, usesChatToolbar: usesChatToolbar))
-                    host.sizingOptions = []; host.isHidden = true
-                    host.wantsLayer = true; host.layer?.masksToBounds = true
+                    let host = PaneHostingView(content: RetainedWorkspacePaneRoot(workspace: workspace, pane: pane, presentation: state, usesChatToolbar: usesChatToolbar))
+                    host.isHidden = true
                     // All panes are siblings for their entire lifetime. Reordering
                     // or role exchange must never remove a root from its window.
                     addSubview(host)
@@ -434,21 +464,29 @@ struct NativePaneScrollView: NSViewRepresentable {
             needsLayout = true
         }
 
-        /// Retained AppKit pane roots are intentionally siblings of the SwiftUI
-        /// chrome so a WebKit or terminal view survives tab switches.  Some
-        /// native descendants can extend their hit-testing region beyond their
-        /// assigned content frame, however.  Route the chrome strip first so a
-        /// visible browser/terminal can never consume a work-tab click.
+        private func panelOverlay(at point: NSPoint) -> NSView? {
+            let overlays: [NSView?] = [tabBar, compactBar, sideChatHost, newTabPage, galaxyHost]
+            return overlays.compactMap { $0 }.first { !$0.isHidden && $0.frame.contains(point) }
+        }
+
+        /// Route chrome and visible accessories before the split slots and retained panes.
         override func hitTest(_ point: NSPoint) -> NSView? {
-            if !tabBar.isHidden, tabBar.frame.contains(point) {
-                let localPoint = tabBar.convert(point, from: self)
-                return tabBar.hitTest(localPoint) ?? tabBar
+            let local = convert(point, from: superview)
+            guard let overlay = panelOverlay(at: local) else { return super.hitTest(point) }
+            // The tab strip resolves its buttons in its own coordinates.
+            let hitPoint = overlay === tabBar ? tabBar.convert(local, from: self) : local
+            return overlay.hitTest(hitPoint) ?? overlay
+        }
+
+        override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+            if let window {
+                let local = convert(window.convertPoint(fromScreen: point), from: nil)
+                if let overlay = panelOverlay(at: local),
+                   let target = overlay.accessibilityHitTest(point) {
+                    return target
+                }
             }
-            if !compactBar.isHidden, compactBar.frame.contains(point) {
-                let localPoint = compactBar.convert(point, from: self)
-                return compactBar.hitTest(localPoint) ?? compactBar
-            }
-            return super.hitTest(point)
+            return super.accessibilityHitTest(point)
         }
 
         override func layout() {
@@ -525,9 +563,11 @@ struct NativePaneScrollView: NSViewRepresentable {
             panelCardBackground.isHidden = !showPanel
             assign(panelCardBackground, cardRect)
             tabBar.isHidden = !showPanel
-            assign(tabBar, NSRect(x: cardRect.minX, y: cardRect.minY, width: cardRect.width, height: NativeWorkPanelTabBar.chromeHeight))
-            let contentRect = NSRect(x: cardRect.minX, y: cardRect.minY + NativeWorkPanelTabBar.chromeHeight,
-                                     width: cardRect.width, height: max(0, cardRect.height - NativeWorkPanelTabBar.chromeHeight))
+            let tabHeight = showPanel ? min(NativeWorkPanelTabBar.chromeHeight, cardRect.height) : 0
+            // Chrome and content are adjacent slices of the same card. Every
+            // tab uses this content slot, including non-scrolling headers.
+            let (tabRect, contentRect) = cardRect.divided(atDistance: tabHeight, from: .minYEdge)
+            assign(tabBar, tabRect)
             let hasStack = twoRegions && workspace.layout.splitPaneID != nil && !showAccessory
             stackedSplit.isHidden = !hasStack
             if hasStack {

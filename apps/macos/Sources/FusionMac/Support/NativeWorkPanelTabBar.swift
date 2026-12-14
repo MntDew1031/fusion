@@ -62,6 +62,7 @@ import SwiftUI
     init(workspace: WorkspaceStore) {
         self.workspace = workspace
         super.init(frame: .zero)
+        clipsToBounds = true
         configureFixedControls()
         update(workspace: workspace)
     }

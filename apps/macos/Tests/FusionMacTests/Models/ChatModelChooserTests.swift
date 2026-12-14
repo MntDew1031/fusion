@@ -3,6 +3,15 @@ import FusionCore
 @testable import FusionMac
 
 @MainActor final class ChatModelChooserTests: XCTestCase {
+    func test77CProviderPickerLabelsKeepStoredIdentifiers() {
+        XCTAssertEqual(NativeLocalProviderKind.localCases.map(\.connectionPickerName), [
+            "Ollama", "llama.cpp", "LiteLLM", "OpenAI compatible", "OpenAI (frontier models)", "OpenRouter"
+        ])
+        XCTAssertEqual(NativeLocalProviderKind.localCases.map(\.rawValue), [
+            "ollama", "llamacpp", "litellm", "custom", "openai", "openrouter"
+        ])
+    }
+
     private let model = "SP-qwen3.8:27b"
     private func presentation(catalog: [NativeChatModelOption]? = nil, loading: Bool = false,
                               error: String? = nil, manual: Int? = nil,

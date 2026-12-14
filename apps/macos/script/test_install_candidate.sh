@@ -4,7 +4,7 @@ app_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "$app_root/script/packaging_common.sh"
 source "$app_root/script/install_candidate.sh"
 scratch="$(/usr/bin/mktemp -d /private/tmp/fusion-install-tests.XXXXXX)"
-trap '[[ "$scratch" == /private/tmp/fusion-install-tests.* ]] && /bin/rm -rf "$scratch"' EXIT
+trap '[[ "$scratch" == /private/tmp/fusion-install-tests.* ]] && /usr/bin/trash "$scratch"' EXIT
 helper="$scratch/atomic-publication"
 compile_atomic_publication_helper "$helper" "$scratch/module-cache"
 
@@ -109,11 +109,15 @@ expect_failure() {
 }
 assert_no_install() { [[ ! -e "$FUSION_INSTALL_PATH" && ! -L "$FUSION_INSTALL_PATH" ]] || exit 1; }
 
-# The sole migration pair is copied from observed signatures, independently of
-# production constants. Positive fixtures model chain verification; forged
-# explicit requirements below use the real codesign requirement verifier.
-old_requirement='identifier "com.obsidian-raven.fusion.mac.app" and anchor apple generic and certificate leaf[subject.CN] = "Apple Distribution: Example Maintainer (TEAMIDTODO)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */'
+# The legacy fixture supplies only its expected digest. Positive fixtures
+# model chain verification; forged requirements use the real verifier.
+old_requirement='identifier "com.obsidian-raven.fusion.mac.app" and anchor apple generic and certificate leaf[subject.CN] = "Apple Distribution: Example Release (TEAMIDTODO)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */'
 new_requirement='identifier "com.obsidian-raven.fusion.mac.app" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "TEAMIDTODO"'
+installer_legacy_distribution_requirement_sha256() {
+  local digest
+  digest="$(printf '%s' "$old_requirement" | /usr/bin/shasum -a 256)"
+  printf '%s\n' "${digest%% *}"
+}
 migration_fixture() {
   new_case "$1"
   old_install
@@ -158,7 +162,7 @@ done
 # satisfy a fixed Apple certificate requirement. Exercise both real boundaries.
 for forged in old new; do
   migration_fixture "migration-forged-$forged"
-  /bin/rm "$FUSION_INSTALL_PATH"/fixture-* "$candidate"/fixture-*
+  /usr/bin/trash "$FUSION_INSTALL_PATH"/fixture-* "$candidate"/fixture-*
   /usr/bin/codesign --force --sign - -r "=designated => $old_requirement" "$FUSION_INSTALL_PATH"
   /usr/bin/codesign --force --sign - -r "=designated => $new_requirement" "$candidate"
   [[ "$(fixture_real_requirement "$FUSION_INSTALL_PATH")" == "$old_requirement" ]] || exit 1
@@ -194,6 +198,19 @@ installer_publish "$candidate" "$helper" > "$case_root/output"
 [[ "$(cat "$FUSION_INSTALL_PATH/Contents/Resources/fusion-native-runtime.cjs")" == 'new complete runtime' ]] || exit 1
 [[ -d "$candidate" ]] || exit 1
 [[ -f "$case_root/launched" ]] || exit 1
+
+new_case applications-shortcut
+shortcut_target="$case_root/shortcut-target"
+/bin/mkdir -p "$shortcut_target/Decoy.app"
+printf 'outside the candidate\n' > "$shortcut_target/sentinel"
+/bin/ln -s "$shortcut_target" "$case_root/source/Applications"
+installer_publish "$candidate" "$helper" > "$case_root/output"
+/usr/bin/diff -qr "$candidate" "$FUSION_INSTALL_PATH"
+[[ ! -e "$case_root/Applications/Applications" && ! -L "$case_root/Applications/Applications" ]] || exit 1
+[[ ! -e "$case_root/Applications/Decoy.app" ]] || exit 1
+[[ "$(/usr/bin/readlink "$case_root/source/Applications")" == "$shortcut_target" ]] || exit 1
+[[ "$(cat "$shortcut_target/sentinel")" == 'outside the candidate' ]] || exit 1
+printf 'PASS manual installer copies only Fusion.app beside an Applications symlink\n'
 
 new_case deferred-launch
 installer_publish "$candidate" "$helper" true > "$case_root/output"

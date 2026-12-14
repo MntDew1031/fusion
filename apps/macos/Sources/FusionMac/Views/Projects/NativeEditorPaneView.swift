@@ -21,14 +21,17 @@ struct NativeEditorPaneView: View {
                 ProjectEditorPreviewCanvas(workspace: workspace, paneID: pane.paneID, preview: preview)
             } else if let buffer = pane.selectedBuffer {
                 let problems = workspace.projects?.languageServices?.problems(for: buffer) ?? NativeEditorProblemsSnapshot(state: .disabled)
+                let isDraft = buffer.document.source == nil
+                let isSource = pane.isAdmittedSourceEditor(buffer.id)
+                let editorTitle = isDraft ? "Draft editor" : isSource ? "Source editor" : "Detached copy editor"
                 VStack(spacing: 0) {
                     if paneRole == .primary {
                         HStack(spacing: 8) {
                             let location = Self.pathPresentation(buffer, in: pane)
                             if let origin = buffer.fileOrigin { ProjectFileOriginLabel(origin) }
                             let prefix = if buffer.fileOrigin == .browserImport { "" }
-                                else if buffer.document.source == nil { "Draft · " }
-                                else if pane.isAdmittedSourceEditor(buffer.id) { "" }
+                                else if isDraft { "Draft · " }
+                                else if isSource { "" }
                                 else { "Detached copy · " }
                             Text(prefix + location.text)
                                 .lineLimit(1).truncationMode(.middle)
@@ -54,7 +57,7 @@ struct NativeEditorPaneView: View {
                         },
                         onFocus: { workspace.recordKeyboardFocus(pane.paneID) })
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityLabel(buffer.document.source == nil ? "Draft editor, \(buffer.displayName)" : pane.isAdmittedSourceEditor(buffer.id) ? "Source editor, \(buffer.displayName)" : "Detached copy editor, \(buffer.displayName)")
+                        .accessibilityLabel(Text(verbatim: "\(editorTitle), \(buffer.displayName)"))
                     if let status = buffer.session.statusMessage {
                         Text(status).font(.caption).foregroundStyle(Spectrum.warning)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(8)

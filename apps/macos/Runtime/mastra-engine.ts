@@ -8,7 +8,9 @@ import { NativeContextCoordinator, type ContextProgress, type ContextSummaryChar
 import { createNativeContextSummarizer, combineContextUsage, nativeContextSummaryModelProfile, qwenChatReasoningProviderOptions } from "../../../src/mastra/native-context-summary";
 import { NativeContextError } from "../../../src/mastra/native-context-cycles";
 import type { NativeProviderMessagePreparation } from "../../../src/mastra/native-provider-message-preparation";
-import { NativeDiagnosticError, nativeFailureDiagnostic, type NativeFailureCode } from "./diagnostics";
+import { invalidToolArgumentPreview, NativeDiagnosticError, nativeFailureDiagnostic, type NativeFailureCode,
+  type NativeInvalidToolCallDiagnostic } from "./diagnostics";
+import { normalizeNativeToolInput } from "../../../src/mastra/native-model";
 import { nativeBrowserSnapshotContextProcessor } from "./browser-snapshot-context";
 import { nativeWorkspaceSchema, NativeWorkspaceResultBudget, parseNativeQwenBoundedReadFileRangeInput, parseNativeQwenInitialReadFileRangeInput, parseNativeWorkspaceInput, nativeWorkspaceResultSchema, NATIVE_WORKSPACE_MAX_CALLS, type NativeWorkspace, type NativeWorkspaceExecute, type NativeWorkspaceToolName } from "../../../src/mastra/tools/native-workspace-tool-schema";
 import { nativeWorkspaceToolsFor } from "../../../src/mastra/tools/native-workspace-tools";
@@ -43,6 +45,7 @@ type NativeRuntimeContext = {
   "provider-config": ProviderConfig;
   "native-turn-output-budget"?: NativeTurnOutputBudget;
   "native-omit-response-limit"?: boolean;
+  "native-normalize-tool-input"?: boolean;
   "native-report-length-stop"?: (needsContextMarker: boolean) => void;
   "native-continuation-instruction"?: () => string | undefined;
   "native-output-context-policy"?: ContextBudgetPolicy;
@@ -119,6 +122,13 @@ export class NativeWorkspaceToolProtocolError extends Error {
 
 const reviewedFileTools = new Set<unknown>(["createFile", "replaceFile", "editFile"]);
 
+type RejectedToolCall = { name: string; args: string; reason: NativeInvalidToolCallDiagnostic["reason"] };
+const toolCorrections: Record<RejectedToolCall["reason"], string> = {
+  "invalid-json": "Invalid JSON in the tool arguments. Send a complete JSON object matching the tool's schema.",
+  "unknown-tool": "Unknown tool. Use one of the tools available for this request.",
+  "invalid-arguments": "Invalid or missing tool argument. Supply the required arguments in the tool's schema.",
+};
+
 function serialEditStep(workspace: NativeWorkspace) {
   return {
     id: "native-serial-edit-step",
@@ -158,15 +168,17 @@ function serialEditStep(workspace: NativeWorkspace) {
 function nativeToolRecoveryProcessor(collector: NativeGrantedToolCollector,
   tools: Record<string, { id?: string; inputSchema?: unknown }>,
   failed: (error: NativeDiagnosticError) => void,
-  rejectedCalls: Map<string, { name: string; args: string }>,
-  argumentLimit: (name?: string) => number) {
+  rejectedCalls: Map<string, RejectedToolCall>,
+  argumentLimit: (name?: string) => number,
+  report?: (diagnostic: NativeInvalidToolCallDiagnostic) => Promise<void>) {
   type Chunk = { type: string; payload?: unknown };
   let buffered: Chunk[] = [];
-  let streak = 0;
+  let corrections = 0;
+  let retriedStoppedCall = false;
   let totalBytes = 0;
   const seen = new Set<string>();
-  const rejected = new Map<string, { name: string; args: string }>();
-  const pending = new Map<string, { name?: string; bytes: number; called: boolean }>();
+  const rejected = new Map<string, RejectedToolCall>();
+  const pending = new Map<string, { name?: string; bytes: number; called: boolean; raw: string }>();
   const invalid = (code: NativeFailureCode = "tool-call-invalid"): never => {
     const error = new NativeDiagnosticError(code); failed(error); throw error;
   };
@@ -185,7 +197,7 @@ function nativeToolRecoveryProcessor(collector: NativeGrantedToolCollector,
         let entry = pending.get(id);
         if (!entry) {
           if (seen.has(id)) invalid();
-          seen.add(id); entry = { bytes: 0, called: false }; pending.set(id, entry);
+          seen.add(id); entry = { bytes: 0, called: false, raw: "" }; pending.set(id, entry);
         }
         if (payload!.toolName !== undefined) {
           if (entry.name && entry.name !== payload!.toolName) invalid();
@@ -196,6 +208,7 @@ function nativeToolRecoveryProcessor(collector: NativeGrantedToolCollector,
           const bytes = Buffer.byteLength(payload!.argsTextDelta as string, "utf8");
           entry.bytes += bytes; totalBytes += bytes;
           if (entry.bytes > NATIVE_WORKSPACE_ARGUMENT_LIMITS.perCallUTF8Bytes || totalBytes > NATIVE_WORKSPACE_ARGUMENT_LIMITS.perTurnUTF8Bytes) invalid();
+          entry.raw += payload!.argsTextDelta as string;
         }
         if (part.type === "tool-call") {
           if (entry.called || !entry.name || payload!.toolName !== entry.name) invalid();
@@ -228,27 +241,39 @@ function nativeToolRecoveryProcessor(collector: NativeGrantedToolCollector,
       }
       if (pending.size !== toolCalls.length || [...pending.values()].some(call => !call.called)) invalid();
       let rejectedCall: typeof toolCalls[number] | undefined;
-      if (toolCalls.length === 1 && (finishReason === "tool-calls" || finishReason === "length")) {
+      let reason: RejectedToolCall["reason"] = "invalid-arguments";
+      // OpenAI-compatible servers can terminate an incomplete tool call with
+      // `stop`, even after streaming prose. Its SDK-rejected input still needs
+      // the same bounded correction; it must never reach native execution.
+      if (toolCalls.length === 1 && (finishReason === "tool-calls" || finishReason === "length" || finishReason === "stop")) {
         const call = toolCalls[0];
         const tool = Object.hasOwn(tools, call.toolName) ? tools[call.toolName] : undefined;
         // Mastra can resolve an internal tool id as an alias. Such an identity
         // must remain fatal instead of skipping our collector while it executes.
         if (!tool && Object.values(tools).some(candidate => candidate.id === call.toolName)) invalid();
         const schema = tool?.inputSchema as { "~standard"?: { validate(input: unknown): unknown } } | undefined;
-        if (!tool) rejectedCall = call;
+        if (!tool) { rejectedCall = call; reason = "unknown-tool"; }
         else if (schema?.["~standard"]) {
           const validation = await schema["~standard"].validate(call.args) as { issues?: unknown };
           if (validation.issues) rejectedCall = call;
         }
       }
       if (rejectedCall) {
-        rejected.set(rejectedCall.toolCallId, { name: rejectedCall.toolName, args: JSON.stringify(rejectedCall.args ?? {}) });
+        const args = JSON.stringify(rejectedCall.args ?? {});
+        const raw = pending.get(rejectedCall.toolCallId)?.raw || args;
+        if (reason !== "unknown-tool") {
+          try { JSON.parse(normalizeNativeToolInput(raw)); } catch { reason = "invalid-json"; }
+        }
+        await report?.({ reason, preview: invalidToolArgumentPreview(raw) });
+        if (retriedStoppedCall) invalid();
+        if (corrections === 2) invalid("provider-tool-invalid-streak");
+        corrections++;
+        retriedStoppedCall = finishReason === "stop";
+        rejected.set(rejectedCall.toolCallId, { name: rejectedCall.toolName, args, reason });
         buffered = []; pending.clear();
-        if (++streak === 3) invalid("provider-tool-invalid-streak");
       } else {
         for (const chunk of buffered) receive(chunk);
         buffered = []; pending.clear();
-        streak = 0;
       }
       return messages;
     },
@@ -562,13 +587,14 @@ export async function generateNativeLocalResponse(
   executeMemory?: NativeMemoryExecute,
   executeExtension?: NativeExtensionExecute,
   onModelProgress?: () => Promise<void>,
+  onInvalidToolCall?: (diagnostic: NativeInvalidToolCallDiagnostic) => Promise<void>,
 ): Promise<NativeGenerateResult> {
   const localCancellation = new AbortController();
   const combinedSignal = AbortSignal.any([signal, localCancellation.signal]);
   let coordinator: NativeContextCoordinator | undefined;
   let toolRecoveryFailure: NativeDiagnosticError | undefined;
   const summaryEstimates: number[] = [];
-  const rejectedToolCalls = new Map<string, { name: string; args: string }>();
+  const rejectedToolCalls = new Map<string, RejectedToolCall>();
   const ordinaryChat = request.inferenceProfile === undefined && request.fileAssistance === undefined;
   const turnBudget = ordinaryChat || request.maxTurnOutputTokens === undefined ? undefined : new NativeTurnOutputBudget(request.maxTurnOutputTokens);
   // Include preflight rejection in zero-charge settlement ownership.
@@ -656,6 +682,11 @@ export async function generateNativeLocalResponse(
       return summarize(input, signal, report);
     },
     progress: onContextProgress, browserOrigin: browser?.origin,
+    allowObservationProjection: ordinaryChat,
+    ...(ordinaryChat ? { historicalMessages: request.history,
+      newestUserInput: { prompt: request.prompt, attachmentCount: request.attachments?.length ?? 0 },
+      protectedHistoricalText: request.criticalStateExpectation
+        ? request.history[request.criticalStateExpectation.historyIndex].content : undefined } : {}),
     ...(ordinaryChat ? {
       isRejectedToolCall: (id: string, name: string, args: unknown) => {
         const rejection = rejectedToolCalls.get(id);
@@ -736,7 +767,19 @@ ${JSON.stringify({
       toolRecoveryFailure = error; localCancellation.abort(error);
     }, rejectedToolCalls, name => browser?.tools.some(tool => tool === name) ? NATIVE_BROWSER_ARGUMENT_LIMITS.perCallUTF8Bytes
       : memory?.tools.some(tool => tool === name) ? 262_144
-      : extensionNames.includes(name ?? "") ? 16_384 : NATIVE_WORKSPACE_ARGUMENT_LIMITS.perCallUTF8Bytes) : undefined;
+      : extensionNames.includes(name ?? "") ? 16_384 : NATIVE_WORKSPACE_ARGUMENT_LIMITS.perCallUTF8Bytes, onInvalidToolCall) : undefined;
+  if (recovery) {
+    requestContext.set("native-normalize-tool-input", true);
+    requestContext.set("native-provider-message-preparation", async (body, signal) => {
+      const messages: readonly unknown[] = coordinator ? await coordinator.prepare(body, signal) : JSON.parse(body).messages;
+      return messages.map(message => {
+        const fields = usageRecord(message);
+        const rejected = fields?.role === "tool" && typeof fields.tool_call_id === "string"
+          ? rejectedToolCalls.get(fields.tool_call_id) : undefined;
+        return rejected ? { ...fields, content: toolCorrections[rejected.reason] } : message;
+      });
+    });
+  }
   const output = await agent.stream(messages, {
     requestContext,
     runId: request.requestId,
@@ -898,7 +941,8 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     localCancellation.abort();
     if (toolRecoveryFailure) throw toolRecoveryFailure;
     if (error instanceof NativeContextError) {
-      throw new NativeDiagnosticError(error.code === "context-exceeded" || error.code === "summary-limit"
+      throw new NativeDiagnosticError(error.code === "newest-input-too-large" ? "provider-newest-input-too-large"
+        : error.code === "context-exceeded" || error.code === "summary-limit"
         ? "provider-context-exceeded" : "provider-response-invalid");
     }
     throw error;

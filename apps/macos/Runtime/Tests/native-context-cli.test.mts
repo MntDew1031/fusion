@@ -12,14 +12,24 @@ import { BoundedJsonLineDecoder, createAuthenticationProof, deriveSessionKey,
 
 // Actual child CLI, authenticated stdio, real Mastra primary and summary calls.
 // All provider/host results are synthetic; no live model or file mutation.
-for (const mode of ["complete", "summary-failure", "long-reply", "oversized-provider-event"] as const) {
+for (const mode of ["complete", "forty-results", "newest-large-result", "historical-first-send", "historical-tail-user", "newest-too-large", "summary-failure", "long-reply", "oversized-provider-event"] as const) {
   // A large escaped response also exercises the authenticated terminal-frame
   // overhead. Each individual provider chunk stays well inside the wire bound.
+  const toolCount = mode === "historical-first-send" || mode === "historical-tail-user" || mode === "newest-too-large" ? 0 : mode === "forty-results" ? 40 : mode === "newest-large-result" ? 1 : 7;
+  const answer = `${toolCount} files inspected.`;
+  const prompt = mode === "newest-too-large" ? "Large newest text ".repeat(3000) : `Inspect all ${toolCount} files.`;
+  const critical = "Historical critical tool states (fusion.tool-state):\nSynthetic recorded command: exitCode=7, delivery=uncertain, no current permission.";
+  const history = mode === "historical-first-send" ? [
+    ...Array.from({ length: 40 }, (_, index) => ({ role: index % 2 ? "assistant" as const : "user" as const,
+      content: `Historical role ${index}: ` + "Synthetic historical facts. ".repeat(45) })),
+    { role: "assistant" as const, content: critical },
+  ] : mode === "historical-tail-user" ? [{ role: "user" as const, content: "Older user source. ".repeat(3000) }] : [];
+  const historicalFragments: { offset: number; text: string }[] = [];
   const largeReply = mode === "long-reply" || mode === "oversized-provider-event";
   const longParts = largeReply ? Array.from({ length: 160 }, (_, index) =>
     String(index).padStart(4, "0") + "\u0001".repeat(32 * 1024 - 4)) : [];
   test(`original CLI retains one coding run through context management: ${mode}`, { timeout: 20_000 }, async context => {
-    const policy = { version: 1 as const, capacityTokens: 8192, capacityProvenance: "manual" as const,
+    const policy = { version: 1 as const, capacityTokens: mode === "forty-results" ? 16_384 : 8192, capacityProvenance: "manual" as const,
       outputReserveTokens: 2048, accountingPolicy: "estimated-openai-compatible-body-v1" as const };
     let primaryCalls = 0; let summaryCalls = 0;
     const hostPaths: unknown[] = []; const payloads: Record<string, unknown>[] = [];
@@ -36,6 +46,11 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
         assert.equal(json.model, "fixture-model");
         if (summary) {
           summaryCalls++;
+          if (mode === "historical-first-send") {
+            const input = JSON.parse(json.messages.filter((message: { role: string }) => message.role === "user").at(-1).content);
+            assert.equal(input.coverage.kind, "fusion.original-history.v1");
+            historicalFragments.push({ offset: input.source.offset, text: input.source.text });
+          }
           // The compatible SDK omits tool_choice when the tool list is empty.
           assert(!json.tools?.length); assert.equal(json.tool_choice, undefined);
           if (mode === "summary-failure") {
@@ -48,9 +63,40 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
             usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } })); return;
         }
         primaryCalls++;
-        const delta = primaryCalls <= 7 ? { tool_calls: [{ index: 0, id: `call-${primaryCalls}`, type: "function",
+        const messages = json.messages as Record<string, unknown>[];
+        assert.equal(messages.filter(message => message.role === "user").at(-1)?.content, prompt);
+        if (mode === "historical-first-send") {
+          assert.equal(messages.filter(message => message.role === "assistant" && message.content === critical).length, 1);
+          assert(messages.some(message => typeof message.content === "string" && message.content.includes("fusion.derived-history.v1")));
+        }
+        const retained = new Set<string>();
+        for (const message of messages) {
+          if (message.role === "tool") retained.add(String(message.tool_call_id));
+          if (typeof message.content !== "string") continue;
+          try {
+            const projection = JSON.parse(message.content);
+            if (projection.kind === "fusion.derived-tool-context.v1") {
+              for (const receipt of projection.receipts) {
+                retained.add(receipt.callId);
+                assert.equal(receipt.outcome, "reported-success");
+                assert.equal(receipt.observationMetadata.originalResultSuccess, true);
+                assert.equal(receipt.observationMetadata.sha256, "a".repeat(64));
+                assert.equal(receipt.target.path, `file-${receipt.callId.slice(5)}.txt`);
+              }
+            }
+            if (projection.kind === "fusion.projected-tool-observation.v1") {
+              assert.equal(projection.receipt.callId, message.tool_call_id);
+              assert.equal(projection.receipt.observationMetadata.originalResultSuccess, true);
+              assert.equal(projection.receipt.observationMetadata.sha256, "a".repeat(64));
+              assert.match(projection.notice, /not a complete result/);
+            }
+          } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+        }
+        assert.deepEqual([...retained].sort(), Array.from({ length: primaryCalls - 1 }, (_, index) => `call-${index + 1}`).sort(),
+          "Every completed call retains its paired result or exact original action receipt");
+        const delta = primaryCalls <= toolCount ? { tool_calls: [{ index: 0, id: `call-${primaryCalls}`, type: "function",
           function: { name: "readFile", arguments: JSON.stringify({ path: `file-${primaryCalls}.txt` }) } }] }
-          : { content: "Seven files inspected." };
+          : { content: answer };
         const chunk = (delta: unknown, finish_reason: string | null, usage?: unknown) => `data: ${JSON.stringify({
           id: `primary-${primaryCalls}`, object: "chat.completion.chunk", created: 1, model: "fixture-model",
           choices: [{ index: 0, delta, finish_reason }], ...(usage ? { usage } : {}) })}\n\n`;
@@ -62,7 +108,7 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
           return;
         }
         response.write(chunk(delta, null));
-        response.write(chunk({}, primaryCalls <= 7 ? "tool_calls" : "stop", { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }));
+        response.write(chunk({}, primaryCalls <= toolCount ? "tool_calls" : "stop", { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }));
         response.end("data: [DONE]\n\n");
       });
     });
@@ -101,14 +147,15 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
               accountingPolicy: "estimated-openai-compatible-body-v1",
             });
             assert.equal("contextPolicy" in (payload.capabilities as Record<string, unknown>), false);
-            send({ type: "generate", requestId: "coding", prompt: "Inspect all seven files.", history: [],
+            send({ type: "generate", requestId: "coding", prompt, history,
+              ...(mode === "historical-first-send" ? { criticalStateExpectation: { version: 1, historyIndex: history.length - 1, receiptCount: 1 } } : {}),
               provider: { kind: "litellm", providerId: "synthetic", modelId: "fixture-model", baseUrl: `http://127.0.0.1:${address.port}/v1` },
               timeoutMs: 15_000, maxOutputTokens: 2048, contextPolicy: policy,
               workspace: { version: 1, grantId: "12345678-1234-1234-1234-123456789abc", tools: ["readFile"] } });
           }
           if (payload.type === "tool-call") {
             const path = (payload.arguments as { path: string }).path; hostPaths.push(path);
-            const text = `${path}\n${"unique coding facts ".repeat(300)}`;
+            const text = `${path}\n${"unique coding facts ".repeat(mode === "forty-results" ? 1000 : mode === "newest-large-result" ? 3000 : 300)}`;
             send({ type: "tool-result", requestId: "coding", callId: payload.callId, grantId: payload.grantId,
               success: true, output: JSON.stringify({ path, text, byteCount: Buffer.byteLength(text), sha256: "a".repeat(64) }) });
           }
@@ -119,6 +166,12 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
     await terminal;
     child.stdin.end();
     const [code, signal] = await exited; assert.equal(code, 0); assert.equal(signal, null);
+    if (mode === "newest-too-large") {
+      assert.equal(primaryCalls, 0); assert.equal(summaryCalls, 0); assert.equal(hostPaths.length, 0);
+      assert.equal(payloads.at(-1)?.type, "failure");
+      assert.equal(payloads.at(-1)?.code, "provider-newest-input-too-large");
+      return;
+    }
     if (largeReply) {
       assert.equal(primaryCalls, 1);
       assert.equal(summaryCalls, 0);
@@ -140,19 +193,27 @@ for (const mode of ["complete", "summary-failure", "long-reply", "oversized-prov
       assert.equal(last.text === "" || last.text === joined, true);
       return;
     }
-    assert(summaryCalls > 0);
+    if (mode === "newest-large-result") assert.equal(summaryCalls, 0);
+    else assert(summaryCalls > 0, JSON.stringify(payloads.at(-1)));
     const receipts = payloads.filter(value => value.type === "context-settled"); assert.equal(receipts.length, 1);
     assert.equal(receipts[0].cleanupConfirmed, true);
     assert.equal((receipts[0].charges as unknown[]).length, summaryCalls);
     assert(payloads.indexOf(receipts[0]) < payloads.length - 1);
     assert.equal(payloads.filter(value => value.type === "result" || value.type === "failure").length, 1);
     assert.equal(new Set(hostPaths).size, hostPaths.length);
-    if (mode === "complete") {
-      assert.equal(primaryCalls, 8); assert.equal(hostPaths.length, 7);
-      assert.equal(payloads.at(-1)?.text, "Seven files inspected.");
-      assert(new Set(payloads.filter(value => value.type === "context-progress").map(value => value.coveredCycles)).size >= 2);
-      assert.deepEqual(payloads.at(-1)?.usage, { inputTokens: 800 + summaryCalls * 20,
-        outputTokens: 80 + summaryCalls * 5, totalTokens: 880 + summaryCalls * 25 });
+    if (mode === "complete" || mode === "forty-results" || mode === "newest-large-result" || mode === "historical-first-send" || mode === "historical-tail-user") {
+      assert.equal(payloads.at(-1)?.type, "result", JSON.stringify({ terminal: payloads.at(-1), primaryCalls, summaryCalls }));
+      assert.equal(primaryCalls, toolCount + 1); assert.equal(hostPaths.length, toolCount);
+      assert.equal(payloads.at(-1)?.text, answer);
+      if (mode === "complete" || mode === "forty-results") assert(new Set(payloads.filter(value => value.type === "context-progress").map(value => value.coveredCycles)).size >= 2);
+      if (mode === "historical-first-send") {
+        assert.deepEqual(JSON.parse(historicalFragments.sort((a, b) => a.offset - b.offset).map(fragment => fragment.text).join("")),
+          history.slice(0, -1).map(message => ({ originalRole: message.role, content: message.content })));
+        assert.equal(payloads.filter(value => value.type === "request-witness").length, 1);
+      }
+      if (mode === "forty-results") assert.equal(summaryCalls, 16, "Keep the authenticated summary allowance; further projection adds no charges");
+      assert.deepEqual(payloads.at(-1)?.usage, { inputTokens: (toolCount + 1) * 100 + summaryCalls * 20,
+        outputTokens: (toolCount + 1) * 10 + summaryCalls * 5, totalTokens: (toolCount + 1) * 110 + summaryCalls * 25 });
     } else {
       assert.equal(summaryCalls, 1); assert(primaryCalls < 8);
       assert.equal(hostPaths.length, primaryCalls); assert.equal(payloads.at(-1)?.type, "failure");

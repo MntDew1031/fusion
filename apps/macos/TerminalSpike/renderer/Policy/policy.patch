@@ -625,3 +625,15 @@ index 112fd4d..97a8324 100644
 -    public override func keyDown(with event: NSEvent) {
 +    open override func keyDown(with event: NSEvent) {
          selection.active = false
+diff --git a/Sources/SwiftTerm/Buffer.swift b/Sources/SwiftTerm/Buffer.swift
+--- a/Sources/SwiftTerm/Buffer.swift
++++ b/Sources/SwiftTerm/Buffer.swift
+@@ -1550,3 +1550,4 @@
+     func dump ()
+     {
++        #if !FUSION_RELEASE_BUILD
+         var str = ""
+@@ -1575,2 +1576,3 @@
+         Buffer.n += 1
++        #endif
+     }

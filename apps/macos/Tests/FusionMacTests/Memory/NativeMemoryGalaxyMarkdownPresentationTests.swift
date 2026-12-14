@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor final class NativeMemoryGalaxyMarkdownPresentationTests: XCTestCase {
     func testGraphClickOpensWritableNoteAndPreservesReadOnlySelection() async throws {
-        let store = NativeMemoryGalaxyStore(loader: MarkdownPresentationLoader(try graph(notes: 2, folders: 2)))
+        let store = NativeMemoryGalaxyStore(loader: MarkdownPresentationLoader(try graph(notes: 2, folders: 2, root: "shared")))
         store.beginSelection()
         try await ready(store)
         let note = try XCTUnwrap(store.result?.nodes.first { $0.kind == .note })
@@ -27,10 +27,23 @@ import XCTest
         XCTAssertEqual(store.selectedNode?.byteID, note.byteID)
     }
 
+    func testWritablePlainMarkdownGraphSelectionDoesNotTryToOpenVaultEditor() async throws {
+        let store = NativeMemoryGalaxyStore(loader: MarkdownPresentationLoader(try graph(notes: 2, folders: 2)))
+        store.beginSelection()
+        try await ready(store)
+        let note = try XCTUnwrap(store.result?.nodes.first { $0.kind == .note })
+        var opened: [String] = []
+        let view = NativeMemoryGalaxyView(store: store, chooseVault: {}, refresh: {}, clear: {},
+            openNote: { opened.append($0) }, opensNotesInVault: true)
+        view.graphSelect(note.id)
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertEqual(store.selectedNode?.byteID, note.byteID)
+    }
+
     func testRecoveryNoticeKeepsIntrinsicHeightAndGalaxyFillsRemainingArea() async throws {
         let store = NativeMemoryGalaxyStore(loader: MarkdownPresentationLoader(try graph(notes: 3, folders: 2)))
         store.displayMode = .graph
-        store.setVaultPath("/private/tmp/Synthetic Obsidian Vault")
+        store.setVaultPath("/private/tmp/Synthetic Markdown Library")
         store.beginSelection()
         try await ready(store)
         for width in [570, 1000] {
@@ -73,7 +86,7 @@ import XCTest
         let result = try graph(notes: 1850, folders: 1250, referencesPerNote: 4)
         let store = NativeMemoryGalaxyStore(loader: MarkdownPresentationLoader(result))
         store.displayMode = .graph
-        store.setVaultPath("/private/tmp/Synthetic Obsidian Vault")
+        store.setVaultPath("/private/tmp/Synthetic Markdown Library")
         let start = ContinuousClock.now
         store.beginSelection()
         var ticks = 0, maximumGap = 0.0
@@ -217,24 +230,27 @@ import XCTest
         XCTAssertEqual(store.phase, .ready)
     }
 
-    private func graph(notes: Int, folders: Int, referencesPerNote: Int = 0) throws -> MemoryGalaxyResultV2 {
+    private func graph(notes: Int, folders: Int, referencesPerNote: Int = 0, root: String = "Notes") throws -> MemoryGalaxyResultV2 {
         let referenceDegree = min(referencesPerNote, max(0, notes - 1))
         var noteIDs: [String] = []
         var nodes: [MemoryGalaxyResultV2.Node] = [], edges: [MemoryGalaxyResultV2.Edge] = []
         for index in 0..<folders {
-            let path = index == 0 ? "Notes" : String(format: "Notes/f%04d", index - 1)
-            let parent = index == 0 ? nil : "folder:Notes"
-            nodes.append(.init(id: "folder:\(path)", kind: .folder, scope: .vault,
-                label: (path as NSString).lastPathComponent, path: path, parentId: parent, workspaceKey: nil,
+            let path = index == 0 ? root : root + String(format: "/f%04d", index - 1)
+            let parent = index == 0 ? nil : "folder:\(root)"
+            nodes.append(.init(id: "folder:\(path)", kind: root == "shared" && index == 0 ? .scope : .folder,
+                scope: root == "shared" ? .shared : .vault,
+                label: root == "shared" && index == 0 ? "Shared" : (path as NSString).lastPathComponent,
+                path: path, parentId: parent, workspaceKey: nil,
                 size: nil, updatedAt: nil, referenceCount: 0, parseState: nil))
             if let parent { edges.append(.init(id: "hierarchy:\(parent):folder:\(path)", source: parent, target: "folder:\(path)", kind: .hierarchy)) }
         }
         for index in 0..<notes {
-            let parent = String(format: "Notes/f%04d", index % max(1, folders - 1))
+            let parent = root + String(format: "/f%04d", index % max(1, folders - 1))
             let path = parent + String(format: "/Note%04d.md", index)
             let id = "note:\(path)"
             noteIDs.append(id)
-            nodes.append(.init(id: id, kind: .note, scope: .vault, label: String(format: "Note%04d", index), path: path,
+            nodes.append(.init(id: id, kind: .note, scope: root == "shared" ? .shared : .vault,
+                label: String(format: "Note%04d", index), path: path,
                 parentId: "folder:\(parent)", workspaceKey: nil, size: 0, updatedAt: 0, referenceCount: 2 * referenceDegree, parseState: .parsed))
             edges.append(.init(id: "hierarchy:folder:\(parent):\(id)", source: "folder:\(parent)", target: id, kind: .hierarchy))
         }
@@ -249,7 +265,7 @@ import XCTest
         return .init(version: 2, snapshotId: UUID().uuidString.lowercased(), generatedAt: 0,
             status: .complete, parse: .init(eligibleDocuments: notes, parsedDocuments: notes, parsedUTF8Bytes: 0, readUTF8Bytes: 0,
                 omitted: .init(documentLimit: 0, byteLimit: 0, fileTooLarge: 0, invalidUTF8: 0)), inventoryComplete: true,
-            noteCount: notes, folderCount: folders, nodes: nodes, edges: edges, layout: .markdown)
+            noteCount: notes, folderCount: folders, nodes: nodes, edges: edges, layout: root == "shared" ? .fusion : .markdown)
     }
 
     private func seconds(_ duration: Duration) -> Double {

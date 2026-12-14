@@ -5,6 +5,12 @@ import FusionCore
 /// The host, not the model runtime, owns the selected root descriptor.
 actor NativeMemoryVault {
     struct Entry: Codable, Sendable { let path: String; let isFolder: Bool }
+    struct EditorInventory: Sendable {
+        let entries: [Entry]
+        let isPlainMarkdown: Bool
+        let fusionFoldersReady: Bool
+        var treeCapacityExceeded = false
+    }
     struct Document: Codable, Sendable {
         let path: String; let text: String; let hash: String; let revision: String
     }
@@ -29,7 +35,7 @@ actor NativeMemoryVault {
         var sharedPreloadOverrides: [String: Bool]?
     }
     enum Failure: LocalizedError {
-        case invalidPath, conflict, unavailable, capacity, uncertain
+        case invalidPath, conflict, unavailable, capacity, uncertain, editorPathTooLong, editorNoteTooLarge, editorSetupRequired
         var errorDescription: String? {
             switch self {
             case .invalidPath: "Choose a supported text file or folder inside this vault."
@@ -37,6 +43,9 @@ actor NativeMemoryVault {
             case .unavailable: "The vault or selected item is unavailable."
             case .capacity: "The vault operation exceeded its file or folder limit."
             case .uncertain: "The change could not be verified. Inspect the affected path and vault recovery area before retrying."
+            case .editorPathTooLong: "This note’s relative path exceeds the 1,024-byte editor limit."
+            case .editorNoteTooLarge: "This note exceeds the 100,000-byte editor limit."
+            case .editorSetupRequired: "Set up Fusion folders in Vault before writing to a missing memory folder."
             }
         }
     }
@@ -130,11 +139,13 @@ actor NativeMemoryVault {
     private var importRecoveryChecked = false
     private var importRecoveryMessages: [String] = []
     private let root: AgentWorkspaceRoot
+    private let rootIdentity: ProjectDescriptorIdentity
     private let lease: Lease
     private let beforeExchange: (@Sendable (String) throws -> Void)?
     // Tests model a protected provenance change on the original descriptor after the exchange seam.
     private let provenanceOverride: (@Sendable (Int32) -> Data?)?
     private let descriptorIO = ProjectContentPOSIXFileSystem()
+    private let editorInventoryBudget = ProjectResourceBudget()
     private typealias Parent = (path: String, leaf: String, fd: AgentWorkspaceDescriptor, chain: [AgentWorkspaceMetadata])
 
     init(url: URL, lease: Lease = .init(), beforeExchange: (@Sendable (String) throws -> Void)? = nil,
@@ -142,13 +153,18 @@ actor NativeMemoryVault {
          importWitnessDirectory: URL = NativeMemoryVaultImportTransaction.defaultWitnessDirectory) throws {
         let opened = try AgentWorkspaceRoot(url: url)
         guard try ProjectContentPOSIXFileSystem().isLocalAPFS(opened.descriptor.value) else { throw Failure.unavailable }
+        rootIdentity = try ProjectDescriptorIdentity.read(opened.descriptor.value)
         root = opened; self.lease = lease; self.beforeExchange = beforeExchange
         self.provenanceOverride = provenanceOverride
         self.importWitnessDirectory = importWitnessDirectory
     }
 
-    private func check() throws {
+    private func validate() throws {
         try lease.active { try root.validate() }
+    }
+
+    private func check() throws {
+        try validate()
         if !importRecoveryChecked { _ = try recoverInterruptedImports() }
     }
 
@@ -249,8 +265,121 @@ actor NativeMemoryVault {
         for scope in Self.scopes { try directory(scope) }
     }
 
+    /// A plain folder needs only the metadata scan. Replay any witnessed import before listing its paths.
+    func editorInventory(allowManagedOverflowFallback: Bool = true) throws -> EditorInventory {
+        try validate()
+        if try NativeMemoryVaultImportTransaction.hasPendingRecovery(root: root, witnessDirectory: importWitnessDirectory) {
+            _ = try recoverInterruptedImports()
+        }
+        if (try? storedConfiguration()) != nil || (try? root.open(path: Self.workspaceConfigurations, directory: true)) != nil {
+            return try managedEditorInventory(fusionFoldersReady: scopeFolders().ready.count == Self.scopes.count)
+        }
+        let markdown: [Entry]
+        do {
+            markdown = try NativeMemoryGalaxySnapshotReader().markdownPaths(
+                rootDescriptor: root.descriptor.value, rootIdentity: rootIdentity, budget: editorInventoryBudget
+            ).map { Entry(path: $0.path, isFolder: $0.isDirectory) }
+        } catch NativeMemoryGalaxyError.tooLarge {
+            let scopes = try scopeFolders()
+            let ready = scopes.ready.count == Self.scopes.count
+            if allowManagedOverflowFallback, !scopes.blocked, !scopes.ready.isEmpty, try hasScopedContent() {
+                return try managedEditorInventory(fusionFoldersReady: ready)
+            }
+            try validate()
+            return .init(entries: [], isPlainMarkdown: true, fusionFoldersReady: ready, treeCapacityExceeded: true)
+        } catch NativeMemoryGalaxyError.cancelled { throw CancellationError() }
+
+        let result = try classifyEditorInventory(markdown)
+        try validate()
+        return result
+    }
+
+    private func classifyEditorInventory(_ markdown: [Entry]) throws -> EditorInventory {
+        let folders = Set(markdown.lazy.filter(\.isFolder).map(\.path))
+        let canonical = Self.scopes.filter { folders.contains($0) }
+        let ready = canonical.count == Self.scopes.count
+        let plain = EditorInventory(entries: markdown, isPlainMarkdown: true, fusionFoldersReady: ready)
+        guard !canonical.isEmpty,
+              markdown.allSatisfy({ (try? components($0.path, folder: $0.isFolder)) != nil }) else { return plain }
+        if !ready, try scopeFolders().blocked { return plain }
+        // Partial legacy vaults need actual managed content to disambiguate an ordinary folder.
+        if !ready, !markdown.contains(where: { !$0.isFolder }), try !hasScopedContent() { return plain }
+        return try managedEditorInventory(fusionFoldersReady: ready)
+    }
+
+    private func hasScopedContent() throws -> Bool {
+        do { return try scopedEntries().contains { !$0.isFolder } }
+        catch Failure.capacity, AgentWorkspaceFailure.enumerationLimit { return true }
+    }
+
+    private func managedEditorInventory(fusionFoldersReady: Bool) throws -> EditorInventory {
+        try check()
+        let result: EditorInventory
+        do {
+            result = .init(entries: try scopedEntries(), isPlainMarkdown: false, fusionFoldersReady: fusionFoldersReady)
+        } catch Failure.capacity, AgentWorkspaceFailure.enumerationLimit {
+            result = .init(entries: [], isPlainMarkdown: false, fusionFoldersReady: fusionFoldersReady, treeCapacityExceeded: true)
+        }
+        try validate()
+        return result
+    }
+
+    /// Only the explicit setup command creates missing scope folders in an ordinary vault.
+    func setUpFusionFolders() throws {
+        try validate()
+        let rootFD = root.descriptor.value
+        guard flock(rootFD, LOCK_EX | LOCK_NB) == 0 else { throw Failure.conflict }
+        defer { _ = flock(rootFD, LOCK_UN) }
+        let before = try scopeFolders()
+        guard !before.blocked else { throw Failure.conflict }
+        for scope in Self.scopes where !before.ready.contains(scope) {
+            try directory(scope, exclusive: true)
+        }
+        guard try scopeFolders().ready.count == Self.scopes.count else { throw Failure.uncertain }
+        try validate()
+    }
+
+    private func scopeFolders() throws -> (ready: Set<String>, blocked: Bool) {
+        var occupied: [Data: ProjectDescriptorIdentity] = [:]
+        for scope in Self.scopes {
+            if let existing = try metadata(root.descriptor, scope) {
+                occupied[Data(scope.utf8)] = existing.identity
+            }
+        }
+        let possible = occupied.filter { $0.value.device == rootIdentity.device && $0.value.isDirectory }
+        guard !possible.isEmpty else { return ([], !occupied.isEmpty) }
+
+        // A lookup can match a differently spelled entry on case-insensitive APFS.
+        let filesystem = ReaderPOSIXFileSystem()
+        let fd = try filesystem.openDirectory(at: Data([46]), in: root.descriptor.value)
+        let stream: any ReaderDirectoryStream
+        do { stream = try filesystem.makeStream(owning: fd) }
+        catch { filesystem.close(fd); throw error }
+        defer { stream.close() }
+        guard try filesystem.metadata(of: fd).identity == rootIdentity else { throw Failure.conflict }
+        var ready: Set<String> = []
+        var visited = 0
+        while ready.count < possible.count, let name = try stream.nextName() {
+            try Task.checkCancellation()
+            if name == Data([46]) || name == Data([46, 46]) { continue }
+            visited += 1
+            guard visited <= NativeMemoryGalaxyLimits.maximumEntries else { throw Failure.capacity }
+            guard let expected = possible[name] else { continue }
+            let scope = String(decoding: name, as: UTF8.self)
+            guard try metadata(root.descriptor, scope)?.identity == expected else { throw Failure.conflict }
+            ready.insert(scope)
+        }
+        return (ready, ready.count != occupied.count)
+    }
+
     func entries() throws -> [Entry] {
         try check()
+        let result = try scopedEntries()
+        try check()
+        return result
+    }
+
+    private func scopedEntries() throws -> [Entry] {
         var result: [Entry] = []
         func visit(_ path: String) throws {
             guard result.count < Self.maximumEntries else { throw Failure.capacity }
@@ -268,7 +397,6 @@ actor NativeMemoryVault {
             }
         }
         for scope in Self.scopes { try visit(scope) }
-        try check()
         return result
     }
 
@@ -279,13 +407,45 @@ actor NativeMemoryVault {
         guard try kind(p.fd, p.leaf) == false, let before = try metadata(p.fd, p.leaf) else { throw Failure.unavailable }
         let result = try root.read(path: path, maximumBytes: Self.maximumBytes)
         let (file, _) = try root.open(path: path, directory: false)
+        let revision = try revision(of: file, expected: before)
+        guard try metadata(p.fd, p.leaf) == before else { throw Failure.conflict }
+        return (.init(path: path, text: result.text, hash: hash(result.bytes), revision: revision), before)
+    }
+
+    private func revision(of file: AgentWorkspaceDescriptor, expected: ProjectContentMetadata) throws -> String {
         let provenance = try provenance(file)
         var value = stat()
         guard Darwin.fstat(file.value, &value) == 0,
-              try descriptorIO.metadata(of: file.value) == before,
-              try metadata(p.fd, p.leaf) == before else { throw Failure.conflict }
-        let revision = hash(Data("\(value.st_dev):\(value.st_ino):\(value.st_gen):\(value.st_mode):\(value.st_uid):\(value.st_gid):\(value.st_flags):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec):\(value.st_ctimespec.tv_sec):\(value.st_ctimespec.tv_nsec):\(provenance?.base64EncodedString() ?? "absent")".utf8))
-        return (.init(path: path, text: result.text, hash: hash(result.bytes), revision: revision), before)
+              try descriptorIO.metadata(of: file.value) == expected else { throw Failure.conflict }
+        return hash(Data("\(value.st_dev):\(value.st_ino):\(value.st_gen):\(value.st_mode):\(value.st_uid):\(value.st_gid):\(value.st_flags):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec):\(value.st_ctimespec.tv_sec):\(value.st_ctimespec.tv_nsec):\(provenance?.base64EncodedString() ?? "absent")".utf8))
+    }
+
+    private func plainMarkdownContent(_ path: String, at location: Parent) throws -> (Document, ProjectContentMetadata) {
+        guard let before = try metadata(location.fd, location.leaf) else { throw Failure.unavailable }
+        guard before.identity.fileType == S_IFREG, before.identity.device == rootIdentity.device,
+              before.linkCount == 1 else { throw Failure.invalidPath }
+        guard before.byteCount >= 0, before.flags & UInt32(SF_DATALESS) == 0 else { throw Failure.unavailable }
+        guard before.byteCount <= Self.maximumBytes else { throw Failure.editorNoteTooLarge }
+
+        let file = try AgentWorkspaceDescriptor(descriptorIO.openFile(at: Data(location.leaf.utf8), in: location.fd.value))
+        try root.verify(path: location.path, directory: true, chain: location.chain)
+        guard try descriptorIO.metadata(of: file.value) == before,
+              try metadata(location.fd, location.leaf) == before else { throw Failure.conflict }
+        var bytes = Data()
+        let expectedSize = Int(before.byteCount)
+        while bytes.count < expectedSize {
+            try Task.checkCancellation()
+            let count = min(ProjectFileContentWorker.chunkBytes, expectedSize - bytes.count)
+            let chunk = try descriptorIO.read(file.value, offset: bytes.count, count: count)
+            guard !chunk.isEmpty else { throw Failure.conflict }
+            bytes.append(chunk)
+        }
+        let revision = try revision(of: file, expected: before)
+        try root.verify(path: location.path, directory: true, chain: location.chain)
+        guard try metadata(location.fd, location.leaf) == before,
+              try descriptorIO.metadata(of: file.value) == before else { throw Failure.conflict }
+        guard !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) else { throw AgentWorkspaceFailure.notText }
+        return (.init(path: path, text: text, hash: hash(bytes), revision: revision), before)
     }
 
     func read(_ path: String) throws -> Document {
@@ -294,6 +454,37 @@ actor NativeMemoryVault {
         let result = try content(path).0
         try check()
         return result
+    }
+
+    private func validateEditorPath(_ path: String, plainMarkdown: Bool) throws {
+        if plainMarkdown {
+            guard path.utf8.count <= 1_024 else { throw Failure.editorPathTooLong }
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard NativeWorkspaceToolLimits.validPath(path),
+                  (try? NativeMemoryGalaxySnapshotReader.validatePath(parts, directory: false)) != nil
+            else { throw Failure.invalidPath }
+        } else {
+            _ = try components(path, folder: false)
+        }
+    }
+
+    func readEditorNote(_ path: String, plainMarkdown: Bool) throws -> Document {
+        try validateEditorPath(path, plainMarkdown: plainMarkdown)
+        return try editorDocument(path, plainMarkdown: plainMarkdown)
+    }
+
+    private func editorDocument(_ path: String, plainMarkdown: Bool) throws -> Document {
+        try validate()
+        let result = try plainMarkdown ? plainMarkdownContent(path, at: parent(path)).0 : content(path).0
+        try validate()
+        return result
+    }
+
+    func saveEditorNote(_ path: String, text: String, expectedHash: String, expectedRevision: String,
+                        plainMarkdown: Bool) throws -> Document {
+        try validateEditorPath(path, plainMarkdown: plainMarkdown)
+        return try persistNote(path, text: text, expectedHash: expectedHash, expectedRevision: expectedRevision,
+                               plainMarkdown: plainMarkdown)
     }
 
     func containsCitationDocument(_ path: String) throws -> Bool {
@@ -420,21 +611,29 @@ actor NativeMemoryVault {
     private func saveNote(_ path: String, text: String, expectedHash: String?, expectedRevision: String? = nil,
                           authorize: WriteAuthorization? = nil) throws -> Document {
         _ = try components(path, folder: false)
+        return try persistNote(path, text: text, expectedHash: expectedHash, expectedRevision: expectedRevision, authorize: authorize)
+    }
+
+    private func persistNote(_ path: String, text: String, expectedHash: String?, expectedRevision: String?,
+                             authorize: WriteAuthorization? = nil, plainMarkdown: Bool = false) throws -> Document {
         let bytes = Data(text.utf8)
-        guard bytes.count <= Self.maximumBytes, !bytes.contains(0) else { throw Failure.capacity }
+        guard bytes.count <= Self.maximumBytes else { throw plainMarkdown ? Failure.editorNoteTooLarge : Failure.capacity }
+        guard !bytes.contains(0) else { throw Failure.capacity }
         try check()
-        try write(path, bytes: bytes, expectedHash: expectedHash, expectedRevision: expectedRevision, authorize: authorize)
-        do { return try read(path) }
+        try write(path, bytes: bytes, expectedHash: expectedHash, expectedRevision: expectedRevision, authorize: authorize,
+                  plainMarkdown: plainMarkdown)
+        do { return try editorDocument(path, plainMarkdown: plainMarkdown) }
         catch { throw Failure.uncertain }
     }
 
     private var moveFlags: UInt32 { UInt32(RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH) }
 
     private func write(_ path: String, bytes: Data, expectedHash: String?, expectedRevision: String? = nil,
-                       authorize: WriteAuthorization? = nil) throws {
+                       authorize: WriteAuthorization? = nil, plainMarkdown: Bool = false) throws {
         let destination = try parent(path)
         let old: (Document, ProjectContentMetadata)?
         if try kind(destination.fd, destination.leaf) == nil { old = nil }
+        else if plainMarkdown { old = try plainMarkdownContent(path, at: destination) }
         else { old = try content(path) }
         guard old?.0.hash == expectedHash,
               expectedRevision == nil || old?.0.revision == expectedRevision else { throw Failure.conflict }
@@ -507,6 +706,7 @@ actor NativeMemoryVault {
         }
         guard Darwin.fsync(staged.value) == 0, Darwin.fsync(stage.fd.value) == 0
         else { throw Failure.unavailable }
+        let stagedWitness = plainMarkdown ? try descriptorIO.metadata(of: staged.value) : nil
         try lease.active {
             try root.verify(path: stage.path, directory: true, chain: stage.chain)
             try root.verify(path: destination.path, directory: true, chain: destination.chain)
@@ -519,6 +719,14 @@ actor NativeMemoryVault {
             let rootFD = root.descriptor.value
             let originalStage = stagingPath + "/note"
             if old != nil { try beforeExchange?(path) }
+            if let stagedWitness {
+                try root.verify(path: stage.path, directory: true, chain: stage.chain)
+                try root.verify(path: destination.path, directory: true, chain: destination.chain)
+                guard try metadata(stage.fd, stage.leaf) == stagedWitness,
+                      try metadata(destination.fd, destination.leaf) == old?.1,
+                      let originalFile, let originalSecurity,
+                      try securityMetadata(originalFile) == originalSecurity else { throw Failure.conflict }
+            }
             let commit = { Darwin.renameatx_np(rootFD, originalStage, rootFD, path, flags) }
             let result = try authorize.map { try $0.fence.performAuthorized(grantID: $0.grantID, operation: commit) } ?? commit()
             guard result == 0 else { throw Failure.conflict }
@@ -870,10 +1078,14 @@ actor NativeMemoryVault {
 
     func configuration() throws -> Configuration {
         try check()
+        return try storedConfiguration() ?? .init()
+    }
+
+    private func storedConfiguration() throws -> Configuration? {
         let p = try parent(Self.home)
-        guard try kind(p.fd, p.leaf) == true else { return .init() }
+        guard try kind(p.fd, p.leaf) == true else { return nil }
         let config = try parent(configurationPath)
-        guard try kind(config.fd, config.leaf) == false else { return .init() }
+        guard try kind(config.fd, config.leaf) == false else { return nil }
         let data = Data(try content(configurationPath).0.text.utf8)
         try StrictLocalJSONDocument.validate(data)
         let result = try JSONDecoder().decode(Configuration.self, from: data)
@@ -1290,15 +1502,24 @@ actor NativeMemoryVault {
 
     func writeFromAgent(_ relative: String, text: String, expectedHash: String?, destination: String?,
                         authorize: WriteAuthorization? = nil) throws -> Document {
-        try check()
+        if let authorize, !authorize.fence.authorize(grantID: authorize.grantID) { throw CancellationError() }
+        try validate()
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
         guard !parts.isEmpty, !Self.scopes.contains(parts[0]), relative.utf8.count <= 180 else { throw Failure.invalidPath }
         do { try NativeMemoryGalaxySnapshotReader.validatePath(parts, directory: false) }
         catch { throw Failure.invalidPath }
-        let base = try destination ?? configuration().defaultFolder
+        let base = try destination ?? storedConfiguration()?.defaultFolder ?? "shared"
         guard base != "workspaces" else { throw Failure.invalidPath }
         _ = try components(base, folder: true)
-        if base == "shared" || base == "handoffs" { try directory(base, authorize: authorize) }
+        if base == "shared" || base == "handoffs", try kind(root.descriptor, base) == nil {
+            if let authorize, !authorize.fence.authorize(grantID: authorize.grantID) { throw CancellationError() }
+            guard try !editorInventory(allowManagedOverflowFallback: false).isPlainMarkdown else {
+                throw Failure.editorSetupRequired
+            }
+            try directory(base, authorize: authorize)
+        } else {
+            try check()
+        }
         _ = try root.open(path: base, directory: true)
         return try saveNote(base + "/" + relative, text: text, expectedHash: expectedHash, authorize: authorize)
     }

@@ -33,7 +33,7 @@ A local-first agent for local models.
 
 | Platform | Status | Get it |
 | --- | --- | --- |
-| Mac | 1.0 Beta 3 (macOS 14+) | [DMG](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-483). Updates are available in the app. |
+| Mac | 1.0 Beta 3 (macOS 14+, Apple Silicon) | [DMG](https://github.com/MntDew1031/fusion/releases/tag/fusion-1.0.0-484). Updates are available in the app. |
 | Windows | Early Preview (x64) | [Installer](https://github.com/MntDew1031/fusion/releases/tag/windows-0.8.0-dev.19-80020) (dev.19). Windows shows an “unknown publisher” warning because the build has no public signing certificate yet. Click **More info → Run anyway**. Updates are available in the app. |
 | Linux | Early Preview (x86_64) | [AppImage or `.deb`](https://github.com/MntDew1031/fusion/releases/tag/linux-0.8.9) (0.8.9). Only lightly tested, on one Omarchy (Arch + Hyprland) laptop. Expect rough edges. There are no automatic updates yet. Check the Releases page for new builds. If your file manager can't open the AppImage, run it from a terminal. |
 | Web | Early Preview | [Self-host with Docker Compose](docs/self-hosting.md). |
@@ -56,7 +56,7 @@ See [known limitations](docs/macos/1.0-known-limitations.md) before relying on F
 
 ## Optional account providers
 
-Fusion can use Codex through your own ChatGPT account or Claude Code through your own Anthropic account and installed CLI. You sign in with those providers and are responsible for your use under their terms and usage policies. On Mac, OpenAI, OpenRouter, and compatible servers support API-key connections. Fusion does not include or redistribute either CLI.
+On Mac, Fusion downloads and bundles the open-source Codex CLI (Apache-2.0; its LICENSE is included in the app) for optional use with your own ChatGPT account. Fusion never redistributes Claude Code; install it separately and sign in with your own Anthropic account to use it. You are responsible for your use under each provider's terms and usage policies. OpenAI, OpenRouter, and compatible servers also support API-key connections on Mac.
 
 Fusion is independent and is not affiliated with, endorsed by, or sponsored by OpenAI or Anthropic. OpenAI, ChatGPT, Codex, Anthropic, Claude, and Claude Code are trademarks of their respective owners; names here describe compatibility only.
 

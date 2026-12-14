@@ -46,15 +46,22 @@ installer_verify_requirement() {
   /usr/bin/codesign --verify --deep --strict -R "=$2" "$1"
 }
 
+# Pin the exact legacy requirement text without embedding its subject name.
+installer_legacy_distribution_requirement_sha256() {
+  printf '%s\n' '9838d6d7175add61b848f76a3f724ecda238dcb6ab63f90318941efa97f34e50'
+}
+
 installer_verify_signing_continuity() {
   local installed="$1" candidate="$2" installed_requirement="$3" candidate_requirement="$4" policy="${5:-allow-migration}" decision
   [[ "$policy" == allow-migration || "$policy" == equal-only ]] || packaging_fail "invalid signing continuity policy"
-  local old_requirement='identifier "com.obsidian-raven.fusion.mac.app" and anchor apple generic and certificate leaf[subject.CN] = "Apple Distribution: Example Maintainer (TEAMIDTODO)" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */'
   local new_requirement='identifier "com.obsidian-raven.fusion.mac.app" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "TEAMIDTODO"'
-  printf 'Installed designated requirement: %s\nCandidate designated requirement: %s\n' "$installed_requirement" "$candidate_requirement"
   if [[ "$candidate_requirement" == "$installed_requirement" ]]; then
     decision='exact designated requirement equality'
-  elif [[ "$policy" == allow-migration && "$installed_requirement" == "$old_requirement" && "$candidate_requirement" == "$new_requirement" ]]; then
+  elif [[ "$policy" == allow-migration && "$candidate_requirement" == "$new_requirement" ]]; then
+    local observed_digest
+    observed_digest="$(printf '%s' "$installed_requirement" | /usr/bin/shasum -a 256)" || packaging_fail "cannot hash the installed requirement"
+    [[ "${observed_digest%% *}" == "$(installer_legacy_distribution_requirement_sha256)" ]] ||
+      packaging_fail "candidate designated requirement differs from the installed release"
     decision='verified one-way Apple Distribution to Developer ID migration'
   else
     packaging_fail "candidate designated requirement differs from the installed release"

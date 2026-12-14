@@ -12,10 +12,14 @@ final class NativeMemoryVaultTests: XCTestCase {
         return root
     }
 
+    private func witness(in root: URL) -> URL {
+        root.appendingPathComponent(".fixture-import-witness", isDirectory: true)
+    }
+
     func testTreeMoveDeleteAndRecoverInEveryScope() async throws {
         let root = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let vault = try NativeMemoryVault(url: root)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let vault = try NativeMemoryVault(url: root, importWitnessDirectory: witness(in: root))
         try await vault.makeFolder("workspaces/fixture")
         for scope in ["shared", "workspaces/fixture", "handoffs"] {
             let folder = scope + "/Nested"
@@ -40,10 +44,10 @@ final class NativeMemoryVaultTests: XCTestCase {
 
     func testAgentDefaultOverrideAndNoTraversal() async throws {
         let root = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
         let outside = try fixture()
-        defer { try? FileManager.default.removeItem(at: outside) }
-        let vault = try NativeMemoryVault(url: root)
+        defer { try? FileManager.default.trashItem(at: outside, resultingItemURL: nil) }
+        let vault = try NativeMemoryVault(url: root, importWitnessDirectory: witness(in: root))
         try await vault.makeFolder("shared/Notes")
         try await vault.setDefault("shared/Notes")
         let first = try await vault.writeFromAgent("A.md", text: "default", expectedHash: nil, destination: nil)
@@ -64,8 +68,8 @@ final class NativeMemoryVaultTests: XCTestCase {
 
     func testOutsideEditRefusesSaveAndPreservesBothCopies() async throws {
         let root = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let vault = try NativeMemoryVault(url: root)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let vault = try NativeMemoryVault(url: root, importWitnessDirectory: witness(in: root))
         let path = "handoffs/Conflict.md"
         let opened = try await vault.save(path, text: "before", expectedHash: nil)
         try Data("external".utf8).write(to: root.appendingPathComponent(path), options: .atomic)
@@ -85,12 +89,13 @@ final class NativeMemoryVaultTests: XCTestCase {
     @MainActor func testMemoryToolsRefuseOutsideLinkAndHiddenTraversalName() async throws {
         let root = try fixture()
         let outside = try fixture()
-        defer { for url in [root, outside] { try? FileManager.default.removeItem(at: url) } }
+        defer { for url in [root, outside] { try? FileManager.default.trashItem(at: url, resultingItemURL: nil) } }
         let suite = "fusion.test.vault322." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let profile = LocalProfileID()
-        let access = NativeMemoryVaultAccess(bookmarks: NativeMemoryGalaxyBookmarks(defaults: defaults))
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks, importWitnessDirectory: witness(in: root))
         try await access.choose(root, profile: profile)
         let vault = try await access.vault(profile)
         try await vault.ensureScopes()
@@ -126,13 +131,13 @@ final class NativeMemoryVaultTests: XCTestCase {
     @MainActor func testTreeAndGalaxyUseSameRootAndOldGrantIsRevoked() async throws {
         let root = try fixture()
         let second = try fixture()
-        defer { for url in [root, second] { try? FileManager.default.removeItem(at: url) } }
+        defer { for url in [root, second] { try? FileManager.default.trashItem(at: url, resultingItemURL: nil) } }
         let suite = "fusion.test.vault312." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let profile = LocalProfileID()
-        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
-        let access = NativeMemoryVaultAccess(bookmarks: bookmarks)
+        let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults, scope: SyntheticVaultBookmarkScope())
+        let access = NativeMemoryVaultAccess(bookmarks: bookmarks, importWitnessDirectory: witness(in: root))
         try await access.choose(root, profile: profile)
         let exactGrant = try XCTUnwrap(access.grant(profile))
         XCTAssertNil(access.grant(LocalProfileID()))
@@ -151,8 +156,8 @@ final class NativeMemoryVaultTests: XCTestCase {
 
     func testRevokedRunCannotWrite() async throws {
         let root = try fixture()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let vault = try NativeMemoryVault(url: root)
+        defer { try? FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        let vault = try NativeMemoryVault(url: root, importWitnessDirectory: witness(in: root))
         try await vault.ensureScopes()
         let id = UUID().uuidString.lowercased()
         let fence = try NativeWorkspacePublicationFence(grantID: id)
@@ -163,5 +168,15 @@ final class NativeMemoryVaultTests: XCTestCase {
             XCTFail("a revoked run wrote a note")
         } catch is CancellationError {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("shared/Cancelled.md").path))
+    }
+}
+
+struct SyntheticVaultBookmarkScope: SecurityScopedBookmarking {
+    func start(_ url: URL) -> Bool { true }
+    func stop(_ url: URL) {}
+    func createReadOnly(_ url: URL) throws -> Data { Data(url.path.utf8) }
+    func createReadWrite(_ url: URL) throws -> Data { Data(url.path.utf8) }
+    func resolve(_ data: Data) throws -> ProjectBookmarkResolution {
+        .init(url: URL(fileURLWithPath: String(decoding: data, as: UTF8.self)), isStale: false)
     }
 }

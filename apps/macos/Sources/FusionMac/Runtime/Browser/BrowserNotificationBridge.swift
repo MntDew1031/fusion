@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import FusionCore
 import UserNotifications
 import WebKit
 
@@ -115,6 +116,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
         let content = UNMutableNotificationContent()
         content.title = String(title.prefix(256))
         content.body = String(text.prefix(1_024))
+        content.categoryIdentifier = NativeSystemNotificationDelegate.browserCategory
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
             replyHandler(error == nil ? "submitted" : "denied", nil)
@@ -143,7 +145,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
             }
             self.allowedOrigin = origin
             let center = UNUserNotificationCenter.current()
-            if center.delegate == nil { center.delegate = BrowserNotificationForegroundDelegate.shared }
+            NativeSystemNotificationDelegate.installIfNeeded(on: center)
             reply("granted", nil)
         }
     }
@@ -173,11 +175,48 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
     """#
 }
 
-private final class BrowserNotificationForegroundDelegate: NSObject, UNUserNotificationCenterDelegate {
-    static let shared = BrowserNotificationForegroundDelegate()
+final class NativeSystemNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NativeSystemNotificationDelegate()
+    static let browserCategory = "fusion.browser"
+    static let chatCategory = "fusion.chat"
+    @MainActor private static var openChat: ((LocalProfileID, UUID) -> Void)?
+    @MainActor private static var pendingChatTap: (LocalProfileID, UUID)?
+
+    @MainActor static func setOpenChat(_ open: @escaping (LocalProfileID, UUID) -> Void) {
+        openChat = open
+        if let pendingChatTap {
+            self.pendingChatTap = nil
+            open(pendingChatTap.0, pendingChatTap.1)
+        }
+    }
+
+    @MainActor static func installIfNeeded(on center: UNUserNotificationCenter = .current()) {
+        if center.delegate == nil || center.delegate === shared { center.delegate = shared }
+    }
+
+    static func foregroundOptions(for category: String) -> UNNotificationPresentationOptions {
+        category == chatCategory ? [] : [.banner, .list]
+    }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .list])
+        completionHandler(Self.foregroundOptions(for: notification.request.content.categoryIdentifier))
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        defer { completionHandler() }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              response.notification.request.content.categoryIdentifier == Self.chatCategory,
+              let ownerText = response.notification.request.content.userInfo["ownerID"] as? String,
+              let threadText = response.notification.request.content.userInfo["threadID"] as? String,
+              let ownerUUID = UUID(uuidString: ownerText), let threadID = UUID(uuidString: threadText),
+              ownerUUID.uuidString.lowercased() == ownerText,
+              threadID.uuidString.lowercased() == threadText else { return }
+        Task { @MainActor in
+            let destination = (LocalProfileID(ownerUUID), threadID)
+            if let openChat = Self.openChat { openChat(destination.0, destination.1) }
+            else { Self.pendingChatTap = destination }
+        }
     }
 }

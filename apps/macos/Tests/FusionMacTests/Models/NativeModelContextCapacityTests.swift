@@ -722,7 +722,6 @@ final class NativeModelContextCapacityTests: XCTestCase {
         XCTAssertEqual(draft.customContextLimit, 32_768)
         XCTAssertNil(draft.advertisedContextLimit)
         XCTAssertEqual(draft.contextLimitText, "32768")
-        XCTAssertEqual(draft.contextLimitPrompt, "Automatic (16,384 tokens fallback)")
 
         // 1. Reassigning the same exact ID preserves its values
         draft.updateModelID("SP-qwen3.8:27b")
@@ -737,7 +736,6 @@ final class NativeModelContextCapacityTests: XCTestCase {
         XCTAssertNil(draft.customContextLimit, "Typing model B must clear customContextLimit")
         XCTAssertNil(draft.advertisedContextLimit, "Typing model B must clear advertisedContextLimit")
         XCTAssertEqual(draft.contextLimitText, "", "Typing model B must clear contextLimitText")
-        XCTAssertEqual(draft.contextLimitPrompt, "Automatic (16,384 tokens fallback)")
 
         // 3. User enters manual limit for model B
         draft.contextLimitText = "128000"
@@ -754,7 +752,6 @@ final class NativeModelContextCapacityTests: XCTestCase {
         XCTAssertEqual(draft.advertisedContextLimit, 96_000)
         XCTAssertNil(draft.customContextLimit)
         XCTAssertEqual(draft.contextLimitText, "")
-        XCTAssertEqual(draft.contextLimitPrompt, "Automatic (96,000 tokens advertised)")
 
         // Selecting same model "model-c" from picker preserves custom limit entered for model-c
         draft.contextLimitText = "64000"
@@ -764,7 +761,6 @@ final class NativeModelContextCapacityTests: XCTestCase {
         // 6. Endpoint changes clear advertised capacity
         draft.changeEndpoint("http://127.0.0.1:9999/v1")
         XCTAssertNil(draft.advertisedContextLimit, "Endpoint change must clear advertisedContextLimit")
-        XCTAssertEqual(draft.contextLimitPrompt, "Automatic (16,384 tokens fallback)")
 
         // 7. Provider changes cannot carry stale advertised capacity
         draft.advertisedContextLimit = 50_000

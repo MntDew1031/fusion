@@ -50,6 +50,29 @@ const localWorkerPolicy = {
 };
 const workspaceCall = { callId: "provider-controlled-call-id", grantId: workspace.grantId, toolName: "readFile" as const, arguments: { path: "test.yaml" } };
 
+test("invalid tool call diagnostics are authenticated, masked and capped per request", async () => {
+  const harness = createHarness(async (...args) => {
+    const report = args[12];
+    assert(report);
+    await report({ reason: "invalid-json", preview: '{"x":x}' });
+    await report({ reason: "unknown-tool", preview: '[{"x":x}]' });
+    await report({ reason: "invalid-arguments", preview: '{"x":x}' });
+    await report({ reason: "invalid-json", preview: '{"x":x}' });
+    await report({ reason: "invalid-json", preview: '{"secret":x}' });
+    await args[2]("Finished");
+    return { text: "Finished", finishReason: "stop" };
+  });
+  send(harness, request());
+  const terminal = await waitForPayload(harness, payload => payload.type === "result" || payload.type === "failure");
+  assert.equal(terminal.type, "result", JSON.stringify(terminal));
+  const diagnostics = decodedResponses(harness).map(({ payload }) => payload)
+    .filter(payload => payload.type === "invalid-tool-call");
+  assert.deepEqual(diagnostics.map(({ reason, preview }) => [reason, preview]), [
+    ["invalid-json", '{"x":x}'], ["unknown-tool", '[{"x":x}]'], ["invalid-arguments", '{"x":x}'],
+  ]);
+  harness.runtime.close();
+});
+
 test("v4 complete-file golden vectors preserve worst-case escaped UTF8 within4MiB", async () => {
   const fixture = JSON.parse(readFileSync(new URL("./Fixtures/workspace-limits-v4.json", import.meta.url), "utf8"));
   for (const vector of fixture.vectors) {

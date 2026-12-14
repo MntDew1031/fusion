@@ -414,44 +414,110 @@ enum PairedUpdateBackup {
         execve(arguments[0], argv, envp)
         throw PairedFailure("exec publisher failed (errno \(errno))")
     }
-    private static func apply(_ work: String, _ version: String, _ build: String) throws {
-        let home = try realHome(), installed = "/Applications/Fusion.app"
-        let priorIdentity = try PairedFS.identity(PairedFS.statPath(installed))
-        let trusted = installed + "/Contents/Resources/Updater"
-        let trustedResources = try PairedFS.descriptor(trusted)
-        defer { close(trustedResources) }
-        try releaseIdentity(version, build)
-        let directory = try PairedFS.descriptor(work); defer { close(directory) }
-        try PairedFS.owned(PairedFS.statFD(directory), directory: true, privateMode: true)
-        try compare(trusted, work + "/Updater")
-        let logs = try PairedFS.descriptor(home + "/" + support + "/logs"); defer { close(logs) }
-        try PairedFS.owned(PairedFS.statFD(logs), directory: true)
-        let logName = "update-" + timestamp() + "-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + ".log"
-        let log = try PairedFS.check(openat(logs, logName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600), "create updater log")
-        defer { close(log) }
-        _ = try PairedFS.check(dup2(log, STDOUT_FILENO), "redirect updater output")
-        _ = try PairedFS.check(dup2(log, STDERR_FILENO), "redirect updater errors")
-        try stopped(installed)
-        let scope = try scope(home), held = try locks(scope.locks)
-        defer { held.forEach { close($0) } }
-        try stopped(installed)
-        let backup = try backup(home, installed, build, scope, held.count)
-        try stopped(installed)
-        // The backup can outlive another install attempt. Check the original
-        // bundle and its resources again before opening its publisher script.
-        try verifyInstalledDeveloperID(installed)
-        try compare(trusted, work + "/Updater")
-        guard try PairedFS.identity(PairedFS.statPath(installed)) == priorIdentity,
-              try PairedFS.identity(PairedFS.statFD(trustedResources)) == PairedFS.identity(PairedFS.statPath(trusted))
-        else {
-            throw PairedFailure("installed application changed while preparing backup")
+    // Result files contain only this closed vocabulary. Diagnostics stay in logs.
+    private static let resultCodes: Set<String> = ["permission", "location", "quarantine", "signature", "staged", "running", "profile", "replacement", "relaunch", "unknown"]
+    // access checks the caller's effective filesystem authorization, including
+    // ACL rights needed to add a staged directory and replace the current app.
+    // Status 77 is reserved for an OS permission denial; other guard failures
+    // must not be mislabeled as permissions by the shell cleanup path.
+    private static func installPermission(_ installed: String) throws -> Int32 {
+        let parent = PairedFS.parent(installed)
+        let parentFD = try PairedFS.descriptor(parent); defer { close(parentFD) }
+        let appFD = try PairedFS.descriptor(installed); defer { close(appFD) }
+        let uid = getuid(), parentOwner = try PairedFS.statFD(parentFD).st_uid
+        guard try PairedFS.statFD(appFD).st_uid == uid, parentOwner == 0 || parentOwner == uid else { return 77 }
+        for (path, rights) in [(parent, _APPEND_OK | _RMFILE_OK), (installed, _DELETE_OK)] {
+            if access(path, W_OK | X_OK) != 0 || access(path, rights) != 0 {
+                if errno == EACCES || errno == EPERM || errno == EROFS { return 77 }
+                throw PairedFailure("could not check update installation permissions")
+            }
         }
-        print("Verified opaque paired backup: " + backup); fflush(stdout)
-        _ = try PairedFS.check(fchdir(trustedResources), "enter verified updater directory")
-        let command = "set -euo pipefail; umask 077; source ./script/update_candidate.sh; source ./script/packaging_common.sh; source ./script/install_candidate.sh; updater_bind_native_preservation; updater_publish_locked \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\""
-        try execute(["/bin/bash", "-c", command, "fusion-update", work, version, build, backup,
-                     held.map(String.init).joined(separator: " "), priorIdentity.map(String.init).joined(separator: ":")],
-                    environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home])
+        return 0
+    }
+    private static func validAttempt(_ attempt: String) -> Bool {
+        UUID(uuidString: attempt)?.uuidString.lowercased() == attempt
+    }
+    private static func writeResult(_ home: String, _ attempt: String, _ reason: String) throws {
+        guard validAttempt(attempt), resultCodes.contains(reason) else { throw PairedFailure("invalid updater result identity or reason") }
+        let profile = try PairedFS.descriptor(home + "/" + support)
+        defer { close(profile) }
+        try PairedFS.owned(PairedFS.statFD(profile), directory: true, privateMode: true)
+        // Exclusive creation refuses existing files, symlinks and hard links. A
+        // later cleanup must not overwrite the original failure for this attempt.
+        let name = "update-result-" + attempt + ".txt"
+        let output = try PairedFS.check(openat(profile, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600), "create update result")
+        defer { close(output) }
+        try PairedFS.owned(PairedFS.statFD(output), privateMode: true)
+        try PairedFS.write(output, Data((reason + "\n").utf8))
+        _ = try PairedFS.check(fsync(output), "sync update result")
+        _ = try PairedFS.check(fsync(profile), "sync update result directory")
+    }
+    private struct ApplyFailure: Error, CustomStringConvertible {
+        let reason: String
+        let underlying: Error
+        var description: String { String(describing: underlying) }
+    }
+    private static func apply(_ work: String, _ version: String, _ build: String, _ attempt: String) throws {
+        var phase = "profile"
+        do {
+            guard validAttempt(attempt) else { throw PairedFailure("invalid updater attempt identity") }
+            let home = try realHome(), installed = "/Applications/Fusion.app"
+            phase = "permission"
+            try PairedFS.owned(PairedFS.statPath(installed), directory: true)
+            phase = "location"
+            let priorIdentity = try PairedFS.identity(PairedFS.statPath(installed))
+            let trusted = installed + "/Contents/Resources/Updater"
+            let trustedResources = try PairedFS.descriptor(trusted)
+            defer { close(trustedResources) }
+            phase = "staged"
+            try releaseIdentity(version, build)
+            let directory = try PairedFS.descriptor(work); defer { close(directory) }
+            try PairedFS.owned(PairedFS.statFD(directory), directory: true, privateMode: true)
+            try compare(trusted, work + "/Updater")
+            phase = "profile"
+            let profile = try PairedFS.descriptor(home + "/" + support); defer { close(profile) }
+            try PairedFS.owned(PairedFS.statFD(profile), directory: true, privateMode: true)
+            let logs = try PairedFS.descriptor(home + "/" + support + "/logs"); defer { close(logs) }
+            try PairedFS.owned(PairedFS.statFD(logs), directory: true)
+            let logName = "update-" + timestamp() + "-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() + ".log"
+            let log = try PairedFS.check(openat(logs, logName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600), "create updater log")
+            defer { close(log) }
+            _ = try PairedFS.check(dup2(log, STDOUT_FILENO), "redirect updater output")
+            _ = try PairedFS.check(dup2(log, STDERR_FILENO), "redirect updater errors")
+            phase = "running"
+            try stopped(installed)
+            phase = "profile"
+            let scope = try scope(home), held = try locks(scope.locks)
+            defer { held.forEach { close($0) } }
+            phase = "running"
+            try stopped(installed)
+            phase = "profile"
+            let backup = try backup(home, installed, build, scope, held.count)
+            phase = "running"
+            try stopped(installed)
+            // The backup can outlive another install attempt. Check the original
+            // bundle and its resources again before opening its publisher script.
+            phase = "signature"
+            try verifyInstalledDeveloperID(installed)
+            phase = "staged"
+            try compare(trusted, work + "/Updater")
+            guard try PairedFS.identity(PairedFS.statPath(installed)) == priorIdentity,
+                  try PairedFS.identity(PairedFS.statFD(trustedResources)) == PairedFS.identity(PairedFS.statPath(trusted))
+            else {
+                throw PairedFailure("installed application changed while preparing backup")
+            }
+            print("Verified opaque paired backup: " + backup); fflush(stdout)
+            phase = "replacement"
+            _ = try PairedFS.check(fchdir(trustedResources), "enter verified updater directory")
+            // Cover source/exec failures before updater_publish_locked installs its
+            // richer rollback trap. Bash 3 can exit zero for a missing source, so
+            // this early trap always fails closed until the publisher replaces it.
+            // This directory is the verified pinned resource FD.
+            let command = #"set -euo pipefail; umask 077; updater_result_helper=./update-helper; updater_attempt="$7"; updater_failure_reason=replacement; trap 'status=$?; [[ "$status" -ne 0 ]] || status=1; ./update-helper --write-result "$updater_attempt" "$updater_failure_reason" || true; exit "$status"' EXIT; source ./script/update_candidate.sh; source ./script/packaging_common.sh; source ./script/install_candidate.sh; updater_bind_native_preservation; updater_publish_locked "$1" "$2" "$3" "$4" "$5" "$6" "$7""#
+            try execute(["/bin/bash", "-c", command, "fusion-update", work, version, build, backup,
+                         held.map(String.init).joined(separator: " "), priorIdentity.map(String.init).joined(separator: ":"), attempt],
+                        environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home])
+        } catch { throw ApplyFailure(reason: phase, underlying: error) }
     }
 
     private static func verifyInstalledDeveloperID(_ installed: String) throws {
@@ -480,9 +546,11 @@ enum PairedUpdateBackup {
             } catch { return 2 }
         }
         do {
-            if args.count == 3 && args[0] == "--compare-resources" { try compare(args[1], args[2]) }
+            if args.count == 1 && args[0] == "--check-install-permission" { return try installPermission("/Applications/Fusion.app") }
+            else if args.count == 3 && args[0] == "--compare-resources" { try compare(args[1], args[2]) }
             else if args.count == 2 && args[0] == "--trash-work" { try trash(args[1], realHome()) }
-            else if args.count == 4 && args[0] == "--apply" { try apply(args[1], args[2], args[3]) }
+            else if args.count == 3 && args[0] == "--write-result" { try writeResult(realHome(), args[1], args[2]) }
+            else if args.count == 5 && args[0] == "--apply" { try apply(args[1], args[2], args[3], args[4]) }
             else {
                 #if FUSION_UPDATER_FIXTURES
                 if try fixtureRun(args) { return 0 }
@@ -492,7 +560,10 @@ enum PairedUpdateBackup {
             return 0
         } catch {
             fputs("Automatic update stopped: \(error). Retained backup requires inspection.\n", stderr)
-            if args.count == 4 && args[0] == "--apply" {
+            if args.count == 5 && args[0] == "--apply" && validAttempt(args[4]) {
+                // Persist before the old app can reopen and consume the result.
+                do { try writeResult(realHome(), args[4], (error as? ApplyFailure)?.reason ?? "unknown") }
+                catch { fputs("Could not persist updater result.\n", stderr) }
                 do {
                     try stopped("/Applications/Fusion.app")
                     try verifyInstalledDeveloperID("/Applications/Fusion.app")
@@ -518,6 +589,14 @@ enum PairedUpdateBackup {
         }
     }
     private static func fixtureRun(_ args: [String]) throws -> Bool {
+        if args.count == 2 && args[0] == "--fixture-check-install-permission" {
+            try fixtureRoot(args[1])
+            exit(try installPermission(args[1] + "/Applications/Fusion.app"))
+        }
+        if args.count == 4 && args[0] == "--fixture-write-result" {
+            try fixtureRoot(args[1])
+            try writeResult(args[1] + "/home", args[2], args[3]); return true
+        }
         if args.count == 3 && args[0] == "--fixture-backup" {
             let root = args[1], build = args[2]
             try fixtureRoot(root); try releaseIdentity("0.0.0", build)
@@ -566,8 +645,9 @@ enum PairedUpdateBackup {
         if args.count == 3 && args[0] == "--fixture-trash-work" {
             try fixtureRoot(args[1]); try trash(args[2], args[1] + "/home", temporary: args[1]); return true
         }
-        guard args.count == 5 && args[0] == "--fixture-apply" else { return false }
-        let root = args[1], work = args[2], version = args[3], build = args[4]
+        guard args.count == 6 && args[0] == "--fixture-apply" else { return false }
+        let root = args[1], work = args[2], version = args[3], build = args[4], attempt = args[5]
+        guard validAttempt(attempt) else { throw PairedFailure("invalid updater fixture attempt identity") }
         try fixtureRoot(root); try releaseIdentity(version, build)
         guard PairedFS.parent(work) == root, PairedFS.matches(PairedFS.leaf(work), workPattern) else { throw PairedFailure("unowned signed fixture work") }
         let directory = try PairedFS.descriptor(work); defer { close(directory) }
@@ -581,7 +661,9 @@ enum PairedUpdateBackup {
         try stopped(installed)
         let backup = try backup(home, installed, build, scope, held.count)
         try stopped(installed)
-        try execute(["/bin/bash", root + "/Updater/script/update_candidate.sh", "--locked", work, version, build, backup, held.map(String.init).joined(separator: " ")], environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home])
+        try execute(["/bin/bash", root + "/Updater/script/update_candidate.sh", "--locked",
+                     work, version, build, backup, held.map(String.init).joined(separator: " "), attempt],
+                    environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home])
     }
     private static func fixturePath(_ path: String, root: String) throws {
         guard path.hasPrefix(root + "/"), !path.split(separator: "/").contains("..") else { throw PairedFailure("unowned signed fixture path") }

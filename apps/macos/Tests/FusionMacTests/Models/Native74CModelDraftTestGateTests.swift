@@ -143,7 +143,7 @@ import XCTest
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
             saveButton = try sidebarCleanupFindAX(windowTitle: window.title,
-                                                   label: "Save Connection", role: kAXButtonRole)
+                                                   label: "Save", role: kAXButtonRole)
             // SwiftUI may expose the TextField's current value instead of its
             // visible prompt as the AX label. Match the synthetic endpoint value.
             endpointField = try sidebarCleanupFindAX(windowTitle: window.title,
@@ -169,7 +169,7 @@ import XCTest
         host.layoutSubtreeIfNeeded()
         _ = window.accessibilityChildren()
         let button = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
-                                                         label: "Save Connection", role: kAXButtonRole))
+                                                         label: "Save", role: kAXButtonRole))
         var enabled: CFTypeRef?
         XCTAssertEqual(AXUIElementCopyAttributeValue(button, kAXEnabledAttribute as CFString, &enabled), .success)
         if (enabled as? NSNumber)?.boolValue == true {

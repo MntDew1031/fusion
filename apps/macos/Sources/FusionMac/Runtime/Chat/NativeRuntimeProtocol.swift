@@ -434,7 +434,7 @@ enum NativeLocalProviderKind: String, Codable, CaseIterable, Sendable {
     }
 
     var connectionPickerName: String {
-        publicAPIEndpoint == nil ? displayName : "\(displayName) · community tested"
+        self == .openai ? "OpenAI (frontier models)" : displayName
     }
 }
 
@@ -975,6 +975,26 @@ extension NativeRuntimeTokenUsage: Decodable {
     }
 }
 
+struct NativeInvalidToolCallDiagnostic: Equatable, Sendable {
+    enum Reason: String, Decodable, Sendable {
+        case invalidJSON = "invalid-json"
+        case unknownTool = "unknown-tool"
+        case invalidArguments = "invalid-arguments"
+    }
+
+    let reason: Reason
+    let preview: String
+
+    init(reason: Reason, preview: String) throws {
+        let allowed = Set("[]{}:,\"x .".utf8)
+        guard (1...512).contains(preview.utf8.count), preview.utf8.allSatisfy(allowed.contains) else {
+            throw NativeRuntimeError.malformedResponse
+        }
+        self.reason = reason
+        self.preview = preview
+    }
+}
+
 struct NativeRuntimeOutputEnvelope: Decodable {
     struct Limits: Decodable {
         struct TurnOutputBudgetSupport: Decodable {
@@ -1236,6 +1256,7 @@ struct NativeRuntimeOutputEnvelope: Decodable {
     let routePath: String?
     let routeTrigger: String?
     let reportedModelID: String?
+    let invalidToolCall: NativeInvalidToolCallDiagnostic?
 
     private enum CodingKeys: String, CodingKey {
         case type, requestID = "requestId", sessionID = "sessionId", text, finishReason, code, message, supportedVersion, capabilities, limits, usage, proposal
@@ -1243,6 +1264,7 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         case phase, coveredCycles, summaryRequests, charges, cleanupConfirmed
         case version, stage, invocation, receiptCount, copies, path, trigger, httpStatus, providerCode, retryAfterSeconds, reportedModelID
         case reasoningTokens, reasoningTokensEstimated, providerOutputObserved, errorBodyType, transportCode, localNetworkEndpoint
+        case reason, preview
     }
 
     init(from decoder: Decoder) throws {
@@ -1258,6 +1280,7 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         case "context-settled": allowed = ["type", "requestId", "charges", "cleanupConfirmed"]
         case "request-witness": allowed = ["type", "requestId", "version", "stage", "invocation", "receiptCount", "copies"]
         case "model-route": allowed = ["type", "requestId", "path", "trigger"]
+        case "invalid-tool-call": allowed = ["type", "requestId", "reason", "preview"]
         case "tool-call", "browser-tool-call", "memory-tool-call": allowed = ["type", "requestId", "callId", "grantId", "toolName", "arguments"]
         case "extension-tool-call": allowed = ["type", "requestId", "callId", "grantId", "serverId", "toolName", "arguments"]
         case "result": allowed = ["type", "requestId", "text", "finishReason", "usage", "proposal", "reportedModelID"]
@@ -1268,10 +1291,10 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         default: allowed = ["type", "requestId"]
         }
         let suppliedKeys = Set(raw.allKeys.map(\.stringValue))
-        guard ["tool-call", "browser-tool-call", "memory-tool-call", "extension-tool-call", "context-progress", "context-settled", "request-witness", "model-route", "model-progress"].contains(type) ? suppliedKeys == allowed : suppliedKeys.isSubset(of: allowed) else {
+        guard ["tool-call", "browser-tool-call", "memory-tool-call", "extension-tool-call", "context-progress", "context-settled", "request-witness", "model-route", "model-progress", "invalid-tool-call"].contains(type) ? suppliedKeys == allowed : suppliedKeys.isSubset(of: allowed) else {
             throw NativeRuntimeError.malformedResponse
         }
-        if type == "context-progress" || type == "context-settled" || type == "request-witness" || type == "model-route" || type == "model-progress" {
+        if type == "context-progress" || type == "context-settled" || type == "request-witness" || type == "model-route" || type == "model-progress" || type == "invalid-tool-call" {
             let identity = try values.decode(String.self, forKey: .requestID)
             guard (1...64).contains(identity.utf8.count), identity.utf8.allSatisfy({
                 ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) ||
@@ -1316,6 +1339,11 @@ struct NativeRuntimeOutputEnvelope: Decodable {
             routePath = path
             routeTrigger = trigger
         } else { routePath = nil; routeTrigger = nil }
+        if type == "invalid-tool-call" {
+            invalidToolCall = try NativeInvalidToolCallDiagnostic(
+                reason: values.decode(NativeInvalidToolCallDiagnostic.Reason.self, forKey: .reason),
+                preview: values.decode(String.self, forKey: .preview))
+        } else { invalidToolCall = nil }
         requestID = try values.decodeIfPresent(String.self, forKey: .requestID)
         sessionID = try values.decodeIfPresent(String.self, forKey: .sessionID)
         text = try values.decodeIfPresent(String.self, forKey: .text)

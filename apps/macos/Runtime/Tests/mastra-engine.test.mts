@@ -10,7 +10,7 @@ import { nativeFileNameSchema, validateNativeFileToolResult } from "../../../../
 import { generateNativeLocalResponse, reportedTotalTokens, NativeBrowserToolCollector, NativeFileProposalCollector, NativeGrantedToolCollector, NativeWorkspaceToolProtocolError, NativeWorkspaceToolCollector, NATIVE_BROWSER_ARGUMENT_LIMITS, NATIVE_WORKSPACE_ARGUMENT_LIMITS } from "../mastra-engine";
 import { nativeBrowserInstructions, nativeWorkspaceInstructions, nativeUnfinishedContextInstructions } from "../../../../src/mastra/agents/native-local-chat-agent";
 import { QA_HISTORY_OBSERVATIONS_PREFIX } from "../qa-offline-workspace";
-import { nativeFailureDiagnostic, NativeDiagnosticError } from "../diagnostics";
+import { invalidToolArgumentPreview, nativeFailureDiagnostic, NativeDiagnosticError, type NativeInvalidToolCallDiagnostic } from "../diagnostics";
 import { extensionToolId, nativeExtensionsSchema } from "../native-extensions";
 import {
   type GenerateRequest,
@@ -1897,7 +1897,7 @@ test("Mastra forwards distinct historical tool outcomes beside misleading assist
     type: "generate",
     requestId: "mastra_fixture_1",
     prompt: "Say hello.",
-    history: [{ role: "user", content: "My name is Tyler." }, { role: "assistant", content: "Hello Tyler." },
+    history: [{ role: "user", content: "My name is Example User." }, { role: "assistant", content: "Hello Example User." },
       { role: "user", content: "Begin the example." },
       { role: "assistant", content: readFileSync(new URL("./Fixtures/unfinished-response-context.txt", import.meta.url), "utf8") },
       { role: "user", content: "Earlier checks." + QA_HISTORY_OBSERVATIONS_PREFIX + JSON.stringify(historical) },
@@ -1943,7 +1943,7 @@ test("Mastra forwards distinct historical tool outcomes beside misleading assist
   assert.deepEqual(deltas, ["Hello from ", "the local Mastra runtime."]);
   assert.equal(observedPath, "/v1/chat/completions");
   assert.match(observedBody, /Say hello\./);
-  assert.match(observedBody, /My name is Tyler\./);
+  assert.match(observedBody, /My name is Example User\./);
   const ordinary = JSON.parse(observedBody);
   const draft = request.history[3].content;
   const draftMessages = ordinary.messages.filter((message: { content: unknown }) => message.content === draft);
@@ -1995,6 +1995,183 @@ test("three malformed structured inputs yield the fixed invalid-streak refusal w
   }), error => error instanceof NativeDiagnosticError && error.code === "provider-tool-invalid-streak");
   assert.equal(posts, 3);
   assert.equal(hostCalls, 0);
+});
+
+async function toolRepairFixture(context: TestContext,
+  responses: (string | { name: string; input: string; finish?: string })[], contextPolicy?: GenerateRequest["contextPolicy"]) {
+  const bodies: WireBody[] = [];
+  const paths: string[] = [];
+  const diagnostics: NativeInvalidToolCallDiagnostic[] = [];
+  const server = createServer((request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", chunk => { raw += chunk; });
+    request.on("end", () => {
+      const step = bodies.length;
+      bodies.push(parseWireBody(raw));
+      const next = responses[step] ?? "Unexpected additional request.";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const delta = typeof next === "string" ? { role: "assistant", content: next }
+        : { role: "assistant", tool_calls: [{ index: 0, id: `repair-${step}`, type: "function",
+          function: { name: next.name, arguments: next.input } }] };
+      response.write(fixtureChunk(delta, null));
+      response.write(fixtureChunk({}, typeof next === "string" ? "stop" : next.finish ?? "tool_calls"));
+      response.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const address = server.address(); assert(address && typeof address === "object");
+  const request: GenerateRequest = { type: "generate", requestId: "77a1_repair", prompt: "Read the synthetic fixture.",
+    history: [], provider: { kind: "litellm", providerId: "litellm", modelId: "synthetic",
+      baseUrl: `http://127.0.0.1:${address.port}/v1` }, timeoutMs: 6000, maxOutputTokens: 128, workspace: readGrant, contextPolicy };
+  return { bodies, paths, diagnostics, run: () => generateNativeLocalResponse(request, AbortSignal.timeout(6000), async () => {},
+    async call => {
+      assert.equal(call.toolName, "readFile");
+      const path = call.arguments.path;
+      assert.equal(typeof path, "string");
+      paths.push(path as string);
+      return { success: true, output: readOutput("fixture contents", path as string) };
+    }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async diagnostic => { diagnostics.push(diagnostic); }) };
+}
+
+test("77F repairs a stopped incomplete tool call after streamed activity and large-history compaction", async context => {
+  const primary: WireBody[] = [];
+  let summaries = 0;
+  let summariesBeforePrimary = 0;
+  const paths: string[] = [];
+  const deltas: string[] = [];
+  const server = createServer((request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", chunk => { raw += chunk; });
+    request.on("end", () => {
+      const body = parseWireBody(raw);
+      if (body.stream !== true) {
+        summaries++;
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ id: "synthetic-summary", object: "chat.completion", created: 1, model: "synthetic",
+          choices: [{ index: 0, message: { role: "assistant", content: "Earlier synthetic inspection evidence retained." }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+        return;
+      }
+      const step = primary.length;
+      if (step === 0) summariesBeforePrimary = summaries;
+      primary.push(body);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      if (step === 0) {
+        response.write(fixtureChunk({ role: "assistant", content: "Inspecting the fixture. " }, null));
+        response.write(fixtureChunk({ tool_calls: [{ index: 0, id: "77f-invalid", type: "function",
+          function: { name: "readFile", arguments: '{"path":"unfinished' } }] }, null));
+        response.write(fixtureChunk({}, "stop"));
+      } else if (step === 1) {
+        response.write(fixtureChunk({ tool_calls: [{ index: 0, id: "77f-corrected", type: "function",
+          function: { name: "readFile", arguments: '{"path":"test.yaml"}' } }] }, null));
+        response.write(fixtureChunk({}, "tool_calls"));
+      } else {
+        response.write(fixtureChunk({ role: "assistant", content: "Done." }, null));
+        response.write(fixtureChunk({}, "stop"));
+      }
+      response.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+  const address = server.address(); assert(address && typeof address === "object");
+  const request: GenerateRequest = { type: "generate", requestId: "77f-stopped-incomplete", prompt: "Read the synthetic fixture.",
+    history: Array.from({ length: 40 }, (_, index) => ({ role: index % 2 ? "assistant" as const : "user" as const,
+      content: `Synthetic historical result ${index}: ` + "inspection evidence ".repeat(200) })),
+    provider: { kind: "litellm", providerId: "litellm", modelId: "synthetic", baseUrl: `http://127.0.0.1:${address.port}/v1` },
+    timeoutMs: 15000, maxOutputTokens: 128, workspace: readGrant,
+    contextPolicy: { version: 1, capacityTokens: 16384, capacityProvenance: "manual", outputReserveTokens: 128,
+      accountingPolicy: "estimated-openai-compatible-body-v1" } };
+  const result = await generateNativeLocalResponse(request, AbortSignal.timeout(15000), async delta => { deltas.push(delta); },
+    async call => { paths.push(String(call.arguments.path)); return { success: true, output: readOutput("fixture contents", "test.yaml") }; });
+  assert.equal(result.text, "Inspecting the fixture. Done.");
+  assert.equal(primary.length, 3);
+  assert(summariesBeforePrimary > 0, "Large history must be compacted before primary generation");
+  assert.equal(request.history.length, 40, "Wire compaction must retain the caller's visible history");
+  for (const body of primary) {
+    assert(body.messages.some(message => message.role === "user" && message.content === request.prompt));
+    assert(Math.ceil(Buffer.byteLength(JSON.stringify(body), "utf8") / 4) + 128 + Math.ceil(16384 * 0.05) <= 16384,
+      "Every actual primary wire request, including correction, must fit its context budget");
+  }
+  assert.deepEqual(paths, ["test.yaml"], "Only the corrected call may execute, exactly once");
+  assert.equal(deltas[0], "Inspecting the fixture. ");
+  assert.match(JSON.stringify(primary[1].messages), /invalid JSON/i);
+});
+
+test("77F a stopped malformed call reports failure only after one correction fails", async context => {
+  const { bodies, paths, diagnostics, run } = await toolRepairFixture(context, [
+    { name: "readFile", input: '{"path":"unfinished', finish: "stop" },
+    { name: "readFile", input: '{"path":"still unfinished', finish: "tool_calls" },
+  ]);
+  await assert.rejects(run(), error => error instanceof NativeDiagnosticError && error.code === "tool-call-invalid");
+  assert.equal(bodies.length, 2, "One initial response and one correction even if the next finish reason differs");
+  assert.deepEqual(paths, []);
+  assert.deepEqual(diagnostics.map(({ reason }) => reason), ["invalid-json", "invalid-json"]);
+});
+
+test("77A1 corrects malformed JSON with context accounting enabled", async context => {
+  const { bodies, paths, run } = await toolRepairFixture(context, [
+    { name: "readFile", input: '{"path":"unfinished', finish: "length" },
+    { name: "readFile", input: '{"path":"test.yaml"}' },
+    "Done.",
+  ], { version: 1, capacityTokens: 16_384, capacityProvenance: "manual", outputReserveTokens: 128,
+    accountingPolicy: "estimated-openai-compatible-body-v1" });
+  assert.equal((await run()).text, "Done.");
+  assert.deepEqual(paths, ["test.yaml"]);
+  assert.equal(bodies.length, 3);
+  const call = bodies[1].messages.flatMap(message => Array.isArray(message.tool_calls) ? message.tool_calls : [])[0];
+  assert.equal(call.id, "repair-0");
+  assert.equal(call.function.name, "readFile");
+  assert.doesNotThrow(() => JSON.parse(call.function.arguments));
+  const correction = bodies[1].messages.filter(message => message.role === "tool");
+  assert.equal(correction.length, 1);
+  assert.equal(correction[0].tool_call_id, "repair-0");
+  assert.match(String(correction[0].content), /invalid JSON/i);
+});
+
+test("77A1 corrects incomplete JSON and a missing argument, then executes fenced JSON with a trailing comma", async context => {
+  const { bodies, paths, diagnostics, run } = await toolRepairFixture(context, [
+    { name: "readFile", input: '{"path":"synthetic-private-value', finish: "length" },
+    { name: "readFile", input: "{}" },
+    { name: "readFile", input: '```json\n{"path":"test.yaml",}\n```' },
+    "The fixture was read.",
+  ]);
+  assert.equal((await run()).text, "The fixture was read.");
+  assert.deepEqual(paths, ["test.yaml"]);
+  assert.equal(bodies.length, 4);
+  assert.match(JSON.stringify(bodies[1].messages), /invalid JSON/i);
+  assert.match(JSON.stringify(bodies[2].messages), /missing.*argument/i);
+  assert.deepEqual(diagnostics, [
+    { reason: "invalid-json", preview: '{"x":"x' },
+    { reason: "invalid-arguments", preview: "{}" },
+  ]);
+});
+
+test("77A1 sends at most two tool corrections across the entire turn", async context => {
+  const good = { name: "readFile", input: '{"path":"test.yaml"}' };
+  const { bodies, paths, diagnostics, run } = await toolRepairFixture(context, [
+    { name: "unknownFixtureTool", input: "{}" }, good,
+    { name: "readFile", input: "{}" }, good,
+    { name: "anotherUnknownFixtureTool", input: "{}" }, "Unexpected answer.",
+  ]);
+  await assert.rejects(run(), error => error instanceof NativeDiagnosticError && error.code === "provider-tool-invalid-streak");
+  assert.equal(bodies.length, 5);
+  assert.deepEqual(paths, ["test.yaml", "test.yaml"]);
+  assert.match(JSON.stringify(bodies[1].messages), /unknown tool/i);
+  assert.deepEqual(diagnostics.map(({ reason }) => reason), ["unknown-tool", "invalid-arguments", "unknown-tool"]);
+});
+
+test("77A1 redacts even malformed tool arguments and caps the preview", () => {
+  const malformed = '{"location":"synthetic ' + '\\"with punctuation [inside]';
+  assert.equal(invalidToolArgumentPreview(malformed), '{"x":"x');
+  const large = '{"synthetic" : [0,1,2],'.repeat(80);
+  const preview = invalidToolArgumentPreview(large);
+  assert.equal(Buffer.byteLength(preview, "utf8"), 512);
+  assert.match(preview, /^[\[\]{}:,"x ]+$/);
 });
 
 test("composer sends exact scoped text and image bytes to the loopback provider", async context => {

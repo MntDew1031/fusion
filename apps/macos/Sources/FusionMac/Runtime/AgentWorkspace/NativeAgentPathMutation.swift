@@ -13,9 +13,9 @@ extension AgentWorkspaceRoot {
             try Task.checkCancellation()
             try validate()
             guard authorization.authorize(grantID: pending.review.grantID) else { throw CancellationError() }
-            let lock = try acquireRecoveryLock(authorization: authorization, grantID: pending.review.grantID)
-            defer { _ = flock(lock.value, LOCK_UN) }
-            try requireRecoveryCapacity()
+            let recoverySession = try beginRecovery(authorization: authorization, grantID: pending.review.grantID)
+            defer { withExtendedLifetime(recoverySession) {} }
+            let recovery = recoverySession.root
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             let (sourceParent, _) = try open(path: pending.parentPath, directory: true)
             try validateMutationDestination(pending, parent: sourceParent)
@@ -27,10 +27,11 @@ extension AgentWorkspaceRoot {
                 try requireAbsent(targetParent.value, destination.leaf)
             } else { targetParent = sourceParent }
 
+            try recoverySession.revalidate()
             let leaf = ".fusion-agent-recovery-" + pending.review.id.uuidString.lowercased()
-            guard Darwin.mkdirat(descriptor.value, leaf, 0o700) == 0 else { throw NativeAgentMutationFailure.unavailable }
+            guard Darwin.mkdirat(recovery.descriptor.value, leaf, 0o700) == 0 else { throw NativeAgentMutationFailure.unavailable }
             recoveryPath = leaf
-            let journal = try AgentWorkspaceDescriptor(Darwin.openat(descriptor.value, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+            let journal = try AgentWorkspaceDescriptor(Darwin.openat(recovery.descriptor.value, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
             let journalIdentity = try journal.metadata()
 
             let endpoint: AgentWorkspaceDescriptor
@@ -60,22 +61,23 @@ extension AgentWorkspaceRoot {
             _ = try createMutationFile(parent: journal.value, name: "intent.json", bytes: intentBytes)
             guard Darwin.fsync(endpoint.value) == 0, Darwin.fsync(journal.value) == 0,
                   Darwin.fsync(sourceParent.value) == 0, Darwin.fsync(targetParent.value) == 0,
-                  Darwin.fsync(descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
+                  Darwin.fsync(recovery.descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             try checkpoint(.recoveryReady)
             try Task.checkCancellation()
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
-                journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
+                recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
                 endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
             try checkpoint(.beforeCommit)
             try Task.checkCancellation()
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
-                journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
+                recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
                 endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
 
-            let archive = try recoveryArchive(create: true)
-            let archiveIdentity = try authenticateRecoveryArchive(archive)
+            try recoverySession.revalidate()
+            let archive = try recovery.recoveryArchive(create: true)
+            let archiveIdentity = try recovery.authenticateRecoveryArchive(archive)
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
-                journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
+                recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
                 endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
             let renameParent = pending.review.operation == .createDirectory ? journal : sourceParent
             let renameLeaf = pending.review.operation == .createDirectory ? "directory" : pending.leaf
@@ -83,7 +85,8 @@ extension AgentWorkspaceRoot {
             let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
             let result = try authorization.performAuthorized(grantID: pending.review.grantID) {
                 try Task.checkCancellation()
-                guard try authenticateRecoveryArchive(archive).sameIdentity(as: archiveIdentity) else { throw NativeAgentMutationFailure.conflict }
+                try recoverySession.revalidate()
+                guard try recovery.authenticateRecoveryArchive(archive).sameIdentity(as: archiveIdentity) else { throw NativeAgentMutationFailure.conflict }
                 return Darwin.renameatx_np(renameParent.value, renameLeaf, targetParent.value, targetLeaf, flags)
             }
             guard result == 0 else { throw NativeAgentMutationFailure.conflict }
@@ -91,7 +94,7 @@ extension AgentWorkspaceRoot {
             try checkpoint(.afterCommit)
             guard Darwin.fsync(endpoint.value) == 0, Darwin.fsync(sourceParent.value) == 0,
                   Darwin.fsync(targetParent.value) == 0, Darwin.fsync(journal.value) == 0,
-                  Darwin.fsync(descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
+                  Darwin.fsync(recovery.descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
 
             switch pending.review.operation {
             case .createDirectory:
@@ -109,18 +112,19 @@ extension AgentWorkspaceRoot {
             if let destination = pending.destination {
                 try verify(path: destination.parentPath, directory: true, chain: destination.parentChain)
             }
-            try authenticateMutationDirectory(parent: descriptor.value, leaf: leaf, expected: journalIdentity)
+            try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: leaf, expected: journalIdentity)
             var receipt = NativeAgentPathMutationReceipt(operation: pending.review.operation.rawValue,
                 path: pending.review.path, destination: pending.destination?.path,
                 byteCount: pending.review.oldText?.utf8.count,
                 sha256: pending.review.oldText.map { mutationHash(Data($0.utf8)) },
                 identity: .init(endpointIdentity), recoveryPath: leaf)
             let receiptBytes = try JSONEncoder().encode(receipt)
+            try recoverySession.revalidate()
             _ = try createMutationFile(parent: journal.value, name: "verified.json", bytes: receiptBytes)
             guard Darwin.fsync(journal.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             var files = ["intent.json": intentBytes, "verified.json": receiptBytes]
             if let original = pending.review.oldText { files["original"] = Data(original.utf8) }
-            try rotateVerifiedRecovery(leaf: leaf, journal: journal, expected: journalIdentity, files: files, recoveryPath: &recoveryPath, archive: archive)
+            try recovery.rotateVerifiedRecovery(leaf: leaf, journal: journal, expected: journalIdentity, files: files, recoveryPath: &recoveryPath, archive: archive)
             if pending.review.operation == .createDirectory {
                 try authenticateEmptyMutationDirectory(parent: targetParent.value, leaf: targetLeaf,
                     expected: endpointIdentity, provenance: endpointProvenance)
@@ -151,7 +155,7 @@ extension AgentWorkspaceRoot {
 
     private func validatePathMutation(_ pending: NativeAgentPreparedMutation,
                                      sourceParent: AgentWorkspaceDescriptor, targetParent: AgentWorkspaceDescriptor,
-                                     journal: AgentWorkspaceDescriptor, journalLeaf: String,
+                                     recovery: AgentWorkspaceRoot, journal: AgentWorkspaceDescriptor, journalLeaf: String,
                                      journalIdentity: AgentWorkspaceMetadata, endpointIdentity: AgentWorkspaceMetadata,
                                      endpointProvenance: Data?) throws {
         try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
@@ -160,7 +164,7 @@ extension AgentWorkspaceRoot {
             try verify(path: destination.parentPath, directory: true, chain: destination.parentChain)
             try requireAbsent(targetParent.value, destination.leaf)
         }
-        try authenticateMutationDirectory(parent: descriptor.value, leaf: journalLeaf, expected: journalIdentity)
+        try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: journalLeaf, expected: journalIdentity)
         if pending.review.operation == .createDirectory {
             try authenticateEmptyMutationDirectory(parent: journal.value, leaf: "directory", expected: endpointIdentity, provenance: endpointProvenance)
         }

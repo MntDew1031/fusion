@@ -35,12 +35,19 @@ import XCTest
         XCTAssertFalse(session.document.isModified)
     }
 
-    func testSwiftFormatterUsesInstalledToolchainWhenAvailable() throws {
+    func testSwiftFormatterUsesInstalledToolchainWhenAvailable() async throws {
         let source = "func answer(){print(42)}"
-        guard NativeDocumentFormatter.unavailableReason(fileName: "answer.swift", text: source) == nil else {
+        let availability = NativeSwiftFormatAvailability.shared
+        availability.startIfNeeded()
+        for _ in 0..<100 where availability.status == .checking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard availability.status == .available else {
             throw XCTSkip("Swift toolchain formatter is unavailable on this host")
         }
-        let formatted = try NativeDocumentFormatter.format(source, fileName: "answer.swift")
+        let formatted = try await Task.detached {
+            try NativeDocumentFormatter.format(source, fileName: "answer.swift")
+        }.value
         XCTAssertTrue(formatted.contains("func answer()"))
         XCTAssertTrue(formatted.contains("print(42)"))
         XCTAssertNotEqual(formatted, source)
