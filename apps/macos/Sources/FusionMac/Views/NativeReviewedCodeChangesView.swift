@@ -159,7 +159,8 @@ struct NativeReviewedCodeChangesView: View {
                                 } else if let preview = row.preview {
                                     NativeAgentReviewText(text: preview.text,
                                         accessibilityTitle: "Changes to \(row.path.checkpointDisplayPath)",
-                                        wrapsLines: true, initialScrollLocation: preview.firstChangeUTF16)
+                                        wrapsLines: true, initialScrollLocation: preview.firstChangeUTF16,
+                                        highlights: preview.highlights)
                                         .frame(maxWidth: 620, minHeight: 180)
                                 }
                             }

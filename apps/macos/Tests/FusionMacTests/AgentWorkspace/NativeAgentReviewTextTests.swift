@@ -68,6 +68,18 @@ final class NativeAgentReviewTextTests: XCTestCase {
         let diff = try XCTUnwrap(NativeAgentReviewDiff(original: before, proposed: after))
         XCTAssertEqual(diff.added, 2)
         XCTAssertEqual(diff.removed, 1)
+        XCTAssertEqual(diff.highlights.map(\.isAddition), [false, true, true])
+        let scroll = NativeAgentReviewText.makeScrollView(text: diff.text,
+            accessibilityTitle: "Unified diff", wrapsLines: true, highlights: diff.highlights)
+        let view = try XCTUnwrap(scroll.documentView as? NSTextView)
+        let layout = try XCTUnwrap(view.layoutManager)
+        for highlight in diff.highlights {
+            let value = (diff.text as NSString).substring(with: highlight.range)
+            XCTAssertTrue(value.contains(highlight.isAddition ? "+" : "-"))
+            XCTAssertNotNil(layout.temporaryAttribute(.backgroundColor,
+                atCharacterIndex: highlight.range.location, effectiveRange: nil))
+        }
+        XCTAssertNil(layout.temporaryAttribute(.backgroundColor, atCharacterIndex: 0, effectiveRange: nil))
         XCTAssertTrue(diff.text.contains("2\t\t- two"))
         XCTAssertTrue(diff.text.contains("\t2\t+ TWO"))
         XCTAssertTrue(diff.text.contains("\t4\t+ four"))

@@ -57,7 +57,8 @@ struct NativeAgentMutationReviewView: View {
                         }
                     } else {
                         NativeAgentReviewText(text: diff.text, accessibilityTitle: "Changes to \(review.path)",
-                            wrapsLines: true, initialScrollLocation: diff.firstChangeUTF16)
+                            wrapsLines: true, initialScrollLocation: diff.firstChangeUTF16,
+                            highlights: diff.highlights)
                             .frame(maxWidth: 620, maxHeight: .infinity)
                             .background(.background)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
@@ -70,6 +71,9 @@ struct NativeAgentMutationReviewView: View {
                     }
                 }
             }
+            Text("Stopping ends the turn.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack {
                 if review.operation != .createDirectory {
                     Text("\(displayedByteCount.formatted()) bytes").font(.caption).foregroundStyle(.secondary)
@@ -86,6 +90,7 @@ struct NativeAgentMutationReviewView: View {
                     .disabled(isSavingDecision)
                     .help("Decline this change and let the agent respond")
                 Button("Apply change") { decide(true) }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(isSavingDecision)
                     .accessibilityIdentifier("agentReview.applyChange")
