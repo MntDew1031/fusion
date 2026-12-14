@@ -12,6 +12,7 @@ import { accountSerializedProviderBody, nativeWireEstimateRatio, snapshotAndVali
 import { NativeContextError } from "./native-context-cycles";
 import { NativeProviderResponseScope } from "./native-provider-response-scope";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "./native-critical-state-witness";
+import { nativeCompatibleToolRejection, NativeToolsUnsupportedError } from "./native-compatible-tools";
 export type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 
 const sendHostedModelRequest: typeof fetch = (input, init) => {
@@ -28,6 +29,31 @@ const sendHostedModelRequest: typeof fetch = (input, init) => {
   const request = { ...init, headers, body, duplex: "half" as const };
   return fetch(input, request);
 };
+
+/** Repair only a wrapping fence and commas immediately before a closing delimiter. */
+export function normalizeNativeToolInput(input: string): string {
+  if (input.length > 2_097_152 || (!input.includes(",") && !input.includes("```"))) return input;
+  try { JSON.parse(input); return input; } catch { /* Try the narrowly supported syntax errors. */ }
+  const source = input.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i)?.[1] ?? input;
+  let quoted = false;
+  let start = 0;
+  const fragments: string[] = [];
+  for (let index = 0; index < source.length; index++) {
+    const character = source[index];
+    if (quoted && character === "\\") { index++; continue; }
+    if (character === '"') { quoted = !quoted; continue; }
+    if (!quoted && character === ",") {
+      let next = index + 1;
+      while (next < source.length && /[ \t\r\n]/.test(source[next])) next++;
+      if (source[next] === "}" || source[next] === "]") {
+        fragments.push(source.slice(start, index));
+        start = index + 1;
+      }
+    }
+  }
+  const repaired = fragments.join("") + source.slice(start);
+  try { JSON.parse(repaired); return repaired; } catch { return input; }
+}
 
 /** The native runtime never inherits ambient web-provider credentials or config. */
 export function nativeProviderModel<TContext>({ requestContext }: { requestContext: RequestContext<TContext> }) {
@@ -51,6 +77,7 @@ export function nativeProviderModel<TContext>({ requestContext }: { requestConte
       responseScope: responseScope as NativeProviderResponseScope | undefined,
       turnBudget: turnBudget as NativeTurnOutputBudget | undefined,
       omitResponseLimit,
+      normalizeToolInput: requestContext.get("native-normalize-tool-input" as never) === true,
       reportLengthStop: reportLengthStop as ((needsContextMarker: boolean) => void) | undefined,
       continuationInstruction: continuationInstruction as (() => string | undefined) | undefined,
       contextPolicy: contextPolicy as ContextBudgetPolicy | undefined,
@@ -65,6 +92,7 @@ export function createNativeProviderModel(candidate: ProviderConfig,
     transport?: typeof fetch;
     turnBudget?: NativeTurnOutputBudget; contextPolicy?: ContextBudgetPolicy;
     omitResponseLimit?: boolean;
+    normalizeToolInput?: boolean;
     reportLengthStop?: (needsContextMarker: boolean) => void;
     continuationInstruction?: () => string | undefined;
     criticalStateWitness?: NativeCriticalStateWitness;
@@ -77,6 +105,7 @@ export function createNativeProviderModel(candidate: ProviderConfig,
   const reportSummaryUsage = options.reportSummaryUsage;
   const criticalStateWitness = options.criticalStateWitness;
   const reportLengthStop = options.reportLengthStop;
+  const normalizeToolInput = options.normalizeToolInput === true;
   if (reportLengthStop !== undefined && typeof reportLengthStop !== "function") throw new Error("Native continuation policy is invalid.");
   if (options.continuationInstruction !== undefined && (typeof options.continuationInstruction !== "function" || !options.omitResponseLimit)) {
     throw new Error("Native continuation instruction is invalid.");
@@ -108,13 +137,15 @@ export function createNativeProviderModel(candidate: ProviderConfig,
   }
   const route = options.networkRoute;
   if (route && options.transport) throw new Error("Model transport override is invalid with a network route.");
-  const usesPrivateTransport = !options.transport && ["litellm", "llamacpp", "ollama", "custom"].includes(config.kind);
+  const compatibleEndpoint = ["litellm", "llamacpp", "ollama", "custom"].includes(config.kind);
+  const usesPrivateTransport = !options.transport && compatibleEndpoint;
   // Private requests own the socket before posting and can retry only the connection.
   const transport = options.transport ?? (usesPrivateTransport
     ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined })
     : sendHostedModelRequest);
   const destination = `${baseURL}/chat/completions`;
   const apiKey = config.apiKey;
+  let omitSerialToolHint = false;
   const createModel = (invocation?: NativeTurnOutputInvocation) => createOpenAICompatible({
     name: config.providerId,
     baseURL,
@@ -127,7 +158,7 @@ export function createNativeProviderModel(candidate: ProviderConfig,
     // prompt instructions. Keep ordinary text requests unchanged.
     transformRequestBody: body => ({
       ...body,
-      ...(Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none"
+      ...(!omitSerialToolHint && Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none"
         ? { parallel_tool_calls: false } : {}),
       ...(config.kind === "openrouter" ? { usage: { include: true } } : {}),
     }),
@@ -190,6 +221,30 @@ export function createNativeProviderModel(candidate: ProviderConfig,
         }
         throw error;
       }
+      if (compatibleEndpoint && typeof body === "string" && (response.status === 400 || response.status === 422)) {
+        const proposed = JSON.parse(body);
+        if (Array.isArray(proposed.tools) && proposed.tools.length > 0 && proposed.tool_choice !== "none") {
+          let rejection = await nativeCompatibleToolRejection(response);
+          if (rejection === "parallel-option" && proposed.parallel_tool_calls === false
+              && !omitSerialToolHint && !invocation && !responseScope) {
+            // The endpoint explicitly rejected this option before generation.
+            // Only the serial hint changes. The host still accepts one tool at
+            // a time and sees the same grant, schema and accumulated history.
+            await response.body?.cancel();
+            requestInit.signal?.throwIfAborted();
+            delete proposed.parallel_tool_calls;
+            const headers = new Headers(requestInit.headers);
+            headers.delete("content-length");
+            omitSerialToolHint = true;
+            response = await transport(input, { ...requestInit, headers, body: JSON.stringify(proposed) });
+            rejection = await nativeCompatibleToolRejection(response);
+          }
+          if (rejection === "tools-unsupported") {
+            await response.body?.cancel();
+            throw new NativeToolsUnsupportedError();
+          }
+        }
+      }
       if (criticalStateWitness && witnessInvocation !== undefined) {
         try { await criticalStateWitness.responded(witnessInvocation, init?.signal); }
         catch {
@@ -204,7 +259,7 @@ export function createNativeProviderModel(candidate: ProviderConfig,
     },
   }).chatModel(config.modelId);
   const model = createModel();
-  if (!turnBudget && !reportLengthStop) return model;
+  if (!turnBudget && !reportLengthStop && !normalizeToolInput) return model;
   return {
     specificationVersion: model.specificationVersion,
     provider: model.provider,
@@ -247,6 +302,9 @@ export function createNativeProviderModel(candidate: ProviderConfig,
                 return;
               }
               if (next.value.type === "error") failed = true;
+              if (normalizeToolInput && next.value.type === "tool-call" && !next.value.providerExecuted) {
+                next.value = { ...next.value, input: normalizeNativeToolInput(next.value.input) };
+              }
               if (next.value.type === "tool-call" || next.value.type === "text-delta" && next.value.delta.length > 0) answerContent = true;
               if (next.value.type === "finish") {
                 invocation?.observe(next.value.usage.raw);

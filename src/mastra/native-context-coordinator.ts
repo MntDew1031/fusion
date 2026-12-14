@@ -1,8 +1,9 @@
-import { accountSerializedProviderBody, snapshotAndValidatePolicy, type ContextBudgetPolicy, type NativeWireEstimateRatio } from "./native-context-budget";
+import { accountSerializedProviderBody, newestUserContentExceedsBudget, snapshotAndValidatePolicy, type ContextBudgetPolicy, type NativeWireEstimateRatio } from "./native-context-budget";
 import { inspectOriginalContext, coverOriginalCycles, assertOriginalCoverage, projectOriginalContext,
-  NativeContextError, type OriginalCoverage, type OriginalMessage } from "./native-context-cycles";
+  projectOriginalObservationPayloads, NativeContextError, type OriginalCoverage, type OriginalMessage } from "./native-context-cycles";
 import { nativeBrowserResultSchema, nativeBrowserSnapshotResultSchema } from "./tools/native-browser-tool-schema";
 import type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
+import { historicalTextProjection, type NativeHistoricalMessage } from "./native-historical-context";
 import { NativeProviderCleanupError } from "./native-provider-response-scope";
 
 export interface ContextSummaryResult {
@@ -22,6 +23,10 @@ export interface ContextSummaryCharge {
   readonly reservedOutputTokens: number;
   readonly reported?: ContextSummaryResult["usage"];
 }
+
+const omittedObservationNotice = "Additional original observation text was omitted to fit the context; it was not summarized. "
+  + "The unchanged original action reports remain below. Do not repeat completed actions. "
+  + "Reread exact source only when needed; absent text does not mean an action or observation was absent.";
 
 /** Derive the same pinned window for tool-free summary requests, with a smaller
  * explicit summary-output allowance. This is not the primary output reserve. */
@@ -82,11 +87,18 @@ export class NativeContextCoordinator {
   readonly #summarize: ContextSummarize;
   readonly #progress?: (value: ContextProgress) => Promise<void>;
   readonly #origin?: string;
+  readonly #allowObservationProjection: boolean;
+  readonly #historicalMessages: readonly NativeHistoricalMessage[];
+  readonly #protectedHistoricalText?: string;
+  readonly #newestUserInput?: Readonly<{ prompt: string; attachmentCount: number }>;
+  #historicalSummary?: string;
+  #historicalCoveredCount = 0;
   #closed = false;
   #cleanupFailed = false;
   #flight?: Promise<readonly unknown[]>;
   #coverage?: OriginalCoverage;
   #summary = "";
+  #omittedObservationText = false;
   #charges: ContextSummaryCharge[] = [];
   #chargedInput = 0;
   #originalCount = 0;
@@ -94,6 +106,9 @@ export class NativeContextCoordinator {
   readonly #isRejectedToolCall?: import("./native-context-cycles").RejectedNativeToolCall;
   constructor(options: { policy: ContextBudgetPolicy; signal: AbortSignal; summarize: ContextSummarize;
     progress?: (value: ContextProgress) => Promise<void>; browserOrigin?: string;
+    allowObservationProjection?: boolean; historicalMessages?: readonly NativeHistoricalMessage[];
+    protectedHistoricalText?: string;
+    newestUserInput?: { prompt: string; attachmentCount: number };
     bytesPerTokenEstimate?: NativeWireEstimateRatio;
     isRejectedToolCall?: import("./native-context-cycles").RejectedNativeToolCall }) {
     this.policy = snapshotAndValidatePolicy(options.policy);
@@ -104,6 +119,10 @@ export class NativeContextCoordinator {
     this.#summarize = options.summarize;
     this.#progress = options.progress;
     this.#origin = options.browserOrigin;
+    this.#allowObservationProjection = options.allowObservationProjection === true;
+    this.#historicalMessages = Object.freeze((options.historicalMessages ?? []).map(message => Object.freeze({ ...message })));
+    this.#protectedHistoricalText = options.protectedHistoricalText;
+    this.#newestUserInput = options.newestUserInput && Object.freeze({ ...options.newestUserInput });
     this.#isRejectedToolCall = options.isRejectedToolCall;
   }
   get charges(): readonly ContextSummaryCharge[] { return Object.freeze([...this.#charges]); }
@@ -130,7 +149,18 @@ export class NativeContextCoordinator {
   async #prepare(body: string, signal: AbortSignal): Promise<readonly unknown[]> {
     this.#check(signal);
     accountSerializedProviderBody(body, this.policy, this.bytesPerTokenEstimate);
-    const originals = inspectOriginalContext(body, this.#isRejectedToolCall);
+    const originals = inspectOriginalContext(body, this.#isRejectedToolCall, this.#allowObservationProjection);
+    const latestUser = originals.messages[originals.start - 1];
+    const newest = this.#newestUserInput;
+    // Bind the diagnosis to this send's host prompt. A future adapter merging
+    // an older user message cannot make historical bytes look like newest input.
+    const newestOnly = newest?.attachmentCount === 0 ? { role: "user", content: newest.prompt }
+      : newest && Array.isArray(latestUser.content) && latestUser.content.length === newest.attachmentCount + 1
+        && latestUser.content[0]?.type === "text" && latestUser.content[0]?.text === newest.prompt ? latestUser : undefined;
+    if (this.#allowObservationProjection && newestOnly && newestUserContentExceedsBudget(
+      newestOnly, this.policy, this.bytesPerTokenEstimate)) {
+      throw new NativeContextError("newest-input-too-large");
+    }
     if (JSON.stringify(originals.messages.slice(0, this.#originalCount)) !== this.#originalJSON) {
       throw new NativeContextError("source-changed");
     }
@@ -138,23 +168,87 @@ export class NativeContextCoordinator {
     this.#originalJSON = JSON.stringify(originals.messages);
     if (this.#coverage) assertOriginalCoverage(originals, this.#coverage);
     const envelope = JSON.parse(body);
-    const project = (coverage?: OriginalCoverage, summary = this.#summary) => deduplicate(
-      coverage ? projectOriginalContext(originals, coverage, summary) : originals.messages, this.#origin);
+    const historical = this.#allowObservationProjection
+      ? historicalTextProjection(originals.messages, this.#historicalMessages, this.#protectedHistoricalText) : undefined;
+    const historyProject = (messages: readonly OriginalMessage[]) => historical && this.#historicalSummary !== undefined
+      ? historical.project(messages, this.#historicalSummary) : messages;
+    const projectedMemory = () => this.#omittedObservationText
+      ? `${omittedObservationNotice}\nEarlier derived memory (may omit later observations):\n${this.#summary}` : this.#summary;
+    const project = (coverage?: OriginalCoverage, summary = projectedMemory()) => deduplicate(
+      historyProject(coverage ? projectOriginalContext(originals, coverage, summary) : originals.messages), this.#origin);
     const measure = (messages: readonly OriginalMessage[]) => accountSerializedProviderBody(
       JSON.stringify({ ...envelope, messages }), this.policy, this.bytesPerTokenEstimate);
+    const reduceObservations = (messages: readonly OriginalMessage[]) => {
+      if (!this.#allowObservationProjection) return messages;
+      for (const maximumExcerptBytes of [4096, 1024, 0]) {
+        const projected = projectOriginalObservationPayloads(originals, messages, maximumExcerptBytes);
+        if (measure(projected).isAdmitted) return projected;
+      }
+      return messages;
+    };
     let messages = project(this.#coverage);
     if (measure(messages).isAdmitted) return messages;
+    if (historical && this.#historicalSummary === undefined) {
+      const minimumCycles = coverOriginalCycles(originals);
+      const minimum = minimumCycles ? projectOriginalContext(originals, minimumCycles, "Context summary pending.") : originals.messages;
+      if (measure(reduceObservations(historical.project(minimum, "Historical summary pending."))).isAdmitted) {
+        const beforeCharges = this.#charges.length;
+        const summarized = await this.summarizeOriginalSource(historical.source, historical.coverage,
+          historical.count, "", signal);
+        this.#check(signal);
+        this.#historicalCoveredCount = historical.count;
+        this.#historicalSummary = summarized.omitted
+          ? `Some original historical text was omitted, not summarized. Original messages remain in the chat.\n${summarized.summary}`
+          : summarized.summary;
+        messages = reduceObservations(project(this.#coverage));
+        if (!measure(messages).isAdmitted && !minimumCycles) {
+          this.#historicalSummary = "Historical text was omitted to fit the context; it was not retained as a reliable summary. Original messages remain in the chat.";
+          messages = reduceObservations(project(this.#coverage));
+        }
+        if (this.#charges.length > beforeCharges) await this.#progress?.({ phase: "ready",
+          coveredCycles: historical.count, summaryRequests: this.#charges.length });
+        this.#check(signal);
+        if (measure(messages).isAdmitted) return messages;
+      }
+    }
     const coverage = coverOriginalCycles(originals);
     if (!coverage || (this.#coverage && coverage.end <= this.#coverage.end)) {
+      const reduced = reduceObservations(messages);
+      if (measure(reduced).isAdmitted) return reduced;
       throw new NativeContextError("context-exceeded");
     }
     // Protect receipts/latest observations even if the generated prose were tiny.
-    if (!measure(project(coverage, "Context summary pending.")).isAdmitted) {
+    if (!measure(reduceObservations(project(coverage, "Context summary pending."))).isAdmitted) {
       throw new NativeContextError("context-exceeded");
     }
     const previousEnd = this.#coverage?.end ?? coverage.start;
     const newOriginals = originals.messages.slice(previousEnd, coverage.end);
     const source = JSON.stringify(newOriginals);
+    const beforeCharges = this.#charges.length;
+    const summarized = await this.summarizeOriginalSource(source, coverage,
+      this.#historicalCoveredCount + coverage.cycleCount, this.#summary, signal);
+    let summary = summarized.summary;
+    if (summarized.omitted) summary = `${omittedObservationNotice}\nEarlier derived memory (may omit later observations):\n${summary}`;
+    messages = reduceObservations(project(coverage, summary));
+    if (!measure(messages).isAdmitted && this.#allowObservationProjection) {
+      summary = omittedObservationNotice;
+      messages = reduceObservations(project(coverage, summary));
+    }
+    const final = measure(messages);
+    this.#check(signal);
+    if (!final.isAdmitted) throw new NativeContextError("context-exceeded");
+    // The working target is a goal, not authority to discard a protected suffix.
+    // Original generation/work budgets and receipts survive every projection.
+    this.#coverage = coverage;
+    this.#summary = summary === omittedObservationNotice ? "" : summarized.summary;
+    this.#omittedObservationText ||= summarized.omitted || summary === omittedObservationNotice;
+    if (this.#charges.length > beforeCharges) await this.#progress?.({ phase: "ready",
+      coveredCycles: this.#historicalCoveredCount + coverage.cycleCount, summaryRequests: this.#charges.length });
+    this.#check(signal);
+    return messages;
+  }
+  private async summarizeOriginalSource(source: string, coverage: unknown, coveredCount: number,
+    summary: string, signal: AbortSignal): Promise<{ summary: string; omitted: boolean }> {
     // Bounded UTF-16 chunks preserve every scalar and offsets. No truncation or
     // prior derived summary is passed off as an original record. Actual summary
     // requests are independently accounted at their own serialized-body seam.
@@ -164,7 +258,7 @@ export class NativeContextCoordinator {
     // serialized summary request is still independently checked before fetch.
     const fragmentBudgetBytes = Math.max(0, Math.floor((this.summaryPolicy.capacityTokens
       - this.summaryPolicy.outputReserveTokens - summaryMargin) * 0.8) * this.bytesPerTokenEstimate - 4096);
-    let summary = this.#summary;
+    let omitted = false;
     for (let offset = 0; offset < source.length;) {
       this.#check(signal);
       const inputForEnd = (end: number) => JSON.stringify({ kind: "fusion.original-context-fragment.v1", coverage,
@@ -180,9 +274,16 @@ export class NativeContextCoordinator {
       let end = lower;
       const last = source.charCodeAt(end - 1);
       if (last >= 0xd800 && last <= 0xdbff && end < source.length) end--;
-      if (end <= offset) throw new NativeContextError("summary-limit");
+      if (end <= offset) {
+        if (this.#allowObservationProjection && summary) {
+          summary = ""; omitted = true; continue;
+        }
+        if (this.#allowObservationProjection) return { summary, omitted: true };
+        throw new NativeContextError("summary-limit");
+      }
       if (this.#charges.length >= 32
         || this.#chargedInput + this.summaryPolicy.capacityTokens > this.policy.capacityTokens * 16) {
+        if (this.#allowObservationProjection) return { summary, omitted: true };
         throw new NativeContextError("summary-limit");
       }
       const input = inputForEnd(end);
@@ -190,7 +291,7 @@ export class NativeContextCoordinator {
       const charge = Object.freeze({ reservedInputTokens: this.summaryPolicy.capacityTokens,
         reservedOutputTokens: this.summaryPolicy.outputReserveTokens });
       this.#charges.push(charge); this.#chargedInput += charge.reservedInputTokens;
-      await this.#progress?.({ phase: "summarizing", coveredCycles: coverage.cycleCount,
+      await this.#progress?.({ phase: "summarizing", coveredCycles: coveredCount,
         summaryRequests: this.#charges.length });
       this.#check(signal);
       // Await the exact operation. Cancellation revokes publication, not lifetime.
@@ -223,16 +324,7 @@ export class NativeContextCoordinator {
         || Buffer.byteLength(result.text, "utf8") > 65_536) throw new NativeContextError("summary-failed");
       summary = result.text; offset = end;
     }
-    messages = project(coverage, summary);
-    const final = measure(messages);
-    this.#check(signal);
-    if (!final.isAdmitted) throw new NativeContextError("context-exceeded");
-    // The working target is a goal, not authority to discard a protected suffix.
-    // Original generation/work budgets and receipts survive every projection.
-    this.#coverage = coverage; this.#summary = summary;
-    await this.#progress?.({ phase: "ready", coveredCycles: coverage.cycleCount,
-      summaryRequests: this.#charges.length });
-    this.#check(signal);
-    return messages;
+    return { summary, omitted };
   }
+
 }

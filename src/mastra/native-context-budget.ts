@@ -242,6 +242,17 @@ function estimatedProviderInputTokens(messages: readonly unknown[], byteLength: 
   return Math.ceil(textBytes / ratio) + visionTokens;
 }
 
+/** Diagnose only the newest user payload. System instructions, tools, history,
+ * receipts and envelope framing cannot cause this narrower failure. The same
+ * escaped-text and vision estimate is used by final whole-body admission. */
+export function newestUserContentExceedsBudget(message: Readonly<Record<string, unknown>>,
+  policy: ContextBudgetPolicy, ratio: NativeWireEstimateRatio): boolean {
+  const usableInput = policy.capacityTokens - policy.outputReserveTokens
+    - Math.max(MIN_SAFETY_MARGIN_TOKENS, Math.ceil(policy.capacityTokens * SAFETY_MARGIN_RATIO));
+  return message.role === "user" && estimatedProviderInputTokens([message],
+    Buffer.byteLength(JSON.stringify(message.content), "utf8"), ratio) > usableInput;
+}
+
 /**
  * Pure function accounting for serialized OpenAI-compatible provider body against a pinned policy.
  *

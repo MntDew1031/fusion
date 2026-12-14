@@ -4,7 +4,7 @@ import { NATIVE_BROWSER_MAX_CALLS } from "./tools/native-browser-tool-schema";
 import { NATIVE_WORKSPACE_MAX_CALLS } from "./tools/native-workspace-tool-schema";
 
 export class NativeContextError extends Error {
-  readonly code: "invalid-history" | "context-exceeded" | "summary-limit" | "summary-failed" | "source-changed";
+  readonly code: "invalid-history" | "context-exceeded" | "newest-input-too-large" | "summary-limit" | "summary-failed" | "source-changed";
   constructor(code: NativeContextError["code"]) {
     super(`Local context management stopped: ${code}.`);
     this.code = code;
@@ -20,6 +20,7 @@ export interface OriginalToolReceipt {
   readonly resultDigest: string;
   readonly target: Readonly<Record<string, string>>;
   readonly outcome: "reported-success" | "failed-or-declined" | "submitted" | "uncertain";
+  readonly observationMetadata?: Readonly<Record<string, unknown>>;
 }
 export interface OriginalToolCycle {
   readonly start: number;
@@ -30,6 +31,7 @@ export interface OriginalContext {
   readonly messages: readonly OriginalMessage[];
   readonly start: number;
   readonly eligible: readonly OriginalToolCycle[];
+  readonly completed: readonly OriginalToolCycle[];
 }
 export interface OriginalCoverage {
   readonly start: number;
@@ -59,7 +61,8 @@ function freezeJSON<T>(value: T, depth = 0): T {
 
 export type RejectedNativeToolCall = (id: string, name: string, args: unknown) => boolean;
 
-function receipt(call: Record<string, unknown>, result: OriginalMessage, rejected?: RejectedNativeToolCall): OriginalToolReceipt {
+function receipt(call: Record<string, unknown>, result: OriginalMessage, rejected?: RejectedNativeToolCall,
+  includeObservationMetadata = false): OriginalToolReceipt {
   const fn = object(own(call, "function")) ?? invalid();
   const input = own(fn, "arguments");
   if (typeof input !== "string" || Buffer.byteLength(input, "utf8") > 2_097_152) invalid();
@@ -94,15 +97,56 @@ function receipt(call: Record<string, unknown>, result: OriginalMessage, rejecte
     }
   } catch { /* Non-native/error outputs remain uncertain; never infer success. */ }
   if (wasRejected) outcome = "failed-or-declined";
+  const observation = includeObservationMetadata ? observationPayload(own(fn, "name") as string, result) : undefined;
   return Object.freeze({ callId: own(call, "id") as string, tool: own(fn, "name") as string,
     inputDigest: originalContextDigest(input), resultDigest: originalContextDigest(result),
-    target: Object.freeze(target), outcome });
+    target: Object.freeze(target), outcome,
+    ...(observation ? { observationMetadata: freezeJSON(observation.metadata) } : {}) });
+}
+
+/** Only known observation payload fields may be omitted. Every other original
+ * result field, including command status/exit/delivery facts, stays exact. */
+function observationPayload(tool: string, result: OriginalMessage) {
+  const field = tool === "runCommand" ? "output"
+    : ["readFile", "readFileRange", "browser_snapshot"].includes(tool) ? "text" : undefined;
+  if (!field || typeof result.content !== "string") return undefined;
+  try {
+    const outer = object(JSON.parse(result.content));
+    if (!outer || typeof outer.success !== "boolean" || typeof outer.output !== "string") return undefined;
+    const output = object(JSON.parse(outer.output));
+    if (!output || typeof output[field] !== "string") return undefined;
+    const { [field]: text, ...metadata } = output;
+    return { field, text: text as string, metadata: { ...metadata, originalResultSuccess: outer.success } };
+  } catch { return undefined; }
+}
+
+/** Request-only projection; original host results and call arguments remain
+ * untouched. The result keeps its exact tool_call_id and action metadata. */
+export function projectOriginalObservationPayloads(context: OriginalContext,
+  messages: readonly OriginalMessage[], maximumExcerptBytes: number): readonly OriginalMessage[] {
+  const receipts = new Map(context.completed.flatMap(cycle => cycle.receipts).map(value => [value.callId, value]));
+  return Object.freeze(messages.map(message => {
+    if (message.role !== "tool" || typeof message.tool_call_id !== "string") return message;
+    const receipt = receipts.get(message.tool_call_id);
+    const payload = receipt && observationPayload(receipt.tool, message);
+    if (!payload || Buffer.byteLength(payload.text, "utf8") <= maximumExcerptBytes) return message;
+    let end = Math.min(payload.text.length, maximumExcerptBytes);
+    while (Buffer.byteLength(payload.text.slice(0, end), "utf8") > maximumExcerptBytes) end--;
+    if (end && /[\uD800-\uDBFF]/.test(payload.text[end - 1])) end--;
+    return Object.freeze({ ...message, content: JSON.stringify({
+      kind: "fusion.projected-tool-observation.v1",
+      notice: "Original observation text was shortened for context. This is a prefix excerpt, not a complete result or a summary. Original action metadata and digests are unchanged. Do not repeat completed actions; reread exact source only if needed.",
+      receipt, omittedField: payload.field, originalTextUTF8Bytes: Buffer.byteLength(payload.text, "utf8"),
+      excerpt: payload.text.slice(0, end),
+    }) });
+  }));
 }
 
 /** Inspect originals from the actual SDK body, not a previous projection. The
  * newest completed cycle, latest user, all system messages and incomplete cycles
  * remain protected. No tool executor is reachable from this module. */
-export function inspectOriginalContext(body: string, rejected?: RejectedNativeToolCall): OriginalContext {
+export function inspectOriginalContext(body: string, rejected?: RejectedNativeToolCall,
+  includeObservationMetadata = false): OriginalContext {
   if (typeof body !== "string" || Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) invalid();
   let parsed: Record<string, unknown>;
   try { parsed = object(JSON.parse(body)) ?? invalid(); } catch { return invalid(); }
@@ -172,14 +216,15 @@ export function inspectOriginalContext(body: string, rejected?: RejectedNativeTo
       break;
     }
     if (i > latestUser) {
-      const receipts = [...byID].map(([id, call]) => receipt(call, results.get(id)!, rejected));
+      const receipts = [...byID].map(([id, call]) => receipt(call, results.get(id)!, rejected, includeObservationMetadata));
       cycles.push(Object.freeze({ start, end, receipts: Object.freeze(receipts) }));
       start = end;
     }
     i = end - 1;
   }
   const eligible = cycles.slice(0, -1).filter(cycle => cycle.end <= eligibleEnd);
-  return Object.freeze({ messages: freezeJSON(messages), start: latestUser + 1, eligible: Object.freeze(eligible) });
+  return Object.freeze({ messages: freezeJSON(messages), start: latestUser + 1,
+    eligible: Object.freeze(eligible), completed: Object.freeze(cycles) });
 }
 
 export function coverOriginalCycles(context: OriginalContext, count = context.eligible.length): OriginalCoverage | undefined {
