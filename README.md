@@ -56,7 +56,7 @@ See [known limitations](docs/macos/1.0-known-limitations.md) before relying on F
 
 ## Optional account providers
 
-On Mac, Fusion downloads and bundles the open-source Codex CLI (Apache-2.0; its LICENSE is included in the app) for optional use with your own ChatGPT account. Fusion never redistributes Claude Code; install it separately and sign in with your own Anthropic account to use it. You are responsible for your use under each provider's terms and usage policies. OpenAI, OpenRouter, and compatible servers also support API-key connections on Mac.
+On Mac, Fusion downloads and bundles the open-source Codex CLI for optional use with your own ChatGPT account. Its Apache-2.0 LICENSE is included in the app. Fusion never redistributes Claude Code. Install it separately and sign in with your own Anthropic account to use it. You are responsible for your use under each provider's terms and usage policies. OpenAI, OpenRouter, and compatible servers also support API-key connections on Mac.
 
 Fusion is independent and is not affiliated with, endorsed by, or sponsored by OpenAI or Anthropic. OpenAI, ChatGPT, Codex, Anthropic, Claude, and Claude Code are trademarks of their respective owners; names here describe compatibility only.
 
