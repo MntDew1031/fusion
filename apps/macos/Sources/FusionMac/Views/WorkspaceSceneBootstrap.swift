@@ -10,6 +10,9 @@ struct WorkspaceSceneBootstrap: View {
         Group {
             if let workspace {
                 WorkspaceRootView(workspace: workspace)
+#if FUSION_VISUAL_QA_PROFILE
+                    .modifier(Native78AVisualEvidence(workspace: workspace))
+#endif
             } else {
                 ProgressView("Opening workspace…")
                     .frame(minWidth: 760, minHeight: 540)

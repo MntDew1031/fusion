@@ -369,12 +369,12 @@ struct NativeMemoryGalaxyView: View {
             }
             HStack(spacing: 4) {
                 Button("Previous node") { store.selectAdjacent(-1) }
-                    .keyboardShortcut("k", modifiers: .command)
+                    .keyboardShortcut(WorkspaceShortcut.galaxyPrevious.binding)
                 Button("Next node") { store.selectAdjacent(1) }
-                    .keyboardShortcut("j", modifiers: .command)
+                    .keyboardShortcut(WorkspaceShortcut.galaxyNext.binding)
                 if store.selectedNode != nil {
                     Button("Close inspector") { store.select(nil) }
-                        .keyboardShortcut(.escape, modifiers: [])
+                        .keyboardShortcut(WorkspaceShortcut.galaxyClose.binding)
                 }
             }
             .controlSize(.small).padding(8)

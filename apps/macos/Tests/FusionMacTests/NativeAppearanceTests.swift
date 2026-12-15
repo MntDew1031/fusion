@@ -111,6 +111,18 @@ final class NativeAppearanceTests: XCTestCase {
         }
     }
 
+    func testLightSmallLabelsMeetContrastOnTheirSurfaces() throws {
+        for appearance: NSAppearance.Name in [.aqua, .accessibilityHighContrastAqua] {
+            for surface in [Spectrum.sidebar, Spectrum.raised, Spectrum.canvas, Spectrum.interactive] {
+                XCTAssertGreaterThanOrEqual(try contrast(NSColor(Spectrum.subtleText), NSColor(surface),
+                                                         appearance: appearance), 4.5)
+            }
+            XCTAssertGreaterThanOrEqual(try contrast(NSColor(Spectrum.text), NSColor(Spectrum.selection),
+                                                     appearance: appearance), 4.5)
+        }
+        try assertColor(Spectrum.subtleText, equals: 0x8f8f8f, appearance: .darkAqua)
+    }
+
     private func assertColor(_ role: Color, equals hex: UInt32, alpha: CGFloat = 1,
                              appearance: NSAppearance.Name, file: StaticString = #filePath,
                              line: UInt = #line) throws {

@@ -114,7 +114,7 @@ struct ConversationSummaryCard: View {
                     .accessibilityLabel("Stored command output")
                     .accessibilityValue(output)
                 if command.outputIsIncomplete, let description = command.outputDescription {
-                    Text(description).foregroundStyle(Spectrum.tertiary)
+                    Text(description).foregroundStyle(Spectrum.subtleText)
                 }
             }
         }

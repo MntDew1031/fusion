@@ -78,6 +78,32 @@ final class ChatUnfinishedResponsePresentationTests: XCTestCase {
         }
     }
 
+    func testRecoveryHintRequiresBothActionsAndKeepsConnectionLossRetryOnly() throws {
+        let partial = try makeThread(status: .interrupted)
+        func presentation(for fixture: (thread: NativeChatThreadRecord, execution: NativeChatExecutionRecord,
+            snapshot: NativeChatResponseState), eligible: Bool = true) throws -> ChatUnfinishedResponsePresentation {
+            try XCTUnwrap(ChatUnfinishedResponsePresentation(execution: fixture.execution,
+                snapshot: fixture.snapshot, isRetryEligible: eligible))
+        }
+        let resumable = try presentation(for: partial)
+        XCTAssertEqual(resumable.recoveryActionHint(retryIsEnabled: true, continueIsEnabled: true),
+            "Continue uses your partial answer. Retry starts the request again.")
+        XCTAssertNil(resumable.recoveryActionHint(retryIsEnabled: false, continueIsEnabled: false))
+        XCTAssertNil(try presentation(for: partial, eligible: false).recoveryActionHint(retryIsEnabled: true, continueIsEnabled: true))
+        let emptyAnswer = try makeThread(status: .interrupted, content: "<think>Still working")
+        XCTAssertFalse(try presentation(for: emptyAnswer).offersContinue)
+        XCTAssertNil(try presentation(for: emptyAnswer).recoveryActionHint(retryIsEnabled: true, continueIsEnabled: true))
+        let disconnected = try makeThread(status: .error, failureCode: .providerStreamDisconnected)
+        let failed = try presentation(for: disconnected)
+        XCTAssertEqual(failed.title, "Connection lost during reply")
+        XCTAssertTrue(failed.isRetryEligible)
+        XCTAssertFalse(failed.offersContinue)
+        XCTAssertNil(failed.recoveryActionHint(retryIsEnabled: true, continueIsEnabled: true))
+        let childExit = try presentation(for: makeThread(status: .error, failureCode: .childExit))
+        XCTAssertTrue(childExit.offersContinue)
+        XCTAssertNil(childExit.recoveryActionHint(retryIsEnabled: true, continueIsEnabled: false))
+    }
+
     func testRunningAndEmptyLegacyTerminalKeepExistingPresentation() throws {
         let running = try makeThread(status: .running)
         XCTAssertEqual(NativeChatTranscriptPresenter.items(for: running.thread).count, 1)
@@ -168,7 +194,7 @@ final class ChatUnfinishedResponsePresentationTests: XCTestCase {
             content: "Here is the beginning of the change:\n\n```swift\nfunc greeting() {\n    print(\"Hello\")\n", truncated: true)
         let presentation = try XCTUnwrap(ChatUnfinishedResponsePresentation(execution: fixture.execution,
             snapshot: fixture.snapshot, isRetryEligible: true))
-        for (width, scheme, name) in [(CGFloat(400), ColorScheme.dark, "narrow-dark"), (CGFloat(760), ColorScheme.light, "wide-light")] {
+        for (width, scheme) in [(CGFloat(400), ColorScheme.dark), (CGFloat(760), ColorScheme.light)] {
             let view = ChatUnfinishedResponseView(presentation: presentation, retry: {}, retryIsEnabled: true,
                 continueResponse: {}, continueIsEnabled: true)
                 .padding(20).environment(\.colorScheme, scheme)
@@ -186,15 +212,11 @@ final class ChatUnfinishedResponsePresentationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(100))
             host.layoutSubtreeIfNeeded()
             XCTAssertEqual(host.fittingSize.width, width, accuracy: 1)
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            let bytes = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            try bytes.write(to: URL(fileURLWithPath: "/private/tmp/fusion-partial-\(name).png"), options: .atomic)
         }
     }
 
     private func makeThread(status: NativeChatExecutionStatus, content: String = "Partial answer\n",
-                            truncated: Bool = false, model: String = "test-model",
+                            truncated: Bool = false, model: String = "test-model", failureCode: NativeChatExecutionFailureCode? = nil,
                             threadID: UUID = UUID(), mutationSequence: UInt64 = 3) throws
         -> (thread: NativeChatThreadRecord, execution: NativeChatExecutionRecord, snapshot: NativeChatResponseState) {
         let executionID = UUID().uuidString.lowercased()
@@ -202,7 +224,7 @@ final class ChatUnfinishedResponsePresentationTests: XCTestCase {
         let execution = try NativeChatExecutionRecord(executionID: executionID, userMessageID: user.id,
             startedAtMilliseconds: 1, completedAtMilliseconds: status == .running ? nil : 3,
             providerKind: "codex", providerID: "private-provider-topology", modelID: model, status: status,
-            failureCode: status == .error ? .responseFailure : (status == .interrupted ? .appRestart : nil))
+            failureCode: failureCode ?? (status == .error ? .responseFailure : (status == .interrupted ? .appRestart : nil)))
         let receipt = try NativeChatMutationReceipt(mutationID: NativeChatMutationID(sequence: mutationSequence),
             kind: status == .running ? .checkpointResponse : (status == .interrupted ? .interruptExecution : .terminalExecution),
             threadID: threadID, resultingThreadRevision: mutationSequence, messageID: nil, executionID: executionID,

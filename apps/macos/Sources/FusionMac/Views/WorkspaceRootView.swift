@@ -473,7 +473,10 @@ struct WorkspaceRootView: View {
     }
 
     private var workspaceFolderName: String {
-        workspace.projects?.selection?.displayName ?? "No project"
+        if let paneID = toolbarChatPaneID, workspace.chatStore(for: paneID)?.selectedThreadID != nil {
+            return workspace.associatedProject(for: paneID)?.displayName ?? "No project"
+        }
+        return workspace.projects?.selection?.displayName ?? "No project"
     }
 
     private var workspaceNavigationTitle: some View {

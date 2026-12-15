@@ -8,7 +8,7 @@ import XCTest
 @MainActor final class WorkspaceCommandDeckTests: XCTestCase {
     func testSearchMatchesWordsAndShortcutsWithoutHidingDisabledActions() {
         let actions = [
-            WorkspaceDeckAction(title: "Quick Open File", shortcut: "⌘P", isEnabled: false, run: {}),
+            WorkspaceDeckAction(title: "Quick Open File", shortcut: .quickOpen, isEnabled: false, run: {}),
             WorkspaceDeckAction(title: "Profile and Account Settings", run: {}),
             WorkspaceDeckAction(title: "Notifications Settings", run: {}),
         ]
@@ -16,6 +16,37 @@ import XCTest
         XCTAssertEqual(WorkspaceDeckAction.matches(actions, query: "⌘P").map(\.isEnabled), [false])
         XCTAssertEqual(WorkspaceDeckAction.matches(actions, query: "settings").count, 2)
         XCTAssertTrue(WorkspaceDeckAction.matches(actions, query: "browser").isEmpty)
+    }
+
+    func testProductionDeckUsesMenuBindingsAndKeepsProblemsUnbound() throws {
+        let workspace = WorkspaceStore()
+        defer { _ = workspace.finishNativeClose() }
+        let actions = WorkspaceCommands.commandDeckActions(for: workspace,
+            openSettings: { _ in }, openNewWindow: {})
+        let bound = actions.compactMap { action in action.shortcut.map { (action.title, $0) } }
+        XCTAssertFalse(bound.isEmpty)
+        for (title, shortcut) in bound {
+            XCTAssertEqual(shortcut.scope, .workspace, title)
+            XCTAssertTrue(WorkspaceDeckAction.matches(actions, query: shortcut.hint).contains { $0.title == title })
+        }
+        XCTAssertEqual(WorkspaceDeckAction.matches(actions, query: "⇧⌘M").map(\.title), ["Choose Model…"])
+        let problems = try XCTUnwrap(actions.first { $0.title == "Show Problems" })
+        XCTAssertNil(problems.shortcut)
+    }
+
+    func testShortcutScopesKeepExistingBindingsAndHaveNoDuplicateKeys() {
+        for (scope, shortcuts) in Dictionary(grouping: WorkspaceShortcut.allCases, by: \.scope) {
+            XCTAssertEqual(Set(shortcuts.map(\.hint)).count, shortcuts.count, "\(scope)")
+        }
+        XCTAssertEqual(WorkspaceShortcut.newChat.hint, "⌘N")
+        XCTAssertEqual(WorkspaceShortcut.commandDeck.hint, "⇧⌘K")
+        XCTAssertEqual(WorkspaceShortcut.projectTools.hint, "⇧⌘P")
+        XCTAssertEqual(WorkspaceShortcut.galaxyPrevious.hint, "⌘K")
+        XCTAssertEqual(WorkspaceShortcut.galaxyNext.hint, "⌘J")
+        XCTAssertEqual(WorkspaceShortcut.format.hint, "⌥⇧F")
+        let workspaceHints = Set(WorkspaceShortcut.allCases.filter { $0.scope == .workspace }.map(\.hint))
+        let galaxyHints = Set(WorkspaceShortcut.allCases.filter { $0.scope == .galaxy }.map(\.hint))
+        XCTAssertTrue(workspaceHints.isDisjoint(with: galaxyHints))
     }
 
     func testSheetDismissalRestoresExactResponderBeforeRunningCommand() async throws {

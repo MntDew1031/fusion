@@ -121,7 +121,8 @@ struct ChatComposerReturnMonitor: NSViewRepresentable {
             editor.isAutomaticQuoteSubstitutionEnabled = false
             guard event.keyCode == 36 || event.keyCode == 76 else { return event }
             let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
-            guard modifiers.isEmpty || modifiers == .command else { return event }
+            guard modifiers == WorkspaceShortcut.composerSend.appKitModifiers ||
+                  modifiers == WorkspaceShortcut.send.appKitModifiers else { return event }
             // Consume blocked/empty Returns too: Shift-Return is the explicit
             // newline gesture. Repeats cannot send a second message.
             if !event.isARepeat { send() }

@@ -13,8 +13,8 @@ None detected by this inventory.
 - **SwiftTerm v1.20.0** (5d14406844143538cd8f8851d2d8a67c1fe443e5), MIT. Copyright: Copyright (c) 2019-2026 Miguel de Icaza (https://github.com/migueldeicaza); Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js); Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com); Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/). The bundled license follows below.
 - **Node.js v24.22.3**, MIT with bundled third-party terms. Copyright Node.js contributors. All rights reserved. Copyright Joyent, Inc. and other Node contributors. All rights reserved. The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.
 - **Go 1.27.4 runtime/standard library** and **golang.org/x/sys v0.37.0**, BSD-3-Clause. Copyright: Copyright 2009 The Go Authors.. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.
-- **Fusion updater helper and atomic publication tool**, Fusion 1.0.0 (466), Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven.
-- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, Fusion 1.0.0 (466), Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven. SwiftTerm's shader is covered by its MIT license above.
+- **Fusion updater helper and atomic publication tool**, Fusion 1.0.0, Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven.
+- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, Fusion 1.0.0, Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven. SwiftTerm's shader is covered by its MIT license above.
 
 The app and its helpers link the first-party targets and the pinned SwiftTerm renderer. The resolver also records the build and documentation packages below.
 

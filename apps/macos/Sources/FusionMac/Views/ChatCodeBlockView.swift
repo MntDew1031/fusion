@@ -47,7 +47,7 @@ struct ChatCodeBlockView: View {
             if let formattedLanguage {
                 Text(formattedLanguage)
                     .font(.system(size: Spectrum.TypeSize.caption, weight: .medium))
-                    .foregroundStyle(Spectrum.tertiary)
+                    .foregroundStyle(Spectrum.subtleText)
                     .accessibilityLabel("Language: \(formattedLanguage)")
             }
             Spacer(minLength: 8)
@@ -157,7 +157,7 @@ struct ChatCodeBlockView: View {
         switch copySucceeded {
         case .some(true): return Spectrum.success
         case .some(false): return Spectrum.danger
-        case .none: return Spectrum.tertiary
+        case .none: return Spectrum.subtleText
         }
     }
 

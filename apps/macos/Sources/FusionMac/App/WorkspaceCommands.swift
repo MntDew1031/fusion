@@ -2,6 +2,107 @@ import AppKit
 import FusionCore
 import SwiftUI
 
+/// Bindings shared by menus, the Command Deck and the Settings shortcut guide.
+enum WorkspaceShortcut: CaseIterable {
+    enum Scope: Hashable { case workspace, galaxy, composer }
+
+    case newChat, newWorkTab, newWindow, newFile, openProject
+    case quickOpen, save, find, goToLine, completeCode
+    case format
+    case commandDeck, focusField, memory, chooseModel, projectTools
+    case send, browserLocation, browserBack, browserForward
+    case closeFile, nextPane, previousPane, nextWorkTab, previousWorkTab
+    case snapLeft, snapRight, splitBelow, toggleMaximize, popOut
+    case closePane
+    case movePaneLeft, movePaneRight, growPane, shrinkPane, settings
+    case sidebar
+    case galaxyPrevious, galaxyNext, galaxyClose, composerSend, composerNewline
+
+    var scope: Scope {
+        switch self {
+        case .galaxyPrevious, .galaxyNext, .galaxyClose: .galaxy
+        case .composerSend, .composerNewline: .composer
+        default: .workspace
+        }
+    }
+
+    var binding: KeyboardShortcut {
+        switch self {
+        case .newChat: KeyboardShortcut("n", modifiers: .command)
+        case .newWorkTab: KeyboardShortcut("t", modifiers: .command)
+        case .newWindow: KeyboardShortcut("n", modifiers: [.shift, .command])
+        case .newFile: KeyboardShortcut("n", modifiers: [.option, .command])
+        case .openProject: KeyboardShortcut("o", modifiers: .command)
+        case .quickOpen: KeyboardShortcut("p", modifiers: .command)
+        case .save: KeyboardShortcut("s", modifiers: .command)
+        case .find: KeyboardShortcut("f", modifiers: .command)
+        case .goToLine: KeyboardShortcut("g", modifiers: .control)
+        case .completeCode: KeyboardShortcut(.space, modifiers: .control)
+        case .format: KeyboardShortcut("f", modifiers: [.shift, .option])
+        case .commandDeck: KeyboardShortcut("k", modifiers: [.shift, .command])
+        case .focusField: KeyboardShortcut("f", modifiers: [.shift, .command])
+        case .memory: KeyboardShortcut("g", modifiers: [.option, .command])
+        case .chooseModel: KeyboardShortcut("m", modifiers: [.shift, .command])
+        case .projectTools: KeyboardShortcut("p", modifiers: [.shift, .command])
+        case .send: KeyboardShortcut(.return, modifiers: .command)
+        case .browserLocation: KeyboardShortcut("l", modifiers: .command)
+        case .browserBack: KeyboardShortcut("[", modifiers: .command)
+        case .browserForward: KeyboardShortcut("]", modifiers: .command)
+        case .closeFile: KeyboardShortcut("w", modifiers: [.option, .command])
+        case .nextPane: KeyboardShortcut("]", modifiers: [.option, .command])
+        case .previousPane: KeyboardShortcut("[", modifiers: [.option, .command])
+        case .nextWorkTab: KeyboardShortcut("]", modifiers: [.shift, .option, .command])
+        case .previousWorkTab: KeyboardShortcut("[", modifiers: [.shift, .option, .command])
+        case .snapLeft: KeyboardShortcut(.leftArrow, modifiers: [.shift, .option, .command])
+        case .snapRight: KeyboardShortcut(.rightArrow, modifiers: [.shift, .option, .command])
+        case .splitBelow: KeyboardShortcut(.downArrow, modifiers: [.shift, .option, .command])
+        case .toggleMaximize: KeyboardShortcut(.upArrow, modifiers: [.shift, .option, .command])
+        case .popOut: KeyboardShortcut("u", modifiers: [.option, .command])
+        case .closePane: KeyboardShortcut("w", modifiers: [.shift, .command])
+        case .movePaneLeft: KeyboardShortcut("[", modifiers: [.control, .command])
+        case .movePaneRight: KeyboardShortcut("]", modifiers: [.control, .command])
+        // Command–Option–equals/minus are macOS Accessibility Zoom shortcuts.
+        case .growPane: KeyboardShortcut("=", modifiers: [.control, .command])
+        case .shrinkPane: KeyboardShortcut("-", modifiers: [.control, .command])
+        case .settings: KeyboardShortcut(",", modifiers: .command)
+        case .sidebar: KeyboardShortcut("s", modifiers: [.control, .command])
+        case .galaxyPrevious: KeyboardShortcut("k", modifiers: .command)
+        case .galaxyNext: KeyboardShortcut("j", modifiers: .command)
+        case .galaxyClose: KeyboardShortcut(.escape, modifiers: [])
+        case .composerSend: KeyboardShortcut(.return, modifiers: [])
+        case .composerNewline: KeyboardShortcut(.return, modifiers: .shift)
+
+        }
+    }
+
+    var appKitModifiers: NSEvent.ModifierFlags {
+        let modifiers = binding.modifiers
+        var flags: NSEvent.ModifierFlags = []
+        if modifiers.contains(.control) { flags.insert(.control) }
+        if modifiers.contains(.option) { flags.insert(.option) }
+        if modifiers.contains(.shift) { flags.insert(.shift) }
+        if modifiers.contains(.command) { flags.insert(.command) }
+        return flags
+    }
+
+    var hint: String {
+        let shortcut = binding
+        let modifiers = shortcut.modifiers
+        let key: String = switch shortcut.key {
+        case .return: "Return"
+        case .space: "Space"
+        case .escape: "Escape"
+        case .leftArrow: "←"
+        case .rightArrow: "→"
+        case .upArrow: "↑"
+        case .downArrow: "↓"
+        default: String(shortcut.key.character).uppercased()
+        }
+        let glyphs: [(EventModifiers, String)] = [(.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")]
+        return glyphs.compactMap { modifiers.contains($0.0) ? $0.1 : nil }.joined() + key
+    }
+}
+
 enum WorkspacePaneCommand: String {
     case moveLeft = "Move Pane Left"
     case moveRight = "Move Pane Right"
@@ -9,14 +110,12 @@ enum WorkspacePaneCommand: String {
     case shrink = "Shrink Pane"
 
     var shortcut: KeyboardShortcut {
-        let key: KeyEquivalent = switch self {
-        case .moveLeft: "["
-        case .moveRight: "]"
-        case .grow: "="
-        case .shrink: "-"
+        switch self {
+        case .moveLeft: WorkspaceShortcut.movePaneLeft.binding
+        case .moveRight: WorkspaceShortcut.movePaneRight.binding
+        case .grow: WorkspaceShortcut.growPane.binding
+        case .shrink: WorkspaceShortcut.shrinkPane.binding
         }
-        // Command–Option–equals/minus are macOS Accessibility Zoom shortcuts.
-        return KeyboardShortcut(key, modifiers: [.command, .control])
     }
 
     @MainActor func isEnabled(in workspace: WorkspaceStore) -> Bool {
@@ -70,27 +169,33 @@ struct WorkspaceCommands: Commands {
         openNewWindow: @escaping @MainActor () -> Void
     ) -> [WorkspaceDeckAction] {
         var actions: [WorkspaceDeckAction] = [
-            .init(title: "New Chat", shortcut: "⌘N", isEnabled: workspace.canCreateChat) { [weak workspace] in workspace?.createChat() },
-            .init(title: "New Window", shortcut: "⇧⌘N", run: openNewWindow),
-            .init(title: "New File", shortcut: "⌥⌘N", isEnabled: workspace.canCreateNewFile) { [weak workspace] in workspace?.createNewFile() },
+            .init(title: "New Chat", shortcut: .newChat, isEnabled: workspace.canCreateChat) { [weak workspace] in workspace?.createChat() },
+            .init(title: "New Window", shortcut: .newWindow, run: openNewWindow),
+            .init(title: "New File", shortcut: .newFile, isEnabled: workspace.canCreateNewFile) { [weak workspace] in workspace?.createNewFile() },
             .init(title: "New Folder…", isEnabled: workspace.canUseDeckProjectActions) { [weak workspace] in
                 workspace?.requestDeckProjectAction(.newFolder)
             },
-            .init(title: "Open Project", shortcut: "⌘O", isEnabled: workspace.projects?.canChooseFolder == true) { [weak workspace] in workspace?.openProject() },
-            .init(title: "Quick Open File", shortcut: "⌘P",
+            .init(title: "Open Project", shortcut: .openProject, isEnabled: workspace.projects?.canChooseFolder == true) { [weak workspace] in workspace?.openProject() },
+            .init(title: "Quick Open File", shortcut: .quickOpen,
                   isEnabled: workspace.isNewTabPagePresented ? workspace.canOpenFilesFromNewTab : workspace.canPresentQuickOpen) { [weak workspace] in
                 if workspace?.isNewTabPagePresented == true { workspace?.openFilesFromNewTab() }
                 else { workspace?.presentQuickOpen() }
             },
-            .init(title: workspace.focusedDocumentSaveTitle, shortcut: "⌘S", isEnabled: workspace.canSaveFocusedDocument) { [weak workspace] in workspace?.saveFocusedDocument() },
-            .init(title: "Find in Document", shortcut: "⌘F", isEnabled: workspace.canFindFocusedDocument) { [weak workspace] in workspace?.findFocusedDocument() },
+            .init(title: workspace.focusedDocumentSaveTitle, shortcut: .save, isEnabled: workspace.canSaveFocusedDocument) { [weak workspace] in workspace?.saveFocusedDocument() },
+            .init(title: "Find in Document", shortcut: .find, isEnabled: workspace.canFindFocusedDocument) { [weak workspace] in workspace?.findFocusedDocument() },
             .init(title: "Search Workspace Contents", isEnabled: workspace.canUseDeckProjectActions) { [weak workspace] in
                 workspace?.requestDeckProjectAction(.searchContents)
             },
             .init(title: "Search Workspace Symbols", isEnabled: workspace.canUseDeckProjectActions) { [weak workspace] in
                 workspace?.requestDeckProjectAction(.searchSymbols)
             },
-            .init(title: "Show Problems", shortcut: "⇧⌘M", isEnabled: workspace.canShowFocusedProblems) { [weak workspace] in
+            .init(title: "Choose Model…", shortcut: .chooseModel, isEnabled: workspace.canChooseFocusedChatModel) { [weak workspace] in
+                workspace?.requestFocusedChatModelChooser()
+            },
+            .init(title: "Project Tools…", shortcut: .projectTools, isEnabled: workspace.canOpenFocusedProjectTools) { [weak workspace] in
+                workspace?.requestFocusedProjectTools()
+            },
+            .init(title: "Show Problems", isEnabled: workspace.canShowFocusedProblems) { [weak workspace] in
                 workspace?.showFocusedProblems()
             },
             .init(title: "Open Browser Preview", isEnabled: workspace.canInteractWithWorkPanel &&
@@ -103,22 +208,22 @@ struct WorkspaceCommands: Commands {
             .init(title: "Export Current Chat…", isEnabled: workspace.canExportFocusedChat) { [weak workspace] in
                 workspace?.exportFocusedChat()
             },
-            .init(title: workspace.focusFieldActionTitle, shortcut: "⇧⌘F", isEnabled: workspace.canInteractWithWorkPanel) { [weak workspace] in
+            .init(title: workspace.focusFieldActionTitle, shortcut: .focusField, isEnabled: workspace.canInteractWithWorkPanel) { [weak workspace] in
                 workspace?.toggleFocusField()
             },
-            .init(title: "Go to Line", shortcut: "⌃G", isEnabled: workspace.canGoToLineInFocusedDocument) { [weak workspace] in workspace?.goToLineInFocusedDocument() },
-            .init(title: "Format Active Document", shortcut: "⇧⌥F", isEnabled: workspace.canFormatFocusedDocument) { [weak workspace] in
+            .init(title: "Go to Line", shortcut: .goToLine, isEnabled: workspace.canGoToLineInFocusedDocument) { [weak workspace] in workspace?.goToLineInFocusedDocument() },
+            .init(title: "Format Active Document", shortcut: .format, isEnabled: workspace.canFormatFocusedDocument) { [weak workspace] in
                 workspace?.formatFocusedDocument()
             },
-            .init(title: "Focus Next Pane", shortcut: "⌥⌘]") { [weak workspace] in workspace?.focusNextPane() },
-            .init(title: "Focus Previous Pane", shortcut: "⌥⌘[") { [weak workspace] in workspace?.focusPreviousPane() },
-            .init(title: "Settings", shortcut: "⌘,") { openSettings(nil) },
+            .init(title: "Focus Next Pane", shortcut: .nextPane) { [weak workspace] in workspace?.focusNextPane() },
+            .init(title: "Focus Previous Pane", shortcut: .previousPane) { [weak workspace] in workspace?.focusPreviousPane() },
+            .init(title: "Settings", shortcut: .settings) { openSettings(nil) },
         ]
         actions += NativeSettingsTab.availableTabs.map { tab in
             .init(title: tab == .account ? "Profile and Account Settings" : "\(tab.title) Settings") { openSettings(tab) }
         }
         actions += NavigationDestination.allCases.map { destination in
-            .init(title: "Show \(destination.title)", shortcut: destination == .memory ? "⌥⌘G" : nil) { [weak workspace] in
+            .init(title: "Show \(destination.title)", shortcut: destination == .memory ? .memory : nil) { [weak workspace] in
                 workspace?.select(destination)
             }
         }
@@ -140,53 +245,53 @@ struct WorkspaceCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Chat") { workspace?.createChat() }
-                .keyboardShortcut("n", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.newChat.binding)
                 .disabled(workspace?.canCreateChat != true)
             Button("New Work Tab") { workspace?.requestNewWorkTab() }
-                .keyboardShortcut("t", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.newWorkTab.binding)
                 .disabled(workspace?.destination.paneKind == nil || workspace?.maximizedPaneID != nil
                     || workspace?.canInteractWithWorkPanel != true)
             Button("New Window") { openWindow(id: "workspace", value: UUID()) }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .keyboardShortcut(WorkspaceShortcut.newWindow.binding)
             Button("New File") { workspace?.createNewFile() }
-                .keyboardShortcut("n", modifiers: [.command, .option])
+                .keyboardShortcut(WorkspaceShortcut.newFile.binding)
                 .disabled(workspace?.canCreateNewFile != true)
             Button("Open Project…") { workspace?.openProject() }
-                .keyboardShortcut("o", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.openProject.binding)
                 .disabled(workspace?.projects?.canChooseFolder != true || workspace?.hasPendingConfirmation == true)
             Button("Quick Open…") {
                 if workspace?.isNewTabPagePresented == true { workspace?.openFilesFromNewTab() }
                 else { workspace?.presentQuickOpen() }
             }
-            .keyboardShortcut("p", modifiers: .command)
+            .keyboardShortcut(WorkspaceShortcut.quickOpen.binding)
             .disabled(workspace.map { $0.isNewTabPagePresented ? $0.canOpenFilesFromNewTab : $0.canPresentQuickOpen } != true)
         }
         CommandGroup(replacing: .saveItem) {
             Button(workspace?.focusedDocumentSaveTitle ?? "Save") { workspace?.saveFocusedDocument() }
-                .keyboardShortcut("s", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.save.binding)
                 .disabled(workspace?.canSaveFocusedDocument != true)
         }
         CommandGroup(after: .textEditing) {
             Button("Find…") { workspace?.findFocusedDocument() }
-                .keyboardShortcut("f", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.find.binding)
                 .disabled(workspace?.canFindFocusedDocument != true)
             Button("Go to Line…") { workspace?.goToLineInFocusedDocument() }
-                .keyboardShortcut("g", modifiers: .control)
+                .keyboardShortcut(WorkspaceShortcut.goToLine.binding)
                 .disabled(workspace?.canGoToLineInFocusedDocument != true)
             Button("Complete Code") { workspace?.completeFocusedDocument() }
-                .keyboardShortcut(.space, modifiers: .control)
+                .keyboardShortcut(WorkspaceShortcut.completeCode.binding)
                 .disabled(workspace?.canCompleteFocusedDocument != true)
             Button("Format Document") { workspace?.formatFocusedDocument() }
-                .keyboardShortcut("f", modifiers: [.shift, .option])
+                .keyboardShortcut(WorkspaceShortcut.format.binding)
                 .disabled(workspace?.canFormatFocusedDocument != true)
                 .help(workspace?.focusedDocumentFormatUnavailableReason ?? "Format the active document without AI")
         }
         CommandMenu("Workspace") {
             Button("Command Deck…") { showCommandDeck() }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .keyboardShortcut(WorkspaceShortcut.commandDeck.binding)
                 .disabled(workspace?.canPresentCommandDeck != true)
             Button(workspace?.focusFieldActionTitle ?? "Enter Focus Field") { workspace?.toggleFocusField() }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .keyboardShortcut(WorkspaceShortcut.focusField.binding)
                 .disabled(workspace?.canInteractWithWorkPanel != true)
             NativeAgentRunStopMenuItem(coordinator: agentRunStop,
                 quitCoordinator: quitCoordinator)
@@ -194,7 +299,7 @@ struct WorkspaceCommands: Commands {
             ForEach(NavigationDestination.allCases) { destination in
                 if destination == .memory {
                     Button(destination.title) { workspace?.select(destination) }
-                        .keyboardShortcut("g", modifiers: [.command, .option])
+                        .keyboardShortcut(WorkspaceShortcut.memory.binding)
                         .disabled(workspace == nil)
                 } else {
                     Button(destination.title) { workspace?.select(destination) }
@@ -228,14 +333,14 @@ struct WorkspaceCommands: Commands {
         }
         CommandMenu("Chat") {
             Button("Choose Model…") { workspace?.requestFocusedChatModelChooser() }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .keyboardShortcut(WorkspaceShortcut.chooseModel.binding)
                 .disabled(workspace?.canChooseFocusedChatModel != true)
             Button("Project Tools…") { workspace?.requestFocusedProjectTools() }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .keyboardShortcut(WorkspaceShortcut.projectTools.binding)
                 .disabled(workspace?.canOpenFocusedProjectTools != true)
             Divider()
             Button("Send Message") { workspace?.sendFocusedChat() }
-                .keyboardShortcut(.return, modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.send.binding)
                 .disabled(workspace?.canSendFocusedChat != true)
             Button("Stop Response") { workspace?.stopFocusedChat() }
                 .disabled(workspace?.canStopFocusedChat != true)
@@ -274,14 +379,14 @@ struct WorkspaceCommands: Commands {
 
         CommandMenu("Browser") {
             Button("Open Location…") { workspace?.focusActiveBrowserAddress() }
-                .keyboardShortcut("l", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.browserLocation.binding)
                 .disabled(workspace?.canFocusActiveBrowserAddress != true)
             Divider()
             Button("Back") { workspace?.activeBrowserGoBack() }
-                .keyboardShortcut("[", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.browserBack.binding)
                 .disabled(workspace?.canActiveBrowserGoBack != true)
             Button("Forward") { workspace?.activeBrowserGoForward() }
-                .keyboardShortcut("]", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.browserForward.binding)
                 .disabled(workspace?.canActiveBrowserGoForward != true)
         }
         CommandMenu("Pane") {
@@ -293,7 +398,7 @@ struct WorkspaceCommands: Commands {
             Button("Close File Tab") {
                 workspace?.requestFocusedTabClose()
             }
-            .keyboardShortcut("w", modifiers: [.command, .option])
+            .keyboardShortcut(WorkspaceShortcut.closeFile.binding)
             .disabled(workspace?.canCloseFocusedTab != true)
             Divider()
             Button("Add Chat Pane") { workspace?.add(.chat) }
@@ -306,16 +411,16 @@ struct WorkspaceCommands: Commands {
                 .disabled(workspace?.canAddPane != true)
             Divider()
             Button("Focus Next Pane") { workspace?.focusNextPane() }
-                .keyboardShortcut("]", modifiers: [.command, .option])
+                .keyboardShortcut(WorkspaceShortcut.nextPane.binding)
                 .disabled(workspace == nil)
             Button("Focus Previous Pane") { workspace?.focusPreviousPane() }
-                .keyboardShortcut("[", modifiers: [.command, .option])
+                .keyboardShortcut(WorkspaceShortcut.previousPane.binding)
                 .disabled(workspace?.canChangeWorkPanelPresentation != true)
             Button("Next Work Tab") { workspace?.selectNextWorkTab() }
-                .keyboardShortcut("]", modifiers: [.command, .option, .shift])
+                .keyboardShortcut(WorkspaceShortcut.nextWorkTab.binding)
                 .disabled(workspace?.canChangeWorkPanelPresentation != true || workspace?.layout.workTabs.isEmpty != false)
             Button("Previous Work Tab") { workspace?.selectPreviousWorkTab() }
-                .keyboardShortcut("[", modifiers: [.command, .option, .shift])
+                .keyboardShortcut(WorkspaceShortcut.previousWorkTab.binding)
                 .disabled(workspace?.canChangeWorkPanelPresentation != true || workspace?.layout.workTabs.isEmpty != false)
             paneButton(.moveLeft)
             paneButton(.moveRight)
@@ -323,30 +428,30 @@ struct WorkspaceCommands: Commands {
             Button("Snap Pane Left") {
                 if let workspace { workspace.usePaneAsPrimary(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
+            .keyboardShortcut(WorkspaceShortcut.snapLeft.binding)
             .disabled(workspace?.layout.workTabs.isEmpty != false || workspace?.canInteractWithWorkPanel != true)
             Button("Snap Pane Right") {
                 if let workspace { workspace.snapPaneRight(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut(.rightArrow, modifiers: [.command, .option, .shift])
+            .keyboardShortcut(WorkspaceShortcut.snapRight.binding)
             .disabled(workspace?.layout.workTabs.isEmpty != false || workspace?.canInteractWithWorkPanel != true)
             Button(workspace?.layout.splitPaneID != nil && workspace?.layout.splitPaneID == workspace?.layout.focusedPaneID
                    ? "Dock as Tab" : "Split Pane Below") {
                 if let workspace { workspace.toggleWorkbenchSplit(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut(.downArrow, modifiers: [.command, .option, .shift])
+            .keyboardShortcut(WorkspaceShortcut.splitBelow.binding)
             .disabled((workspace?.layout.workTabs.count ?? 0) < 2 ||
                 workspace?.layout.workPanel.primaryPaneID == workspace?.layout.focusedPaneID ||
                 workspace?.canInteractWithWorkPanel != true)
             Button(workspace?.maximizedPaneID == nil ? "Maximize Pane" : "Restore Pane") {
                 if let workspace { workspace.togglePaneMaximized(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut(.upArrow, modifiers: [.command, .option, .shift])
+            .keyboardShortcut(WorkspaceShortcut.toggleMaximize.binding)
             .disabled(workspace?.canInteractWithWorkPanel != true)
             Button(workspace.flatMap { $0.layout.poppedPanes[$0.layout.focusedPaneID] } == nil ? "Pop Out Pane" : "Redock Pane") {
                 if let workspace { workspace.togglePanePopOut(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut("u", modifiers: [.command, .option])
+            .keyboardShortcut(WorkspaceShortcut.popOut.binding)
             .disabled(workspace?.canInteractWithWorkPanel != true)
             paneButton(.grow)
             paneButton(.shrink)
@@ -354,7 +459,7 @@ struct WorkspaceCommands: Commands {
             Button("Close Pane") {
                 if let workspace { workspace.requestClose(workspace.layout.focusedPaneID) }
             }
-            .keyboardShortcut("w", modifiers: [.command, .shift])
+            .keyboardShortcut(WorkspaceShortcut.closePane.binding)
             .disabled((workspace?.layout.panes.count ?? 0) < 2)
         }
     }

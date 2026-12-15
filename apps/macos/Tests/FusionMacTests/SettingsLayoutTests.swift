@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor
 final class SettingsLayoutTests: XCTestCase {
-    func testEverySettingsTabStartsImmediatelyBelowTitleBar() async throws {
+    func testEverySettingsCategoryStartsBelowTitleBarBesideNavigation() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
         let headings: [(NativeSettingsTab, String)] = [
@@ -24,39 +24,30 @@ final class SettingsLayoutTests: XCTestCase {
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             defaults.set(tab.rawValue, forKey: NativeSettingsTab.storageKey)
+            // SSH storage opens every path component without following symlinks.
             let serverRoot = URL(fileURLWithPath: "/private/tmp/" + suite, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: serverRoot) }
             let sshStore = tab == .connectedServers ? NativeSSHStore(directory: serverRoot) : nil
             if let sshStore {
-                let host = try sshStore.add(name: "Fixture server", hostname: "127.0.0.1", port: 22222,
-                                            user: "fixture", authentication: .agent)
-                try sshStore.recordCheck(.succeeded, for: host)
+                do {
+                    let host = try sshStore.add(name: "Fixture server", hostname: "127.0.0.1", port: 22222,
+                                                user: "fixture", authentication: .agent)
+                    try sshStore.recordCheck(.succeeded, for: host)
+                } catch {
+                    return XCTFail("Could not save the SSH fixture: \(error)")
+                }
             }
             let usage = tab == .usage ? NativeModelUsageStore(rootURL: serverRoot, ownerID: LocalProfileID()) : nil
             await usage?.load()
-            let root = FusionSettingsView(modelUsage: usage, sshStore: sshStore, notificationStatus: { .authorized })
-                .environment(NativeSettingsWorkspaceRouter())
-                .environment(NativeConnectionStore(metadata: NativeAccountMetadataStore(
-                    rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(suite))))
-                .environment(modelStore())
-                .environment(NativeClaudeSubscriptionStore(factory: { ClaudeSettingsLayoutClient() }, openBrowser: { _ in
-                    XCTFail("Settings layout must never open consent"); return false
-                }))
-                .defaultAppStorage(defaults)
+            let root = settingsView(router: NativeSettingsWorkspaceRouter(), defaults: defaults,
+                                    directory: serverRoot, usage: usage, sshStore: sshStore)
             let window = host(root, title: "Settings layout \(tab.rawValue)", height: 560,
                               width: FusionSettingsView.defaultWidth, styleMask: [.titled])
             defer { window.close() }
 
-            let picker = try await frame("Models", in: window)
-            if tab == .models {
-                let lastTab = try await frame("General", in: window)
-                let content = window.convertToScreen(window.contentLayoutRect)
-                XCTAssertGreaterThanOrEqual(picker.minX - content.minX, 8, "First tab fits inside the default window")
-                XCTAssertGreaterThanOrEqual(content.maxX - lastTab.maxX, 8, "Last tab fits inside the default window")
-            }
             let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
             let contentTop = screenTop - window.convertToScreen(window.contentLayoutRect).maxY
-            XCTAssertEqual(picker.minY - contentTop, 12, accuracy: 12, "\(tab.title) tab row under the title bar")
+            let navigation = try await frame(categoryIdentifier(tab), role: kAXButtonRole, in: window)
             let firstContent = try await frame(heading, in: window)
             if tab == .notifications { _ = try await frame("Allowed", in: window) }
             if tab == .diagnostics { _ = try await frame("Claude workspace rejections", in: window) }
@@ -70,26 +61,89 @@ final class SettingsLayoutTests: XCTestCase {
                     try sidebarCleanupFindAX(windowTitle: window.title, label: "Open Remote Terminal")
                 })
             }
-            XCTAssertGreaterThanOrEqual(firstContent.minY, picker.maxY, "\(tab.title) content below the tabs")
-            XCTAssertLessThanOrEqual(firstContent.minY - picker.maxY, 64, "\(tab.title) first control below the tab row")
-            if tab == .models {
-                let general = try XCTUnwrap(checkedAX("General") {
-                    try sidebarCleanupFindAX(windowTitle: window.title, label: "General")
-                })
-                XCTAssertEqual(AXUIElementPerformAction(general, kAXPressAction as CFString), .success)
-                _ = try await frame("Appearance", in: window)
-                XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), NativeSettingsTab.general.rawValue)
+            XCTAssertGreaterThan(firstContent.minX, navigation.maxX, "\(tab.title) content is to the right of navigation")
+            XCTAssertGreaterThanOrEqual(firstContent.minY - contentTop, 0, "\(tab.title) clears the title bar")
+            XCTAssertLessThanOrEqual(firstContent.minY - contentTop, 72, "\(tab.title) starts just under the title bar")
+        }
+    }
 
-                XCTAssertTrue(window.styleMask.contains(.resizable), "Settings enables native window resizing")
-                let largerSize = CGSize(width: 760, height: 640)
-                window.setContentSize(largerSize)
-                let firstLargerTab = try await frame("Models", in: window)
-                let resizedContent = window.convertToScreen(window.contentLayoutRect)
-                XCTAssertEqual(resizedContent.size, largerSize)
-                XCTAssertEqual(firstLargerTab.minY - (screenTop - resizedContent.maxY), 12, accuracy: 12,
-                    "The tab row stays beneath the title bar after resizing")
+    func testSettingsNavigationFitsAtSupportedWidthsAndFiltersCategories() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let suite = "FusionSettingsNavigation-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(NativeSettingsTab.general.rawValue, forKey: NativeSettingsTab.storageKey)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let router = NativeSettingsWorkspaceRouter()
+        let root = settingsView(router: router, defaults: defaults, directory: directory)
+        let window = host(root, title: "Settings navigation", height: 560,
+                          width: FusionSettingsView.defaultWidth, styleMask: [.titled])
+        defer { window.close() }
+
+        let groups: [(String, [NativeSettingsTab])] = [
+            ("Model connections and usage", [.models, .usage]),
+            ("Workspace and tools", [.agentAccess, .extensions, .folderAccess, .terminal, .connectedServers]),
+            ("Account and sync", [.account]),
+            ("App preferences", [.general, .notifications, .diagnostics]),
+        ]
+        let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
+        let widths: [CGFloat] = [720, 840, 1024]
+        for width in widths {
+            window.setContentSize(CGSize(width: width, height: 560))
+            let filter = try await frame("settings.navigation.filter", role: kAXTextFieldRole, in: window)
+            XCTAssertTrue(window.styleMask.contains(.resizable), "Settings enables native window resizing")
+            let content = window.convertToScreen(window.contentLayoutRect)
+            XCTAssertEqual(content.width, width, accuracy: 0.5)
+            XCTAssertEqual(filter.minY - (screenTop - content.maxY), 12, accuracy: 12)
+            var bottomOfPreviousItem = filter.maxY
+            for (title, tabs) in groups {
+                let heading = try await frame(title, in: window)
+                XCTAssertGreaterThanOrEqual(heading.minY, bottomOfPreviousItem, title)
+                bottomOfPreviousItem = heading.maxY
+                for tab in tabs {
+                    let row = try await frame(categoryIdentifier(tab), role: kAXButtonRole, in: window)
+                    XCTAssertGreaterThanOrEqual(row.minX, content.minX + 4, tab.title)
+                    XCTAssertLessThanOrEqual(row.maxX, content.maxX - 4, tab.title)
+                    XCTAssertGreaterThanOrEqual(row.minY, bottomOfPreviousItem, tab.title)
+                    XCTAssertLessThanOrEqual(row.maxY, screenTop - content.minY, tab.title)
+                    bottomOfPreviousItem = row.maxY
+                }
             }
         }
+
+        for (query, tab, heading) in [
+            ("MODEL", NativeSettingsTab.models, "Local & API models"),
+            ("folder", .folderAccess, "Manage folder access"),
+            ("sync", .account, "Fusion account"),
+            ("updates", .general, "Appearance"),
+        ] {
+            try await filterSettings(query, in: window)
+            _ = try await element("settings.navigation.clearFilter", role: kAXButtonRole, in: window)
+            let match = try await element(categoryIdentifier(tab), role: kAXButtonRole, in: window)
+            let unrelated = categoryIdentifier(.terminal)
+            XCTAssertNil(try checkedAX(unrelated) {
+                try sidebarCleanupFindAX(windowTitle: window.title, label: unrelated, role: kAXButtonRole)
+            }, "The \(query) filter hides unrelated categories")
+            XCTAssertEqual(AXUIElementPerformAction(match, kAXPressAction as CFString), .success)
+            _ = try await frame(heading, in: window)
+            XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), tab.rawValue)
+        }
+
+        try await filterSettings("no matching preference", in: window)
+        _ = try await frame("No matching settings", in: window)
+        let clear = try await element("Clear settings filter", role: kAXButtonRole, in: window)
+        XCTAssertEqual(AXUIElementPerformAction(clear, kAXPressAction as CFString), .success)
+        _ = try await frame(categoryIdentifier(.terminal), role: kAXButtonRole, in: window)
+
+        try await filterSettings("no matching preference", in: window)
+        _ = try await frame("No matching settings", in: window)
+        router.requestSettingsTab(.notifications)
+        _ = try await frame("Notification permission", in: window)
+        _ = try await frame(categoryIdentifier(.notifications), role: kAXButtonRole, in: window)
+        XCTAssertNil(router.requestedSettingsTab)
+        XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), NativeSettingsTab.notifications.rawValue)
     }
 
     func testConnectedSubscriptionsShareHeaderStatusActionAndDisclosureGeometry() async throws {
@@ -201,6 +255,37 @@ final class SettingsLayoutTests: XCTestCase {
             away: NativeAwayRouteState(readGateway: { nil }, readTailscale: { false }), initialConnections: [])
     }
 
+    private func settingsView(router: NativeSettingsWorkspaceRouter, defaults: UserDefaults, directory: URL,
+                              usage: NativeModelUsageStore? = nil, sshStore: NativeSSHStore? = nil) -> some View {
+        FusionSettingsView(modelUsage: usage, sshStore: sshStore, notificationStatus: { .authorized })
+            .environment(router)
+            .environment(NativeConnectionStore(metadata: NativeAccountMetadataStore(rootURL: directory)))
+            .environment(modelStore())
+            .environment(NativeClaudeSubscriptionStore(factory: { ClaudeSettingsLayoutClient() }, openBrowser: { _ in
+                XCTFail("Settings layout must never open consent"); return false
+            }))
+            .defaultAppStorage(defaults)
+    }
+
+    private func categoryIdentifier(_ tab: NativeSettingsTab) -> String { "settings.navigation.\(tab.rawValue)" }
+
+    private func filterSettings(_ query: String, in window: NSWindow) async throws {
+        let bounds = try await frame("settings.navigation.filter", role: kAXTextFieldRole, in: window)
+        let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
+        let point = window.convertPoint(fromScreen: CGPoint(x: bounds.midX, y: screenTop - bounds.midY))
+        func clickEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        window.becomeKey()
+        window.postEvent(try clickEvent(.leftMouseUp), atStart: true)
+        window.sendEvent(try clickEvent(.leftMouseDown))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "The filter must accept keyboard input")
+        editor.selectAll(nil)
+        editor.insertText(query, replacementRange: editor.selectedRange())
+    }
+
     private func host<Content: View>(_ view: Content, title: String, height: CGFloat,
                                      width: CGFloat = 620,
                                      styleMask: NSWindow.StyleMask = [.titled, .resizable]) -> NSWindow {
@@ -214,6 +299,18 @@ final class SettingsLayoutTests: XCTestCase {
     }
 
     private func frame(_ label: String, role: String? = nil, in window: NSWindow) async throws -> CGRect {
+        let element = try await element(label, role: role, in: window)
+        let origin = try checkedAX("position of \(label)") { try sidebarCleanupAXPosition(element) }
+        var value: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &value), .success)
+        let sizeValue = try XCTUnwrap(value)
+        var size = CGSize.zero
+        XCTAssertEqual(CFGetTypeID(sizeValue), AXValueGetTypeID())
+        XCTAssertTrue(AXValueGetValue(sizeValue as! AXValue, .cgSize, &size))
+        return CGRect(origin: origin, size: size)
+    }
+
+    private func element(_ label: String, role: String? = nil, in window: NSWindow) async throws -> AXUIElement {
         let deadline = ContinuousClock.now + .seconds(5)
         var match: AXUIElement?
         repeat {
@@ -225,15 +322,7 @@ final class SettingsLayoutTests: XCTestCase {
             if match != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
-        let element = try XCTUnwrap(match, "Missing \(label) in \(window.title)")
-        let origin = try sidebarCleanupAXPosition(element)
-        var value: CFTypeRef?
-        XCTAssertEqual(AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &value), .success)
-        let sizeValue = try XCTUnwrap(value)
-        var size = CGSize.zero
-        XCTAssertEqual(CFGetTypeID(sizeValue), AXValueGetTypeID())
-        XCTAssertTrue(AXValueGetValue(sizeValue as! AXValue, .cgSize, &size))
-        return CGRect(origin: origin, size: size)
+        return try XCTUnwrap(match, "Missing \(label) in \(window.title)")
     }
 
     private func checkedAX<Value>(_ operation: String, _ body: () throws -> Value) throws -> Value {

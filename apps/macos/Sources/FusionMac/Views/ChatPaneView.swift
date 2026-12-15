@@ -421,29 +421,31 @@ struct ChatPaneView: View {
                                 ChatToolHistoryVisualFixtureView()
                             }
                         }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Button(sourceInspectionFixtureResult == nil ?
-                                   "Create saved source-inspection fixture" : "Select saved source-inspection fixture") {
-                                createSourceInspectionFixture(chat)
+                        if ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] == nil {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Button(sourceInspectionFixtureResult == nil ?
+                                       "Create saved source-inspection fixture" : "Select saved source-inspection fixture") {
+                                    createSourceInspectionFixture(chat)
+                                }
+                                .disabled(sourceInspectionFixtureIsSaving || chats.state != .ready || chat.isRunning)
+                                .accessibilityIdentifier("chat.qaSavedSourceInspectionFixture")
+                                Text("Private QA only · synthetic saved receipts · no model or tool executed")
+                                    .foregroundStyle(Spectrum.secondary)
+                                if let result = sourceInspectionFixtureResult {
+                                    Text("Folder to open through Projects: \(result.root.path)")
+                                        .textSelection(.enabled)
+                                        .accessibilityIdentifier("chat.qaSourceInspectionRoot")
+                                }
+                                if let sourceInspectionFixtureError {
+                                    Text("Fixture unavailable: \(sourceInspectionFixtureError) Folder retained at \(NativeQASourceInspectionFixture.fixtureRoot.path)")
+                                        .foregroundStyle(Spectrum.warning)
+                                        .textSelection(.enabled)
+                                }
                             }
-                            .disabled(sourceInspectionFixtureIsSaving || chats.state != .ready || chat.isRunning)
-                            .accessibilityIdentifier("chat.qaSavedSourceInspectionFixture")
-                            Text("Private QA only · synthetic saved receipts · no model or tool executed")
-                                .foregroundStyle(Spectrum.secondary)
-                            if let result = sourceInspectionFixtureResult {
-                                Text("Folder to open through Projects: \(result.root.path)")
-                                    .textSelection(.enabled)
-                                    .accessibilityIdentifier("chat.qaSourceInspectionRoot")
-                            }
-                            if let sourceInspectionFixtureError {
-                                Text("Fixture unavailable: \(sourceInspectionFixtureError) Folder retained at \(NativeQASourceInspectionFixture.fixtureRoot.path)")
-                                    .foregroundStyle(Spectrum.warning)
-                                    .textSelection(.enabled)
-                            }
+                            .font(.caption)
+                            .padding(8)
+                            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 8))
                         }
-                        .font(.caption)
-                        .padding(8)
-                        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 8))
 #endif
                         Color.clear
                             .frame(height: 1)
@@ -659,6 +661,7 @@ struct ChatPaneView: View {
                 }
                 NativeModelLimitNotice(chat: chat, estimatedInputTokens: chat.hasComposerInput && !chat.isRunning
                     ? composerContextPreview.estimatedInput : nil)
+                unassignedChatScope(chat)
                 composerInput(chat)
 
                 awayRoutePrompt(chat)
@@ -1223,11 +1226,32 @@ struct ChatPaneView: View {
     }
 
     @ViewBuilder
+    private func unassignedChatScope(_ chat: NativeChatPaneStore) -> some View {
+        if let threadID = chat.selectedThreadID, workspace.associatedProject(for: paneID) == nil {
+            let selectionGeneration = chat.selectionGeneration
+            HStack(spacing: Spectrum.Space.sm) {
+                Text("No project")
+                    .foregroundStyle(Spectrum.subtleText)
+                    .accessibilityIdentifier("chat.projectScope")
+                Button("Choose folder…") {
+                    workspace.openProjectForAgent(from: chat, threadID: threadID,
+                        selectionGeneration: selectionGeneration)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!workspace.canOpenProject(from: chat, allowReopen: true))
+                .accessibilityIdentifier("chat.chooseProjectFolder")
+            }
+            .font(.system(size: Spectrum.TypeSize.small))
+        }
+    }
+
+    @ViewBuilder
     private func composerAccessControl(_ chat: NativeChatPaneStore, presentation: NativeChatProjectToolPresentation = .local) -> some View {
         let selectedMode = workspace.chatApprovalMode(for: paneID)
         let access = workspace.agentAccess(for: paneID)
         let owner = workspace.chatAgentProject(for: paneID)
-        let matches = owner != nil || workspace.associatedProject(for: paneID) == nil
+        let project = workspace.associatedProject(for: paneID)
+        let matches = owner != nil || project == nil
         let enabled = owner?.phase == .idle && access.isEnabled(for: owner?.selection)
         let effectiveMode = workspace.effectiveProjectApprovalMode(for: chat)
         let mode = effectiveMode ?? selectedMode
@@ -1239,7 +1263,9 @@ struct ChatPaneView: View {
              (presentation.offersCommandPermissions && !access.allowsCommands))
         let threadID = chat.selectedThreadID
         let selectionGeneration = chat.selectionGeneration
-        let projectName = owner?.selection?.displayName ?? workspace.associatedProject(for: paneID)?.displayName
+        // An unassigned chat can have an explicitly approved folder for tools.
+        // Show that folder in this permissions control when the grant is active.
+        let projectName = project?.displayName ?? (enabled || threadID == nil ? owner?.selection?.displayName : nil)
         let label = ChatProjectAccessPresentation(projectName: projectName,
             matches: matches, enabled: enabled, preparing: preparing,
             hasFileContext: hasFileContext,

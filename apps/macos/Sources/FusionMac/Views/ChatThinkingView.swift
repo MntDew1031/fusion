@@ -37,7 +37,7 @@ struct ChatThinkingView: View {
                         .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
                         .accessibilityHidden(true)
                 }
-                .foregroundStyle(hovered ? Spectrum.secondary : Spectrum.tertiary)
+                .foregroundStyle(hovered ? Spectrum.secondary : Spectrum.subtleText)
             }
             .buttonStyle(.plain)
             .onHover { hovered = $0 }

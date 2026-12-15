@@ -341,7 +341,7 @@ private struct FusionSettingsCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { openWindow(id: FusionSettingsView.windowID) }
-                .keyboardShortcut(",", modifiers: .command)
+                .keyboardShortcut(WorkspaceShortcut.settings.binding)
         }
     }
 }

@@ -1,0 +1,180 @@
+#if FUSION_VISUAL_QA_PROFILE
+import AppKit
+import FusionCore
+import SwiftUI
+
+/// Builds a disposable conversation through the normal local chat writer for visual QA.
+@MainActor
+struct Native78AVisualEvidence: ViewModifier {
+    let workspace: WorkspaceStore
+    @Environment(NativeChatLibraryService.self) private var library
+    @Environment(\.openWindow) private var openWindow
+    @State private var attempted = false
+
+    private enum Screen: String {
+        case sidebar, project, settings, recovery, shortcuts
+        case sideChat = "side-chat"
+    }
+
+    func body(content: Content) -> some View {
+        content.task {
+            guard !attempted, let requested = ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"],
+                  let screen = Screen(rawValue: requested) else { return }
+            attempted = true
+            do {
+                try await prepare(screen)
+            } catch {
+                FileHandle.standardError.write(Data("Visual QA fixture failed for \(screen.rawValue): \(error)\n".utf8))
+            }
+        }
+    }
+
+    private func prepare(_ screen: Screen) async throws {
+        let window = try await waitForWindow { $0.isVisible && !$0.isSheet }
+        window.setContentSize(NSSize(width: 1200, height: 760))
+        if screen == .settings {
+            openWindow(id: FusionSettingsView.windowID)
+            let settings = try await waitForWindow { $0.isVisible && $0.title == FusionSettingsView.windowTitle }
+            settings.setContentSize(NSSize(width: 920, height: 740))
+            try await capture(settings, screen: screen)
+            return
+        }
+
+        for _ in 0..<80 where !workspace.canUseChatLibrary {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard workspace.canUseChatLibrary else { throw FixtureError.unavailable("chat library") }
+        let fixtureRoot = NativeQAProfile.configuration.root.appendingPathComponent("Visual Fixtures", isDirectory: true)
+        let north = fixtureRoot.appendingPathComponent("Trail Notes North", isDirectory: true)
+        let south = fixtureRoot.appendingPathComponent("Trail Notes South", isDirectory: true)
+        for folder in [north, south] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        guard let northReference = NativeChatProjectReference.forFolder(north, displayName: north.lastPathComponent),
+              let southReference = NativeChatProjectReference.forFolder(south, displayName: south.lastPathComponent) else {
+            throw FixtureError.unavailable("fixture folder identities")
+        }
+        _ = try await chat("Spring route notes", in: northReference)
+        let projectChat = try await chat("Distance labels", in: southReference)
+        let global = try await chat(screen == .recovery ? "Finish the distance formatter" : "Format trail distances")
+        try await seedResponse(in: global, interrupted: screen == .recovery)
+
+        if screen == .project {
+            try await selectFixtureFolder(south, below: fixtureRoot)
+            try await seedResponse(in: projectChat, interrupted: false)
+            workspace.selectChat(threadID: projectChat.id)
+        } else {
+            workspace.selectChat(threadID: global.id)
+        }
+        try await Task.sleep(for: .milliseconds(350))
+
+        if screen == .sideChat {
+            let pane = workspace.layout.workPanel.primaryPaneID
+            for _ in 0..<30 where !workspace.canOpenSideChat(from: pane) {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard let opening = workspace.openSideChat(from: pane) else {
+                throw FixtureError.unavailable("side chat admission")
+            }
+            await opening.value
+            guard workspace.sideChat != nil else { throw FixtureError.unavailable("side chat presentation") }
+        }
+        if screen == .shortcuts {
+            let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
+            workspace.presentCommandDeck(actions: actions)
+            let sheet = try await waitForWindow { $0 === window.attachedSheet }
+            try await capture(sheet, screen: screen)
+        } else {
+            try await capture(window, screen: screen)
+        }
+    }
+
+    private func selectFixtureFolder(_ folder: URL, below fixtureRoot: URL) async throws {
+        let budget = ProjectResourceBudget()
+        let access = ProjectAccessService(
+            storage: ProjectGrantStorage(rootURL: fixtureRoot.appendingPathComponent("Metadata"), budget: budget),
+            bookmarks: FixtureFolderScope(folder: folder), budget: budget, profileID: library.ownerID)
+        let projects = ProjectWindowStore(access: access, reader: LocalDirectoryReader(budget: budget), budget: budget)
+        workspace.projects = projects
+        guard let request = projects.chooseFolder() else { throw FixtureError.unavailable("folder chooser") }
+        projects.pickerCompleted(.success([folder]), request: request)
+        projects.rememberAccess = false
+        projects.confirmConsent()
+        await projects.waitForOpening()
+        guard projects.selection != nil else {
+            throw FixtureError.unavailable(projects.errorMessage ?? "fixture folder selection")
+        }
+    }
+
+    /// The QA fixture owns one synthetic folder. It does not create bookmarks
+    /// or provide authority to connect a user folder.
+    private struct FixtureFolderScope: SecurityScopedBookmarking {
+        let folder: URL
+        func start(_ url: URL) -> Bool { url == folder }
+        func stop(_ url: URL) {}
+        func createReadOnly(_ url: URL) throws -> Data { throw FixtureError.unavailable("saved fixture scope") }
+        func createReadWrite(_ url: URL) throws -> Data { throw FixtureError.unavailable("saved fixture scope") }
+        func resolve(_ data: Data) throws -> ProjectBookmarkResolution { throw FixtureError.unavailable("saved fixture scope") }
+    }
+
+    private func chat(_ title: String, in project: NativeChatProjectReference? = nil) async throws -> NativeChatThreadRecord {
+        if let existing = library.search(title).first(where: { $0.title == title && $0.project == project }) {
+            return existing
+        }
+        let thread = try await library.createThread(project: project)
+        return try await library.rename(threadID: thread.id, expectedRevision: thread.revision, title: title)
+    }
+
+    private func seedResponse(in thread: NativeChatThreadRecord, interrupted: Bool) async throws {
+        guard thread.executions.isEmpty else { return }
+        let provider = NativeLocalModelProvider(kind: .custom, providerId: "qa-local", modelId: NativeQAProfile.modelID,
+                                                baseUrl: "http://127.0.0.1:1/v1")
+        let owner = NativeChatRunOwner(paneID: UUID(), threadID: thread.id, selectionGeneration: 1,
+                                      requestID: UUID().uuidString)
+        try library.reserveRun(owner)
+        defer { library.releaseRun(owner) }
+        _ = try await library.beginExecution(prompt: "Give trail distances a consistent format in kilometres.",
+            userMessageID: UUID(), assistantMessageID: UUID(), provider: provider, owner: owner)
+        let body = """
+        Format the number when you show it, so the underlying distance remains numeric.
+
+        ```swift
+        func distanceLabel(_ distance: Double) -> String {
+            "\\(distance.formatted()) km"
+        }
+        ```
+        """
+        if interrupted {
+            _ = try library.admitResponseDelta(body, owner: owner)
+            _ = try await library.terminalizeExecution(owner: owner, status: .error, failureCode: .providerOutputIncomplete)
+        } else {
+            _ = try await library.completeExecution(text: body, finishReason: "synthetic", usage: nil, owner: owner)
+        }
+    }
+
+    private func waitForWindow(_ matches: (NSWindow) -> Bool) async throws -> NSWindow {
+        for _ in 0..<80 {
+            if let window = NSApp.windows.first(where: matches) { return window }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw FixtureError.unavailable("QA window")
+    }
+
+    private func capture(_ window: NSWindow, screen: Screen) async throws {
+        try await Task.sleep(for: .milliseconds(650))
+        guard let content = window.contentView else { throw FixtureError.unavailable("window pixels") }
+        let surface = content.superview ?? content
+        surface.layoutSubtreeIfNeeded()
+        surface.displayIfNeeded()
+        let bounds = surface.bounds
+        guard let bitmap = surface.bitmapImageRepForCachingDisplay(in: bounds) else { throw FixtureError.unavailable("window pixels") }
+        surface.cacheDisplay(in: bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw FixtureError.unavailable("window pixels") }
+        let appearance = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+        let target = NativeQAProfile.configuration.root.appendingPathComponent("\(screen.rawValue)-\(appearance).png")
+        try data.write(to: target, options: .withoutOverwriting)
+    }
+
+    private enum FixtureError: Error { case unavailable(String) }
+}
+#endif

@@ -61,6 +61,7 @@ struct FusionSettingsView: View {
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
     @AppStorage(NativeAppIcon.storageKey) private var appIcon = NativeAppIcon.galaxy
     @AppStorage(NativeSettingsTab.storageKey) private var selectedTab = NativeSettingsTab.models
+    @State private var settingsFilter = ""
     @State private var approvalSettings = NativeAgentApprovalSettings.shared
     @State private var showingKeyboardShortcuts = false
     @State private var titlebarInset: CGFloat = 0
@@ -71,13 +72,19 @@ struct FusionSettingsView: View {
         settingsContent.background { SettingsWindowBackground().frame(width: 0, height: 0) }
     }
 
+    private var visibleTab: NativeSettingsTab {
+        NativeSettingsTab.availableTabs.contains(selectedTab) ? selectedTab : .models
+    }
+
     private var settingsContent: some View {
-        VStack(spacing: 0) {
-            SettingsTabBar(selection: $selectedTab)
-                .padding(.horizontal, Spectrum.Space.lg)
-                .frame(height: Spectrum.Metric.header)
+        HStack(alignment: .top, spacing: 0) {
+            SettingsNavigation(selection: visibleTab, filter: $settingsFilter) { selectedTab = $0 }
+            Rectangle()
+                .fill(Spectrum.separator)
+                .frame(width: 1)
+                .accessibilityHidden(true)
             selectedContent
-                .contentMargins(.horizontal, Spectrum.Space.xl, for: .scrollContent)
+                .contentMargins(.horizontal, Spectrum.Space.lg, for: .scrollContent)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .padding(.top, titlebarInset)
@@ -95,6 +102,7 @@ struct FusionSettingsView: View {
         .toolbarBackground(.hidden, for: .windowToolbar)
         .onChange(of: workspaceRouter?.requestedSettingsTab, initial: true) { _, _ in
             if let tab = workspaceRouter?.consumeSettingsTab(), NativeSettingsTab.availableTabs.contains(tab) {
+                settingsFilter = ""
                 selectedTab = tab
             }
         }
@@ -103,7 +111,7 @@ struct FusionSettingsView: View {
     }
 
     @ViewBuilder private var selectedContent: some View {
-        switch selectedTab {
+        switch visibleTab {
         case .models:
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
             ModelsSettingsView(showsSubscriptionAccounts: false)
@@ -181,18 +189,22 @@ struct FusionSettingsView: View {
                     if showingKeyboardShortcuts {
                         Text("Shortcuts act on the focused chat or workspace. Unavailable actions stay disabled.")
                             .foregroundStyle(.secondary)
-                        shortcutGuideRow("Send message", keys: "Return in composer · ⌘Return in focused chat",
+                        shortcutGuideRow("Send message", keys: "\(WorkspaceShortcut.composerSend.hint) in composer · \(WorkspaceShortcut.send.hint) in focused chat",
                                          id: "send")
-                        shortcutGuideRow("New line", keys: "⇧Return in composer", id: "newline")
-                        shortcutGuideRow("Command Deck", keys: "⇧⌘K", id: "commandDeck")
-                        shortcutGuideRow("Save current file", keys: "⌘S", id: "save")
-                        shortcutGuideRow("New chat", keys: "⌘N", id: "newChat")
-                        shortcutGuideRow("Open project", keys: "⌘O", id: "openProject")
-                        shortcutGuideRow("Quick Open", keys: "⌘P", id: "quickOpen")
-                        shortcutGuideRow("Find in document", keys: "⌘F", id: "find")
-                        shortcutGuideRow("Go to line", keys: "⌃G", id: "goToLine")
-                        shortcutGuideRow("Focus next pane", keys: "⌥⌘]", id: "nextPane")
-                        shortcutGuideRow("Focus previous pane", keys: "⌥⌘[", id: "previousPane")
+                        shortcutGuideRow("New line", keys: "\(WorkspaceShortcut.composerNewline.hint) in composer", id: "newline")
+                        shortcutGuideRow("Command Deck", keys: WorkspaceShortcut.commandDeck.hint, id: "commandDeck")
+                        shortcutGuideRow("Save current file", keys: WorkspaceShortcut.save.hint, id: "save")
+                        shortcutGuideRow("New chat", keys: WorkspaceShortcut.newChat.hint, id: "newChat")
+                        shortcutGuideRow("Open project", keys: WorkspaceShortcut.openProject.hint, id: "openProject")
+                        shortcutGuideRow("Quick Open", keys: WorkspaceShortcut.quickOpen.hint, id: "quickOpen")
+                        shortcutGuideRow("Find in document", keys: WorkspaceShortcut.find.hint, id: "find")
+                        shortcutGuideRow("Go to line", keys: WorkspaceShortcut.goToLine.hint, id: "goToLine")
+                        shortcutGuideRow("Focus next pane", keys: WorkspaceShortcut.nextPane.hint, id: "nextPane")
+                        shortcutGuideRow("Focus previous pane", keys: WorkspaceShortcut.previousPane.hint, id: "previousPane")
+                        shortcutGuideRow("Choose model", keys: WorkspaceShortcut.chooseModel.hint, id: "chooseModel")
+                        shortcutGuideRow("Open project tools", keys: WorkspaceShortcut.projectTools.hint, id: "projectTools")
+                        shortcutGuideRow("Previous node in Galaxy", keys: WorkspaceShortcut.galaxyPrevious.hint, id: "galaxyPrevious")
+                        shortcutGuideRow("Next node in Galaxy", keys: WorkspaceShortcut.galaxyNext.hint, id: "galaxyNext")
                     }
                 }
                 Section("App icon") {
@@ -352,41 +364,152 @@ private struct NativeNotificationsSettingsView: View {
     }
 }
 
-private struct SettingsTabBar: NSViewRepresentable {
-    @Binding var selection: NativeSettingsTab
+private struct SettingsNavigation: View {
+    let selection: NativeSettingsTab
+    @Binding var filter: String
+    let select: (NativeSettingsTab) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: NativeSettingsTab.availableTabs.map(\.title),
-            trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.selectTab(_:)))
-        control.segmentDistribution = .fill
-        control.selectedSegmentBezelColor = NSColor(Spectrum.accent)
-        control.setAccessibilityLabel("Settings section")
-        return control
+    private struct Group {
+        let title: String
+        let tabs: [NativeSettingsTab]
     }
 
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.selection = $selection
-        let index = NativeSettingsTab.availableTabs.firstIndex(of: selection) ?? -1
-        if control.selectedSegment != index { control.selectedSegment = index }
+    private static let groups = [
+        Group(title: "Model connections and usage", tabs: [.models, .usage]),
+        Group(title: "Workspace and tools", tabs: [.agentAccess, .extensions, .folderAccess, .terminal, .connectedServers]),
+        Group(title: "Account and sync", tabs: [.account]),
+        Group(title: "App preferences", tabs: [.general, .notifications, .diagnostics]),
+    ]
+
+    private var matchingGroups: [Group] {
+        let terms = filter.split(whereSeparator: \.isWhitespace)
+        return Self.groups.compactMap { group in
+            let tabs = group.tabs.filter { tab in
+                guard NativeSettingsTab.availableTabs.contains(tab) else { return false }
+                let keywords = "\(tab.title) \(tab.searchTerms)"
+                return terms.allSatisfy { keywords.localizedStandardContains(String($0)) }
+            }
+            return tabs.isEmpty ? nil : Group(title: group.title, tabs: tabs)
+        }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        var size = nsView.intrinsicContentSize
-        if let width = proposal.width, width.isFinite { size.width = width }
-        return size
+    var body: some View {
+        let groups = matchingGroups
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Spectrum.Space.sm) {
+                TextField("Filter settings", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel("Filter settings")
+                    .accessibilityIdentifier("settings.navigation.filter")
+                    .onSubmit {
+                        if !filter.isEmpty, let first = groups.first?.tabs.first { select(first) }
+                    }
+                    .onKeyPress(.escape) {
+                        guard !filter.isEmpty else { return .ignored }
+                        filter = ""
+                        return .handled
+                    }
+                if !filter.isEmpty {
+                    Button("Clear settings filter", systemImage: "xmark.circle.fill") { filter = "" }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityLabel("Clear settings filter")
+                        .accessibilityIdentifier("settings.navigation.clearFilter")
+                }
+            }
+            .padding(.horizontal, Spectrum.Space.lg)
+            .padding(.top, Spectrum.Space.md)
+            .padding(.bottom, Spectrum.Space.sm)
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+                    if groups.isEmpty {
+                        Text("No matching settings")
+                            .font(.callout)
+                            .foregroundStyle(Spectrum.secondary)
+                            .padding(Spectrum.Space.sm)
+                    }
+                    ForEach(groups, id: \.title) { group in
+                        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                            Text(group.title)
+                                .font(.system(size: Spectrum.TypeSize.caption, weight: .semibold))
+                                .foregroundStyle(Spectrum.secondary)
+                                .padding(.leading, Spectrum.Space.sm)
+                                .accessibilityAddTraits(.isHeader)
+                            VStack(spacing: 0) {
+                                ForEach(group.tabs, id: \.self) { categoryRow($0) }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Spectrum.Space.sm)
+                .padding(.vertical, Spectrum.Space.xs)
+            }
+        }
+        .frame(width: 208)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(Spectrum.sidebar)
     }
 
-    @MainActor final class Coordinator: NSObject {
-        var selection: Binding<NativeSettingsTab>
+    private func categoryRow(_ tab: NativeSettingsTab) -> some View {
+        let isSelected = tab == selection
+        return Button { select(tab) } label: {
+            HStack(spacing: Spectrum.Space.sm) {
+                Image(systemName: tab.symbol)
+                    .frame(width: Spectrum.Metric.actionIcon)
+                    .accessibilityHidden(true)
+                Text(tab.title)
+            }
+            .font(.system(size: Spectrum.TypeSize.control, weight: isSelected ? .semibold : .regular))
+            .foregroundStyle(Spectrum.text)
+            .padding(.horizontal, Spectrum.Space.sm)
+            .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.control, alignment: .leading)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.sm).fill(Spectrum.selection)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tab.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("settings.navigation.\(tab.rawValue)")
+    }
+}
 
-        init(selection: Binding<NativeSettingsTab>) { self.selection = selection }
+private extension NativeSettingsTab {
+    var searchTerms: String {
+        switch self {
+        case .models: "model connections local API provider endpoint ChatGPT Claude Codex Ollama"
+        case .usage: "limits requests tokens credits"
+        case .account: "sync sign in server sharing hosted citations"
+        case .agentAccess: "approval permissions"
+        case .extensions: "skills tools workflows"
+        case .folderAccess: "folders directory project permissions"
+        case .terminal: "shell command setup"
+        case .connectedServers: "server remote SSH hosts"
+        case .notifications: "permissions alerts approvals replies"
+        case .diagnostics: "CLI compatibility workspace rejections"
+        case .general: "app preferences appearance theme icon chat keyboard shortcuts browser updates version"
+        }
+    }
 
-        @objc func selectTab(_ control: NSSegmentedControl) {
-            let tabs = NativeSettingsTab.availableTabs
-            guard tabs.indices.contains(control.selectedSegment) else { return }
-            selection.wrappedValue = tabs[control.selectedSegment]
+    var symbol: String {
+        switch self {
+        case .models: "cpu"
+        case .usage: "chart.bar"
+        case .account: "person.crop.circle"
+        case .agentAccess: "hand.raised"
+        case .extensions: "puzzlepiece.extension"
+        case .folderAccess: "folder"
+        case .terminal: "terminal"
+        case .connectedServers: "server.rack"
+        case .notifications: "bell"
+        case .diagnostics: "stethoscope"
+        case .general: "gearshape"
         }
     }
 }

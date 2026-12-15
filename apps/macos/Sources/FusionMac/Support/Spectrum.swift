@@ -79,6 +79,7 @@ enum Spectrum {
     static let body = text
     static let secondary = adaptive(light: 0x5d5d5d, dark: 0xafafaf)
     static let tertiary = adaptive(light: 0x8f8f8f, dark: 0x8f8f8f)
+    static let subtleText = adaptive(light: 0x686868, dark: 0x8f8f8f)
     static let workDisclosure = adaptive(light: 0x737373, dark: 0x8f8f8f)
     static let edge = adaptive(light: 0x686868, dark: 0x8f8f8f)
     static let focus = adaptive(light: 0x0757aa, dark: 0x339cff)

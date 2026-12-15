@@ -60,13 +60,19 @@ struct ChatUnfinishedResponseView: View {
                             .accessibilityHint("Sends Continue as a new turn with the saved partial answer as context.")
                     }
                     Button("Retry", systemImage: "arrow.clockwise", action: retry)
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(ChatAnswerActionStyle())
+                        .buttonStyle(.borderless)
+                        .font(.caption)
                         .focusable()
-                        .help("Retry")
                         .disabled(!retryIsEnabled)
                         .accessibilityHint("Retries the same message in this chat. Previous attempts remain available above the response.")
                 }
+            }
+            if let hint = presentation.recoveryActionHint(retryIsEnabled: retryIsEnabled,
+                                                         continueIsEnabled: continueIsEnabled) {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Text("\(presentation.providerText) · \(presentation.modelText)")
                 .font(.caption)

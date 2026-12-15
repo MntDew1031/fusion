@@ -36,6 +36,11 @@ struct ChatUnfinishedResponsePresentation: Equatable, Sendable {
         }
     }
 
+    func recoveryActionHint(retryIsEnabled: Bool, continueIsEnabled: Bool) -> String? {
+        guard isRetryEligible && offersContinue && retryIsEnabled && continueIsEnabled else { return nil }
+        return "Continue uses your partial answer. Retry starts the request again."
+    }
+
     var detail: String {
         var parts: [String] = []
         if isInherited { parts.append("Unfinished answer from the original chat.") }

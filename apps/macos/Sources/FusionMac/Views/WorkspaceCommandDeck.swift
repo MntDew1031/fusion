@@ -3,7 +3,7 @@ import SwiftUI
 
 struct WorkspaceDeckAction: Identifiable {
     let title: String
-    var shortcut: String? = nil
+    var shortcut: WorkspaceShortcut? = nil
     var isEnabled = true
     let run: @MainActor () -> Void
     var id: String { title }
@@ -11,7 +11,7 @@ struct WorkspaceDeckAction: Identifiable {
     static func matches(_ actions: [Self], query: String) -> [Self] {
         let terms = query.split(whereSeparator: \.isWhitespace)
         return actions.filter { action in
-            let description = [action.title, action.shortcut].compactMap { $0 }.joined(separator: " ")
+            let description = [action.title, action.shortcut?.hint].compactMap { $0 }.joined(separator: " ")
             return terms.allSatisfy { description.localizedCaseInsensitiveContains(String($0)) }
         }
     }
@@ -111,7 +111,7 @@ struct WorkspaceCommandDeckView: View {
                                 Text(action.title)
                                 Spacer()
                                 if let shortcut = action.shortcut {
-                                    Text(shortcut).font(.callout.monospaced()).foregroundStyle(.secondary)
+                                    Text(shortcut.hint).font(.callout.monospaced()).foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 3)
@@ -129,7 +129,14 @@ struct WorkspaceCommandDeckView: View {
         }
         .padding(16)
         .frame(width: 460, height: 410)
-        .task { searchFocused = true }
+        .task {
+            searchFocused = true
+#if FUSION_VISUAL_QA_PROFILE
+            if ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] == "shortcuts" {
+                query = WorkspaceShortcut.chooseModel.hint
+            }
+#endif
+        }
     }
 
     private func move(by direction: Int) {

@@ -25,12 +25,10 @@ struct SidebarView: View {
     @State private var topPadding: CGFloat = 0
 
     @State private var collapsedProjects: Set<String> = []
-    @State private var hoveredProject: String?
     @State private var hoveredChat: UUID?
     @State private var isSearching = false
     @State private var portability: ChatPortabilityView.Request?
     @State private var showingLocalChatTrash = false
-    @FocusState private var focusedProjectCompose: String?
     @FocusState private var focusedChatAction: UUID?
     @FocusState private var searchFocused: Bool
 
@@ -205,6 +203,8 @@ struct SidebarView: View {
                         .frame(width: 260)
                         .onAppear { searchFocused = true }
                     }
+                    .accessibilityLabel("Search chats")
+                    .accessibilityIdentifier("sidebar.searchChats")
                     .help("Search recent chats")
                 Button("Select chats", systemImage: "checklist") { workspace.beginChatSelection() }
                     .labelStyle(.iconOnly).buttonStyle(.plain)
@@ -269,7 +269,6 @@ struct SidebarView: View {
     }
 
     private func projectRow(_ group: NativeChatProjectGroup) -> some View {
-        let showCompose = hoveredProject == group.id || focusedProjectCompose == group.id
         let expanded = !collapsedProjects.contains(group.id)
         let isCurrent = workspace.selectedChatProject?.key == group.id
         return HStack(spacing: Spectrum.Space.xs) {
@@ -278,13 +277,16 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: Spectrum.Space.sm) {
                     HStack(spacing: Spectrum.Space.sm) {
-                        Image(systemName: ProjectFileOrigin.thisMac.icon)
+                        Image(systemName: isCurrent ? "folder.fill" : ProjectFileOrigin.thisMac.icon)
                             .frame(width: 14)
+                            .foregroundStyle(isCurrent ? Spectrum.accent : Spectrum.secondary)
                         Text(group.project.displayName)
+                            .fontWeight(isCurrent ? .semibold : .regular)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
+                    .foregroundStyle(Spectrum.text)
                     .font(.system(size: Spectrum.TypeSize.control))
-                    .lineLimit(1)
                     Spacer(minLength: 0)
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: Spectrum.TypeSize.caption))
@@ -298,20 +300,18 @@ struct SidebarView: View {
             .accessibilityValue(isCurrent
                 ? (expanded ? "Current project, expanded" : "Current project, collapsed")
                 : (expanded ? "Expanded" : "Collapsed"))
-            .help(ProjectFileOrigin.thisMac.detail)
-            Button {
-                workspace.createChat(in: group.project)
-            } label: {
+            .accessibilityIdentifier("sidebar.project.\(group.id)")
+            .help("\(group.project.displayName)\n\(ProjectFileOrigin.thisMac.detail)")
+            Button { workspace.createChat(in: group.project) } label: {
                 Image(systemName: "square.and.pencil")
-                    .foregroundStyle(Spectrum.secondary)
-                    .opacity(showCompose ? 1 : 0)
+                    .foregroundStyle(Spectrum.subtleText)
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .focused($focusedProjectCompose, equals: group.id)
             .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
             .accessibilityLabel("New chat in \(group.project.displayName)")
+            .accessibilityIdentifier("sidebar.projectCompose.\(group.id)")
             .help("New chat in \(group.project.displayName)")
         }
         .padding(.horizontal, Spectrum.Space.sm)
@@ -327,10 +327,6 @@ struct SidebarView: View {
             }
         }
         .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering { hoveredProject = group.id }
-            else if hoveredProject == group.id { hoveredProject = nil }
-        }
         .contextMenu {
             Button("New chat in \(group.project.displayName)", systemImage: "square.and.pencil") {
                 workspace.createChat(in: group.project)
@@ -340,22 +336,48 @@ struct SidebarView: View {
         .sidebarListRow()
     }
 
-    private func sectionLabel(_ title: String) -> some View {
-        Text(title)
-            .foregroundStyle(Spectrum.tertiary)
-            .font(.system(size: Spectrum.TypeSize.control))
-            .padding(.leading, Spectrum.Space.sm)
-            .padding(.top, Spectrum.Space.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: Spectrum.Metric.sidebarSectionHeight)
-            .accessibilityAddTraits(.isHeader)
-            .sidebarListRow()
+    private func sectionLabel(_ title: String, showsChatActions: Bool = false) -> some View {
+        HStack {
+            Text(title)
+                .foregroundStyle(Spectrum.subtleText)
+                .font(.system(size: Spectrum.TypeSize.control))
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if showsChatActions { chatSectionActions }
+        }
+        .padding(.horizontal, Spectrum.Space.sm)
+        .padding(.top, Spectrum.Space.sm)
+        .frame(height: Spectrum.Metric.sidebarSectionHeight)
+        .sidebarListRow()
     }
 
-    private func folderOrImportRow(_ title: String, symbol: String,
-                                   disabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
+    private var chatSectionActions: some View {
+        Menu {
+            if !workspace.showsArchivedChats {
+                Button("Import chat…", systemImage: "square.and.arrow.down") { portability = .restore }
+                    .disabled(!chats.canMutate)
+            }
+            if chats.usesFolderStorage {
+                Button("Local Chat Trash…", systemImage: "trash") { showingLocalChatTrash = true }
+                    .disabled(!chats.isReady)
+                    .accessibilityIdentifier("chat.localTrash.open")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundStyle(Spectrum.subtleText)
+                .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Chats")
+        .accessibilityIdentifier("sidebar.chatLibraryActions")
+        .help("Chats")
+    }
+
+    private var openFolderRow: some View {
+        Button { workspace.openProject() } label: {
+            Label("Open folder…", systemImage: "folder.badge.plus")
                 .font(.system(size: Spectrum.TypeSize.control))
                 .padding(.horizontal, Spectrum.Space.sm)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -363,7 +385,7 @@ struct SidebarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(disabled)
+        .disabled(workspace.projects?.canChooseFolder != true)
         .sidebarListRow()
     }
 
@@ -406,8 +428,6 @@ struct SidebarView: View {
             .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
             railButton("Chats", symbol: NavigationDestination.chat.symbol,
                        selected: workspace.destination == .chat) { workspace.select(.chat) }
-            railButton("Search", symbol: "magnifyingglass", selected: isSearching) { isSearching = true }
-                .disabled(!workspace.canUseChatLibrary)
             railButton("Memory Galaxy", symbol: NavigationDestination.memory.symbol,
                        selected: workspace.destination == .memory) { workspace.select(.memory) }
             Spacer(minLength: 0)
@@ -475,10 +495,7 @@ struct SidebarView: View {
                     }
                     if !workspace.showsArchivedChats {
                         sectionLabel("Projects")
-                        folderOrImportRow("Open folder…", symbol: "folder.badge.plus",
-                                          disabled: workspace.projects?.canChooseFolder != true) {
-                            workspace.openProject()
-                        }
+                        openFolderRow
                         ForEach(projectGroups) { group in
                             projectRow(group)
                             if !collapsedProjects.contains(group.id) {
@@ -489,7 +506,8 @@ struct SidebarView: View {
                             }
                         }
                     }
-                    sectionLabel(workspace.showsArchivedChats ? "Archived" : "Chats")
+                    sectionLabel(workspace.showsArchivedChats ? "Archived" : "Chats",
+                                 showsChatActions: !workspace.showsArchivedChats || chats.usesFolderStorage)
                     if workspace.isSearchingArchivedChats {
                         Label("Searching archived messages…", systemImage: "magnifyingglass")
                             .font(.caption).foregroundStyle(Spectrum.secondary)
@@ -519,13 +537,6 @@ struct SidebarView: View {
                         }
                     } else {
                         ForEach(unassignedChats) { thread in chatRow(thread) }
-                        folderOrImportRow("Import chat…", symbol: "square.and.arrow.down",
-                                          disabled: !chats.canMutate) { portability = .restore }
-                    }
-                    if chats.usesFolderStorage {
-                        folderOrImportRow("Local Chat Trash…", symbol: "trash",
-                                          disabled: !chats.isReady) { showingLocalChatTrash = true }
-                            .accessibilityIdentifier("chat.localTrash.open")
                     }
                 }
                 .listStyle(.plain)

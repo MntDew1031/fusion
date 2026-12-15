@@ -329,6 +329,9 @@ struct NativeSetupGuideAutomaticPresentation: ViewModifier {
     }
 
     private func offerIfReady() {
+#if FUSION_VISUAL_QA_PROFILE
+        if ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] != nil { return }
+#endif
         guard models.isLoaded, device.claimSetupGuideAutomaticOffer() else { return }
         if !models.hasSavedModelConnection { openWindow(id: NativeSetupGuideView.windowID) }
     }

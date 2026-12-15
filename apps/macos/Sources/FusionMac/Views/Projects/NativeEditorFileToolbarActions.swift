@@ -14,7 +14,7 @@ struct NativeEditorFileToolbarActions: View {
                 workspace.recordKeyboardFocus(pane.paneID)
                 buffer.session.showFind()
             }
-            .labelStyle(.iconOnly).help("Find in this document (⌘F)")
+            .labelStyle(.iconOnly).help("Find in this document (\(WorkspaceShortcut.find.hint))")
             .focused($focused, equals: .find)
             Button("Format Document", systemImage: "text.alignleft") {
                 workspace.formatFocusedDocument(paneID: pane.paneID, bufferID: buffer.id)
@@ -22,7 +22,7 @@ struct NativeEditorFileToolbarActions: View {
             .labelStyle(.iconOnly)
             .focused($focused, equals: .format)
             .disabled(formatUnavailableReason != nil)
-            .help(formatUnavailableReason ?? "Format this document without AI (⇧⌥F)")
+            .help(formatUnavailableReason ?? "Format this document without AI (\(WorkspaceShortcut.format.hint))")
             let chatTarget = workspace.projectChatContextTarget
             Button("Ask about selection", systemImage: "text.quote") {
                 guard workspace.canChangeCodeCanvas(paneID: pane.paneID),

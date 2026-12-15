@@ -19,7 +19,7 @@ struct WorkspaceSidebarCommands: Commands {
             Button(Self.title(for: visibility?.wrappedValue)) {
                 if let visibility { Self.toggle(visibility) }
             }
-            .keyboardShortcut("s", modifiers: [.control, .command])
+            .keyboardShortcut(WorkspaceShortcut.sidebar.binding)
             .disabled(visibility == nil)
         }
     }
