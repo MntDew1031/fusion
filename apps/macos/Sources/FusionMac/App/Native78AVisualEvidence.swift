@@ -40,6 +40,20 @@ struct Native78AVisualEvidence: ViewModifier {
             return
         }
 
+        if screen == .shortcuts {
+            let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
+            let deck = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 410), styleMask: [.titled],
+                               backing: .buffered, defer: false)
+            deck.title = "Command Deck"
+            deck.appearance = window.effectiveAppearance
+            deck.contentViewController = NSHostingController(rootView:
+                WorkspaceCommandDeckView(actions: actions, select: { _ in }, cancel: {}))
+            deck.orderFront(nil)
+            defer { deck.orderOut(nil) }
+            try await capture(deck, screen: screen)
+            return
+        }
+
         for _ in 0..<80 where !workspace.canUseChatLibrary {
             try await Task.sleep(for: .milliseconds(100))
         }
@@ -79,14 +93,7 @@ struct Native78AVisualEvidence: ViewModifier {
             await opening.value
             guard workspace.sideChat != nil else { throw FixtureError.unavailable("side chat presentation") }
         }
-        if screen == .shortcuts {
-            let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
-            workspace.presentCommandDeck(actions: actions)
-            let sheet = try await waitForWindow { $0 === window.attachedSheet }
-            try await capture(sheet, screen: screen)
-        } else {
-            try await capture(window, screen: screen)
-        }
+        try await capture(window, screen: screen)
     }
 
     private func selectFixtureFolder(_ folder: URL, below fixtureRoot: URL) async throws {
@@ -119,7 +126,11 @@ struct Native78AVisualEvidence: ViewModifier {
 
     private func chat(_ title: String, in project: NativeChatProjectReference? = nil) async throws -> NativeChatThreadRecord {
         if let existing = library.search(title).first(where: { $0.title == title && $0.project == project }) {
-            return existing
+            try await library.hydrateFolderThread(existing.id)
+            guard let hydrated = library.thread(id: existing.id) else {
+                throw FixtureError.unavailable("saved fixture chat")
+            }
+            return hydrated
         }
         let thread = try await library.createThread(project: project)
         return try await library.rename(threadID: thread.id, expectedRevision: thread.revision, title: title)
