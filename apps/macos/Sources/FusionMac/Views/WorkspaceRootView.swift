@@ -552,23 +552,20 @@ struct WorkspaceRootView: View {
     }
 
     private var toolsAreVisible: Bool {
-        workspace.layout.isWorkPanelVisible || workspace.isNewTabPagePresented || workspace.isPanelGalaxyPresented ||
-            workspace.isPanelSideChatPresented ||
+        workspace.isWorkPanelShown || workspace.isNewTabPagePresented || workspace.isPanelGalaxyPresented ||
             (!workspace.isSummaryPanelCollapsed && ConversationSummaryCard.canShowInWorkPanel(workspace: workspace))
     }
 
     private func toggleTools() {
         guard canUseToolbarTools else { return }
         if toolsAreVisible {
+            workspace.setPanelCollapsed(true)
             workspace.setNewTabPagePresented(false)
             workspace.setPanelGalaxyPresented(false)
-            workspace.setPanelSideChatPresented(false)
             if workspace.layout.workTabs.isEmpty {
                 workspace.setSummaryPanelCollapsed(true)
-            } else {
-                workspace.setPanelCollapsed(true)
             }
-        } else if !workspace.layout.workTabs.isEmpty {
+        } else if workspace.canToggleWorkPanel {
             workspace.setPanelCollapsed(false)
         } else if ConversationSummaryCard.canShowInWorkPanel(workspace: workspace) {
             workspace.setSummaryPanelCollapsed(false)

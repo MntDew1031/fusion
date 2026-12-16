@@ -241,6 +241,7 @@ final class WorkspaceStore {
     private(set) var isNewTabPagePresented = false
     private(set) var isPanelGalaxyPresented = false
     private(set) var isPanelSideChatPresented = false
+    private var sideChatHiddenWithWorkPanel = false
     private(set) var isSummaryPanelCollapsed = false
     private var gitChangesVisiblePaneIDs: Set<UUID> = []
     func requestNewWorkTab() {
@@ -272,6 +273,7 @@ final class WorkspaceStore {
         revokeHiddenBrowserAccess()
     }
     func setPanelSideChatPresented(_ presented: Bool) {
+        if presented { sideChatHiddenWithWorkPanel = false }
         guard isPanelSideChatPresented != presented else { return }
         isPanelSideChatPresented = presented
         revokeHiddenBrowserAccess()
@@ -3366,6 +3368,7 @@ final class WorkspaceStore {
     @discardableResult
     func closeSideChat() -> Task<Void, Never>? {
         guard !sideChatKeeping else { return nil }
+        sideChatHiddenWithWorkPanel = false
         setPanelSideChatPresented(false)
         sideChatOpenID = nil
         let opening = sideChatOpening
@@ -4119,17 +4122,33 @@ final class WorkspaceStore {
         focus(id, reportingWorkPanelFailure: true)
     }
 
+    var isWorkPanelShown: Bool { layout.isWorkPanelVisible || isPanelSideChatPresented }
+    var canToggleWorkPanel: Bool { canInteractWithWorkPanel && (!layout.workTabs.isEmpty || sideChat != nil) }
+
     func setPanelCollapsed(_ collapsed: Bool) {
-        guard !layout.workTabs.isEmpty, layout.workPanel.isPanelCollapsed != collapsed,
+        let changesWorkTabs = !layout.workTabs.isEmpty && layout.workPanel.isPanelCollapsed != collapsed
+        let hidesSideChat = collapsed && isPanelSideChatPresented
+        let restoresSideChat = !collapsed && sideChat != nil && !isPanelSideChatPresented &&
+            (sideChatHiddenWithWorkPanel || layout.workTabs.isEmpty)
+        guard changesWorkTabs || hidesSideChat || restoresSideChat,
               admitWorkPanelChange(reportingFailure: true) else { return }
         do {
-            try layout.setWorkPanelCollapsed(collapsed)
+            if changesWorkTabs { try layout.setWorkPanelCollapsed(collapsed) }
             if collapsed {
                 setNewTabPagePresented(false)
                 setPanelGalaxyPresented(false)
+                if hidesSideChat {
+                    sideChatHiddenWithWorkPanel = true
+                    setPanelSideChatPresented(false)
+                    if layout.workTabs.isEmpty { setSummaryPanelCollapsed(true) }
+                }
                 focus(layout.workPanel.primaryPaneID)
+            } else if restoresSideChat, let parentPaneID = sideChat?.parentPaneID {
+                focus(parentPaneID)
+                if isPaneVisible(parentPaneID) { setPanelSideChatPresented(true) }
+            } else if let selected = layout.workPanel.selectedTabID {
+                focus(selected)
             }
-            else if let selected = layout.workPanel.selectedTabID { focus(selected) }
         } catch { errorMessage = error.localizedDescription }
     }
 

@@ -172,11 +172,20 @@ struct NativeMemoryVaultDestinationView: View {
     @State private var showingSwitchConfirmation = false
     @State private var firstNoteRecord: NativeMemoryGalaxyBookmarks.Record?
 
-    private enum Mode: String, CaseIterable { case vault = "Vault", galaxy = "Galaxy" }
+    private enum Mode: String, CaseIterable {
+        case vault = "Vault", galaxy = "Galaxy"
+
+        var hint: String {
+            switch self {
+            case .vault: "Your Markdown notes"
+            case .galaxy: "Connections between notes"
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            VStack(alignment: .leading, spacing: 4) {
                 Picker("Memory view", selection: Binding(get: { mode }, set: { next in
                     guard mode != .vault || editorState.canLeaveVault else { return }
                     if editorState.hasDraft && next == .galaxy { showingSwitchConfirmation = true }
@@ -190,16 +199,22 @@ struct NativeMemoryVaultDestinationView: View {
                 .disabled(mode == .vault && !editorState.canLeaveVault)
                 .frame(maxWidth: 240)
                 .accessibilityIdentifier("fusion.memory.mode")
-                Spacer()
+                Text(mode.hint)
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+                    .lineLimit(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12).padding(.vertical, 8)
             .background(Spectrum.rail)
             Divider()
             ZStack(alignment: .topLeading) {
-                if mode == .vault {
-                    NativeMemoryVaultView(profileID: profileID, bookmarks: bookmarks, editorState: editorState,
-                        firstNoteRecord: $firstNoteRecord)
-                }
+                // Preserve the editor and explorer scroll views when presenting Galaxy.
+                NativeMemoryVaultView(profileID: profileID, bookmarks: bookmarks, editorState: editorState,
+                    firstNoteRecord: $firstNoteRecord, isActive: mode == .vault)
+                    .opacity(mode == .vault ? 1 : 0)
+                    .allowsHitTesting(mode == .vault)
+                    .accessibilityHidden(mode != .vault)
                 if hasOpenedGalaxy {
                     NativeMemoryGalaxyContainer(profileID: profileID, windowID: windowID,
                         budget: budget, bookmarks: bookmarks, isActive: mode == .galaxy,
@@ -228,6 +243,14 @@ struct NativeMemoryVaultDestinationView: View {
         .onChange(of: editorState.citationRequest, initial: true) { _, request in
             if request != nil { mode = .vault }
         }
+#if FUSION_VISUAL_QA_PROFILE
+        .onAppear {
+            if ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] == "memory-galaxy",
+               editorState.canLeaveVault, !editorState.hasDraft {
+                selectMode(.galaxy)
+            }
+        }
+#endif
         .alert("Discard unsaved changes?", isPresented: $showingSwitchConfirmation) {
             Button("Keep editing", role: .cancel) {}
             Button("Discard changes", role: .destructive) {
@@ -250,6 +273,7 @@ struct NativeMemoryVaultView: View {
     @State private var bookmarks: NativeMemoryGalaxyBookmarks
     @State private var access: NativeMemoryVaultAccess
     let editorState: NativeMemoryVaultEditorState
+    let isActive: Bool
     @Binding private var firstNoteRecord: NativeMemoryGalaxyBookmarks.Record?
     private var vault: NativeMemoryVault? { editorState.vault }
     private var entries: [NativeMemoryVault.Entry] { editorState.entries }
@@ -301,6 +325,9 @@ struct NativeMemoryVaultView: View {
     @State private var registrationID: UUID?
     @State private var participantID = UUID()
     @State private var quitOwner = NSObject()
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable { case search, note, strandedDraft }
 
     private enum Action {
         case note(String), folder(String), rename(String), move(String)
@@ -316,10 +343,11 @@ struct NativeMemoryVaultView: View {
 
     init(profileID: LocalProfileID, bookmarks: NativeMemoryGalaxyBookmarks,
          editorState: NativeMemoryVaultEditorState,
-         firstNoteRecord: Binding<NativeMemoryGalaxyBookmarks.Record?>) {
+         firstNoteRecord: Binding<NativeMemoryGalaxyBookmarks.Record?>, isActive: Bool) {
         self.profileID = profileID
         _firstNoteRecord = firstNoteRecord
         self.editorState = editorState
+        self.isActive = isActive
         _bookmarks = State(initialValue: bookmarks)
         _access = State(initialValue: NativeMemoryVaultAccess(bookmarks: bookmarks))
     }
@@ -394,7 +422,7 @@ struct NativeMemoryVaultView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12).padding(.vertical, 8)
-            } else {
+            } else if isActive {
                 NativeVaultSyncPanel(profile: profileID, vault: vault, bookmarks: bookmarks,
                                      canChangeVault: { !hasDraft && !isFrozen && !isWorking }) {
                     if let vault { try? await refresh(vault) }
@@ -442,6 +470,7 @@ struct NativeMemoryVaultView: View {
                         .foregroundStyle(Spectrum.warning)
                     TextEditor(text: Binding(get: { strandedDraft }, set: { self.strandedDraft = $0 }))
                         .font(.system(.body, design: .monospaced)).frame(height: 90)
+                        .focused($focusedField, equals: .strandedDraft)
                         .accessibilityLabel("Unsaved text from previous vault")
                     HStack {
                         Button("Copy text") {
@@ -461,7 +490,7 @@ struct NativeMemoryVaultView: View {
             } else if vault == nil {
                 ContentUnavailableView("No writable vault chosen",
                     systemImage: "folder.badge.questionmark",
-                    description: Text("Choose a local folder for Shared, Workspaces, Handoffs and Memory Galaxy."))
+                    description: Text("Choose a local folder for Shared, Workspaces, Handoffs and Galaxy."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Button("Choose vault…", action: chooseVault)
                     .help("Choose a Memory vault folder")
@@ -475,15 +504,12 @@ struct NativeMemoryVaultView: View {
             }
         }
         .background(Spectrum.canvas)
-        .disabled(quitCoordinator.isQuitting || isFrozen)
+        .disabled(!isActive || quitCoordinator.isQuitting || isFrozen)
         .accessibilityIdentifier("fusion.memory.vault")
-        .onAppear(perform: registerQuit)
-        .onDisappear {
-            if let chooseIntent { bookmarks.invalidateIntent(chooseIntent, profile: profileID) }
-            isChoosingVault = false
-            if let registrationID { quitCoordinator.unregister(id: participantID, registrationID: registrationID) }
-            registrationID = nil
+        .onChange(of: isActive, initial: true) { _, active in
+            if active { registerQuit() } else { endPresentation() }
         }
+        .onDisappear(perform: endPresentation)
         .onChange(of: bookmarks.revisions[profileID]) { _, _ in
             errorMessage = nil; statusMessage = nil
             showingDiscard = false; showingConflict = false; showingRecovery = false
@@ -497,8 +523,11 @@ struct NativeMemoryVaultView: View {
             transferArchive = nil; transferSourceURLs = []; transferError = nil
             expanded = ["shared", "workspaces", "handoffs"]
         }
-        .task(id: [bookmarks.revisions[profileID] ?? 0, loadRetry]) { await loadVault() }
+        .task(id: isActive ? [bookmarks.revisions[profileID] ?? 0, loadRetry] : nil) {
+            if isActive { await loadVault() }
+        }
         .onChange(of: bookmarks.contentRevisions[profileID]) { _, _ in
+            guard isActive else { return }
             if isWorking { pendingContentRefresh = true } else { refreshKeepingEditor() }
         }
         .onChange(of: isWorking) { _, working in
@@ -510,13 +539,13 @@ struct NativeMemoryVaultView: View {
         .onChange(of: editorState.treeCapacityExceeded) { _, limited in
             if limited { searchQuery = ""; searchResults = []; pinContext = nil }
         }
-        .task(id: preloadWorkspace) {
-            guard let vault, !isPlainMarkdown else { return }
+        .task(id: isActive ? preloadWorkspace : nil) {
+            guard isActive, let vault, !isPlainMarkdown else { return }
             do { try await refreshPins(vault) }
             catch { if self.vault === vault, !Task.isCancelled { errorMessage = error.localizedDescription } }
         }
-        .task(id: searchQuery) { await findNotes(searchQuery) }
-        .task(id: selectedPath) { await refreshConnections(selectedPath) }
+        .task(id: isActive ? searchQuery : nil) { if isActive { await findNotes(searchQuery) } }
+        .task(id: isActive ? selectedPath : nil) { if isActive { await refreshConnections(selectedPath) } }
         .onChange(of: editorState.citationRequest, initial: true) { _, _ in openCitationIfReady() }
         .fileImporter(isPresented: Binding(get: { isChoosingVault }, set: { isChoosingVault = $0 }),
                       allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
@@ -591,10 +620,7 @@ struct NativeMemoryVaultView: View {
 
     private var headerTitle: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Label("Memory Vault", systemImage: "folder").font(.headline)
-                Text("Edit notes").font(.caption).foregroundStyle(Spectrum.secondary)
-            }
+            Label("Memory Vault", systemImage: "folder").font(.headline)
             if isWorking { ProgressView().controlSize(.small) }
         }
         .fixedSize(horizontal: true, vertical: false)
@@ -894,6 +920,7 @@ struct NativeMemoryVaultView: View {
         VStack(spacing: 0) {
             TextField(isPlainMarkdown ? "Find a note" : "Search memory", text: $searchQuery)
                 .textFieldStyle(.roundedBorder).padding(8)
+                .focused($focusedField, equals: .search)
                 .disabled(editorState.treeCapacityExceeded)
                 .accessibilityIdentifier("fusion.memory.vault.search")
             if !isPlainMarkdown { preloadControls }
@@ -1086,6 +1113,7 @@ struct NativeMemoryVaultView: View {
                     .font(.system(.body, design: .monospaced))
                     .scrollContentBackground(.hidden)
                     .padding(8)
+                    .focused($focusedField, equals: .note)
                     .disabled(isWorking)
                     .accessibilityLabel(selectedPath.lowercased().hasSuffix(".md") ? "Markdown editor" : "Plain text editor")
                     .accessibilityIdentifier("fusion.memory.vault.editor")
@@ -1279,7 +1307,7 @@ struct NativeMemoryVaultView: View {
     }
 
     private func openCitationIfReady() {
-        guard vault != nil, !hasDraft, !isWorking, let request = editorState.citationRequest,
+        guard isActive, vault != nil, !hasDraft, !isWorking, let request = editorState.citationRequest,
               request.receipt.permits(request.path, vaultID: bookmarks.record(profileID)?.id) else { return }
         editorState.citationRequest = nil
         open(request.path)
@@ -1501,6 +1529,23 @@ struct NativeMemoryVaultView: View {
         try editorState.requireCurrent(vault)
         let parts = movedPath.split(separator: "/")
         for index in 1..<parts.count { expanded.insert(parts.prefix(index).joined(separator: "/")) }
+    }
+
+    private func endPresentation() {
+        focusedField = nil
+        if let chooseIntent { bookmarks.invalidateIntent(chooseIntent, profile: profileID) }
+        chooseIntent = nil
+        isChoosingVault = false
+        if let registrationID { quitCoordinator.unregister(id: participantID, registrationID: registrationID) }
+        registrationID = nil
+        showingRecovery = false
+        showingTransfer = false
+        showingHistory = false
+        showingConflict = false
+        showingDiscard = false
+        pendingSelection = nil
+        pendingAction = nil
+        pendingDelete = nil
     }
 
     private func registerQuit() {

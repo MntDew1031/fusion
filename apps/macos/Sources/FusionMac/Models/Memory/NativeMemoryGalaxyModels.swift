@@ -13,12 +13,12 @@ enum NativeMemoryGalaxyError: String, Error, Sendable {
         case .unsafeRoot: "This folder cannot be used as a local Memory vault."
         case .permissionLost: "Access to this vault was lost. Choose it again."
         case .stale: "The vault changed during the scan. Refresh to try again."
-        case .unsupportedRuntime: "This version cannot build a Memory Galaxy."
-        case .invalidSnapshot: "The Memory Galaxy result was invalid. Refresh to try again."
-        case .tooLarge: "This vault exceeds the current Memory Galaxy limits."
-        case .cancelled: "The Memory Galaxy scan was cancelled."
-        case .deadline: "The Memory Galaxy scan timed out. Refresh to try again."
-        case .unavailable: "The Memory Galaxy is unavailable. Refresh to try again."
+        case .unsupportedRuntime: "This version cannot build the Galaxy graph."
+        case .invalidSnapshot: "The Galaxy result was invalid. Refresh to try again."
+        case .tooLarge: "This vault exceeds the current Galaxy limits."
+        case .cancelled: "The Galaxy scan was cancelled."
+        case .deadline: "The Galaxy scan timed out. Refresh to try again."
+        case .unavailable: "Galaxy is unavailable. Refresh to try again."
         }
     }
 }

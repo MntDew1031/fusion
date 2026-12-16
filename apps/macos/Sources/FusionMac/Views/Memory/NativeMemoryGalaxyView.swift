@@ -68,10 +68,7 @@ struct NativeMemoryGalaxyView: View {
     private func header(compact: Bool) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("Memory Galaxy", systemImage: "circle.hexagongrid").font(.headline)
-                    Text("Map of links between notes").font(.caption).foregroundStyle(Spectrum.secondary)
-                }
+                Label(NavigationDestination.memory.title, systemImage: "circle.hexagongrid").font(.headline)
                 Spacer()
                 if store.phase == .loading { ProgressView().controlSize(.small) }
                 if !compact { headerActions }
@@ -108,7 +105,7 @@ struct NativeMemoryGalaxyView: View {
                 .fixedSize()
             Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
                 .disabled(!store.hasSelection || store.phase == .loading)
-                .help("Refresh Memory Galaxy").accessibilityLabel("Refresh")
+                .help("Refresh the Galaxy graph").accessibilityLabel("Refresh")
                 .accessibilityIdentifier("fusion.memory.galaxy.refresh")
                 .fixedSize()
             if store.phase == .loading { Button("Cancel", action: cancel).fixedSize() }
@@ -291,7 +288,7 @@ struct NativeMemoryGalaxyView: View {
             EmptyView()
         case .failed(let error):
             VStack(spacing: 12) {
-                ContentUnavailableView("Memory Galaxy unavailable", systemImage: "exclamationmark.triangle",
+                ContentUnavailableView("Galaxy unavailable", systemImage: "exclamationmark.triangle",
                     description: Text(error.message))
                 Button("Choose vault…", action: chooseVault).buttonStyle(.borderedProminent)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)

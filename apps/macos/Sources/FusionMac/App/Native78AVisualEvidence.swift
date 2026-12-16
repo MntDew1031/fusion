@@ -6,6 +6,11 @@ import SwiftUI
 /// Builds a disposable conversation through the normal local chat writer for visual QA.
 @MainActor
 struct Native78AVisualEvidence: ViewModifier {
+    private static let memoryFolder = NativeQAProfile.configuration.root.appendingPathComponent("Trail Vault", isDirectory: true)
+    static let memoryBookmarks = NativeMemoryGalaxyBookmarks(
+        defaults: UserDefaults(suiteName: "fusion.visual-qa.memory.\(UUID().uuidString)") ?? .standard,
+        scope: FixtureMemoryScope(url: memoryFolder))
+
     let workspace: WorkspaceStore
     @Environment(NativeChatLibraryService.self) private var library
     @Environment(\.openWindow) private var openWindow
@@ -14,6 +19,9 @@ struct Native78AVisualEvidence: ViewModifier {
     private enum Screen: String {
         case sidebar, project, settings, recovery, shortcuts
         case sideChat = "side-chat"
+        case sideChatDeck = "side-chat-deck"
+        case memoryVault = "memory-vault"
+        case memoryGalaxy = "memory-galaxy"
     }
 
     func body(content: Content) -> some View {
@@ -41,16 +49,18 @@ struct Native78AVisualEvidence: ViewModifier {
         }
 
         if screen == .shortcuts {
-            let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
-            let deck = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 410), styleMask: [.titled],
-                               backing: .buffered, defer: false)
-            deck.title = "Command Deck"
-            deck.appearance = window.effectiveAppearance
-            deck.contentViewController = NSHostingController(rootView:
-                WorkspaceCommandDeckView(actions: actions, select: { _ in }, cancel: {}))
-            deck.orderFront(nil)
-            defer { deck.orderOut(nil) }
-            try await capture(deck, screen: screen)
+            try await captureDeck(in: window, screen: screen)
+            return
+        }
+
+        if screen == .memoryVault || screen == .memoryGalaxy {
+            for _ in 0..<80 where !workspace.canUseChatLibrary {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            guard workspace.canUseChatLibrary else { throw FixtureError.unavailable("chat library") }
+            try await prepareMemoryVault()
+            workspace.select(.memory)
+            try await capture(window, screen: screen)
             return
         }
 
@@ -82,6 +92,11 @@ struct Native78AVisualEvidence: ViewModifier {
         }
         try await Task.sleep(for: .milliseconds(350))
 
+        if screen == .sideChatDeck {
+            try await captureDeck(in: window, screen: screen)
+            return
+        }
+
         if screen == .sideChat {
             let pane = workspace.layout.workPanel.primaryPaneID
             for _ in 0..<30 where !workspace.canOpenSideChat(from: pane) {
@@ -94,6 +109,50 @@ struct Native78AVisualEvidence: ViewModifier {
             guard workspace.sideChat != nil else { throw FixtureError.unavailable("side chat presentation") }
         }
         try await capture(window, screen: screen)
+    }
+
+    private func captureDeck(in window: NSWindow, screen: Screen) async throws {
+        let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
+        let deck = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 490), styleMask: [.titled],
+                           backing: .buffered, defer: false)
+        deck.title = "Command Deck"
+        deck.appearance = window.effectiveAppearance
+        deck.contentViewController = NSHostingController(rootView:
+            WorkspaceCommandDeckView(actions: actions, select: { _ in }, cancel: {}))
+        deck.orderFront(nil)
+        defer { deck.orderOut(nil) }
+        try await capture(deck, screen: screen)
+    }
+
+    private func prepareMemoryVault() async throws {
+        let folder = Self.memoryFolder
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, text) in [
+            ("Trail Notes.md", "# Trail Notes\n\nPlan the next hike from [[Spring Routes]]. Review the [[Distance Guide]] before marking the map."),
+            ("Spring Routes.md", "# Spring Routes\n\nThe north trail is the first spring outing. See [[Distance Guide]] for pacing."),
+            ("Distance Guide.md", "# Distance Guide\n\nMark routes in kilometres and record elapsed walking time in [[Trail Notes]]."),
+        ] {
+            try text.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        let bookmarks = Self.memoryBookmarks
+        let intent = bookmarks.beginIntent(library.ownerID)
+        _ = try await bookmarks.rememberPickedFolder(folder, profile: library.ownerID, intent: intent)
+    }
+
+    private struct FixtureMemoryScope: SecurityScopedBookmarking {
+        let url: URL
+        private let bookmark = Data("visual-qa-trail-vault".utf8)
+        func start(_ url: URL) -> Bool { url == self.url }
+        func stop(_ url: URL) {}
+        func createReadOnly(_ url: URL) throws -> Data {
+            guard start(url) else { throw FixtureError.unavailable("Memory fixture scope") }
+            return bookmark
+        }
+        func createReadWrite(_ url: URL) throws -> Data { try createReadOnly(url) }
+        func resolve(_ data: Data) throws -> ProjectBookmarkResolution {
+            guard data == bookmark else { throw FixtureError.unavailable("Memory fixture bookmark") }
+            return .init(url: url, isStale: false)
+        }
     }
 
     private func selectFixtureFolder(_ folder: URL, below fixtureRoot: URL) async throws {

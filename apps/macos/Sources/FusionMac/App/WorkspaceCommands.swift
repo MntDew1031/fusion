@@ -9,7 +9,7 @@ enum WorkspaceShortcut: CaseIterable {
     case newChat, newWorkTab, newWindow, newFile, openProject
     case quickOpen, save, find, goToLine, completeCode
     case format
-    case commandDeck, focusField, memory, chooseModel, projectTools
+    case commandDeck, focusField, memory, chooseModel, projectTools, sideChat
     case send, browserLocation, browserBack, browserForward
     case closeFile, nextPane, previousPane, nextWorkTab, previousWorkTab
     case snapLeft, snapRight, splitBelow, toggleMaximize, popOut
@@ -44,6 +44,7 @@ enum WorkspaceShortcut: CaseIterable {
         case .memory: KeyboardShortcut("g", modifiers: [.option, .command])
         case .chooseModel: KeyboardShortcut("m", modifiers: [.shift, .command])
         case .projectTools: KeyboardShortcut("p", modifiers: [.shift, .command])
+        case .sideChat: KeyboardShortcut("s", modifiers: [.option, .command])
         case .send: KeyboardShortcut(.return, modifiers: .command)
         case .browserLocation: KeyboardShortcut("l", modifiers: .command)
         case .browserBack: KeyboardShortcut("[", modifiers: .command)
@@ -170,6 +171,7 @@ struct WorkspaceCommands: Commands {
     ) -> [WorkspaceDeckAction] {
         var actions: [WorkspaceDeckAction] = [
             .init(title: "New Chat", shortcut: .newChat, isEnabled: workspace.canCreateChat) { [weak workspace] in workspace?.createChat() },
+            sideChatAction(for: workspace),
             .init(title: "New Window", shortcut: .newWindow, run: openNewWindow),
             .init(title: "New File", shortcut: .newFile, isEnabled: workspace.canCreateNewFile) { [weak workspace] in workspace?.createNewFile() },
             .init(title: "New Folder…", isEnabled: workspace.canUseDeckProjectActions) { [weak workspace] in
@@ -239,6 +241,17 @@ struct WorkspaceCommands: Commands {
     @MainActor static func runLedgerDeckAction(for workspace: WorkspaceStore) -> WorkspaceDeckAction {
         .init(title: "Open Run Ledger", isEnabled: workspace.canShowRunLedger) { [weak workspace] in
             workspace?.requestRunLedger()
+        }
+    }
+
+    @MainActor private static func sideChatAction(for workspace: WorkspaceStore?) -> WorkspaceDeckAction {
+        let paneID = workspace?.layout.focusedPaneID
+        let isEnabled = paneID.map { workspace?.canOpenSideChat(from: $0) == true } ?? false
+        return .init(title: "Ask in Side Chat", shortcut: .sideChat, isEnabled: isEnabled) { [weak workspace] in
+            guard let workspace, let paneID, workspace.layout.focusedPaneID == paneID,
+                  workspace.canOpenSideChat(from: paneID) else { return }
+            if workspace.isNewTabPagePresented { workspace.setNewTabPagePresented(false) }
+            workspace.openSideChat(from: paneID)
         }
     }
 
@@ -332,12 +345,16 @@ struct WorkspaceCommands: Commands {
                 hasPendingDialog: workspace?.hasPendingConfirmation == true))
         }
         CommandMenu("Chat") {
+            let sideChat = Self.sideChatAction(for: workspace)
             Button("Choose Model…") { workspace?.requestFocusedChatModelChooser() }
                 .keyboardShortcut(WorkspaceShortcut.chooseModel.binding)
                 .disabled(workspace?.canChooseFocusedChatModel != true)
             Button("Project Tools…") { workspace?.requestFocusedProjectTools() }
                 .keyboardShortcut(WorkspaceShortcut.projectTools.binding)
                 .disabled(workspace?.canOpenFocusedProjectTools != true)
+            Button(sideChat.title) { sideChat.run() }
+                .keyboardShortcut(WorkspaceShortcut.sideChat.binding)
+                .disabled(!sideChat.isEnabled)
             Divider()
             Button("Send Message") { workspace?.sendFocusedChat() }
                 .keyboardShortcut(WorkspaceShortcut.send.binding)
@@ -390,10 +407,10 @@ struct WorkspaceCommands: Commands {
                 .disabled(workspace?.canActiveBrowserGoForward != true)
         }
         CommandMenu("Pane") {
-            Button(workspace?.layout.isWorkPanelVisible == true ? "Hide Work Panel" : "Show Work Panel") {
-                workspace?.setPanelCollapsed(workspace?.layout.isWorkPanelVisible == true)
+            Button(workspace?.isWorkPanelShown == true ? "Hide Work Panel" : "Show Work Panel") {
+                workspace?.setPanelCollapsed(workspace?.isWorkPanelShown == true)
             }
-            .disabled(workspace?.layout.workTabs.isEmpty != false || workspace?.canInteractWithWorkPanel != true)
+            .disabled(workspace?.canToggleWorkPanel != true)
             Divider()
             Button("Close File Tab") {
                 workspace?.requestFocusedTabClose()

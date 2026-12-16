@@ -94,7 +94,7 @@ struct NativeMemoryGalaxyCanvasView: View {
                     }
                 }
                 .background(Spectrum.canvas)
-                .accessibilityLabel("Memory Galaxy graph; use the adjacent list to navigate all notes and folders")
+                .accessibilityLabel("Galaxy graph. Use the adjacent list to navigate all notes and folders.")
                 .accessibilityAddTraits(.isImage)
                 .onAppear { size = geometry.size; store.camera.fit(store.layout, size: geometry.size) }
                 .onChange(of: geometry.size) { _, newValue in

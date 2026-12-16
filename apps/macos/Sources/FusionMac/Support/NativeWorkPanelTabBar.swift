@@ -337,21 +337,21 @@ import SwiftUI
         closeNewTabButton.setAccessibilityLabel("Close New Tab page")
         addSubview(closeNewTabButton)
 
-        galaxyButton.title = "Memory Galaxy"
+        galaxyButton.title = "Memory"
         galaxyButton.image = NSImage(systemSymbolName: NavigationDestination.memory.symbol, accessibilityDescription: nil)
         galaxyButton.imagePosition = .imageLeading
         galaxyButton.contentTrailingInset = 28
         galaxyButton.target = self
         galaxyButton.action = #selector(openGalaxyTab)
-        galaxyButton.setAccessibilityLabel("Memory Galaxy work tab")
-        galaxyButton.toolTip = "Show Memory Galaxy work tab"
+        galaxyButton.setAccessibilityLabel("Memory work tab")
+        galaxyButton.toolTip = "Show Memory work tab"
         style(galaxyButton)
         addSubview(galaxyButton)
 
         closeGalaxyButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
         closeGalaxyButton.target = self
         closeGalaxyButton.action = #selector(closeGalaxyTab)
-        closeGalaxyButton.setAccessibilityLabel("Close Memory Galaxy work tab")
+        closeGalaxyButton.setAccessibilityLabel("Close Memory work tab")
         style(closeGalaxyButton, embedded: true)
         addSubview(closeGalaxyButton)
 
@@ -413,7 +413,7 @@ import SwiftUI
         closeSideChatButton.isEnabled = canInteract && !workspace.sideChatKeeping
         collapseButton.isEnabled = canInteract && (!workspace.layout.workTabs.isEmpty || showsNewTab || showsGalaxyTab || showsSideChatTab ||
             ConversationSummaryCard.hasContent(workspace: workspace))
-        collapseButton.toolTip = canInteract ? "Close the work panel" : workspace.workPanelInteractionMessage
+        collapseButton.toolTip = canInteract ? "Hide work panel" : workspace.workPanelInteractionMessage
         overflowButton.isEnabled = canInteract
         overflowButton.toolTip = canInteract ? "Show hidden work tabs" : workspace.workPanelInteractionMessage
     }

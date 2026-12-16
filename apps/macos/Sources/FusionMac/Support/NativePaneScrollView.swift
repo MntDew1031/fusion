@@ -285,16 +285,14 @@ struct NativePaneScrollView: NSViewRepresentable {
             }
             tabBar.onClose = { [weak self] in
                 guard let self else { return }
+                self.workspace.setPanelCollapsed(true)
                 if self.workspace.layout.workTabs.isEmpty {
                     self.tabBar.setGalaxySelected(false)
                     self.workspace.setSummaryPanelCollapsed(true)
                     self.tabBar.setNewTabVisible(false)
-                } else {
-                    self.workspace.setPanelCollapsed(true)
-                    if self.workspace.layout.workPanel.isPanelCollapsed {
-                        self.tabBar.setGalaxySelected(false)
-                        self.tabBar.setNewTabVisible(false)
-                    }
+                } else if self.workspace.layout.workPanel.isPanelCollapsed {
+                    self.tabBar.setGalaxySelected(false)
+                    self.tabBar.setNewTabVisible(false)
                 }
             }
             configureNewTabPage()
@@ -368,6 +366,9 @@ struct NativePaneScrollView: NSViewRepresentable {
                 renderedTabBarCanInteract = canInteract
                 renderedTabBarLabels = tabLabels
                 renderedSideChatKeeping = workspace.sideChatKeeping
+            }
+            if workspace.isPanelSideChatPresented && !tabBar.showsSideChatTab {
+                tabBar.setSideChatSelected(true)
             }
             if renderedSideChatID != sideChatID {
                 if let sideChatHost { resignResponder(in: sideChatHost); sideChatHost.removeFromSuperview() }

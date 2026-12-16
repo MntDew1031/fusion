@@ -33,7 +33,7 @@ struct WorkspaceNewTabPage: View {
                     }
                     tool("Terminal", symbol: "terminal", enabled: canOpen(.terminal)) { open(.terminal) }
                     tool("Browser", symbol: "globe", enabled: canOpen(.browser)) { open(.browser) }
-                    tool("Memory Galaxy", symbol: "circle.hexagongrid") {
+                    tool("Memory", symbol: "circle.hexagongrid") {
                         if let openGalaxy { openGalaxy() }
                         else {
                             dismiss()
@@ -44,7 +44,8 @@ struct WorkspaceNewTabPage: View {
                         dismiss()
                         workspace.openGitChangesFromNewTab()
                     }
-                    tool("Side chat", symbol: "rectangle.split.2x1", hint: hasFocusedChat ? nil : "Focus a chat",
+                    tool("Side Chat", symbol: "rectangle.split.2x1", shortcut: hasFocusedChat ? WorkspaceShortcut.sideChat.hint : nil,
+                         hint: hasFocusedChat ? nil : "Focus a chat",
                          enabled: workspace.canOpenSideChat(from: workspace.layout.focusedPaneID)) {
                         let paneID = workspace.layout.focusedPaneID
                         dismiss()

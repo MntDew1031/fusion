@@ -9,9 +9,11 @@ struct WorkspaceSceneBootstrap: View {
     var body: some View {
         Group {
             if let workspace {
-                WorkspaceRootView(workspace: workspace)
 #if FUSION_VISUAL_QA_PROFILE
+                WorkspaceRootView(workspace: workspace, memoryVaults: Native78AVisualEvidence.memoryBookmarks)
                     .modifier(Native78AVisualEvidence(workspace: workspace))
+#else
+                WorkspaceRootView(workspace: workspace)
 #endif
             } else {
                 ProgressView("Opening workspace…")

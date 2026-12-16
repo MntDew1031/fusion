@@ -195,6 +195,7 @@ struct FusionSettingsView: View {
                         shortcutGuideRow("Command Deck", keys: WorkspaceShortcut.commandDeck.hint, id: "commandDeck")
                         shortcutGuideRow("Save current file", keys: WorkspaceShortcut.save.hint, id: "save")
                         shortcutGuideRow("New chat", keys: WorkspaceShortcut.newChat.hint, id: "newChat")
+                        shortcutGuideRow("Ask in Side Chat", keys: WorkspaceShortcut.sideChat.hint, id: "sideChat")
                         shortcutGuideRow("Open project", keys: WorkspaceShortcut.openProject.hint, id: "openProject")
                         shortcutGuideRow("Quick Open", keys: WorkspaceShortcut.quickOpen.hint, id: "quickOpen")
                         shortcutGuideRow("Find in document", keys: WorkspaceShortcut.find.hint, id: "find")

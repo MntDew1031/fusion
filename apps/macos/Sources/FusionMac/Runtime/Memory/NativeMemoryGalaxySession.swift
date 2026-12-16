@@ -32,7 +32,7 @@ final class NativeMemoryGalaxySession: NativeMemoryGalaxyLoading {
     }
 
     var isBusy: Bool { opening != 0 || activeTask != nil || operation.map { !$0.physicallySettled } == true }
-    var quitRefusalReason: String? { isBusy ? "Memory Galaxy is waiting for its local reader or runtime to settle." : nil }
+    var quitRefusalReason: String? { isBusy ? "Galaxy is waiting for its local reader or runtime to settle." : nil }
 
     func select(_ url: URL, vaultTypes: Bool = false) async throws {
         guard !isRetired, quitID == nil else { throw NativeMemoryGalaxyError.unavailable }

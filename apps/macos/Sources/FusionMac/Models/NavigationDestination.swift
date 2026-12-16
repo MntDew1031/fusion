@@ -10,7 +10,7 @@ enum NavigationDestination: String, CaseIterable, Identifiable {
         case .chat: "Chats"
         case .code: "Code workspace"
         case .browser: "Browser"
-        case .memory: "Memory Galaxy"
+        case .memory: "Memory"
         }
     }
 

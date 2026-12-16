@@ -218,11 +218,11 @@ struct SidebarView: View {
                                systemImage: "archivebox") { workspace.toggleArchivedChats() }
                             .disabled(!workspace.canShowArchivedChats)
                     }
-                    Button(workspace.layout.isWorkPanelVisible ? "Hide work panel" : "Show work panel",
+                    Button(workspace.isWorkPanelShown ? "Hide work panel" : "Show work panel",
                            systemImage: "sidebar.right") {
-                        workspace.setPanelCollapsed(workspace.layout.isWorkPanelVisible)
+                        workspace.setPanelCollapsed(workspace.isWorkPanelShown)
                     }
-                    .disabled(workspace.layout.workTabs.isEmpty || !workspace.canInteractWithWorkPanel)
+                    .disabled(!workspace.canToggleWorkPanel)
                     .accessibilityIdentifier("workspace.toggleWorkPanel")
                     Menu("Layout", systemImage: "rectangle.split.2x1") {
                         ForEach(LayoutPreset.allCases, id: \.self) { preset in
@@ -435,7 +435,7 @@ struct SidebarView: View {
             .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
             railButton("Chats", symbol: NavigationDestination.chat.symbol,
                        selected: workspace.destination == .chat) { workspace.select(.chat) }
-            railButton("Memory Galaxy", symbol: NavigationDestination.memory.symbol,
+            railButton(NavigationDestination.memory.title, symbol: NavigationDestination.memory.symbol,
                        selected: workspace.destination == .memory) { workspace.select(.memory) }
             Spacer(minLength: 0)
             if let updates, let ready = updates.readyPresentation, ready.build > dismissedUpdateBuild {

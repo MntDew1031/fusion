@@ -76,7 +76,7 @@ struct NativeMemoryGalaxy3DCameraPose: Equatable {
                     })
                     .id(result.snapshotId)
                     .background(Color(red: 0.012, green: 0.018, blue: 0.035))
-                    .accessibilityLabel("3D Memory Galaxy graph; use the adjacent list to navigate notes")
+                    .accessibilityLabel("3D Galaxy graph. Use the adjacent list to navigate notes.")
                     .accessibilityAddTraits(.isImage)
                 if store.colorMode != .none {
                     NativeMemoryGalaxy3DLegend(layout: layout, nodes: store.visibleNodes, mode: store.colorMode,

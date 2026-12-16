@@ -684,6 +684,65 @@ final class NativeChatFolderServiceTests: XCTestCase {
         await workspace.closeSideChat()?.value
     }
 
+    func testAskInSideChatDeckRequiresAnAdmittedFocusedChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.nativeCompositionIsClear = { true }
+        defer { _ = workspace.finishNativeClose() }
+        func sideChatAction() throws -> WorkspaceDeckAction {
+            let actions = WorkspaceCommands.commandDeckActions(for: workspace, openSettings: { _ in }, openNewWindow: {})
+            let matches = WorkspaceDeckAction.matches(actions, query: "Ask in Side Chat")
+            XCTAssertEqual(matches.count, 1)
+            return try XCTUnwrap(matches.first)
+        }
+
+        let unavailable = try sideChatAction()
+        XCTAssertFalse(unavailable.isEnabled)
+        let shortcut = try XCTUnwrap(unavailable.shortcut)
+        XCTAssertEqual(shortcut.hint, "⌥⌘S")
+        XCTAssertEqual(WorkspaceShortcut.allCases.filter { $0.hint == shortcut.hint }.count, 1)
+
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let parentID = workspace.layout.focusedPaneID
+        try await eventually { workspace.canOpenSideChat(from: parentID) }
+        let enabled = try sideChatAction()
+        XCTAssertTrue(enabled.isEnabled)
+        enabled.run()
+        try await eventually { workspace.sideChat?.parentPaneID == parentID }
+        XCTAssertTrue(workspace.layout.workTabs.isEmpty)
+        let side = try XCTUnwrap(workspace.sideChat?.pane)
+        workspace.setPanelSideChatPresented(true)
+        workspace.setPanelCollapsed(true)
+        XCTAssertFalse(workspace.isWorkPanelShown)
+        XCTAssertTrue(workspace.isSummaryPanelCollapsed, "Hide must not replace a sole Side Chat with the summary")
+        XCTAssertTrue(workspace.sideChat?.pane === side)
+        workspace.setPanelCollapsed(false)
+        XCTAssertTrue(workspace.isPanelSideChatPresented)
+        XCTAssertTrue(workspace.sideChat?.pane === side)
+        await workspace.closeSideChat()?.value
+
+        workspace.add(.code)
+        XCTAssertNotEqual(workspace.layout.focusedPaneID, parentID)
+        XCTAssertFalse(try sideChatAction().isEnabled)
+        enabled.run()
+        XCTAssertNil(workspace.sideChat, "A stale Deck action must not use the formerly focused chat")
+
+        workspace.focus(parentID)
+        workspace.setNewTabPagePresented(true)
+        let focused = try sideChatAction()
+        XCTAssertTrue(focused.isEnabled)
+        focused.run()
+        XCTAssertFalse(workspace.isNewTabPagePresented)
+        try await eventually { workspace.sideChat?.parentPaneID == parentID }
+        XCTAssertFalse(try sideChatAction().isEnabled)
+        await workspace.closeSideChat()?.value
+    }
+
     func testSideChatRightPanelTabKeepsItsVolatilePaneAndClosesIt() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -738,6 +797,20 @@ final class NativeChatFolderServiceTests: XCTestCase {
             XCTAssertNotNil(closeButton.image)
             XCTAssertEqual(closeButton.frame.maxX, tab.frame.maxX)
         }
+        let hidePanel = try XCTUnwrap(container.workPanelTabBar.subviews.compactMap { $0 as? NSButton }
+            .first { $0.accessibilityLabel() == "Collapse work panel" })
+        side.pane.draft = "Keep this draft when hidden"
+        hidePanel.performClick(nil)
+        container.configure(workspace: workspace)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertFalse(container.isSideChatVisible)
+        XCTAssertTrue(workspace.sideChat?.pane === side.pane)
+        workspace.setPanelCollapsed(false)
+        container.configure(workspace: workspace)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertTrue(container.isSideChatVisible)
+        XCTAssertTrue(workspace.sideChat?.pane === side.pane)
+        XCTAssertEqual(workspace.sideChat?.pane.draft, "Keep this draft when hidden")
         container.workPanelTabBar.setNewTabVisible(true)
         container.layoutSubtreeIfNeeded()
         XCTAssertFalse(container.isSideChatVisible)

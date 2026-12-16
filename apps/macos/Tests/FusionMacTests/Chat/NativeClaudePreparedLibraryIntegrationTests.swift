@@ -53,7 +53,7 @@ final class NativeClaudePreparedLibraryIntegrationTests: XCTestCase {
         workspace.focus(paneID)
         let pane = try XCTUnwrap(workspace.chatStore(for: paneID))
         pane.draft = "Read the fixture project"
-        try await wait { pane.selectedThreadID == thread.id && pane.canSend }
+        try await wait { pane.selectedThreadID == thread.id && workspace.canSubmitChat(from: paneID) }
         XCTAssertTrue(pane.send(), pane.errorMessage ?? "Send was refused")
         try await wait { pane.state == .failed && f.library.canStartRun(threadID: thread.id) }
         let firstRequests = await client.requests

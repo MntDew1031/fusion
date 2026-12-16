@@ -22,17 +22,22 @@ struct NativeSideChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Side Chat").font(.headline)
+                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                    Text("Side Chat").font(.headline)
+                    Text("Temporary · closes without saving")
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                }
                 Spacer()
                 Button("Keep as Chat") { workspace.keepSideChat() }
                     .disabled(!chat.sideChatCanKeep || workspace.sideChatKeeping || workspace.isInputFrozen)
                 Button {
                     workspace.closeSideChat()
                 } label: {
-                    Label("Close Side Chat", systemImage: "xmark").labelStyle(.iconOnly)
+                    Label("Close and discard", systemImage: "xmark").labelStyle(.iconOnly)
                 }
                 .disabled(workspace.sideChatKeeping || workspace.isInputFrozen)
-                .help("Close Side Chat")
+                .help("Close and discard")
             }
             .padding(Spectrum.Space.md)
             Divider()
