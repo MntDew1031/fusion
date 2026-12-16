@@ -9,6 +9,7 @@ enum NativeUpdateFeedError: Error, Equatable {
     case invalidResponse
     case responseTooLarge
     case destinationUnavailable
+    case downloadInterrupted
 }
 
 struct NativeUpdateManifest: Decodable, Sendable {
@@ -354,6 +355,7 @@ final class NativeUpdateFeed: @unchecked Sendable {
             }
         }
         try Task.checkCancellation()
+        guard count >= http.expectedContentLength else { throw NativeUpdateFeedError.downloadInterrupted }
         if !chunk.isEmpty { try file.write(contentsOf: chunk) }
         try file.close()
         await progress?(count)

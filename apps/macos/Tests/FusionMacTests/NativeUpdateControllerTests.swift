@@ -43,7 +43,7 @@ final class NativeUpdateControllerTests: XCTestCase {
             #"{"version":"0.1.399","build":431,"dmg_url":"https://other.example.invalid/Fusion-0.1.399.dmg","dmg_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dmg_size":1,"minimum_macos":"14.0","release_notes":""}"#)
         let updates = checkController(server: server, defaults: suite, enforcesDirectFeedBinding: true)
         await updates.checkNow()
-        XCTAssertEqual(updates.status, "Update check failed. Try again later.")
+        XCTAssertEqual(updates.status, "Couldn't check for updates. Try again later.")
         XCTAssertEqual(server.requestCount, 1)
     }
 
@@ -105,7 +105,7 @@ final class NativeUpdateControllerTests: XCTestCase {
         let updates = checkController(server: failure, defaults: suite)
         await updates.checkNow()
         XCTAssertEqual(updates.lastCheck, lastSuccess)
-        XCTAssertEqual(updates.status, "Update check failed. Try again later.")
+        XCTAssertEqual(updates.status, "Couldn't check for updates. Try again later.")
         XCTAssertEqual(failure.requestCount, 1)
 
         let relaunched = checkController(server: failure, defaults: suite)
@@ -114,7 +114,7 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertNil(relaunched.status)
         XCTAssertEqual(failure.requestCount, 1, "Relaunch must preserve the failed check's backoff")
         await relaunched.checkNow()
-        XCTAssertEqual(relaunched.status, "Update check failed. Try again later.")
+        XCTAssertEqual(relaunched.status, "Couldn't check for updates. Try again later.")
         XCTAssertEqual(failure.requestCount, 2, "Explicit manual retries remain available during backoff")
 
         let recovered = checkController(server: accepted, defaults: suite)
@@ -167,6 +167,38 @@ final class NativeUpdateControllerTests: XCTestCase {
     private func upToDateFeed() async throws -> AdmissionLoopbackServer {
         try await AdmissionLoopbackServer(body:
             #"{"version":"0.1.399","build":431,"dmg_url":"https://example.com/update.dmg","dmg_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dmg_size":1,"minimum_macos":"14.0","release_notes":""}"#)
+    }
+
+    func testInterruptedDownloadReportsDownloadAndCanBeRetried() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = directory.appendingPathComponent("Fusion.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { _ = try? FileManager.default.trashItem(at: directory, resultingItemURL: nil) }
+        let script = directory.appendingPathComponent("verify.sh")
+        try "exit 0".write(to: script, atomically: true, encoding: .utf8)
+        let download = try await AdmissionLoopbackServer(body: "half", declaredContentLength: 8)
+        let manifest = try await AdmissionLoopbackServer(body:
+            """
+            {"version":"1.0.0","build":490,"dmg_url":"http://127.0.0.1:\(download.port)/dmg",
+             "dmg_sha256":"\(String(repeating: "a", count: 64))","dmg_size":8,"minimum_macos":"14.0","release_notes":""}
+            """)
+        let suiteName = "FusionUpdateTest-\(UUID())"
+        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        let updates = NativeUpdateController(feed: NativeUpdateFeed(),
+            feedURL: URL(string: "http://127.0.0.1:\(manifest.port)/manifest"), installedAppURL: app,
+            stagingParent: directory, updaterScript: script, defaults: suite, currentBuild: 489, terminate: {})
+
+        await updates.checkNow()
+        XCTAssertEqual(updates.status, "The download stopped before it finished. Try again.")
+        XCTAssertNil(updates.readyPresentation)
+        XCTAssertNil(updates.updateProblem)
+        XCTAssertNil(updates.lastCheck)
+        XCTAssertFalse(updates.isChecking)
+        await updates.checkNow()
+        XCTAssertEqual(manifest.requestCount, 2)
+        XCTAssertGreaterThanOrEqual(download.requestCount, 2)
+        XCTAssertEqual(updates.status, "The download stopped before it finished. Try again.")
     }
 
     func testDownloadedUpdateStaysHiddenUntilVerificationSucceeds() async throws {
@@ -373,8 +405,8 @@ final class NativeUpdateControllerTests: XCTestCase {
         let relaunched = NativeUpdateController(feed: NativeUpdateFeed(), feedURL: nil,
             installedAppURL: app, stagingParent: root, updaterScript: installedScript, defaults: suite,
             currentBuild: 999999, currentVersion: "1.2.3", terminate: {})
-        XCTAssertEqual(relaunched.takeUpdatedVersion(), "1.2.3")
-        XCTAssertNil(relaunched.takeUpdatedVersion())
+        XCTAssertEqual(relaunched.takeInstalledUpdateNotice(), "Updated to 1.2.3 (999999)")
+        XCTAssertNil(relaunched.takeInstalledUpdateNotice())
         XCTAssertNil(relaunched.updateProblem)
         XCTAssertNil(suite.dictionary(forKey: NativeUpdateRestartResult.targetKey))
     }

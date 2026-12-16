@@ -118,7 +118,7 @@ final class NativeUpdateController {
         return NativeUpdateReadyPresentation(version: readyVersion,
             build: staged.manifest.build, releaseNotes: releaseNotes ?? "")
     }
-    @ObservationIgnored private var updatedVersion: String?
+    @ObservationIgnored private var installedUpdateNotice: String?
     private(set) var lastCheck: Date?
     private(set) var isRestartPending = false
     var canRestartToUpdate: Bool { staged != nil && !isRestartPending && !isChecking }
@@ -155,9 +155,9 @@ final class NativeUpdateController {
         Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
     }
 
-    func takeUpdatedVersion() -> String? {
-        defer { updatedVersion = nil }
-        return updatedVersion
+    func takeInstalledUpdateNotice() -> String? {
+        defer { installedUpdateNotice = nil }
+        return installedUpdateNotice
     }
 
     func dismissUpdateProblem() {
@@ -167,7 +167,7 @@ final class NativeUpdateController {
 
     private func consumeRestartTarget(profile: URL?, version: String?) {
         switch NativeUpdateRestartResult.consume(defaults: defaults, profile: profile, version: version, build: currentBuild) {
-        case .installed(let version): updatedVersion = version
+        case .installed(let version, let build): installedUpdateNotice = "Updated to \(version) (\(build))"
         case .failed(let problem): restartFailure = problem
         case nil: break
         }
@@ -411,14 +411,20 @@ final class NativeUpdateController {
                 return
             }
             clearStaged()
-            if error as? NativeUpdateFeedError == .releaseUnavailable ||
-                (Self.isGiteaDiscoveryURL(feedURL) && error is URLError) {
+            if error as? NativeUpdateFeedError == .releaseUnavailable {
                 status = "Updates are not available yet."
-                return
+            } else if error as? UpdateError == .mountedStage {
+                status = "Update verification could not detach its disk image. The private staging folder was kept."
+            } else if checkProgress == .downloading {
+                let networkError = (error as? URLError)?.code
+                let interrupted = error as? NativeUpdateFeedError == .downloadInterrupted ||
+                    networkError == .networkConnectionLost || networkError == .timedOut
+                status = interrupted
+                    ? "The download stopped before it finished. Try again."
+                    : "Couldn't download the update. Try again."
+            } else {
+                status = "Couldn't check for updates. Try again later."
             }
-            status = error as? UpdateError == .mountedStage
-                ? "Update verification could not detach its disk image. The private staging folder was kept."
-                : "Update check failed. Try again later."
         }
     }
 

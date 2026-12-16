@@ -7,10 +7,37 @@ struct NativeUpdateProblemLabel: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: problem.message)
                 .accessibilityIdentifier("fusion.update.problem")
-            Link(problem.downloadTitle, destination: problem.downloadURL)
-                .accessibilityIdentifier("fusion.update.download")
+            downloadLink
         }
         .font(.callout)
+    }
+
+    @ViewBuilder private var downloadLink: some View {
+        let link = Link(destination: problem.downloadURL) {
+            Text(problem.downloadTitle)
+                .underline()
+                .foregroundStyle(Color.accentColor)
+        }
+        .buttonStyle(.link)
+        .accessibilityIdentifier("fusion.update.download")
+        if #available(macOS 15.0, *) {
+            link.pointerStyle(.link)
+        } else {
+            link.background(UpdateDownloadCursor())
+        }
+    }
+}
+
+private struct UpdateDownloadCursor: NSViewRepresentable {
+    func makeNSView(context: Context) -> CursorView { CursorView() }
+    func updateNSView(_ view: CursorView, context: Context) {}
+
+    final class CursorView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
     }
 }
 

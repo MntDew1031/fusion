@@ -15,7 +15,7 @@ struct WorkspaceRootView: View {
     @Environment(NativeDeviceServices.self) private var deviceServices
     @Environment(NativeQuitCoordinator.self) private var quitCoordinator
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
-    @State private var updatedVersion: String?
+    @State private var installedUpdateNotice: String?
     @Environment(\.agentRunStopCoordinator) private var agentRunStop
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     private struct QuitRegistration {
@@ -61,12 +61,16 @@ struct WorkspaceRootView: View {
                                                 max: Spectrum.Metric.sidebarMaximum + Spectrum.Metric.iconRailWidth)
         } detail: {
             WorkspaceDestinationStack {
-                if let updatedVersion {
+                if let installedUpdateNotice {
                     HStack {
-                        Label("Updated to \(updatedVersion)", systemImage: "checkmark.circle")
-                            .accessibilityIdentifier("fusion.update.installed")
+                        Label {
+                            Text(verbatim: installedUpdateNotice)
+                        } icon: {
+                            Image(systemName: "checkmark.circle")
+                        }
+                        .accessibilityIdentifier("fusion.update.installed")
                         Spacer()
-                        Button("Dismiss update notice", systemImage: "xmark") { self.updatedVersion = nil }
+                        Button("Dismiss update notice", systemImage: "xmark") { self.installedUpdateNotice = nil }
                             .labelStyle(.iconOnly)
                             .frame(width: 24, height: 24)
                             .accessibilityLabel("Dismiss")
@@ -146,7 +150,7 @@ struct WorkspaceRootView: View {
             .foregroundStyle(Spectrum.text)
         }
         .task {
-            if let version = updates?.takeUpdatedVersion() { updatedVersion = version }
+            if let notice = updates?.takeInstalledUpdateNotice() { installedUpdateNotice = notice }
         }
         .onAppear {
             workspace.applyFocusFieldVisibility = { [visibility = $sidebarVisibility,

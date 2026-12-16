@@ -34,7 +34,7 @@ enum NativeUpdateFailureReason: String {
 }
 
 enum NativeUpdateRestartResult {
-    case installed(String)
+    case installed(version: String, build: Int)
     case failed(NativeUpdateProblem)
 
     static let targetKey = "fusion.native.updates.restartTarget"
@@ -47,7 +47,7 @@ enum NativeUpdateRestartResult {
               targetVersion.utf8.count <= 64,
               targetVersion.range(of: #"\A[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
               let targetBuild = target["build"] as? Int, (1...999_999_999).contains(targetBuild) else { return nil }
-        if targetVersion == version && targetBuild == build { return .installed(targetVersion) }
+        if targetVersion == version && targetBuild == build { return .installed(version: targetVersion, build: targetBuild) }
         let reason = readReason(profile: profile, attempt: target["attempt"] as? String) ?? .unknown
         return .failed(NativeUpdateProblem("Update to \(targetVersion) didn't install: \(reason.explanation).",
                                            version: targetVersion, build: targetBuild, afterRestart: true))

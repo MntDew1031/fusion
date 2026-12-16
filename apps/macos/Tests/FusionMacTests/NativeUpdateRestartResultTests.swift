@@ -114,7 +114,7 @@ final class NativeUpdateRestartResultTests: XCTestCase {
             try fixture.writeResult("\(code)\n", at: result)
             let update = fixture.controller()
             await update.checkNow()
-            XCTAssertNil(update.takeUpdatedVersion())
+            XCTAssertNil(update.takeInstalledUpdateNotice())
             XCTAssertEqual(update.updateProblem?.message, "Update to 1.0.0 didn't install: \(explanation).")
             XCTAssertEqual(update.updateProblem?.downloadTitle, "Download it instead")
             XCTAssertEqual(update.updateProblem?.downloadURL.absoluteString, releaseDMG)
