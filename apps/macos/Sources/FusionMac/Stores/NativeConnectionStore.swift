@@ -340,9 +340,9 @@ final class NativeConnectionStore {
                 install(grant)
                 loaded = true
                 if priorRetired {
-                    finish(id, notice: "Account connected. Chat and project tools are not enabled in this build.")
+                    finish(id, notice: "Account connected.")
                 } else {
-                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until its WorkOS session ends; a saved old credential may remain in Keychain. Chat and project tools are not enabled.")
+                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until its WorkOS session ends; a saved old credential may remain in Keychain.")
                 }
                 chatSyncCompletion?(.approved)
             } catch {

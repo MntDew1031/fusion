@@ -43,8 +43,12 @@ struct Native78AVisualEvidence: ViewModifier {
         if screen == .settings {
             openWindow(id: FusionSettingsView.windowID)
             let settings = try await waitForWindow { $0.isVisible && $0.title == FusionSettingsView.windowTitle }
-            settings.setContentSize(NSSize(width: 920, height: 740))
-            try await capture(settings, screen: screen)
+            if ProcessInfo.processInfo.environment["FUSION_QA_78C_SETTINGS_PROBE"] == "1" {
+                try await probeSettingsClose(settings)
+            } else {
+                settings.setContentSize(NSSize(width: 920, height: 740))
+                try await capture(settings, screen: screen)
+            }
             return
         }
 
@@ -228,6 +232,77 @@ struct Native78AVisualEvidence: ViewModifier {
             try await Task.sleep(for: .milliseconds(100))
         }
         throw FixtureError.unavailable("QA window")
+    }
+
+    /// Exercise the production Settings scene. This intentionally reports failure as data so
+    /// the same probe can run against a pre-fix candidate without aborting visual QA.
+    private func probeSettingsClose(_ window: NSWindow) async throws {
+        let env = ProcessInfo.processInfo.environment
+        let width = Int(env["FUSION_QA_78C_SETTINGS_WIDTH"] ?? "") ?? 720
+        guard [720, 840, 1024].contains(width) else { throw FixtureError.unavailable("QA Settings width") }
+        window.setContentSize(NSSize(width: width, height: 560))
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        let button = window.standardWindowButton(.closeButton)
+        let nativeClose = button != nil && button?.isHidden == false && button?.isEnabled == true
+        let before = "SETTINGS_CLOSE_QA width=\(width) appearance=\(window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light") active=\(NSApp.isActive) key=\(window.isKeyWindow) closable=\(window.styleMask.contains(.closable)) nativeClose=\(nativeClose)"
+        FileHandle.standardError.write(Data((before + "\n").utf8))
+
+        let action = env["FUSION_QA_78C_SETTINGS_ACTION"] ?? "all"
+        guard ["all", "inspect", "commandW", "escape", "nativeButton"].contains(action) else {
+            throw FixtureError.unavailable("QA Settings action")
+        }
+        if action == "inspect" || action == "all" { try await captureSettingsWindow(window, width: width) }
+        var current = window
+        for (name, characters, code, modifiers) in [
+            ("commandW", "w", UInt16(13), NSEvent.ModifierFlags.command),
+            ("escape", "\u{1b}", UInt16(53), NSEvent.ModifierFlags()),
+        ] where action == "all" || action == name {
+            current.makeKeyAndOrderFront(nil)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: current.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
+                throw FixtureError.unavailable("QA key event")
+            }
+            NSApp.postEvent(event, atStart: true)
+            try await Task.sleep(for: .milliseconds(200))
+            let closed = !current.isVisible
+            FileHandle.standardError.write(Data("SETTINGS_CLOSE_QA \(name)Closed=\(closed)\n".utf8))
+            if closed {
+                openWindow(id: FusionSettingsView.windowID)
+                current = try await waitForWindow { $0.isVisible && $0.title == FusionSettingsView.windowTitle }
+                current.setContentSize(NSSize(width: width, height: 560))
+            }
+        }
+        if action == "all" || action == "nativeButton" {
+            current.makeKeyAndOrderFront(nil)
+            current.standardWindowButton(.closeButton)?.performClick(nil)
+            try await Task.sleep(for: .milliseconds(200))
+            let closed = !current.isVisible
+            FileHandle.standardError.write(Data("SETTINGS_CLOSE_QA nativeButtonClosed=\(closed)\n".utf8))
+        }
+    }
+
+    private func captureSettingsWindow(_ window: NSWindow, width: Int) async throws {
+        try await Task.sleep(for: .milliseconds(350))
+        guard let content = window.contentView else { throw FixtureError.unavailable("Settings window pixels") }
+        let frame = content.superview ?? content
+        frame.layoutSubtreeIfNeeded()
+        frame.displayIfNeeded()
+        let bounds = frame.bounds
+        guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw FixtureError.unavailable("Settings window pixels")
+        }
+        frame.cacheDisplay(in: bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw FixtureError.unavailable("Settings window pixels")
+        }
+        let appearance = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+        let target = NativeQAProfile.configuration.root.appendingPathComponent("settings-close-\(width)-\(appearance).png")
+        try data.write(to: target, options: .withoutOverwriting)
+        FileHandle.standardError.write(Data("SETTINGS_CLOSE_QA screenshot=\(target.lastPathComponent) frameHeight=\(bounds.height) contentHeight=\(content.bounds.height)\n".utf8))
     }
 
     private func capture(_ window: NSWindow, screen: Screen) async throws {

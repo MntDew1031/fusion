@@ -1,4 +1,5 @@
 import FusionCore
+import AppKit
 import SwiftUI
 
 struct NativeAccountSettingsView: View {
@@ -53,9 +54,6 @@ struct NativeAccountSettingsView: View {
                             Label(connection.phase.label, systemImage: "clock")
                                 .foregroundStyle(Spectrum.secondary)
                         }
-                        Text("Account access only · execution unavailable")
-                            .font(.caption)
-                            .foregroundStyle(Spectrum.secondary)
                         if let hosted = connection.hostedSession {
                             NativeHostedAccountDetails(hosted: hosted, accountIsBusy: connection.isBusy)
                             if hosted.canRequestVaultSyncConsent {
@@ -87,20 +85,8 @@ struct NativeAccountSettingsView: View {
             }
 
             if let chatSync, connection.connected != nil || chatSync.signInAgainIssuer != nil {
-                Section("Sync") {
-                    NativeChatSyncAccountControl(connection: connection, driver: chatSync, library: deviceServices?.chats)
-                    LabeledContent("Chats last synced", value: syncDate(chatSync.lastSync))
-                    LabeledContent("Vault last synced", value: syncDate(vaultSync?.lastSync))
-                    Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }
-                        .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy || (!chatSync.enabled && vaultSync?.session == nil))
-                    if let notice = vaultSync?.notice { Text(notice).foregroundStyle(Spectrum.secondary) }
-                    ForEach(chatSync.trashed, id: \.chatId) { deleted in
-                        LabeledContent("Chat removed \(syncDate(Date(timeIntervalSince1970: Double(deleted.deletedAt) / 1_000)))") {
-                            Button("Undo delete") { chatSync.restore(deleted, connection: connection, library: deviceServices?.chats) }
-                                .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy)
-                        }
-                    }
-                }
+                NativeAccountSyncSection(connection: connection, chatSync: chatSync, vaultSync: vaultSync,
+                                         library: deviceServices?.chats)
             }
 
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {
@@ -180,6 +166,34 @@ struct NativeAccountSettingsView: View {
             Text("This removes its saved credential and account metadata from this Mac. It does not delete project files or sign out browser tabs. An existing server session can remain valid until expiry.")
         }
     }
+}
+
+struct NativeAccountSyncSection: View {
+    let connection: NativeConnectionStore
+    let chatSync: NativeChatSyncDriver
+    let vaultSync: NativeVaultSyncDriver?
+    let library: NativeChatLibraryService?
+    var initiallyShowsRemovedChats = false
+
+    var body: some View {
+        Section("Sync") {
+            NativeChatSyncAccountControl(connection: connection, driver: chatSync, library: library)
+            LabeledContent("Chats last synced", value: syncDate(chatSync.lastSync))
+            LabeledContent("Vault last synced", value: syncDate(vaultSync?.lastSync))
+            Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }
+                .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy || (!chatSync.enabled && vaultSync?.session == nil))
+            if let notice = vaultSync?.notice { Text(notice).foregroundStyle(Spectrum.secondary) }
+            if !chatSync.trashed.isEmpty {
+                NativeRemovedChatsDisclosure(
+                    trashed: chatSync.trashed,
+                    isUndoDisabled: chatSync.isSyncing || chatSync.isEnabling || connection.isBusy,
+                    initiallyExpanded: initiallyShowsRemovedChats
+                ) { deleted in
+                    chatSync.restore(deleted, connection: connection, library: library)
+                }
+            }
+        }
+    }
 
     private func syncDate(_ date: Date?) -> String {
         date?.formatted(date: .abbreviated, time: .shortened) ?? "Never"
@@ -204,10 +218,21 @@ struct NativeChatSyncAccountControl: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("settings.chatSync.status")
         }
+        if let details = driver.copyDetails {
+            Button("Copy sync details") {
+                Self.copySyncDetails(details, to: .general)
+            }
+            .accessibilityIdentifier("settings.chatSync.copyDetails")
+        }
         if driver.signInAgainIssuer != nil {
             Button("Sign in again") { driver.signInAgain(connection: connection) }
                 .disabled(connection.isBusy)
         }
+    }
+
+    static func copySyncDetails(_ details: String, to pasteboard: NSPasteboard) {
+        pasteboard.clearContents()
+        pasteboard.setString(details, forType: .string)
     }
 
     private var disabledReason: String? {
@@ -215,6 +240,34 @@ struct NativeChatSyncAccountControl: View {
         if driver.isSyncing { return "Chat sync is in progress." }
         if library?.usesFolderStorage != true { return "Local chat storage is unavailable." }
         return nil
+    }
+}
+
+private struct NativeRemovedChatsDisclosure: View {
+    let trashed: [NativeChatSyncTombstone]
+    let isUndoDisabled: Bool
+    let restore: (NativeChatSyncTombstone) -> Void
+    @State private var isExpanded: Bool
+
+    init(trashed: [NativeChatSyncTombstone], isUndoDisabled: Bool, initiallyExpanded: Bool,
+         restore: @escaping (NativeChatSyncTombstone) -> Void) {
+        self.trashed = trashed
+        self.isUndoDisabled = isUndoDisabled
+        self.restore = restore
+        _isExpanded = State(initialValue: initiallyExpanded)
+    }
+
+    var body: some View {
+        DisclosureGroup("Removed chats (\(trashed.count))", isExpanded: $isExpanded) {
+            ForEach(trashed, id: \.chatId) { deleted in
+                let date = Date(timeIntervalSince1970: Double(deleted.deletedAt) / 1_000)
+                LabeledContent("Chat removed \(date.formatted(date: .abbreviated, time: .shortened))") {
+                    Button("Undo delete") { restore(deleted) }
+                        .disabled(isUndoDisabled)
+                }
+            }
+        }
+        .accessibilityIdentifier("settings.chatSync.removedChats")
     }
 }
 

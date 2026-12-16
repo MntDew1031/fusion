@@ -191,4 +191,5 @@ enum NativeChatSyncMergeResult: Equatable, Sendable {
     case applied(UUID)
     case unchanged
     case conflictedCopy(UUID)
+    case unreadableConflictCopy(UUID, String)
 }

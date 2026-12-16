@@ -273,9 +273,9 @@ final class NativeChatLibraryService {
 
     var isIdleForChatSync: Bool { state == .ready && activeRuns.isEmpty && storageOperationCount == 0 && !isWriteRecoveryRequired }
 
-    func refreshAfterChatSync() async throws {
+    func refreshAfterChatSync(excludingUnreadable: Set<UUID> = []) async throws {
         guard state == .ready else { return }
-        let snapshot = try await trackedStorageLoad()
+        let snapshot = try await trackedStorageLoad(excludingUnreadable: excludingUnreadable)
         _ = try publishCommitted(snapshot)
     }
     private var folderMessageCounts: [UUID: Int] = [:]
@@ -3375,10 +3375,15 @@ final class NativeChatLibraryService {
         return settled
     }
 
-    private func trackedStorageLoad() async throws -> NativeChatLibraryDocument {
+    private func trackedStorageLoad(excludingUnreadable: Set<UUID> = []) async throws -> NativeChatLibraryDocument {
         storageOperationCount += 1
         defer { finishStorageOperation() }
-        let loaded = try await storage.load(ownerID: ownerID)
+        let loaded: NativeChatLibraryDocument
+        if let folderStorage, !excludingUnreadable.isEmpty {
+            loaded = try await folderStorage.load(ownerID: ownerID, excludingUnreadable: excludingUnreadable)
+        } else {
+            loaded = try await storage.load(ownerID: ownerID)
+        }
         if let folderStorage {
             folderMessageCounts = await folderStorage.messageCounts()
             let flags = await folderStorage.listFlags()

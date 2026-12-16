@@ -19,10 +19,16 @@ final class NativeChatSyncDriver {
     private(set) var isSyncing = false
     private(set) var lastSync: Date?
     var notice: String? { enableNotice ?? syncNotice }
+    var copyDetails: String? {
+        guard notice != nil else { return nil }
+        return Self.copyDetails(skippedReasons: skippedReasons,
+                                appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
+    }
     var isEnabling: Bool { pendingEnable != nil }
     private(set) var signInAgainIssuer: NativeIssuer?
     private var enableNotice: String?
     private var syncNotice: String?
+    private(set) var skippedReasons: [UUID: NativeChatSyncCoordinator.SkipReason] = [:]
     private(set) var trashed: [NativeChatSyncTombstone] = []
     @ObservationIgnored private var worker: NativeChatSyncCoordinator?
     @ObservationIgnored private var key: Input?
@@ -59,7 +65,7 @@ final class NativeChatSyncDriver {
         guard restart || input != key || id != storageID else { return }
         monitor?.cancel()
         if key?.account != input.account || key?.profile != input.profile || id != storageID {
-            enabled = false; lastSync = nil; trashed = []
+            enabled = false; lastSync = nil; trashed = []; skippedReasons = [:]
             if pendingEnable != nil {
                 finishEnable("The account or local profile changed. Turn on chat sync for the current selection.")
             } else if input.account != nil || signInAgainIssuer == nil {
@@ -70,6 +76,7 @@ final class NativeChatSyncDriver {
         key = input
         isSyncing = false
         syncNotice = nil
+        skippedReasons = [:]
         if storageID != id {
             worker = storage.map { NativeChatSyncCoordinator(storage: $0) }
             storageID = id
@@ -117,7 +124,7 @@ final class NativeChatSyncDriver {
                     do {
                         let status = try await worker.synchronize(binding: binding, client: client)
                         guard self.key == input, !Task.isCancelled else { return }
-                        try await library.refreshAfterChatSync()
+                        try await library.refreshAfterChatSync(excludingUnreadable: Set(status.skipped.keys))
                         guard self.key == input, !Task.isCancelled else { return }
                         self.apply(status)
                     } catch {
@@ -333,9 +340,10 @@ final class NativeChatSyncDriver {
             do {
                 try await worker.undo(deleted, binding: binding, client: client)
                 guard key == captured else { return }
-                try await library.refreshAfterChatSync()
+                let status = try await worker.status(for: binding)
+                try await library.refreshAfterChatSync(excludingUnreadable: Set(status.skipped.keys))
                 guard key == captured else { return }
-                apply(try await worker.status(for: binding))
+                apply(status)
                 checkSoon()
             } catch {
                 if key == captured { record(error) }
@@ -345,11 +353,41 @@ final class NativeChatSyncDriver {
 
     private func apply(_ status: NativeChatSyncCoordinator.Status) {
         enabled = status.enabled; lastSync = status.lastSync; trashed = status.trashed; isSyncing = false
-        syncNotice = status.conflicts == 0 ? nil : "\(status.conflicts) chat conflicts. Both copies were kept for review."
+        skippedReasons = status.skippedReasons
+        let conflicts = status.conflicts == 0 ? nil : "\(status.conflicts) chat conflicts. Both copies were kept for review."
+        let skipped = Self.skippedNotice(status.skipped)
+        let notices = [skipped, conflicts].compactMap { $0 }
+        syncNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
+    }
+
+    static func skippedNotice(_ skipped: [UUID: String]) -> String? {
+        guard !skipped.isEmpty else { return nil }
+        let titles = skipped.map { id, title in
+            let printable = title.unicodeScalars.filter {
+                !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format
+            }
+            let cleaned = String(String.UnicodeScalarView(printable)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? "Chat \(id.uuidString.lowercased())" : cleaned
+        }.sorted()
+        let count = titles.count
+        let subject = count == 1 ? "1 chat" : "\(count) chats"
+        let kept = count == 1 ? "It was kept on this Mac." : "They were kept on this Mac."
+        return "\(subject) could not sync: \(titles.joined(separator: ", ")). \(kept)"
+    }
+
+    static func copyDetails(skippedReasons: [UUID: NativeChatSyncCoordinator.SkipReason], appBuild: String) -> String {
+        let allowed = CharacterSet(charactersIn: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-")
+        let build = !appBuild.isEmpty && appBuild.utf8.count <= 64 &&
+            appBuild.unicodeScalars.allSatisfy { allowed.contains($0) } ? appBuild : "unknown"
+        let entries = skippedReasons.sorted { $0.key.uuidString < $1.key.uuidString }
+            .map { "\($0.key.uuidString.lowercased()): \($0.value.rawValue)" }
+        return (["Fusion chat sync", "App build: \(build)", "Skipped chats:"] +
+                (entries.isEmpty ? ["none"] : entries)).joined(separator: "\n")
     }
 
     private func record(_ error: Error) {
         isSyncing = false
+        skippedReasons = [:]
         switch error {
         case NativeChatSyncError.snapshotPreparing(let retryAfter):
             nextCheck = .now + retryAfter

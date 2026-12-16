@@ -6,6 +6,12 @@ import FusionCore
 /// Binds one local chat library to one hosted owner. A failed request keeps
 /// its original bytes and receipt ID until the server confirms the outcome.
 actor NativeChatSyncCoordinator {
+    enum SkipReason: String, Codable, Sendable {
+        case unreadableLocal = "unreadable-local"
+        case hostedWireLimit = "hosted-wire-limit"
+        case legacyUnknown = "legacy-unknown"
+    }
+
     struct Binding: Codable, Equatable, Sendable {
         let issuer: String
         let owner: String
@@ -37,6 +43,8 @@ actor NativeChatSyncCoordinator {
         var tombstone: NativeHostedChatSyncTombstone?
         var messageIDs: Set<String> = []
         var conflict = false
+        // Persist with the feed cursor, so a skipped inbound change can be recovered.
+        var deferredOnChat: UUID?
     }
 
     private struct Journal: Codable, Sendable {
@@ -49,6 +57,8 @@ actor NativeChatSyncCoordinator {
         var lastSync: Date?
         var threads: [String: ThreadState] = [:]
         var localConflictCopies: Set<UUID> = []
+        var skipped: [UUID: String]?
+        var skippedReasons: [UUID: SkipReason]?
     }
 
     struct Status: Sendable {
@@ -56,6 +66,8 @@ actor NativeChatSyncCoordinator {
         let lastSync: Date?
         let conflicts: Int
         let trashed: [NativeChatSyncTombstone]
+        var skipped: [UUID: String] = [:]
+        var skippedReasons: [UUID: SkipReason] = [:]
     }
 
     private struct OperationBody: Decodable {
@@ -77,6 +89,7 @@ actor NativeChatSyncCoordinator {
     }
 
     func status(for binding: Binding) async throws -> Status {
+        guard binding.profile == storage.owner else { throw NativeChatSyncError.wrongAccount }
         guard let state = try read(binding) else { return .init(enabled: false, lastSync: nil, conflicts: 0, trashed: []) }
         return try await status(state)
     }
@@ -84,7 +97,8 @@ actor NativeChatSyncCoordinator {
     /// An existing installation may have no available account session. Its enabled
     /// legacy journal is evidence of the old server, never authority to transfer data.
     func enrolledLegacyIssuer(profile: LocalProfileID) throws -> NativeIssuer? {
-        try withJournalRoot { root in
+        guard profile == storage.owner else { return nil }
+        return try withJournalRoot { root in
             guard let state = try readJournal(Self.journalName, root: root),
                   state.enabled, state.binding.profile == profile else { return nil }
             return try NativeIssuer(state.binding.issuer)
@@ -93,6 +107,7 @@ actor NativeChatSyncCoordinator {
 
     func setEnabled(_ enabled: Bool, binding: Binding, authorize: @Sendable () throws -> Void,
                     selection: NativeMemoryVault.Lease? = nil, freshOptIn: Bool = false) async throws -> Status {
+        guard binding.profile == storage.owner else { throw NativeChatSyncError.wrongAccount }
         guard !busy else { throw NativeChatSyncError.unavailable }
         busy = true; defer { busy = false }
         var state: Journal
@@ -136,6 +151,7 @@ actor NativeChatSyncCoordinator {
     }
 
     func synchronize(binding: Binding, client: NativeChatSyncClient) async throws -> Status {
+        guard binding.profile == storage.owner else { throw NativeChatSyncError.wrongAccount }
         guard !busy else { throw NativeChatSyncError.unavailable }
         guard Binding(key: client.grant.session.key, profile: binding.profile) == binding else {
             throw NativeChatSyncError.wrongAccount
@@ -143,9 +159,19 @@ actor NativeChatSyncCoordinator {
         busy = true; defer { busy = false }
         try client.authorize()
         guard var state = try read(binding), state.enabled else { throw NativeChatSyncError.unauthorized }
+        try await storage.acquireSyncSession()
         try await storage.setSyncEnrollmentMarker()
         if let pending = state.pending { try await finish(pending, state: &state, client: client) }
-        if var cursor = state.cursor {
+        var repaired = Set<String>()
+        for (raw, thread) in state.threads {
+            guard let blockedID = thread.deferredOnChat else { continue }
+            try client.authorize()
+            if case .unreadable = try await storage.inspectChatForSync(threadID: blockedID) { continue }
+            repaired.insert(raw)
+        }
+        if !repaired.isEmpty {
+            try await captureSnapshot(state: &state, client: client, repaired: repaired)
+        } else if var cursor = state.cursor {
             do {
                 repeat {
                     let page = try await client.feed(cursor: cursor)
@@ -170,21 +196,30 @@ actor NativeChatSyncCoordinator {
     }
 
     func undo(_ tombstone: NativeChatSyncTombstone, binding: Binding, client: NativeChatSyncClient) async throws {
+        guard binding.profile == storage.owner else { throw NativeChatSyncError.wrongAccount }
         guard Binding(key: client.grant.session.key, profile: binding.profile) == binding else {
             throw NativeChatSyncError.wrongAccount
         }
         guard !busy, let state = try read(binding), state.enabled else { throw NativeChatSyncError.unavailable }
         busy = true; defer { busy = false }
         try client.authorize()
+        guard case .removed(let original) = try await storage.inspectChatForSync(threadID: tombstone.chatId),
+              original == tombstone else { throw NativeChatLibraryError.staleThread }
         try await storage.syncRestore(threadID: tombstone.chatId,
-            expectedTombstoneRevision: tombstone.revision, authorize: client.authorize, publication: client.publication)
+            expectedTombstoneRevision: tombstone.revision, refreshPresentation: false,
+            authorize: client.authorize, publication: client.publication)
     }
 
     private func status(_ state: Journal) async throws -> Status {
         let floor = Int64(Date.now.timeIntervalSince1970 * 1000) - 30 * 86400 * 1000
+        let skipped = state.skipped ?? [:]
         return .init(enabled: state.enabled, lastSync: state.lastSync,
                      conflicts: state.threads.values.filter(\.conflict).count,
-                     trashed: try await storage.syncTombstones().filter { $0.deletedAt >= floor })
+                     trashed: try await storage.syncTombstones(excluding: Set(skipped.keys)).filter { $0.deletedAt >= floor },
+                     skipped: skipped,
+                     skippedReasons: Dictionary(uniqueKeysWithValues: skipped.keys.map {
+                         ($0, state.skippedReasons?[$0] ?? .legacyUnknown)
+                     }))
     }
 
     private func withJournalRoot<T>(_ action: (Int32) throws -> T) throws -> T {
@@ -258,7 +293,8 @@ actor NativeChatSyncCoordinator {
         else { throw NativeChatSyncError.invalidResponse }
     }
 
-    private func captureSnapshot(state: inout Journal, client: NativeChatSyncClient) async throws {
+    private func captureSnapshot(state: inout Journal, client: NativeChatSyncClient,
+                                 repaired: Set<String> = []) async throws {
         let scoped = journalNames[state.binding.issuer] != Self.journalName
         let directoryName = scoped ? ".chat-sync-snapshot-\(state.binding.issuerStorageSuffix)" : ".chat-sync-snapshot"
         let staged = try NativeChatSyncSnapshotStaging(root: root, binding: state.binding, sourceCursor: state.cursor,
@@ -277,13 +313,13 @@ actor NativeChatSyncCoordinator {
             }
         }
         // Validate the complete owner before publishing any part of a downloaded snapshot.
-        var context = try await applyContext(state)
+        var wireIDs = try wireIDs(state)
         do {
             for raw in staged.rows.keys.sorted() {
                 try Task.checkCancellation()
                 try client.authorize()
                 try validateSnapshotRows(staged.entries(for: raw), binding: state.binding,
-                                         wireIDs: &context.wireIDs)
+                                         wireIDs: &wireIDs)
             }
         } catch {
             if Self.terminalSnapshotError(error) { try staged.reset() }
@@ -291,9 +327,11 @@ actor NativeChatSyncCoordinator {
         }
         for raw in staged.rows.keys.sorted() {
             try Task.checkCancellation()
-            try await apply(staged.entries(for: raw), state: &state, client: client, context: &context)
+            try await apply(staged.entries(for: raw), state: &state, client: client, wireIDs: &wireIDs,
+                            fromSnapshot: true)
         }
         try client.authorize()
+        for raw in repaired where staged.rows[raw] == nil { state.threads[raw]?.deferredOnChat = nil }
         state.cursor = staged.cursor
         try save(state)
         try staged.reset()
@@ -309,19 +347,13 @@ actor NativeChatSyncCoordinator {
         }
     }
 
-    private struct ApplyContext {
-        var wireIDs: [UUID: String]
-        let tombstones: [UUID: NativeChatSyncTombstone]
-    }
-
-    private func applyContext(_ state: Journal) async throws -> ApplyContext {
+    private func wireIDs(_ state: Journal) throws -> [UUID: String] {
         var wireIDs: [UUID: String] = [:]
         for raw in state.threads.keys {
             let id = state.binding.deviceID(for: raw, namespace: "chat")
             guard wireIDs.updateValue(raw, forKey: id) == nil else { throw NativeChatSyncError.invalidResponse }
         }
-        return ApplyContext(wireIDs: wireIDs,
-            tombstones: Dictionary(uniqueKeysWithValues: try await storage.syncTombstones().map { ($0.chatId, $0) }))
+        return wireIDs
     }
 
     private static func nativeMessage(_ message: NativeHostedChatSyncMessage, raw: String,
@@ -365,36 +397,52 @@ actor NativeChatSyncCoordinator {
         }
     }
 
-    private func local(_ id: UUID) async throws -> NativeChatSyncSnapshot? {
-        do { return try await storage.syncSnapshot(threadID: id) }
-        catch NativeChatLibraryError.threadNotFound { return nil }
-    }
-
     private func apply(_ entries: [NativeChatSyncEntry], state: inout Journal, client: NativeChatSyncClient) async throws {
-        var context = try await applyContext(state)
-        try await apply(entries, state: &state, client: client, context: &context)
+        var wireIDs = try wireIDs(state)
+        try await apply(entries, state: &state, client: client, wireIDs: &wireIDs)
     }
 
     private func apply(_ entries: [NativeChatSyncEntry], state: inout Journal, client: NativeChatSyncClient,
-                       context: inout ApplyContext) async throws {
+                       wireIDs: inout [UUID: String], fromSnapshot: Bool = false) async throws {
         let groups = Dictionary(grouping: entries, by: \.chatID)
         for raw in groups.keys.sorted() {
             try client.authorize()
             let id = state.binding.deviceID(for: raw, namespace: "chat")
-            guard context.wireIDs[id] == nil || context.wireIDs[id] == raw else {
+            guard wireIDs[id] == nil || wireIDs[id] == raw else {
                 throw NativeChatSyncError.invalidResponse
             }
-            context.wireIDs[id] = raw
+            wireIDs[id] = raw
             var prior = state.threads[raw] ?? ThreadState()
             let rows = groups[raw] ?? []
             let newest = rows.reversed().first {
                 if case .message = $0 { return false }
                 return true
             }
+            var incoming = [UUID: NativeChatSyncMessage]()
+            var ordered = [UUID]()
+            var incomingMessageIDs = Set<String>()
+            for row in rows {
+                guard case .message(let message) = row else { continue }
+                let value = Self.nativeMessage(message, raw: raw, binding: state.binding)
+                if let old = incoming.updateValue(value, forKey: value.messageId) {
+                    if old != value { throw NativeChatSyncError.invalidResponse }
+                } else {
+                    ordered.append(value.messageId)
+                }
+                incomingMessageIDs.insert(message.messageId)
+            }
+            if prior.deferredOnChat != nil && !fromSnapshot { continue }
+            var local = try await storage.inspectChatForSync(threadID: id)
+            if case .unreadable(let title) = local {
+                Self.deferChat(raw, untilReadable: id, title: title, state: &state)
+                continue
+            }
+            prior.deferredOnChat = nil
             if case .tombstone(let tombstone) = newest {
-                if prior.tombstone?.revision != tombstone.revision, let original = try await local(id) {
+                if prior.tombstone?.revision != tombstone.revision, let original = local.snapshot {
                     _ = try await storage.syncTrash(threadID: id, expectedRevision: original.chat.revision,
-                        deletedAt: tombstone.deletedAt, authorize: client.authorize, publication: client.publication)
+                        deletedAt: tombstone.deletedAt, refreshPresentation: false,
+                        authorize: client.authorize, publication: client.publication)
                 }
                 prior.tombstone = tombstone
                 state.threads[raw] = prior
@@ -403,12 +451,14 @@ actor NativeChatSyncCoordinator {
             let remote: NativeHostedChatSyncChat?
             if case .chat(let chat) = newest { remote = chat } else { remote = prior.chat }
             guard let remote else { throw NativeChatSyncError.fullResync }
-            if let tombstone = context.tombstones[id] {
+            if case .removed(let tombstone) = local {
                 // An undeleted server chat is not authority to restore an independently
                 // deleted Mac chat. Restore only a tombstone that the server superseded.
                 if prior.tombstone != nil && newest != nil {
                     try await storage.syncRestore(threadID: id, expectedTombstoneRevision: tombstone.revision,
-                        authorize: client.authorize, publication: client.publication)
+                        refreshPresentation: false, authorize: client.authorize, publication: client.publication)
+                    local = try await storage.inspectChatForSync(threadID: id)
+                    guard local.snapshot != nil else { throw NativeChatLibraryError.staleThread }
                 } else {
                     prior.conflict = true
                     prior.chat = remote
@@ -417,20 +467,8 @@ actor NativeChatSyncCoordinator {
                 }
             }
 
-            let previousLocal = try await local(id)
-            var incoming = [UUID: NativeChatSyncMessage]()
-            var ordered = [UUID]()
-            for row in rows {
-                guard case .message(let message) = row else { continue }
-                let nativeID = state.binding.deviceID(for: message.messageId, namespace: raw)
-                let value = Self.nativeMessage(message, raw: raw, binding: state.binding)
-                if let old = incoming.updateValue(value, forKey: nativeID) {
-                    if old != value { throw NativeChatSyncError.invalidResponse }
-                } else {
-                    ordered.append(nativeID)
-                }
-                prior.messageIDs.insert(message.messageId)
-            }
+            let previousLocal = local.snapshot
+            prior.messageIDs.formUnion(incomingMessageIDs)
             let previous = Dictionary(uniqueKeysWithValues: (previousLocal?.messages ?? []).map { ($0.messageId, $0) })
             var summary: NativeChatSyncSummary?
             if let saved = remote.summary {
@@ -460,14 +498,29 @@ actor NativeChatSyncCoordinator {
                 expectedLocalRevision: previousLocal?.chat.revision, preferRemoteMetadata: keepLocal == nil,
                 refreshPresentation: false,
                 authorize: client.authorize, publication: client.publication)
-            if case .conflictedCopy(let copyID) = result {
+            switch result {
+            case .conflictedCopy(let copyID):
                 prior.conflict = true
                 state.localConflictCopies.insert(copyID)
+            case .unreadableConflictCopy(let copyID, let title):
+                Self.deferChat(raw, untilReadable: copyID, title: title, state: &state)
+                state.localConflictCopies.insert(copyID)
+                continue
+            case .applied, .unchanged:
+                break
             }
             prior.chat = remote
             prior.tombstone = nil
             state.threads[raw] = prior
         }
+    }
+
+    private static func deferChat(_ raw: String, untilReadable id: UUID, title: String, state: inout Journal) {
+        state.threads[raw, default: ThreadState()].deferredOnChat = id
+        state.skipped = state.skipped ?? [:]
+        state.skipped?[id] = title
+        state.skippedReasons = state.skippedReasons ?? [:]
+        state.skippedReasons?[id] = .unreadableLocal
     }
 
     private static func wireChat(_ chat: NativeChatSyncChat, raw: String, messageIDs: Set<String>,
@@ -482,54 +535,81 @@ actor NativeChatSyncCoordinator {
     }
 
     private func publishLocal(state: inout Journal, client: NativeChatSyncClient) async throws {
-        let document = try await storage.load(ownerID: state.binding.profile)
-        var wireIDs: [UUID: String] = [:]
-        for raw in state.threads.keys {
-            let id = state.binding.deviceID(for: raw, namespace: "chat")
-            guard wireIDs.updateValue(raw, forKey: id) == nil else { throw NativeChatSyncError.invalidResponse }
-        }
-        for tombstone in try await storage.syncTombstones() {
-            guard let raw = wireIDs[tombstone.chatId], let prior = state.threads[raw],
-                  !prior.conflict, prior.tombstone == nil, let chat = prior.chat else { continue }
-            try await write([.init(kind: .delete, chatId: raw, expectedRevision: chat.revision)], state: &state, client: client)
-        }
-        for thread in document.threads {
+        let wireIDs = try wireIDs(state)
+        var skipped = [UUID: String]()
+        var skippedReasons = [UUID: SkipReason]()
+        for id in try await storage.syncThreadIDs() {
             try client.authorize()
-            guard !state.localConflictCopies.contains(thread.id) else { continue }
-            let raw = wireIDs[thread.id] ?? thread.id.uuidString.lowercased()
+            let raw = wireIDs[id] ?? id.uuidString.lowercased()
             var prior = state.threads[raw] ?? ThreadState()
-            guard !prior.conflict, let local = try await local(thread.id) else { continue }
-            if let tombstone = prior.tombstone {
-                try await write([.init(kind: .undo, chatId: raw, expectedRevision: tombstone.revision)], state: &state, client: client)
+            let inspected = try await storage.inspectChatForSync(threadID: id)
+            if case .unreadable(let title) = inspected {
+                skipped[id] = title
+                skippedReasons[id] = .unreadableLocal
                 continue
             }
+            if let blockedID = prior.deferredOnChat {
+                // A repair after the inbound pass still needs its snapshot before any writes.
+                if let title = state.skipped?[blockedID] {
+                    skipped[blockedID] = title
+                    skippedReasons[blockedID] = state.skippedReasons?[blockedID] ?? .legacyUnknown
+                }
+                continue
+            }
+            guard !prior.conflict, !state.localConflictCopies.contains(id) else { continue }
+            if case .removed = inspected {
+                if prior.tombstone == nil, let remote = prior.chat {
+                    try await write([.init(kind: .delete, chatId: raw, expectedRevision: remote.revision)],
+                                    state: &state, client: client)
+                }
+                continue
+            }
+            guard let local = inspected.snapshot else { continue }
             let details = Self.wireChat(local.chat, raw: raw, messageIDs: prior.messageIDs, binding: state.binding)
+            let messages: [NativeChatSyncWrite]
+            do {
+                try NativeChatSyncEntry.chat(details).validate()
+                messages = try Self.outboundMessages(local.messages, known: prior.messageIDs,
+                    raw: raw, binding: state.binding)
+            } catch NativeChatSyncError.invalidResponse {
+                skipped[id] = details.title.isEmpty ? "Chat \(id.uuidString.lowercased())" : details.title
+                skippedReasons[id] = .hostedWireLimit
+                continue
+            }
+            if let tombstone = prior.tombstone {
+                try await write([.init(kind: .undo, chatId: raw, expectedRevision: tombstone.revision)],
+                                state: &state, client: client)
+                continue
+            }
             if prior.chat == nil {
                 try await write([.init(entry: .chat(details), expectedRevision: nil)], state: &state, client: client)
                 prior = state.threads[raw] ?? ThreadState()
             }
             if prior.conflict { continue }
-            var writes: [NativeChatSyncWrite] = []
-            let knownIDs = Set(prior.messageIDs.map { state.binding.deviceID(for: $0, namespace: raw) })
-            for message in local.messages {
-                if knownIDs.contains(message.messageId) { continue }
-                let value: NativeChatSyncEntry = .message(.init(chatId: raw, messageId: message.messageId.uuidString.lowercased(),
-                    createdAt: message.createdAt, role: message.role, text: message.text, reasoningSummary: message.reasoningSummary,
-                    citations: message.citations, toolSummaries: message.toolSummaries, attachments: message.attachments,
-                    status: message.status, attachmentDetailsUnavailable: message.attachmentDetailsUnavailable))
-                try value.validate()
-                writes.append(.init(entry: value, expectedRevision: nil))
-                if writes.count == 3 {
-                    try await write(writes, state: &state, client: client)
-                    writes.removeAll(keepingCapacity: true)
-                    if state.threads[raw]?.conflict == true { break }
-                }
+            for offset in stride(from: 0, to: messages.count, by: 3) {
+                try await write(Array(messages[offset..<min(offset + 3, messages.count)]),
+                                state: &state, client: client)
+                if state.threads[raw]?.conflict == true { break }
             }
-            if !writes.isEmpty { try await write(writes, state: &state, client: client) }
             if let current = state.threads[raw], !current.conflict, let remote = current.chat,
                !remote.detailsMatch(details) {
                 try await write([.init(entry: .chat(details), expectedRevision: remote.revision)], state: &state, client: client)
             }
+        }
+        state.skipped = skipped.isEmpty ? nil : skipped
+        state.skippedReasons = skippedReasons.isEmpty ? nil : skippedReasons
+    }
+
+    private static func outboundMessages(_ messages: [NativeChatSyncMessage], known: Set<String>,
+                                         raw: String, binding: Binding) throws -> [NativeChatSyncWrite] {
+        let knownIDs = Set(known.map { binding.deviceID(for: $0, namespace: raw) })
+        return try messages.filter { !knownIDs.contains($0.messageId) }.map { message in
+            let value: NativeChatSyncEntry = .message(.init(chatId: raw, messageId: message.messageId.uuidString.lowercased(),
+                createdAt: message.createdAt, role: message.role, text: message.text, reasoningSummary: message.reasoningSummary,
+                citations: message.citations, toolSummaries: message.toolSummaries, attachments: message.attachments,
+                status: message.status, attachmentDetailsUnavailable: message.attachmentDetailsUnavailable))
+            try value.validate()
+            return .init(entry: value, expectedRevision: nil)
         }
     }
 

@@ -405,11 +405,6 @@ private struct SettingsNavigation: View {
                     .onSubmit {
                         if !filter.isEmpty, let first = groups.first?.tabs.first { select(first) }
                     }
-                    .onKeyPress(.escape) {
-                        guard !filter.isEmpty else { return .ignored }
-                        filter = ""
-                        return .handled
-                    }
                 if !filter.isEmpty {
                     Button("Clear settings filter", systemImage: "xmark.circle.fill") { filter = "" }
                         .labelStyle(.iconOnly)
@@ -520,13 +515,32 @@ private struct SettingsWindowBackground: NSViewRepresentable {
     func updateNSView(_ view: BackgroundView, context: Context) { view.configure() }
 
     final class BackgroundView: NSView {
-        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); configure() }
+        private var keyMonitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+            guard window != nil else { return }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let window = self?.window, event.window === window,
+                      window.isKeyWindow, window.attachedSheet == nil else { return event }
+                let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                let commandW = modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "w"
+                let escape = modifiers.isEmpty && event.keyCode == 53
+                guard commandW || escape else { return event }
+                window.performClose(nil)
+                return nil
+            }
+            configure()
+        }
+
+        deinit { if let keyMonitor { NSEvent.removeMonitor(keyMonitor) } }
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); configure() }
 
         func configure() {
             guard let window else { return }
-            if !window.styleMask.contains(.resizable) {
-                window.styleMask.insert(.resizable)
+            if !window.styleMask.contains([.closable, .resizable]) {
+                window.styleMask.formUnion([.closable, .resizable])
             }
             window.titlebarAppearsTransparent = true
             effectiveAppearance.performAsCurrentDrawingAppearance {

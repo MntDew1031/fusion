@@ -321,18 +321,41 @@ actor NativeChatFolderStore {
     func prepare() throws { try withRoot { _ in } }
 
     func list() throws -> [NativeChatFolderMetadata] {
+        try withRoot { root in try list(root, excluding: [], keepUnreadable: false).heads }
+    }
+
+    func presentationHeads(excluding excluded: Set<UUID>) throws
+        -> (heads: [NativeChatFolderMetadata], unreadable: Set<UUID>) {
         try withRoot { root in
-            try IO.names(root).compactMap { name in
-                guard let id = UUID(uuidString: name), id.uuidString == name else { return nil }
-                return try withChat(root, id) { chat in
-                    guard try !hasFile(chat, "tombstone.json") else { return nil }
-                    return try state(chat, id).metadata
-                }
-            }.sorted {
-                if $0.updatedAtMilliseconds == $1.updatedAtMilliseconds { return $0.id.uuidString < $1.id.uuidString }
-                return $0.updatedAtMilliseconds > $1.updatedAtMilliseconds
-            }
+            try list(root, excluding: excluded, keepUnreadable: syncEnrolled(root))
         }
+    }
+
+    private func list(_ root: Int32, excluding excluded: Set<UUID>, keepUnreadable: Bool) throws
+        -> (heads: [NativeChatFolderMetadata], unreadable: Set<UUID>) {
+        var unreadable = excluded
+        let heads: [NativeChatFolderMetadata] = try IO.names(root).compactMap { name in
+            guard let id = UUID(uuidString: name), id.uuidString == name,
+                  !excluded.contains(id) else { return nil }
+            return try withChat(root, id) { chat in
+                guard try !hasFile(chat, "tombstone.json") else { return nil }
+                do {
+                    if keepUnreadable {
+                        guard try hasFile(chat, "meta.json"), try hasFile(chat, "messages.jsonl") else {
+                            throw NativeChatLibraryError.corrupt
+                        }
+                    }
+                    return try state(chat, id).metadata
+                } catch where keepUnreadable && Self.isUnreadableChat(error) {
+                    unreadable.insert(id)
+                    return nil
+                }
+            }
+        }.sorted {
+            if $0.updatedAtMilliseconds == $1.updatedAtMilliseconds { return $0.id.uuidString < $1.id.uuidString }
+            return $0.updatedAtMilliseconds > $1.updatedAtMilliseconds
+        }
+        return (heads, unreadable)
     }
 
     func metadata(threadID: UUID) throws -> NativeChatFolderMetadata {
@@ -943,6 +966,90 @@ actor NativeChatFolderStore {
         }
     }
 
+    func syncThreadIDs() throws -> [UUID] {
+        try withRoot { root in
+            let trash = try IO.directory(root, ".sync-trash", create: true); defer { Darwin.close(trash) }
+            let removed = try IO.names(trash).map { name in
+                guard let id = UUID(uuidString: name), id.uuidString == name else {
+                    throw NativeChatSyncUnexpectedItem(name)
+                }
+                return id
+            }
+            let active = try IO.names(root).compactMap { name -> UUID? in
+                guard let id = UUID(uuidString: name), id.uuidString == name else { return nil }
+                return id
+            }
+            return Set(active + removed).sorted { $0.uuidString < $1.uuidString }
+        }
+    }
+
+    func inspectChatForSync(threadID id: UUID) throws -> NativeChatSyncLocalChat {
+        try withRoot { root in
+            do {
+                return try withChat(root, id) { try inspectChatForSync($0, id: id, removed: false) }
+            } catch NativeChatLibraryError.threadNotFound {
+                let trash = try IO.directory(root, ".sync-trash", create: true); defer { Darwin.close(trash) }
+                do { return try withChat(trash, id) { try inspectChatForSync($0, id: id, removed: true) } }
+                catch NativeChatLibraryError.threadNotFound { return .absent }
+            }
+        }
+    }
+
+    private func inspectChatForSync(_ chat: Int32, id: UUID, removed: Bool) throws -> NativeChatSyncLocalChat {
+        var title: String?
+        do {
+            guard try hasFile(chat, "meta.json"), try hasFile(chat, "messages.jsonl") else {
+                throw NativeChatLibraryError.corrupt
+            }
+            let saved = try readMetadata(chat, id)
+            title = saved.title
+            let head = try state(chat, id, inspectOnly: true, savedMetadata: saved).metadata
+            let hasTombstone = try hasFile(chat, "tombstone.json")
+            if removed || hasTombstone {
+                guard hasTombstone else { throw NativeChatLibraryError.corrupt }
+                let tombstone = try readTombstone(chat, id, localOnly: removed ? false : nil)
+                if tombstone.localOnly == true { return .absent }
+                _ = try syncSnapshot(chat: chat, metadata: head)
+                return .removed(tombstone)
+            }
+            return .active(try syncSnapshot(chat: chat, metadata: head))
+        } catch where Self.isUnreadableChat(error) {
+            if let title, (try? validateTitle(title)) != nil { return .unreadable(title) }
+            return .unreadable("Chat \(id.uuidString.lowercased())")
+        }
+    }
+
+    func syncTombstones(excluding excluded: Set<UUID>) throws -> [NativeChatSyncTombstone] {
+        try withRoot { root in
+            let trash = try IO.directory(root, ".sync-trash", create: true); defer { Darwin.close(trash) }
+            return try IO.names(trash).compactMap { name in
+                guard let id = UUID(uuidString: name), id.uuidString == name else {
+                    throw NativeChatSyncUnexpectedItem(name)
+                }
+                guard !excluded.contains(id) else { return nil }
+                return try withChat(trash, id) { chat in
+                    do {
+                        guard try hasFile(chat, "tombstone.json") else { return nil }
+                        return try readTombstone(chat, id, localOnly: false)
+                    } catch where Self.isUnreadableChat(error) { return nil }
+                }
+            }
+        }
+    }
+
+    private static func isUnreadableChat(_ error: Error) -> Bool {
+        switch error {
+        case NativeChatLibraryError.corrupt, NativeChatLibraryError.invalidMessage,
+             NativeChatLibraryError.invalidTitle, NativeChatLibraryError.invalidTimestamp,
+             NativeChatLibraryError.documentTooLarge, NativeChatLibraryError.duplicateMessageID,
+             NativeChatLibraryError.invalidExecution, NativeChatLibraryError.unsupportedSchema,
+             is DecodingError:
+            return true
+        default:
+            return false
+        }
+    }
+
     func mergeSyncSnapshot(_ incoming: NativeChatSyncSnapshot,
                            expectedLocalRevision: UInt64?, preferRemoteMetadata: Bool = false,
                            authorize: @escaping @Sendable () throws -> Void = {},
@@ -1003,10 +1110,13 @@ actor NativeChatFolderStore {
                         updatedAtMilliseconds: incoming.chat.updatedAt)
                     var copyInfo = stat()
                     if fstatat(root, copyID.uuidString, &copyInfo, AT_SYMLINK_NOFOLLOW) == 0 {
-                        let prior = try withChat(root, copyID) { copied in
-                            try syncSnapshot(chat: copied, metadata: state(copied, copyID).metadata)
+                        let saved = try withChat(root, copyID) {
+                            try inspectChatForSync($0, id: copyID, removed: false)
                         }
-                        guard prior.chat.title == copy.chat.title,
+                        if case .unreadable(let savedTitle) = saved {
+                            return .unreadableConflictCopy(copyID, savedTitle)
+                        }
+                        guard let prior = saved.snapshot, prior.chat.title == copy.chat.title,
                               prior.chat.createdAt == copy.chat.createdAt,
                               prior.chat.updatedAt == copy.chat.updatedAt,
                               prior.messages == copy.messages else { throw NativeChatLibraryError.staleThread }
@@ -1090,7 +1200,7 @@ actor NativeChatFolderStore {
         let staged = try IO.directory(staging, name); defer { Darwin.close(staged) }
         let source = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(source) }
         let log = try IO.file(staged, "messages.jsonl", create: true); defer { Darwin.close(log) }
-        let priorContext = try contextFile(chat, log: source, metadata: head)
+        let priorContext = try contextFile(chat, log: source, metadata: head, forSync: true)
         try copySyncFile(source, into: log, bytes: head.committedBytes)
         var next = head
         for transaction in try syncTransactions(newMessages, updatedAt: snapshot.chat.updatedAt) {
@@ -1241,7 +1351,7 @@ actor NativeChatFolderStore {
             }
             return [ordinary] + partials
         }
-        let rolling = try contextFile(chat, log: log, metadata: head)?.rolling
+        let rolling = try contextFile(chat, log: log, metadata: head, forSync: true)?.rolling
         let rollingSummary: NativeChatSyncSummary?
         if let rolling, messages.contains(where: { $0.messageId == rolling.throughMessageID }) {
             rollingSummary = .init(text: rolling.summary, throughMessageId: rolling.throughMessageID,
@@ -1266,7 +1376,7 @@ actor NativeChatFolderStore {
     }
 
     func syncTrash(threadID: UUID, expectedRevision: UInt64,
-                   deletedAt: Int64,
+                   deletedAt: Int64, verifyTranscript: Bool = false,
                    authorize: @Sendable () throws -> Void = {},
                    publication: NativeMemoryVault.ImportPublication? = nil) throws -> NativeChatSyncTombstone {
         guard deletedAt >= 0, expectedRevision < UInt64.max else { throw NativeChatLibraryError.invalidTimestamp }
@@ -1279,6 +1389,11 @@ actor NativeChatFolderStore {
                 return saved
             }
             return try withChat(root, threadID) { chat in
+                if verifyTranscript {
+                    let inspected = try state(chat, threadID, inspectOnly: true).metadata
+                    guard inspected.revision == expectedRevision else { throw NativeChatLibraryError.staleThread }
+                    _ = try syncSnapshot(chat: chat, metadata: inspected)
+                }
                 let current = try state(chat, threadID).metadata
                 guard current.revision == expectedRevision,
                       try !hasFile(chat, "tombstone.json") else { throw NativeChatLibraryError.staleThread }
@@ -1351,21 +1466,24 @@ actor NativeChatFolderStore {
         }
     }
 
-    func syncRestore(threadID: UUID, expectedTombstoneRevision: UInt64,
+    func syncRestore(threadID: UUID, expectedTombstoneRevision: UInt64, verifyTranscript: Bool = false,
                      authorize: @Sendable () throws -> Void = {},
                      publication: NativeMemoryVault.ImportPublication? = nil) throws {
         try restoreTrash(threadID: threadID, expectedRevision: expectedTombstoneRevision,
-                         authorize: authorize, publication: publication)
+                         verifyTranscript: verifyTranscript, authorize: authorize, publication: publication)
     }
 
     private func restoreTrash(threadID: UUID, expectedRevision: UInt64,
                               localEntry: NativeLocalChatTrashEntry? = nil,
+                              verifyTranscript: Bool = false,
                               authorize: @Sendable () throws -> Void = {},
                               publication: NativeMemoryVault.ImportPublication? = nil) throws {
         try withRoot { root in
             let trashName = localEntry == nil ? ".sync-trash" : ".local-trash"
             let trash = try IO.directory(root, trashName, create: true); defer { Darwin.close(trash) }
-            let tombstone = try readSyncTombstone(trash, threadID, localOnly: localEntry != nil)
+            let chat = try IO.directory(trash, threadID.uuidString); defer { Darwin.close(chat) }
+            try IO.matches(chat, trash, threadID.uuidString)
+            let tombstone = try readTombstone(chat, threadID, localOnly: localEntry != nil)
             guard tombstone.revision == expectedRevision, tombstone.revision < UInt64.max,
                   localEntry.map({ $0.tombstone == tombstone }) ?? true else {
                 throw NativeChatLibraryError.staleThread
@@ -1373,8 +1491,10 @@ actor NativeChatFolderStore {
             var present = stat()
             guard fstatat(root, threadID.uuidString, &present, AT_SYMLINK_NOFOLLOW) != 0,
                   errno == ENOENT else { throw NativeChatLibraryError.staleThread }
-            let chat = try IO.directory(trash, threadID.uuidString); defer { Darwin.close(chat) }
-            try IO.matches(chat, trash, threadID.uuidString)
+            if verifyTranscript {
+                let inspected = try state(chat, threadID, inspectOnly: true).metadata
+                _ = try syncSnapshot(chat: chat, metadata: inspected)
+            }
             var head = try state(chat, threadID).metadata
             guard localEntry.map({ $0.title == head.title }) ?? true else {
                 throw NativeChatLibraryError.staleThread
@@ -1464,7 +1584,8 @@ actor NativeChatFolderStore {
     }
 
     private func contextFile(_ chat: Int32, log: Int32, metadata: NativeChatFolderMetadata,
-                             resetRolling: Bool = false, repair: Bool = true) throws -> ContextFile? {
+                             resetRolling: Bool = false, repair: Bool = true,
+                             forSync: Bool = false) throws -> ContextFile? {
         var info = stat()
         if fstatat(chat, "context.json", &info, AT_SYMLINK_NOFOLLOW) != 0 {
             guard errno == ENOENT else { throw IO.fail() }
@@ -1492,12 +1613,15 @@ actor NativeChatFolderStore {
                 legacy = ContextFile(schemaVersion: 1, ownerID: ownerID, threadID: metadata.id, data: envelope.data)
             }
             guard !envelope.malformedRolling, !resetRolling else { throw InvalidSavedContext() }
-            if let saved = envelope.rolling { try validateRolling(saved, log: log, metadata: metadata) }
+            if let saved = envelope.rolling {
+                try validateRolling(saved, log: log, metadata: metadata, allowRelocatedLog: forSync)
+            }
             return envelope
         } catch is InvalidSavedContext {
-            guard repair else { throw NativeChatContextPlanningError.invalidCheckpoint }
+            guard repair || forSync else { throw NativeChatContextPlanningError.invalidCheckpoint }
             try validateContextRebuildLog(log, metadata: metadata)
             try Task.checkCancellation()
+            if forSync { return legacy }
             // Keep the quarantine inside the chat under a name older versions can delete with it.
             let name = ".meta-context-corrupt-\(UUID().uuidString).tmp"
             try IO.matches(log, chat, "messages.jsonl")
@@ -1640,7 +1764,7 @@ actor NativeChatFolderStore {
     }
 
     private func validateRolling(_ saved: NativeChatFolderRollingCheckpoint, log: Int32,
-                                 metadata: NativeChatFolderMetadata) throws {
+                                 metadata: NativeChatFolderMetadata, allowRelocatedLog: Bool = false) throws {
         let info = try IO.info(log)
         guard saved.integritySHA256.count == SHA256.byteCount,
               saved.integritySHA256 == (try rollingIntegrity(saved)),
@@ -1652,6 +1776,9 @@ actor NativeChatFolderStore {
             throw InvalidSavedContext()
         }
         guard saved.logDevice == UInt64(info.st_dev), saved.logInode == UInt64(info.st_ino) else {
+            // The checkpoint seals its anchor, but cannot prove the whole prefix
+            // of a replacement journal. Sync can safely export the validated transcript.
+            if allowRelocatedLog { throw InvalidSavedContext() }
             throw NativeChatLibraryError.corrupt
         }
         do {
@@ -1907,14 +2034,20 @@ actor NativeChatFolderStore {
         try IO.atomic(chat, name: "meta.json", data: bytes)
     }
 
-    private func state(_ chat: Int32, _ id: UUID, repair: Bool = true) throws
-        -> (metadata: NativeChatFolderMetadata, end: Int64) {
+    private func readMetadata(_ chat: Int32, _ id: UUID) throws -> NativeChatFolderMetadata {
         let meta = try IO.file(chat, "meta.json"); defer { Darwin.close(meta) }
         let size = try IO.info(meta).st_size
         guard size <= Self.maximumMetadataBytes else { throw NativeChatLibraryError.corrupt }
-        var metadata = try JSONDecoder().decode(NativeChatFolderMetadata.self, from: IO.read(meta, offset: 0, count: Int(size)))
+        let metadata = try JSONDecoder().decode(NativeChatFolderMetadata.self, from: IO.read(meta, offset: 0, count: Int(size)))
         try validate(metadata)
         guard metadata.id == id else { throw NativeChatLibraryError.corrupt }
+        return metadata
+    }
+
+    private func state(_ chat: Int32, _ id: UUID, repair: Bool = true, inspectOnly: Bool = false,
+                       savedMetadata: NativeChatFolderMetadata? = nil) throws
+        -> (metadata: NativeChatFolderMetadata, end: Int64) {
+        var metadata = try savedMetadata ?? readMetadata(chat, id)
         let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
         let physicalSize = Int64(try IO.info(log).st_size)
         let end = try completeEnd(log, size: physicalSize)
@@ -1935,6 +2068,7 @@ actor NativeChatFolderStore {
         }
         // A newline commits the record. Check complete records after the saved
         // metadata boundary before removing an uncommitted suffix.
+        if inspectOnly { return (metadata, end) }
         let truncated = repair && end != physicalSize
         if truncated {
             try IO.matches(log, chat, "messages.jsonl")

@@ -1182,7 +1182,217 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
     func releaseCommit() { let previous = pending; pending = nil; commitIsPaused = false; previous?.resume() }
 }
 
+@MainActor final class NativeAccountConnectionCopyTests: XCTestCase {
+    func testAccountConnectionNoticeInSettings() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let fixture = try ConnectionFixture()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertNotNil(fixture.store.connected)
+        XCTAssertEqual(fixture.store.notice, "Account connected.")
+
+        let capture = try captureFolder()
+        let appearances: [NSAppearance.Name] = capture == nil ? [.aqua] : [.aqua, .darkAqua]
+        for appearance in appearances {
+            let size = NSRect(x: 100, y: 100, width: 800, height: 620)
+            let window = NSWindow(contentRect: size, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.title = "Fusion QA · Account connection \(UUID())"
+            window.appearance = NSAppearance(named: appearance)
+            let host = NSHostingView(rootView: NativeAccountSettingsView()
+                .environment(fixture.store)
+                .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)
+                .environment(\.appearsActive, true))
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+
+            try await Task.sleep(for: .milliseconds(250))
+            host.layoutSubtreeIfNeeded()
+            do {
+                let connected = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title, label: "Account connected."))
+                let obsolete = try sidebarCleanupFindAX(windowTitle: window.title,
+                                                        label: "Account access only · execution unavailable")
+                XCTAssertNil(obsolete)
+                let position = try sidebarCleanupAXPosition(connected)
+                let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
+                let local = CGPoint(x: position.x, y: screenTop - position.y)
+                XCTAssertTrue(window.convertToScreen(window.contentLayoutRect).contains(local))
+            } catch SidebarCleanupAXError.unavailable(let status) {
+                try hostedAppKitSkipIfAXUnavailable(status, test: self, operation: "Read the Account connection notice")
+                throw SidebarCleanupAXError.unavailable(status)
+            }
+            if let capture {
+                let theme = appearance == .darkAqua ? "dark" : "light"
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                    .write(to: capture.appendingPathComponent("account-\(theme).png"), options: .withoutOverwriting)
+            }
+        }
+    }
+
+    private func captureFolder() throws -> URL? {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["FUSION_78C2_ACCOUNT_CAPTURES"] else { return nil }
+        let shared = try XCTUnwrap(environment["FUSION_BUILD_SHARED"])
+        let parent = URL(fileURLWithPath: shared, isDirectory: true).appendingPathComponent("78c2")
+        let folder = URL(fileURLWithPath: path, isDirectory: true)
+        let prefix = "account-captures-"
+        let name = folder.lastPathComponent
+        return try XCTUnwrap(folder.deletingLastPathComponent().path == parent.path &&
+                             folder.resolvingSymlinksInPath().path == folder.path &&
+                             name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+                             ? folder : nil, "Use an isolated 78C2 Account capture folder on the SSD")
+    }
+}
+
 @MainActor final class NativeChatSyncAccountViewTests: XCTestCase {
+    func testRemovedChatsAreCollapsedAndCountedAndHiddenWhenEmpty() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+
+        let captureRoot = try syncCaptureRoot()
+        let fixture = try await ChatSwitchFixture(now: { .now }, verifyHosted: false)
+        defer { fixture.dispose() }
+        let connection = fixture.connection.store
+        let account = try XCTUnwrap(connection.connected)
+        let binding = NativeChatSyncCoordinator.Binding(key: account.key, profile: fixture.library.ownerID)
+        let coordinator = NativeChatSyncCoordinator(storage: fixture.storage)
+        _ = try await coordinator.setEnabled(true, binding: binding, authorize: {})
+        let now = Int64(Date.now.timeIntervalSince1970 * 1_000)
+        var removed: [NativeChatSyncTombstone] = []
+        for index in 1...2 {
+            let id = UUID()
+            let snapshot = NativeChatSyncSnapshot(chat: .init(chatId: id, revision: 1,
+                title: "Removed chat fixture \(index)", createdAt: 1_000, updatedAt: 2_000,
+                pinned: false, archived: false), messages: [
+                    .init(chatId: id, messageId: UUID(), createdAt: 2_000, role: .user, text: "Synthetic chat")
+                ])
+            _ = try await fixture.storage.mergeSyncSnapshot(snapshot, expectedLocalRevision: nil)
+            let saved = try await fixture.storage.syncSnapshot(threadID: id)
+            removed.append(try await fixture.storage.syncTrash(threadID: id, expectedRevision: saved.chat.revision,
+                deletedAt: now - Int64(index) * 86_400_000))
+        }
+        let notice = "1 chat could not sync: Quarterly planning. It was kept on this Mac."
+        if captureRoot != nil {
+            // Feed a synthetic saved sync result to the actual Settings driver.
+            let journal = fixture.root.appendingPathComponent("chat-sync-v1.json")
+            var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+            let skipped = try JSONEncoder().encode([UUID(): "Quarterly planning"])
+            saved["skipped"] = try JSONSerialization.jsonObject(with: skipped)
+            try JSONSerialization.data(withJSONObject: saved).write(to: journal, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+        }
+        func refreshStatus() {
+            fixture.driver.activate(fixture.driver.input(connection: connection, library: fixture.library),
+                                    connection: connection, library: fixture.library, restart: true)
+        }
+        refreshStatus()
+        try await waitUntil { fixture.driver.trashed.count == 2 }
+        if captureRoot != nil { XCTAssertEqual(fixture.driver.notice, notice) }
+
+        let appearances: [NSAppearance.Name] = captureRoot == nil ? [.aqua] : [.aqua, .darkAqua]
+        for appearance in appearances {
+            for expanded in [false, true] {
+                var section = NativeAccountSyncSection(connection: connection, chatSync: fixture.driver,
+                                                       vaultSync: nil, library: fixture.library)
+                if expanded { section.initiallyShowsRemovedChats = true }
+                let host = NSHostingView(rootView: Form { section }
+                    .formStyle(.grouped)
+                    .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light)
+                    .environment(\.appearsActive, true))
+                let size = NSRect(x: 100, y: 100, width: 680, height: expanded ? 390 : 330)
+                let window = NSWindow(contentRect: size, styleMask: [.titled], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.title = "Fusion QA · Removed chats \(UUID())"
+                window.appearance = NSAppearance(named: appearance)
+                window.contentView = host
+                window.makeKeyAndOrderFront(nil)
+                defer { window.orderOut(nil); window.close() }
+
+                func find(_ label: String?, role: String? = nil) throws -> AXUIElement? {
+                    host.layoutSubtreeIfNeeded()
+                    _ = window.accessibilityChildren()
+                    do {
+                        return try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role)
+                    } catch SidebarCleanupAXError.unavailable(let status) {
+                        try hostedAppKitSkipIfAXUnavailable(status, test: self, operation: "Read removed chats in Settings")
+                        throw SidebarCleanupAXError.unavailable(status)
+                    }
+                }
+                func waitFor(_ label: String) async throws {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    repeat {
+                        if try find(label) != nil { return }
+                        try await Task.sleep(for: .milliseconds(25))
+                    } while ContinuousClock.now < deadline
+                    _ = try XCTUnwrap(nil as AXUIElement?, "Settings did not expose \(label)")
+                }
+
+                try await waitFor("Sync chats with this account")
+                try await waitFor("Removed chats (2)")
+                _ = try XCTUnwrap(find(nil, role: kAXDisclosureTriangleRole))
+                if expanded {
+                    try await waitFor("Undo delete")
+                    let undo = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "Undo delete", role: kAXButtonRole)
+                    XCTAssertEqual(undo.count, 2)
+                } else {
+                    XCTAssertNil(try find("Undo delete", role: kAXButtonRole), "Removed chats start collapsed")
+                }
+                if let captureRoot {
+                    try await waitFor(notice)
+                    let theme = appearance == .darkAqua ? "dark" : "light"
+                    let state = expanded ? "opened" : "collapsed"
+                    try await captureSyncSection(host, to: captureRoot.appendingPathComponent("sync-\(theme)-\(state).png"))
+                }
+
+                if expanded, appearance == appearances.last {
+                    for item in removed {
+                        try await fixture.storage.syncRestore(threadID: item.chatId, expectedTombstoneRevision: item.revision)
+                    }
+                    refreshStatus()
+                    try await waitUntil { fixture.driver.trashed.isEmpty }
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while try find(nil, role: kAXDisclosureTriangleRole) != nil, ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                    XCTAssertNil(try find(nil, role: kAXDisclosureTriangleRole))
+                    XCTAssertNil(try find("Removed chats (0)"))
+                    XCTAssertNil(try find("Undo delete"))
+                }
+            }
+        }
+    }
+
+    private func syncCaptureRoot() throws -> URL? {
+        let environment = ProcessInfo.processInfo.environment
+        guard let path = environment["FUSION_78C_SYNC_CAPTURES"] else { return nil }
+        let shared = try XCTUnwrap(environment["FUSION_BUILD_SHARED"])
+        let parent = URL(fileURLWithPath: shared, isDirectory: true)
+            .appendingPathComponent("78c").resolvingSymlinksInPath()
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        let prefix = "sync-captures-"
+        let name = root.lastPathComponent
+        let capture = try XCTUnwrap(root.deletingLastPathComponent().path == parent.path &&
+                                    root.resolvingSymlinksInPath().path == root.path &&
+                                    name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
+                                    ? root : nil,
+                                    "Use a fresh sync-captures-UUID folder in the SSD 78c build space")
+        return try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: capture.path).isEmpty ? capture : nil,
+                             "The capture folder must be empty")
+    }
+
+    private func captureSyncSection(_ host: NSView, to url: URL) async throws {
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            .write(to: url, options: .withoutOverwriting)
+    }
+
     func testAccountSwitchExposesApprovalAndRefusalNotices() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())

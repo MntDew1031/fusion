@@ -4,11 +4,23 @@ import FusionCore
 
 enum NativeChatListFlag { case pinned, archived }
 
+enum NativeChatSyncLocalChat: Sendable {
+    case absent
+    case active(NativeChatSyncSnapshot)
+    case removed(NativeChatSyncTombstone)
+    case unreadable(String)
+
+    var snapshot: NativeChatSyncSnapshot? {
+        if case .active(let value) = self { return value }
+        return nil
+    }
+}
+
 /// Adapts the bounded UI tail to the folder writer. Only the folder store
 /// persists history. The in-memory library view has no on-disk encoding.
 actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     nonisolated let syncRootURL: URL
-    private let owner: LocalProfileID
+    nonisolated let owner: LocalProfileID
     private let store: NativeChatFolderStore
     private let sessionID = UUID()
     private var generation: UInt64 = 0
@@ -29,6 +41,14 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         try await store.syncSnapshot(threadID: threadID)
     }
 
+    func syncThreadIDs() async throws -> [UUID] { try await store.syncThreadIDs() }
+
+    func acquireSyncSession() async throws { try await store.acquireSession() }
+
+    func inspectChatForSync(threadID: UUID) async throws -> NativeChatSyncLocalChat {
+        try await store.inspectChatForSync(threadID: threadID)
+    }
+
     func mergeSyncSnapshot(_ snapshot: NativeChatSyncSnapshot, expectedLocalRevision: UInt64?,
                            preferRemoteMetadata: Bool = false, refreshPresentation: Bool = true,
                            authorize: @escaping @Sendable () throws -> Void = {},
@@ -40,25 +60,30 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         return result
     }
 
-    func syncTrash(threadID: UUID, expectedRevision: UInt64, deletedAt: Int64,
+    func syncTrash(threadID: UUID, expectedRevision: UInt64, deletedAt: Int64, refreshPresentation: Bool = true,
                    authorize: @Sendable () throws -> Void = {},
                    publication: NativeMemoryVault.ImportPublication? = nil) async throws -> NativeChatSyncTombstone {
         let value = try await store.syncTrash(threadID: threadID, expectedRevision: expectedRevision,
-            deletedAt: deletedAt, authorize: authorize, publication: publication)
-        _ = try await load(ownerID: owner)
+            deletedAt: deletedAt, verifyTranscript: true, authorize: authorize, publication: publication)
+        if refreshPresentation { _ = try await load(ownerID: owner) }
         return value
     }
 
-    func syncRestore(threadID: UUID, expectedTombstoneRevision: UInt64,
+    func syncRestore(threadID: UUID, expectedTombstoneRevision: UInt64, refreshPresentation: Bool = true,
                      authorize: @Sendable () throws -> Void = {},
                      publication: NativeMemoryVault.ImportPublication? = nil) async throws {
         try await store.syncRestore(threadID: threadID,
-            expectedTombstoneRevision: expectedTombstoneRevision, authorize: authorize, publication: publication)
-        _ = try await load(ownerID: owner)
+            expectedTombstoneRevision: expectedTombstoneRevision, verifyTranscript: true,
+            authorize: authorize, publication: publication)
+        if refreshPresentation { _ = try await load(ownerID: owner) }
     }
 
     func syncTombstones() async throws -> [NativeChatSyncTombstone] {
         try await store.syncTombstones()
+    }
+
+    func syncTombstones(excluding excluded: Set<UUID>) async throws -> [NativeChatSyncTombstone] {
+        try await store.syncTombstones(excluding: excluded)
     }
 
     func localTrash() async throws -> [NativeLocalChatTrashEntry] {
@@ -86,15 +111,20 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     }
 
     func load(ownerID: LocalProfileID) async throws -> NativeChatLibraryDocument {
+        try await load(ownerID: ownerID, excludingUnreadable: [])
+    }
+
+    func load(ownerID: LocalProfileID, excludingUnreadable: Set<UUID>) async throws -> NativeChatLibraryDocument {
         guard owner == ownerID else { throw NativeChatLibraryError.wrongOwner }
         let start = generation
         try await store.acquireSession()
         try await store.prepare()
-        let heads = try await store.list()
+        let (heads, unreadable) = try await store.presentationHeads(excluding: excludingUnreadable)
         guard start == generation else { return presentation }
-        let metadata = Dictionary(uniqueKeysWithValues: heads.map { ($0.id, $0) })
-        var updated: [UUID: NativeChatThreadRecord] = [:]
+        var metadata = self.metadata.filter { unreadable.contains($0.key) }
+        var updated = threads.filter { unreadable.contains($0.key) }
         for head in heads {
+            metadata[head.id] = head
             if let existing = threads[head.id], existing.revision == head.revision {
                 updated[head.id] = existing
             } else {
