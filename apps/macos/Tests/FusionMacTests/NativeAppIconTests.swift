@@ -103,14 +103,16 @@ final class NativeAppIconTests: XCTestCase {
         let environment = ProcessInfo.processInfo.environment
         guard let appPath = environment["FUSION_QA_78D_APP_BUNDLE"],
               let outputPath = environment["FUSION_QA_78D_ABOUT_OUTPUT"] else { return }
-        XCTAssertTrue(sidebarCleanupActivateHostedApp())
         let appURL = URL(fileURLWithPath: appPath).resolvingSymlinksInPath()
-        XCTAssertTrue(appURL.path.hasPrefix("/Volumes/disk2/fusion-build-worktrees/"))
-        XCTAssertTrue(appURL.path.contains("/apps/macos/dist/candidates.noindex/"))
-        XCTAssertEqual(appURL.lastPathComponent, "Fusion.app")
-        guard appURL.path.hasPrefix("/Volumes/disk2/fusion-build-worktrees/"),
-              appURL.path.contains("/apps/macos/dist/candidates.noindex/"),
-              appURL.lastPathComponent == "Fusion.app" else { return }
+        let candidatesDirectory = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("dist").appendingPathComponent("candidates.noindex")
+        guard appURL.lastPathComponent == "Fusion.app",
+              appURL.deletingLastPathComponent().deletingLastPathComponent().path == candidatesDirectory.path else {
+            XCTFail("Choose a packaged Fusion.app from this checkout's dist/candidates.noindex directory.")
+            return
+        }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
         let bundle = try XCTUnwrap(Bundle(url: appURL))
         let noticeURL = try XCTUnwrap(bundle.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: noticeURL.path))
