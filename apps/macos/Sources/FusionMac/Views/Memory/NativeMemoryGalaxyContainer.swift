@@ -41,8 +41,15 @@ struct NativeMemoryGalaxyContainer: View {
         self.createFirstNote = createFirstNote
         self.openInVault = openInVault
         let session = session ?? NativeMemoryGalaxySession(profileID: profileID, windowID: windowID, budget: budget)
+        let store = store ?? NativeMemoryGalaxyStore(loader: session)
+#if FUSION_VISUAL_QA_PROFILE
+        // The window snapshot includes the Canvas graph; it cannot capture Metal frames.
+        if ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] == "memory-galaxy" {
+            store.displayMode = .graph
+        }
+#endif
         _session = State(initialValue: session)
-        _store = State(initialValue: store ?? NativeMemoryGalaxyStore(loader: session))
+        _store = State(initialValue: store)
         _bookmarks = State(initialValue: bookmarks)
     }
 
