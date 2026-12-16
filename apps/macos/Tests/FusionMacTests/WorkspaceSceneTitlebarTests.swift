@@ -121,12 +121,15 @@ import XCTest
         workspace.bindChatLibrary(library)
         workspace.selectChat(threadID: chat.id)
         let bookmarks = NativeMemoryGalaxyBookmarks(defaults: defaults)
-        let projects = NativeProjectServices(profileID: owner, projectStorage: projectStorage)
         let device = NativeDeviceServices(rootURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("FusionSceneTitlebar-\(UUID())"),
             projectStorage: projectStorage, profileStore: profile,
             chatStorage: NativeChatThreadMemoryStorage(),
             presentationStorage: WorkspacePresentationMemoryStorage())
+        await device.start()
+        XCTAssertEqual(device.profileID, owner)
+        let projects = try XCTUnwrap(device.projects)
+        workspace.projects = projects.makeWindow()
         let models = NativeModelConnectionStore(preferences: SceneTitlebarPreferences(),
                                                 vault: SceneTitlebarVault(), catalog: SceneTitlebarDeniedCatalog(),
                                                 contextProbe: SceneTitlebarDeniedContextProbe())
@@ -406,7 +409,7 @@ import XCTest
             }
         }
         XCTAssertLessThan(cursor, 1024, "\(context): accessibility scan was truncated")
-        XCTAssertGreaterThan(checked, 4, "\(context): fixture did not expose enough application controls")
+        XCTAssertGreaterThan(checked, 4, "\(context): fixture did not expose enough application controls. Checked labels: \(names.sorted())")
         if sidebarVisible == true {
             XCTAssertTrue(names.contains("Home"), "\(context): Home must be in the checked content tree")
             XCTAssertTrue(names.contains("Fusion"), "\(context): sidebar header must be in the checked content tree")
@@ -419,6 +422,7 @@ import XCTest
         }
         if destination == .memory {
             XCTAssertTrue(names.contains("Memory Vault"), "\(context): Memory Vault title must be checked")
+            XCTAssertTrue(names.contains("Your Markdown notes"), "\(context): Vault mode hint must be checked")
         }
         if let requiredName {
             XCTAssertTrue(names.contains(requiredName), "\(context): \(requiredName) must be checked")
