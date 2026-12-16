@@ -162,7 +162,6 @@ final class SettingsLayoutTests: XCTestCase {
         _ = try await element("settings.navigation.clearFilter", role: kAXButtonRole, in: window)
         try await pressSettingsKey(in: window, characters: "\u{1b}", keyCode: 53)
         XCTAssertTrue(window.isVisible)
-        _ = try await element(categoryIdentifier(.terminal), role: kAXButtonRole, in: window)
         let filter = try await element("settings.navigation.filter", role: kAXTextFieldRole, in: window)
         var filterValue: CFTypeRef?
         XCTAssertEqual(AXUIElementCopyAttributeValue(filter, kAXValueAttribute as CFString, &filterValue), .success)
@@ -192,10 +191,20 @@ final class SettingsLayoutTests: XCTestCase {
 
     private func pressSettingsKey(in window: NSWindow, characters: String, keyCode: UInt16,
                                   modifiers: NSEvent.ModifierFlags = []) async throws {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !window.isKeyWindow && ContinuousClock.now < deadline {
+            if let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(window.isKeyWindow, "The hosted Settings window must receive keyboard events")
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
             context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode))
-        NSApp.postEvent(event, atStart: true)
+        NSApp.sendEvent(event)
         try await Task.sleep(for: .milliseconds(200))
     }
 

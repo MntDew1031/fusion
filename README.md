@@ -21,12 +21,12 @@ A local-first agent for local models.
 
 | Tool approval | Side Chat | Model settings |
 | --- | --- | --- |
-| <img src="docs/images/fusion-mac-approval.png" alt="Fusion tool approval prompt" width="290"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Side Chat answering a question about a project edit" width="290"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion model settings" width="290"> |
+| <img src="docs/images/fusion-mac-approval.png" alt="Trail-Distance review awaiting approval to append km to the return value in trail_distance.py, with both lines visible" width="290"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Temporary Side Chat in Trail-Distance explains that trail_distance.py now returns labels such as 4.2 km" width="290"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion Models form showing the OpenAI compatible provider, loopback home address, and exact model ID" width="290"> |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/fusion-mac-hero-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/fusion-mac-hero-light.png">
-  <img src="docs/images/fusion-mac-hero-light.png" alt="Fusion on Mac with expanded tool steps and an applied edit" width="880">
+  <img src="docs/images/fusion-mac-hero-light.png" alt="The Trail-Distance project chat shows the request and confirms that trail_distance.py now returns labels with km" width="880">
 </picture>
 
 ## Downloads

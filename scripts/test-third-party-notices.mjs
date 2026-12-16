@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -15,13 +16,12 @@ const generator = fileURLToPath(new URL("./generate-third-party-notices.mjs", im
 const sourcesDirectory = new URL("../apps/macos/Support/ThirdPartyNotices/", import.meta.url);
 const packages = new Map([
   ["@ai-sdk/provider-utils", "4.0.40"],
-  ["@mastra/core", "1.59.0"],
   ["@workflow/serde", "4.1.0-beta.2"],
   ["@isaacs/ttlcache", "2.1.5"],
-  ["lru-cache", "11.5.2"],
+  ["lru-cache", "11.5.3"],
 ]);
 
-test("the bundled dependency inventory includes complete notices for the five reviewed packages", () => {
+test("the bundled dependency inventory includes complete notices for five shipped packages", () => {
   const run = spawnSync(process.execPath,
     [generator, "--bundle", bundle, "--lock-revision", lockRevision, "--output", output],
     { encoding: "utf8" });
@@ -34,6 +34,14 @@ test("the bundled dependency inventory includes complete notices for the five re
   assert.equal(blockers, "None detected by this inventory.");
   assert.doesNotMatch(notices, /Release blockers|App payload inventory|SHA-256|esbuild package path|Contents\/Resources/);
   assert.equal(readFileSync(join(bundle, "Contents/Resources/THIRD-PARTY-NOTICES.md"), "utf8"), notices);
+
+  const coreDirectory = new URL("../node_modules/@mastra/core/", import.meta.url);
+  const coreVersion = JSON.parse(readFileSync(new URL("package.json", coreDirectory), "utf8")).version;
+  const coreLicense = readFileSync(new URL("LICENSE.md", coreDirectory), "utf8").replaceAll("\r\n", "\n");
+  const coreLicenseHash = createHash("sha256").update(coreLicense).digest("hex").slice(0, 12);
+  const coreRow = evidence.split("\n").find(row => row.startsWith(`| @mastra/core | ${coreVersion} | Apache-2.0 | `));
+  assert.ok(coreRow?.includes(coreLicenseHash), "Missing the shipped core license in release evidence");
+  assert.ok(notices.includes(coreLicense.trim()), "Missing the full shipped core license in the user notices");
 
   const sources = JSON.parse(readFileSync(new URL("npm-sources.json", sourcesDirectory), "utf8"));
   for (const [name, version] of packages) {
