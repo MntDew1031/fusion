@@ -376,16 +376,23 @@ struct SidebarView: View {
     }
 
     private var openFolderRow: some View {
-        Button { workspace.openProject() } label: {
-            Label("Open folder…", systemImage: "folder.badge.plus")
-                .font(.system(size: Spectrum.TypeSize.control))
-                .padding(.horizontal, Spectrum.Space.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: Spectrum.Metric.sidebarRow)
-                .contentShape(Rectangle())
+        let canChooseFolder = workspace.projects?.canChooseFolder == true
+        return Button { workspace.openProject() } label: {
+            Label {
+                Text("Open folder…")
+                    .foregroundStyle(SidebarOpenFolderButtonStyle.titleColor)
+            } icon: {
+                Image(systemName: "folder.badge.plus")
+                    .foregroundStyle(canChooseFolder ? Spectrum.accent : Spectrum.subtleText)
+            }
+            .font(.system(size: Spectrum.TypeSize.control))
+            .padding(.horizontal, Spectrum.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Spectrum.Metric.sidebarRow)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(workspace.projects?.canChooseFolder != true)
+        .buttonStyle(SidebarOpenFolderButtonStyle())
+        .disabled(!canChooseFolder)
         .sidebarListRow()
     }
 
@@ -607,6 +614,16 @@ struct SidebarView: View {
                 Text("This permanently deletes \(intent.count) selected \(noun) and their local messages. Any active responses in those chats will be stopped. Projects, folders, and files will not be deleted. This can’t be undone.")
             }
         }
+    }
+}
+
+struct SidebarOpenFolderButtonStyle: ButtonStyle {
+    static let titleColor = Spectrum.text
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Spectrum.interactive : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm))
     }
 }
 

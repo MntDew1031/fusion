@@ -123,6 +123,18 @@ final class NativeAppearanceTests: XCTestCase {
         try assertColor(Spectrum.subtleText, equals: 0x8f8f8f, appearance: .darkAqua)
     }
 
+    func testOpenFolderTitleUsesPrimaryTextWithSidebarContrast() throws {
+        let title = NSColor(SidebarOpenFolderButtonStyle.titleColor)
+        for appearance: NSAppearance.Name in [.aqua, .darkAqua] {
+            let resolved = try resolve(title, appearance: appearance)
+            XCTAssertEqual(resolved, try resolve(NSColor(Spectrum.text), appearance: appearance))
+            XCTAssertEqual(resolved.alphaComponent, 1, accuracy: 0.001)
+            for background in [Spectrum.sidebar, Spectrum.interactive] {
+                XCTAssertGreaterThanOrEqual(try contrast(title, NSColor(background), appearance: appearance), 4.5)
+            }
+        }
+    }
+
     private func assertColor(_ role: Color, equals hex: UInt32, alpha: CGFloat = 1,
                              appearance: NSAppearance.Name, file: StaticString = #filePath,
                              line: UInt = #line) throws {
