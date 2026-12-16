@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import test from "node:test";
 
 const [bundle, lockRevision, output] = process.argv.slice(2);
@@ -27,13 +28,16 @@ test("the bundled dependency inventory includes complete notices for the five re
   assert.ifError(run.error);
   assert.ok(run.status === 0 || run.status === 2, run.stderr);
   const notices = readFileSync(output, "utf8");
-  const blockers = notices.match(/## Release blockers\n\n([\s\S]+?)\n\n## Shipped components/)?.[1];
+  const evidence = readFileSync(output.replace(/\.md$/i, "") + "-RELEASE-EVIDENCE.md", "utf8");
+  const blockers = evidence.match(/## Release blockers\n\n([\s\S]+?)\n\n## Shipped components/)?.[1];
   assert.equal(run.status, 0, blockers ?? run.stdout);
   assert.equal(blockers, "None detected by this inventory.");
+  assert.doesNotMatch(notices, /Release blockers|App payload inventory|SHA-256|esbuild package path|Contents\/Resources/);
+  assert.equal(readFileSync(join(bundle, "Contents/Resources/THIRD-PARTY-NOTICES.md"), "utf8"), notices);
 
   const sources = JSON.parse(readFileSync(new URL("npm-sources.json", sourcesDirectory), "utf8"));
   for (const [name, version] of packages) {
-    const rows = notices.split("\n").filter(row => row.startsWith(`| ${name} | ${version} | `));
+    const rows = evidence.split("\n").filter(row => row.startsWith(`| ${name} | ${version} | `));
     assert.ok(rows.length > 0, `Missing ${name}@${version}`);
     const source = sources.packages[`${name}@${version}`];
     const standard = source.useDeclaredSPDX ? sources.standardLicenses[source.spdx] : undefined;
@@ -48,10 +52,10 @@ test("the bundled dependency inventory includes complete notices for the five re
       assert.ok(columns[6].includes(expectedLicense.slice(0, 12)), row);
       for (const notice of expectedNotices) assert.ok(columns[7].includes(notice.slice(0, 12)), row);
     }
-    assert.ok(notices.includes(`### npm license SHA-256 ${expectedLicense}`));
-    for (const notice of expectedNotices) assert.ok(notices.includes(`### npm notice SHA-256 ${notice}`));
+    assert.ok(evidence.includes(expectedLicense.slice(0, 12)));
+    for (const notice of expectedNotices) assert.ok(evidence.includes(notice.slice(0, 12)));
     for (const document of [standard, ...(source.componentNotices ?? [])].filter(Boolean)) {
-      assert.ok(notices.includes(readFileSync(new URL(document.file, sourcesDirectory), "utf8")), document.file);
+      assert.ok(notices.includes(readFileSync(new URL(document.file, sourcesDirectory), "utf8").replaceAll("\r\n", "\n")), document.file);
     }
   }
 });

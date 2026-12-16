@@ -5,18 +5,23 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join, resolve, relative } from "node:path";
 
-const repo = resolve(import.meta.dirname, "..");
+const scriptRepo = resolve(import.meta.dirname, "..");
 const args = process.argv.slice(2);
-let bundle, lockRevision, lockFile, output = join(repo, "THIRD-PARTY-NOTICES.md"), check = false;
+let repo = scriptRepo, bundle, lockRevision, lockFile, output = join(scriptRepo, "THIRD-PARTY-NOTICES.md"), evidenceOutput, check = false, verify = false;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--bundle") bundle = resolve(args[++i]);
+  else if (args[i] === "--source-root") repo = resolve(args[++i]);
   else if (args[i] === "--lock-revision") lockRevision = args[++i];
   else if (args[i] === "--lock-file") lockFile = resolve(args[++i]);
   else if (args[i] === "--output") output = resolve(args[++i]);
+  else if (args[i] === "--evidence-output") evidenceOutput = resolve(args[++i]);
   else if (args[i] === "--check") check = true;
+  else if (args[i] === "--verify") verify = true;
   else throw new Error(`Unknown argument: ${args[i]}`);
 }
-if (!bundle || Boolean(lockRevision) === Boolean(lockFile)) throw new Error("Usage: node scripts/generate-third-party-notices.mjs --bundle <Fusion.app> (--lock-revision <commit> | --lock-file <package-lock.json>) [--output <file>] [--check]");
+if (!bundle || Boolean(lockRevision) === Boolean(lockFile) || (check && verify)) throw new Error("Usage: node scripts/generate-third-party-notices.mjs --bundle <Fusion.app> (--lock-revision <commit> | --lock-file <package-lock.json>) [--output <file>] [--evidence-output <file>] [--check | --verify]");
+evidenceOutput ??= output.replace(/\.md$/i, "") + "-RELEASE-EVIDENCE.md";
+if (evidenceOutput === output) throw new Error("Notice and evidence output paths must differ");
 
 const blockers = [];
 const text = path => readFileSync(path, "utf8");
@@ -36,6 +41,7 @@ function licenseLabel(value, name) {
 }
 function section(title, body) { return `\n### ${title}\n\n${body.trimEnd()}\n`; }
 function verbatim(value) {
+  value = value.replaceAll("\r\n", "\n");
   let length = 3;
   for (const match of value.matchAll(/^\s*(~{3,})/gm)) length = Math.max(length, match[1].length + 1);
   const fence = "~".repeat(length);
@@ -229,7 +235,7 @@ for (const arch of ["amd64", "arm64"]) {
   const helper = join(resources, `RemoteHelper/fusion-remote-helper-${arch}`);
   if (!requireFile(helper)) continue;
   try {
-    const build = execFileSync("go", ["version", "-m", helper], { encoding: "utf8" });
+    const build = execFileSync(process.env.GO || "go", ["version", "-m", helper], { encoding: "utf8" });
     if (!build.includes(`go${goVersion}`) || !build.includes(`golang.org/x/sys\t${xsysVersion}`) || !build.includes(`GOARCH=${arch}`)) addBlocker(`Remote helper ${arch}: embedded Go modules differ from go.mod`);
   } catch { addBlocker(`Remote helper ${arch}: could not verify embedded Go build info`); }
 }
@@ -253,8 +259,8 @@ const fontPayload = payload.filter(path => /\.(?:ttf|otf|woff2?)$/i.test(path));
 if (fontPayload.length) addBlocker(`Font payload requires attribution: ${fontPayload.join(", ")}`);
 
 const rows = npmRecords.map(p => `| ${line(p.name)} | ${line(p.version)} | ${line(p.license)} | ${line(p.attribution)} | ${code(p.key)} | ${p.licenseRefs.join(", ") || "UNKNOWN"} | ${p.noticeRefs.join(", ") || "—"} |`).join("\n");
-const contentsText = [
-  "# Third-party notices for Fusion macOS",
+const evidenceText = [
+  "# Fusion macOS third-party release evidence",
   "",
   "Generated from the app payload and its matching esbuild metafile. The unresolved entries below block distribution.",
   "",
@@ -292,6 +298,23 @@ const contentsText = [
   "",
   `esbuild records ${external.length ? external.map(code).join(", ") + " as external imports" : "zero external imports"}.`,
   "",
+].join("\n") + "\n";
+
+const userSections = (collection, kind) => [...collection].sort(([a], [b]) => a.localeCompare(b))
+  .map(([, { body, origins }], index) => section(`npm ${kind} ${index + 1}`,
+    [...origins].sort().map(origin => `- ${origin}`).join("\n") + "\n" + verbatim(body)));
+const userText = [
+  "# Third-party notices for Fusion",
+  "",
+  "Fusion includes third-party components. Their licenses and notices are reproduced below.",
+  "",
+  "## Included components",
+  "",
+  `- **SwiftTerm ${swiftPin.tag}**, MIT.`,
+  `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms.`,
+  `- **Go ${goVersion}** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause.`,
+  ...npmRecords.map(p => `- **${p.name} ${p.version}**, ${p.license}. ${p.attribution}.`),
+  "",
   "## Full license and notice texts",
   section("SwiftTerm", verbatim(text(swiftLicense))),
   section("Node.js and its bundled components", verbatim(text(nodeLicense))),
@@ -299,16 +322,18 @@ const contentsText = [
   section("Go patents", verbatim(text(join(resources, "RemoteHelper/go-PATENTS")))),
   section("golang.org/x/sys", verbatim(text(xsysLicense))),
   section("golang.org/x/sys patents", verbatim(text(join(resources, "RemoteHelper/x-sys-PATENTS")))),
-  ...textSections(licenseTexts, "license"),
-  ...textSections(noticeTexts, "notice"),
+  ...userSections(licenseTexts, "license"),
+  ...userSections(noticeTexts, "notice"),
 ].join("\n") + "\n";
 
-if (check) {
-  if (!existsSync(output) || text(output) !== contentsText) throw new Error(`Notice file is stale: ${output}`);
+if (check || verify) {
+  if (verify) writeFileSync(evidenceOutput, evidenceText);
+  if (!existsSync(output) || text(output) !== userText) throw new Error(`Notice file is stale: ${output}`);
+  if (check && (!existsSync(evidenceOutput) || text(evidenceOutput) !== evidenceText)) throw new Error(`Release evidence is stale: ${evidenceOutput}`);
   const shippedNotice = join(resources, "THIRD-PARTY-NOTICES.md");
-  if (!existsSync(shippedNotice) || text(shippedNotice) !== contentsText) {
+  if (!existsSync(shippedNotice) || text(shippedNotice) !== userText) {
     throw new Error("Bundled third-party notice differs from the generated text");
   }
-} else writeFileSync(output, contentsText);
-console.log(`${npmRecords.length} bundled npm package paths; ${auditedPayload.length} audited payload files; ${blockers.length} blockers; ${output}`);
+} else { writeFileSync(output, userText); writeFileSync(evidenceOutput, evidenceText); }
+console.log(`${npmRecords.length} bundled npm package paths; ${auditedPayload.length} audited payload files; ${blockers.length} blockers; ${output}; ${evidenceOutput}`);
 if (blockers.length) process.exitCode = 2;

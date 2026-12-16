@@ -56,44 +56,82 @@ final class NativeAppIconTests: XCTestCase {
         }
     }
 
-    func testAboutPanelUsesSelectedThemedMark() {
-        let image = NSImage(size: NSSize(width: 8, height: 8))
-        var loadedName: String?
-        let load: (String) -> NSImage? = { name in loadedName = name; return image }
-
-        for (icon, appearance, systemIsDark, expectedName) in [
-            (NativeAppIcon.galaxy, NativeAppearance.system, false, "FusionGalaxyLight"),
-            (.galaxy, .system, true, "FusionGalaxyDark"),
-            (.drops, .system, false, "FusionDropsLight"),
-            (.drops, .system, true, "FusionDropsDark"),
-            (.drops, .light, true, "FusionDropsLight"),
-            (.drops, .dark, false, "FusionDropsDark")
-        ] {
-            let options = NativeAppIcon.aboutPanelOptions(icon,
-                appearance: appearance, systemIsDark: systemIsDark, loadImage: load)
-            XCTAssertEqual(loadedName, expectedName)
-            XCTAssertTrue(options[.applicationIcon] as? NSImage === image)
-        }
-    }
-
-    func testAboutPanelIncludesBundledAcknowledgementsWithoutAnIcon() throws {
+    func testAboutViewShowsBundleVersionAndNoticesAction() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
         let files = FileManager.default
         let fixture = files.temporaryDirectory.appendingPathComponent("FusionNotices-\(UUID()).bundle")
         let contents = fixture.appendingPathComponent("Contents")
         let resources = contents.appendingPathComponent("Resources")
         try files.createDirectory(at: resources, withIntermediateDirectories: true)
         defer { try? files.trashItem(at: fixture, resultingItemURL: nil) }
-        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.fusion.test.notices"],
+        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.fusion.test.notices",
+                                                                 "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "489"],
                                                       format: .xml, options: 0)
         try info.write(to: contents.appendingPathComponent("Info.plist"))
         let notice = "Fixture component — MIT\nCopyright (c) Fixture Author\n"
         try notice.write(to: resources.appendingPathComponent("THIRD-PARTY-NOTICES.md"), atomically: true, encoding: .utf8)
 
-        let options = NativeAppIcon.aboutPanelOptions(.galaxy, appearance: .light, systemIsDark: false,
-            loadImage: { _ in nil }, bundle: try XCTUnwrap(Bundle(url: fixture)))
+        let bundle = try XCTUnwrap(Bundle(url: fixture))
+        XCTAssertEqual(bundle.infoDictionary?["CFBundleVersion"] as? String, "489")
+        let view = NativeAppIcon.aboutView(icon: .galaxy, bundle: bundle)
+        XCTAssertEqual(view.noticeURL, bundle.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md"))
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 440, height: 320),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "Fusion About fixture \(UUID())"
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(5)
+        var notices: AXUIElement?
+        repeat {
+            notices = try sidebarCleanupFindAX(windowTitle: window.title,
+                label: "Third-party notices")
+            if notices == nil { try await Task.sleep(for: .milliseconds(20)) }
+        } while notices == nil && ContinuousClock.now < deadline
+        XCTAssertNotNil(notices)
+        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title,
+            label: "Version 1.2.3 (489)", role: kAXStaticTextRole))
+    }
 
-        XCTAssertEqual((options[.credits] as? NSAttributedString)?.string, "Acknowledgements\n\n" + notice)
-        XCTAssertNil(options[.applicationIcon])
+    func testAboutWindowPixelEvidenceWhenRequested() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        let environment = ProcessInfo.processInfo.environment
+        guard let appPath = environment["FUSION_QA_78D_APP_BUNDLE"],
+              let outputPath = environment["FUSION_QA_78D_ABOUT_OUTPUT"] else { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let appURL = URL(fileURLWithPath: appPath).resolvingSymlinksInPath()
+        XCTAssertTrue(appURL.path.hasPrefix("/Volumes/disk2/fusion-build-worktrees/"))
+        XCTAssertTrue(appURL.path.contains("/apps/macos/dist/candidates.noindex/"))
+        XCTAssertEqual(appURL.lastPathComponent, "Fusion.app")
+        guard appURL.path.hasPrefix("/Volumes/disk2/fusion-build-worktrees/"),
+              appURL.path.contains("/apps/macos/dist/candidates.noindex/"),
+              appURL.lastPathComponent == "Fusion.app" else { return }
+        let bundle = try XCTUnwrap(Bundle(url: appURL))
+        let noticeURL = try XCTUnwrap(bundle.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: noticeURL.path))
+        let output = URL(fileURLWithPath: outputPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for (name, appearance) in [("light", NativeAppearance.light), ("dark", .dark)] {
+            let window = NativeAppIcon.makeAboutWindow(icon: .galaxy, appearance: appearance, bundle: bundle)
+            window.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(150))
+            window.displayIfNeeded()
+            let frame = try XCTUnwrap(window.contentView?.superview)
+            frame.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: output.appendingPathComponent("about-\(name).png"), options: .atomic)
+            XCTAssertGreaterThan(frame.bounds.height, 320)
+            XCTAssertEqual(frame.bounds.width, 440)
+            window.orderOut(nil)
+            window.close()
+        }
     }
 }
 

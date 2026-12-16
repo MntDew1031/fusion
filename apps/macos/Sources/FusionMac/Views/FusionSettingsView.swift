@@ -69,7 +69,7 @@ struct FusionSettingsView: View {
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
 
     var body: some View {
-        settingsContent.background { SettingsWindowBackground().frame(width: 0, height: 0) }
+        settingsContent.background { SettingsWindowBackground(filter: $settingsFilter).frame(width: 0, height: 0) }
     }
 
     private var visibleTab: NativeSettingsTab {
@@ -511,10 +511,16 @@ private extension NativeSettingsTab {
 }
 
 private struct SettingsWindowBackground: NSViewRepresentable {
+    @Binding var filter: String
+
     func makeNSView(context: Context) -> BackgroundView { BackgroundView() }
-    func updateNSView(_ view: BackgroundView, context: Context) { view.configure() }
+    func updateNSView(_ view: BackgroundView, context: Context) {
+        view.filter = $filter
+        view.configure()
+    }
 
     final class BackgroundView: NSView {
+        var filter: Binding<String>?
         private var keyMonitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -522,12 +528,22 @@ private struct SettingsWindowBackground: NSViewRepresentable {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
             guard window != nil else { return }
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let window = self?.window, event.window === window,
+                guard let self, let window = self.window, event.window === window,
                       window.isKeyWindow, window.attachedSheet == nil else { return event }
                 let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
                 let commandW = modifiers == .command && event.charactersIgnoringModifiers?.lowercased() == "w"
                 let escape = modifiers.isEmpty && event.keyCode == 53
                 guard commandW || escape else { return event }
+                if escape {
+                    if let filter = self.filter, !filter.wrappedValue.isEmpty {
+                        filter.wrappedValue = ""
+                        return nil
+                    }
+                    if let editor = window.firstResponder as? NSTextView, editor.isEditable {
+                        _ = window.makeFirstResponder(nil)
+                        return nil
+                    }
+                }
                 window.performClose(nil)
                 return nil
             }

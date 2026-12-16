@@ -180,7 +180,7 @@ struct FusionMacApp: App {
         .commands {
             CommandGroup(replacing: .appInfo) {
                 Button("About Fusion") {
-                    NSApp.orderFrontStandardAboutPanel(options: NativeAppIcon.currentAboutPanelOptions())
+                    NativeAppIcon.showAbout()
                 }
             }
             WorkspaceSidebarCommands()

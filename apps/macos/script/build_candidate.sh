@@ -86,6 +86,11 @@ stage_node_runtime "$staged_bundle"
 /usr/bin/python3 "$app_root/script/normalize_pinned_node.py" "$staged_bundle/Contents/Resources/Updater/fusion-node"
 "$app_root/script/package_remote_helper.sh" --stage "$staged_bundle"
 "$app_root/script/verify_spotlight_candidate.sh" --bundle "$staged_bundle"
+notice_evidence="$candidate_parent/third-party-notices-$version-$build$candidate_suffix-evidence.md"
+assert_new_path "$notice_evidence"
+node "$repository_root/scripts/generate-third-party-notices.mjs" \
+  --bundle "$staged_bundle" --lock-file "$repository_root/package-lock.json" \
+  --output "$repository_root/THIRD-PARTY-NOTICES.md" --evidence-output "$notice_evidence" --verify
 sign_bundle_payload "$staged_bundle" "$codesign_identity"
 "$app_root/script/verify_spotlight_candidate.sh" --signed-bundle "$staged_bundle"
 /usr/bin/python3 "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root"

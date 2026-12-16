@@ -146,6 +146,59 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), NativeSettingsTab.notifications.rawValue)
     }
 
+    func testSettingsEscapeClearsFilterEndsEditingThenClosesAndCommandWAlwaysCloses() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let suite = "FusionSettingsEscape-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(NativeSettingsTab.general.rawValue, forKey: NativeSettingsTab.storageKey)
+        let root = FusionSettingsView(notificationStatus: { .authorized }).defaultAppStorage(defaults)
+        let width = FusionSettingsView.defaultWidth
+        let window = host(root, title: "Settings escape", height: 560, width: width)
+        defer { window.close() }
+
+        try await filterSettings("folder", in: window)
+        _ = try await element("settings.navigation.clearFilter", role: kAXButtonRole, in: window)
+        try await pressSettingsKey(in: window, characters: "\u{1b}", keyCode: 53)
+        XCTAssertTrue(window.isVisible)
+        _ = try await element(categoryIdentifier(.terminal), role: kAXButtonRole, in: window)
+        let filter = try await element("settings.navigation.filter", role: kAXTextFieldRole, in: window)
+        var filterValue: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(filter, kAXValueAttribute as CFString, &filterValue), .success)
+        XCTAssertEqual(filterValue as? String, "")
+        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "settings.navigation.clearFilter"))
+
+        let otherField = NSTextField(string: "Synthetic text")
+        otherField.frame = NSRect(x: 280, y: 10, width: 160, height: 24)
+        window.contentView?.addSubview(otherField)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        XCTAssertNotNil(otherField.currentEditor())
+        try await pressSettingsKey(in: window, characters: "\u{1b}", keyCode: 53)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertNil(otherField.currentEditor())
+
+        try await pressSettingsKey(in: window, characters: "\u{1b}", keyCode: 53)
+        XCTAssertFalse(window.isVisible)
+
+        let commandWindow = host(root, title: "Settings command close", height: 560, width: width)
+        defer { commandWindow.close() }
+        try await filterSettings("folder", in: commandWindow)
+        _ = try await element("settings.navigation.clearFilter", role: kAXButtonRole, in: commandWindow)
+        XCTAssertTrue(commandWindow.firstResponder is NSTextView)
+        try await pressSettingsKey(in: commandWindow, characters: "w", keyCode: 13, modifiers: .command)
+        XCTAssertFalse(commandWindow.isVisible)
+    }
+
+    private func pressSettingsKey(in window: NSWindow, characters: String, keyCode: UInt16,
+                                  modifiers: NSEvent.ModifierFlags = []) async throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode))
+        NSApp.postEvent(event, atStart: true)
+        try await Task.sleep(for: .milliseconds(200))
+    }
+
     func testConnectedSubscriptionsShareHeaderStatusActionAndDisclosureGeometry() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())

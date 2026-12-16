@@ -1,160 +1,102 @@
-# Third-party notices for Fusion macOS
+# Third-party notices for Fusion
 
-Generated from the app payload and its matching esbuild metafile. The unresolved entries below block distribution.
+Fusion includes third-party components. Their licenses and notices are reproduced below.
 
-The `Fusion.app` inventory covers 31 regular payload files. Runtime SHA-256 `acea76dfe8e17574dbf8c5445580281735d0b5803868aa12b00502eedbb9c538`. Lockfile SHA-256 `1a8f08cd625aec0e45caa3642932f75bf1ffb8705a3b7bf562a14e0496e86d69`.
+## Included components
 
-## Release blockers
-
-None detected by this inventory.
-
-## Shipped components
-
-- **SwiftTerm v1.20.0** (5d14406844143538cd8f8851d2d8a67c1fe443e5), MIT. Copyright: Copyright (c) 2019-2026 Miguel de Icaza (https://github.com/migueldeicaza); Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js); Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com); Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/). The bundled license follows below.
-- **Node.js v24.22.3**, MIT with bundled third-party terms. Copyright Node.js contributors. All rights reserved. Copyright Joyent, Inc. and other Node contributors. All rights reserved. The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.
-- **Go 1.27.4 runtime/standard library** and **golang.org/x/sys v0.37.0**, BSD-3-Clause. Copyright: Copyright 2009 The Go Authors.. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.
-- **Fusion updater helper and atomic publication tool**, Fusion 1.0.0, Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven.
-- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, Fusion 1.0.0, Apache-2.0 with Commons Clause v1.0. Copyright © Obsidian Raven. SwiftTerm's shader is covered by its MIT license above.
-
-The app and its helpers link the first-party targets and the pinned SwiftTerm renderer. The resolver also records the build and documentation packages below.
-
-- `apps/macos/Package.resolved` (SHA-256 `4289381c151b6cbbe885a08f1d142e8140e5d0e866ed56a7322752c05bb859ce`) pins `swift-argument-parser 1.5.0`, `swift-docc-plugin 1.4.3`, `swift-docc-symbolkit 1.0.0`.
-- `apps/macos/TerminalSpike/renderer/Package.resolved` (SHA-256 `ea5e3136a85c6cb77deed0d8fa0b90a05427a2d84b04bd09ae366faa362b0fe9`) pins `swift-argument-parser 1.5.0`, `swift-docc-plugin 1.4.3`, `swift-docc-symbolkit 1.0.0`.
-
-## App payload inventory
-
-The bundle also carries copies of this notice and the Fusion project license.
-
-- `Contents/CodeResources`
-- `Contents/Helpers/FusionLanguageServiceHelper`
-- `Contents/Helpers/FusionTerminalBootstrap`
-- `Contents/Info.plist`
-- `Contents/MacOS/FusionMac`
-- `Contents/Resources/Assets.car`
-- `Contents/Resources/Fusion.icns`
-- `Contents/Resources/FusionDropsDark.png`
-- `Contents/Resources/FusionDropsLight.png`
-- `Contents/Resources/FusionGalaxyDark.png`
-- `Contents/Resources/FusionGalaxyLight.png`
-- `Contents/Resources/Licenses/SwiftTerm-LICENSE.txt`
-- `Contents/Resources/RemoteHelper/container-pins.json`
-- `Contents/Resources/RemoteHelper/fusion-remote-helper-amd64`
-- `Contents/Resources/RemoteHelper/fusion-remote-helper-arm64`
-- `Contents/Resources/RemoteHelper/go-LICENSE`
-- `Contents/Resources/RemoteHelper/go-PATENTS`
-- `Contents/Resources/RemoteHelper/pins.json`
-- `Contents/Resources/RemoteHelper/x-sys-LICENSE`
-- `Contents/Resources/RemoteHelper/x-sys-PATENTS`
-- `Contents/Resources/SwiftTerm_SwiftTerm.bundle/Shaders.metal`
-- `Contents/Resources/Updater/Support/Packaging.conf`
-- `Contents/Resources/Updater/atomic-publication`
-- `Contents/Resources/Updater/fusion-node`
-- `Contents/Resources/Updater/node-LICENSE`
-- `Contents/Resources/Updater/script/install_candidate.sh`
-- `Contents/Resources/Updater/script/packaging_common.sh`
-- `Contents/Resources/Updater/script/update_candidate.sh`
-- `Contents/Resources/Updater/update-helper`
-- `Contents/Resources/fusion-native-runtime.cjs`
-- `Contents/_CodeSignature/CodeResources`
-
-## Bundled JavaScript packages
-
-Package rows come from positive-byte esbuild inputs in the matched runtime. The generator checks installed versions against the lockfile and lists the available published attribution. It groups full license and notice texts by SHA-256.
-
-| Package | Installed version | License metadata | Published attribution | esbuild package path | License SHA-256 prefix | Notice SHA-256 prefix |
-| --- | --- | --- | --- | --- | --- | --- |
-| @ai-sdk/openai-compatible | 2.0.62 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/@ai-sdk/openai-compatible` | `b4f9adb7c568` | — |
-| @ai-sdk/provider | 3.0.14 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/@ai-sdk/openai-compatible/node_modules/@ai-sdk/provider` | `b4f9adb7c568` | — |
-| @ai-sdk/provider-utils | 4.0.40 | Apache-2.0 | Published manifest and legal files omit package-level copyright and author | `node_modules/@ai-sdk/openai-compatible/node_modules/@ai-sdk/provider-utils` | `cfc7749b96f6` | `6dd0d97acd4d`, `e88d21e90cfc` |
-| @ai-sdk/provider | 3.0.19 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/@ai-sdk/provider` | `b4f9adb7c568` | — |
-| @ai-sdk/provider-utils | 4.0.66 | Apache-2.0 | Published manifest and legal files omit package-level copyright and author | `node_modules/@ai-sdk/provider-utils-v6` | `cfc7749b96f6` | `6dd0d97acd4d`, `e88d21e90cfc` |
-| @ai-sdk/provider-utils | 5.0.81 | Apache-2.0 | Published manifest and legal files omit package-level copyright and author | `node_modules/@ai-sdk/provider-utils-v7` | `cfc7749b96f6` | `6dd0d97acd4d`, `e88d21e90cfc` |
-| @ai-sdk/provider | 4.0.38 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/@ai-sdk/provider-utils-v7/node_modules/@ai-sdk/provider` | `b4f9adb7c568` | — |
-| @ai-sdk/provider | 4.0.38 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/@ai-sdk/provider-v7` | `b4f9adb7c568` | — |
-| @isaacs/ttlcache | 2.1.5 | BlueOak-1.0.0 | Isaac Z. Schlueter (author in published package.json) | `node_modules/@isaacs/ttlcache` | `8a1af140fdfb` | — |
-| @lukeed/uuid | 2.0.1 | MIT | Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com) | `node_modules/@lukeed/uuid` | `9a9edad7baae` | — |
-| @mastra/core | 1.85.0 | Apache-2.0 | Copyright (c) 2025 Kepler Software, Inc. | `node_modules/@mastra/core` | `f0351b469d15` | — |
-| @mastra/schema-compat | 1.4.0 | Apache-2.0 | Copyright (c) 2025 Kepler Software, Inc. | `node_modules/@mastra/core/node_modules/@mastra/schema-compat` | `f0351b469d15` | — |
-| ignore | 7.0.16 | MIT | Copyright (c) 2013 Kael Zhang <i@kael.me>, contributors | `node_modules/@mastra/core/node_modules/ignore` | `9c94db23dc4b` | — |
-| lru-cache | 11.5.3 | BlueOak-1.0.0 | Isaac Z. Schlueter (author in published package.json) | `node_modules/@mastra/core/node_modules/lru-cache` | `8a1af140fdfb` | — |
-| picomatch | 4.0.7 | MIT | Copyright (c) 2017-present, Jon Schlinkert. | `node_modules/@mastra/core/node_modules/picomatch` | `d0cd141b0c32` | — |
-| zod-from-json-schema | 0.5.2 | MIT | Copyright (c) 2025 Mark Probst | `node_modules/@mastra/core/node_modules/zod-from-json-schema` | `7e038934f587` | — |
-| @posthog/core | 1.69.2 | MIT | Copyright 2020 Posthog / Hiberly, Inc. · Copyright 2015 Mixpanel, Inc. · Copyright (c) 2022 PostHog (part of Hiberly Inc) · Copyright (c) 2013 Onur Can Cakmak onur.cakmak@gmail.com and all TraceKit contributors. · Copyright 2021-2023 LiosK · Copyright (c) 2012 Functional Software, Inc. dba Sentry · Copyright (c) 2017 Sentry · Copyright (c) Meta Platforms, Inc. and affiliates. · Copyright (c) 2015-present 650 Industries, Inc. (aka Expo) · Copyright (c) 2025 AgentCat, Inc. (formerly MCPcat) | `node_modules/@posthog/core` | `d3fb92ac01f0` | — |
-| @workflow/serde | 4.1.0 | Apache-2.0 | Published manifest and legal files omit package-level copyright and author | `node_modules/@workflow/serde` | `cfc7749b96f6` | `39248a57eaac` |
-| bail | 2.0.2 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/bail` | `63cb98b3f6ab` | — |
-| ccount | 2.0.1 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/ccount` | `63cb98b3f6ab` | — |
-| character-entities | 2.0.2 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/character-entities` | `63cb98b3f6ab` | — |
-| chat | 4.45.0 | MIT | Copyright (c) 2026 Vercel, Inc. | `node_modules/chat` | `d25671e869bf` | — |
-| @workflow/serde | 4.1.0-beta.2 | Apache-2.0 | Published manifest and legal files omit package-level copyright and author | `node_modules/chat/node_modules/@workflow/serde` | `cfc7749b96f6` | `39248a57eaac` |
-| croner | 10.0.1 | MIT | Copyright (c) 2015-2021 Hexagon <github.com/Hexagon> | `node_modules/croner` | `d1c89d2de9ab` | — |
-| decode-named-character-reference | 1.3.0 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/decode-named-character-reference` | `dd1081884a92` | — |
-| devlop | 1.1.0 | MIT | Copyright (c) 2023 Titus Wormer <tituswormer@gmail.com> | `node_modules/devlop` | `6f296a5eccc1` | — |
-| eventsource-parser | 3.1.0 | MIT | Copyright (c) 2026 Espen Hovlandsdal <espen@hovlandsdal.com> | `node_modules/eventsource-parser` | `835eb611a233` | — |
-| extend | 3.0.2 | MIT | Copyright (c) 2014 Stefan Thomas | `node_modules/extend` | `97af7428f93a` | — |
-| fastq | 1.20.3 | ISC | Copyright (c) 2015-2020, Matteo Collina <matteo.collina@gmail.com> | `node_modules/fastq` | `c3367f6d01a7` | — |
-| is-network-error | 1.3.2 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) | `node_modules/is-network-error` | `5c932d88256b` | — |
-| is-plain-obj | 4.1.0 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) | `node_modules/is-plain-obj` | `5c932d88256b` | — |
-| longest-streak | 3.1.0 | MIT | Copyright (c) 2015 Titus Wormer <mailto:tituswormer@gmail.com> | `node_modules/longest-streak` | `9f084fac69d8` | — |
-| markdown-table | 3.0.4 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/markdown-table` | `dd1081884a92` | — |
-| mdast-util-find-and-replace | 3.0.2 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-find-and-replace` | `dd1081884a92` | — |
-| escape-string-regexp | 5.0.0 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) | `node_modules/mdast-util-find-and-replace/node_modules/escape-string-regexp` | `5c932d88256b` | — |
-| mdast-util-from-markdown | 2.0.3 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-from-markdown` | `dd1081884a92` | — |
-| mdast-util-gfm | 3.1.0 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm` | `dd1081884a92` | — |
-| mdast-util-gfm-autolink-literal | 2.0.1 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm-autolink-literal` | `536804b3adbf` | — |
-| mdast-util-gfm-footnote | 2.1.0 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm-footnote` | `dd1081884a92` | — |
-| mdast-util-gfm-strikethrough | 2.0.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm-strikethrough` | `536804b3adbf` | — |
-| mdast-util-gfm-table | 2.0.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm-table` | `536804b3adbf` | — |
-| mdast-util-gfm-task-list-item | 2.0.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-gfm-task-list-item` | `536804b3adbf` | — |
-| mdast-util-phrasing | 4.1.0 | MIT | Copyright (c) 2017 Titus Wormer <tituswormer@gmail.com> · Copyright (c) 2017 Victor Felder <victor@draft.li> | `node_modules/mdast-util-phrasing` | `b6d1a4e1831b` | — |
-| mdast-util-to-markdown | 2.1.2 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-to-markdown` | `dd1081884a92` | — |
-| mdast-util-to-string | 4.0.0 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/mdast-util-to-string` | `63cb98b3f6ab` | — |
-| micromark | 4.0.2 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark` | `dd1081884a92` | — |
-| micromark-core-commonmark | 2.0.3 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-core-commonmark` | `dd1081884a92` | — |
-| micromark-extension-gfm | 3.0.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm` | `536804b3adbf` | — |
-| micromark-extension-gfm-autolink-literal | 2.1.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm-autolink-literal` | `536804b3adbf` | — |
-| micromark-extension-gfm-footnote | 2.1.0 | MIT | Copyright (c) 2021 Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm-footnote` | `807a88522a85` | — |
-| micromark-extension-gfm-strikethrough | 2.1.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm-strikethrough` | `536804b3adbf` | — |
-| micromark-extension-gfm-table | 2.1.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm-table` | `dd1081884a92` | — |
-| micromark-extension-gfm-task-list-item | 2.1.0 | MIT | Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-extension-gfm-task-list-item` | `536804b3adbf` | — |
-| micromark-factory-destination | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-factory-destination` | `dd1081884a92` | — |
-| micromark-factory-label | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-factory-label` | `dd1081884a92` | — |
-| micromark-factory-space | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-factory-space` | `dd1081884a92` | — |
-| micromark-factory-title | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-factory-title` | `dd1081884a92` | — |
-| micromark-factory-whitespace | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-factory-whitespace` | `dd1081884a92` | — |
-| micromark-util-character | 2.1.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-character` | `dd1081884a92` | — |
-| micromark-util-chunked | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-chunked` | `dd1081884a92` | — |
-| micromark-util-classify-character | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-classify-character` | `dd1081884a92` | — |
-| micromark-util-combine-extensions | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-combine-extensions` | `dd1081884a92` | — |
-| micromark-util-decode-numeric-character-reference | 2.0.2 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-decode-numeric-character-reference` | `dd1081884a92` | — |
-| micromark-util-decode-string | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-decode-string` | `dd1081884a92` | — |
-| micromark-util-html-tag-name | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-html-tag-name` | `dd1081884a92` | — |
-| micromark-util-normalize-identifier | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-normalize-identifier` | `dd1081884a92` | — |
-| micromark-util-resolve-all | 2.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-resolve-all` | `dd1081884a92` | — |
-| micromark-util-subtokenize | 2.1.0 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/micromark-util-subtokenize` | `dd1081884a92` | — |
-| p-map | 7.1.1 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) | `node_modules/p-map` | `5c932d88256b` | — |
-| p-retry | 7.1.1 | MIT | Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com) | `node_modules/p-retry` | `5c932d88256b` | — |
-| posthog-node | 5.74.0 | MIT | Copyright 2020 Posthog / Hiberly, Inc. · Copyright 2015 Mixpanel, Inc. · Copyright (c) 2022 PostHog (part of Hiberly Inc) · Copyright (c) 2013 Onur Can Cakmak onur.cakmak@gmail.com and all TraceKit contributors. · Copyright 2021-2023 LiosK · Copyright (c) 2012 Functional Software, Inc. dba Sentry · Copyright (c) 2017 Sentry · Copyright (c) Meta Platforms, Inc. and affiliates. · Copyright (c) 2015-present 650 Industries, Inc. (aka Expo) · Copyright (c) 2025 AgentCat, Inc. (formerly MCPcat) | `node_modules/posthog-node` | `d3fb92ac01f0` | — |
-| re2js | 2.10.0 | MIT | Copyright (c) 2023 Oleksii Vasyliev | `node_modules/re2js` | `b80a94f2c3c0` | — |
-| remark-gfm | 4.0.1 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/remark-gfm` | `dd1081884a92` | — |
-| remark-parse | 11.0.0 | MIT | Copyright (c) 2014 Titus Wormer <tituswormer@gmail.com> | `node_modules/remark-parse` | `413654b0a78b` | — |
-| remark-stringify | 11.0.0 | MIT | Copyright (c) 2014 Titus Wormer <tituswormer@gmail.com> | `node_modules/remark-stringify` | `413654b0a78b` | — |
-| remend | 1.5.0 | Apache-2.0 | Copyright 2023 Vercel, Inc. | `node_modules/remend` | `b4f9adb7c568` | — |
-| reusify | 1.1.0 | MIT | Copyright (c) 2015-2024 Matteo Collina | `node_modules/reusify` | `93a1506953b0` | — |
-| trough | 2.2.0 | MIT | Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com> | `node_modules/trough` | `6c03fd41cfd7` | — |
-| unified | 11.0.5 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/unified` | `05811400116e` | — |
-| unist-util-is | 6.0.1 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/unist-util-is` | `82974dbf2639` | — |
-| unist-util-stringify-position | 4.0.0 | MIT | Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com> | `node_modules/unist-util-stringify-position` | `ca4662cb5d1b` | — |
-| unist-util-visit | 5.1.0 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/unist-util-visit` | `63cb98b3f6ab` | — |
-| unist-util-visit-parents | 6.0.2 | MIT | Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com> | `node_modules/unist-util-visit-parents` | `ca4662cb5d1b` | — |
-| vfile | 6.0.3 | MIT | Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com> | `node_modules/vfile` | `05811400116e` | — |
-| vfile-message | 4.0.3 | MIT | Copyright (c) Titus Wormer <tituswormer@gmail.com> | `node_modules/vfile-message` | `dd1081884a92` | — |
-| ws | 8.23.0 | MIT | Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com> · Copyright (c) 2013 Arnout Kazemier and contributors · Copyright (c) 2016 Luigi Pinca and contributors | `node_modules/ws` | `2b29dcfe0d64` | — |
-| xxhash-wasm | 1.1.0 | MIT | Copyright © 2017 Michael Jungo | `node_modules/xxhash-wasm` | `6f6b3afa109e` | — |
-| yaml | 2.9.1 | ISC | Copyright Eemeli Aro <eemeli@gmail.com> | `node_modules/yaml` | `5bba27375d93` | — |
-| zod | 4.6.7 | MIT | Copyright (c) 2025 Colin McDonnell | `node_modules/zod` | `3f1189b28e38` | — |
-| zwitch | 2.0.4 | MIT | Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com> | `node_modules/zwitch` | `ca4662cb5d1b` | — |
-
-esbuild records `@json-render/chat`, `@react-email/render`, `bufferutil`, `path/posix`, `querystring`, `utf-8-validate` as external imports.
+- **SwiftTerm v1.20.0**, MIT.
+- **Node.js v24.22.3**, MIT with bundled third-party terms.
+- **Go 1.27.4** and **golang.org/x/sys v0.37.0**, BSD-3-Clause.
+- **@ai-sdk/openai-compatible 2.0.62**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **@ai-sdk/provider 3.0.14**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **@ai-sdk/provider-utils 4.0.40**, Apache-2.0. Published manifest and legal files omit package-level copyright and author.
+- **@ai-sdk/provider 3.0.19**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **@ai-sdk/provider-utils 4.0.66**, Apache-2.0. Published manifest and legal files omit package-level copyright and author.
+- **@ai-sdk/provider-utils 5.0.81**, Apache-2.0. Published manifest and legal files omit package-level copyright and author.
+- **@ai-sdk/provider 4.0.38**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **@ai-sdk/provider 4.0.38**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **@isaacs/ttlcache 2.1.5**, BlueOak-1.0.0. Isaac Z. Schlueter (author in published package.json).
+- **@lukeed/uuid 2.0.1**, MIT. Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com).
+- **@mastra/core 1.85.0**, Apache-2.0. Copyright (c) 2025 Kepler Software, Inc..
+- **@mastra/schema-compat 1.4.0**, Apache-2.0. Copyright (c) 2025 Kepler Software, Inc..
+- **ignore 7.0.16**, MIT. Copyright (c) 2013 Kael Zhang <i@kael.me>, contributors.
+- **lru-cache 11.5.3**, BlueOak-1.0.0. Isaac Z. Schlueter (author in published package.json).
+- **picomatch 4.0.7**, MIT. Copyright (c) 2017-present, Jon Schlinkert..
+- **zod-from-json-schema 0.5.2**, MIT. Copyright (c) 2025 Mark Probst.
+- **@posthog/core 1.69.2**, MIT. Copyright 2020 Posthog / Hiberly, Inc. · Copyright 2015 Mixpanel, Inc. · Copyright (c) 2022 PostHog (part of Hiberly Inc) · Copyright (c) 2013 Onur Can Cakmak onur.cakmak@gmail.com and all TraceKit contributors. · Copyright 2021-2023 LiosK · Copyright (c) 2012 Functional Software, Inc. dba Sentry · Copyright (c) 2017 Sentry · Copyright (c) Meta Platforms, Inc. and affiliates. · Copyright (c) 2015-present 650 Industries, Inc. (aka Expo) · Copyright (c) 2025 AgentCat, Inc. (formerly MCPcat).
+- **@workflow/serde 4.1.0**, Apache-2.0. Published manifest and legal files omit package-level copyright and author.
+- **bail 2.0.2**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **ccount 2.0.1**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **character-entities 2.0.2**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **chat 4.45.0**, MIT. Copyright (c) 2026 Vercel, Inc..
+- **@workflow/serde 4.1.0-beta.2**, Apache-2.0. Published manifest and legal files omit package-level copyright and author.
+- **croner 10.0.1**, MIT. Copyright (c) 2015-2021 Hexagon <github.com/Hexagon>.
+- **decode-named-character-reference 1.3.0**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **devlop 1.1.0**, MIT. Copyright (c) 2023 Titus Wormer <tituswormer@gmail.com>.
+- **eventsource-parser 3.1.0**, MIT. Copyright (c) 2026 Espen Hovlandsdal <espen@hovlandsdal.com>.
+- **extend 3.0.2**, MIT. Copyright (c) 2014 Stefan Thomas.
+- **fastq 1.20.3**, ISC. Copyright (c) 2015-2020, Matteo Collina <matteo.collina@gmail.com>.
+- **is-network-error 1.3.2**, MIT. Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com).
+- **is-plain-obj 4.1.0**, MIT. Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com).
+- **longest-streak 3.1.0**, MIT. Copyright (c) 2015 Titus Wormer <mailto:tituswormer@gmail.com>.
+- **markdown-table 3.0.4**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-find-and-replace 3.0.2**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **escape-string-regexp 5.0.0**, MIT. Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com).
+- **mdast-util-from-markdown 2.0.3**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm 3.1.0**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm-autolink-literal 2.0.1**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm-footnote 2.1.0**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm-strikethrough 2.0.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm-table 2.0.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-gfm-task-list-item 2.0.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-phrasing 4.1.0**, MIT. Copyright (c) 2017 Titus Wormer <tituswormer@gmail.com> · Copyright (c) 2017 Victor Felder <victor@draft.li>.
+- **mdast-util-to-markdown 2.1.2**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **mdast-util-to-string 4.0.0**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **micromark 4.0.2**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-core-commonmark 2.0.3**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm 3.0.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm-autolink-literal 2.1.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm-footnote 2.1.0**, MIT. Copyright (c) 2021 Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm-strikethrough 2.1.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm-table 2.1.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-extension-gfm-task-list-item 2.1.0**, MIT. Copyright (c) 2020 Titus Wormer <tituswormer@gmail.com>.
+- **micromark-factory-destination 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-factory-label 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-factory-space 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-factory-title 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-factory-whitespace 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-character 2.1.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-chunked 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-classify-character 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-combine-extensions 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-decode-numeric-character-reference 2.0.2**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-decode-string 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-html-tag-name 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-normalize-identifier 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-resolve-all 2.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **micromark-util-subtokenize 2.1.0**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **p-map 7.1.1**, MIT. Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com).
+- **p-retry 7.1.1**, MIT. Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com).
+- **posthog-node 5.74.0**, MIT. Copyright 2020 Posthog / Hiberly, Inc. · Copyright 2015 Mixpanel, Inc. · Copyright (c) 2022 PostHog (part of Hiberly Inc) · Copyright (c) 2013 Onur Can Cakmak onur.cakmak@gmail.com and all TraceKit contributors. · Copyright 2021-2023 LiosK · Copyright (c) 2012 Functional Software, Inc. dba Sentry · Copyright (c) 2017 Sentry · Copyright (c) Meta Platforms, Inc. and affiliates. · Copyright (c) 2015-present 650 Industries, Inc. (aka Expo) · Copyright (c) 2025 AgentCat, Inc. (formerly MCPcat).
+- **re2js 2.10.0**, MIT. Copyright (c) 2023 Oleksii Vasyliev.
+- **remark-gfm 4.0.1**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **remark-parse 11.0.0**, MIT. Copyright (c) 2014 Titus Wormer <tituswormer@gmail.com>.
+- **remark-stringify 11.0.0**, MIT. Copyright (c) 2014 Titus Wormer <tituswormer@gmail.com>.
+- **remend 1.5.0**, Apache-2.0. Copyright 2023 Vercel, Inc..
+- **reusify 1.1.0**, MIT. Copyright (c) 2015-2024 Matteo Collina.
+- **trough 2.2.0**, MIT. Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>.
+- **unified 11.0.5**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **unist-util-is 6.0.1**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **unist-util-stringify-position 4.0.0**, MIT. Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>.
+- **unist-util-visit 5.1.0**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **unist-util-visit-parents 6.0.2**, MIT. Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>.
+- **vfile 6.0.3**, MIT. Copyright (c) 2015 Titus Wormer <tituswormer@gmail.com>.
+- **vfile-message 4.0.3**, MIT. Copyright (c) Titus Wormer <tituswormer@gmail.com>.
+- **ws 8.23.0**, MIT. Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com> · Copyright (c) 2013 Arnout Kazemier and contributors · Copyright (c) 2016 Luigi Pinca and contributors.
+- **xxhash-wasm 1.1.0**, MIT. Copyright © 2017 Michael Jungo.
+- **yaml 2.9.1**, ISC. Copyright Eemeli Aro <eemeli@gmail.com>.
+- **zod 4.6.7**, MIT. Copyright (c) 2025 Colin McDonnell.
+- **zwitch 2.0.4**, MIT. Copyright (c) 2016 Titus Wormer <tituswormer@gmail.com>.
 
 ## Full license and notice texts
 
@@ -3267,7 +3209,7 @@ shall terminate as of the date such litigation is filed.
 ~~~
 
 
-### npm license SHA-256 05811400116ed61f1a7693b78fe8ca6598c155a12f3978e609db4df648a4cb3d
+### npm license 1
 
 - `unified@11.0.5` published `license`
 - `vfile@6.0.3` published `license`
@@ -3297,7 +3239,7 @@ THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 2b29dcfe0d6471f7e8c92c5fb38c9f93edee10330937055440192f1832b1ecef
+### npm license 2
 
 - `ws@8.23.0` published `LICENSE`
 
@@ -3325,7 +3267,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8
+### npm license 3
 
 - `zod@4.6.7` published `LICENSE`
 
@@ -3354,7 +3296,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 413654b0a78b98661dce96d2aff2e4d075603d220b8483e28b1aa010ccc138b4
+### npm license 4
 
 - `remark-parse@11.0.0` published `license`
 - `remark-stringify@11.0.0` published `license`
@@ -3384,7 +3326,7 @@ THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 536804b3adbff17dbbb9ed0d2bf9655b78f07640278581e37e3d7475282d5e61
+### npm license 5
 
 - `mdast-util-gfm-autolink-literal@2.0.1` published `license`
 - `mdast-util-gfm-strikethrough@2.0.0` published `license`
@@ -3421,7 +3363,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 5bba27375d93e9119f76c1015f7672cf9ad5f70952296e0842fb2243d6376869
+### npm license 6
 
 - `yaml@2.9.1` published `LICENSE`
 
@@ -3442,7 +3384,7 @@ THIS SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3
+### npm license 7
 
 - `escape-string-regexp@5.0.0` published `license`
 - `is-network-error@1.3.2` published `license`
@@ -3463,7 +3405,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ~~~
 
 
-### npm license SHA-256 63cb98b3f6abfb3c3592c16f88253c1bdc834087bf52671e8ce5609e4eb693cf
+### npm license 8
 
 - `bail@2.0.2` published `license`
 - `ccount@2.0.1` published `license`
@@ -3497,7 +3439,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 6c03fd41cfd7c92d8aa8a2fa521b94b2683f059123281dcf921ddea9216b6254
+### npm license 9
 
 - `trough@2.2.0` published `license`
 
@@ -3526,7 +3468,7 @@ THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 6f296a5eccc1dc96714bb94ebaa9cac25b0a1467d74cc5263ac4d0646ab01f62
+### npm license 10
 
 - `devlop@1.1.0` published `license`
 
@@ -3556,7 +3498,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 6f6b3afa109ea0d073b8e3cf0feea0aba07d357fcdebeef54dd34b3c0b3f9ac5
+### npm license 11
 
 - `xxhash-wasm@1.1.0` published `LICENSE.md`
 
@@ -3589,7 +3531,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 7e038934f587d676ee9aa6b8bade1ac4bf694c685c05fdb4774dc33999a61e63
+### npm license 12
 
 - `zod-from-json-schema@0.5.2` published `LICENSE`
 
@@ -3618,7 +3560,7 @@ THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 807a88522a850092aece49486207c17c313c4d5708ac276524840fe1caa0b0fa
+### npm license 13
 
 - `micromark-extension-gfm-footnote@2.1.0` published `license`
 
@@ -3648,7 +3590,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 82974dbf2639d13edab95c32ed9cb6c0867ede272cd2e07ce47ce8548fe55c05
+### npm license 14
 
 - `unist-util-is@6.0.1` published `license`
 
@@ -3678,7 +3620,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 835eb611a23301b27115ca1be9f754c876e643ceb7fe63049c6b50609a1cafeb
+### npm license 15
 
 - `eventsource-parser@3.1.0` published `LICENSE`
 
@@ -3707,7 +3649,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 8a1af140fdfbf5afd3df27f7e662f989c5b963a300020dfafce42033cae9e004
+### npm license 16
 
 - `@isaacs/ttlcache@2.1.5` published `LICENSE.md`
 - `lru-cache@11.5.3` published `LICENSE.md`
@@ -3771,7 +3713,7 @@ software or this license, under any kind of legal claim.***
 ~~~
 
 
-### npm license SHA-256 93a1506953b08ad4874e1cc0971a1d2ac387ca510da91e4d05e460a6c4966fa3
+### npm license 17
 
 - `reusify@1.1.0` published `LICENSE`
 
@@ -3801,7 +3743,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 97af7428f93afbab9bf79cd09254da1357161794f4255eb1b4599f04dd2d2e7c
+### npm license 18
 
 - `extend@3.0.2` published `LICENSE`
 
@@ -3832,7 +3774,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 9a9edad7baae52622bddf3c15b2ef8a33d2c89f2d25408ad13e8a7481c6b0c97
+### npm license 19
 
 - `@lukeed/uuid@2.0.1` published `license`
 
@@ -3849,7 +3791,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ~~~
 
 
-### npm license SHA-256 9c94db23dc4b1e9aaee5d195668b916afc71efed54af226b66cf0ccc4389c1c0
+### npm license 20
 
 - `ignore@7.0.16` published `LICENSE-MIT`
 
@@ -3878,7 +3820,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 9f084fac69d8cf1e6ce983ba5a3499c7695ed74a26ec625c38f0fd19fddd5e10
+### npm license 21
 
 - `longest-streak@3.1.0` published `license`
 
@@ -3908,7 +3850,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529
+### npm license 22
 
 - `@ai-sdk/openai-compatible@2.0.62` published `LICENSE`
 - `@ai-sdk/provider@3.0.14` published `LICENSE`
@@ -3933,7 +3875,7 @@ limitations under the License.
 ~~~
 
 
-### npm license SHA-256 b6d1a4e1831b177acc96f22a817d4f0f4c18419355badc3125754445fc69e3a7
+### npm license 23
 
 - `mdast-util-phrasing@4.1.0` published `license`
 
@@ -3964,7 +3906,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 b80a94f2c3c0b8bd6af849511cef624ad9feecbc0151d08bacad86ebab4cb46e
+### npm license 24
 
 - `re2js@2.10.0` published `LICENSE`
 
@@ -3993,7 +3935,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 c3367f6d01a79d368fc4fbb41b3615fcd92f243d6597ab96742f6f976f9325af
+### npm license 25
 
 - `fastq@1.20.3` published `LICENSE`
 
@@ -4014,7 +3956,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 ca4662cb5d1b738fbe5350c0d5485ba11773b4b7208974082ae6e129a52d631d
+### npm license 26
 
 - `unist-util-stringify-position@4.0.0` published `license`
 - `unist-util-visit-parents@6.0.2` published `license`
@@ -4046,7 +3988,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+### npm license 27
 
 - `@ai-sdk/provider-utils@4.0.40` declared `Apache-2.0` in its published `package.json`. The standard text comes from `https://www.apache.org/licenses/LICENSE-2.0.txt`.
 - `@ai-sdk/provider-utils@4.0.66` declared `Apache-2.0` in its published `package.json`. The standard text comes from `https://www.apache.org/licenses/LICENSE-2.0.txt`.
@@ -4260,7 +4202,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 d0cd141b0c322fded5dfad1d4645bb2fedfc05b7321fe1009469638190d59ef9
+### npm license 28
 
 - `picomatch@4.0.7` published `LICENSE`
 
@@ -4289,7 +4231,7 @@ THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 d1c89d2de9ab5785f68c69473d5e10f1ff0e5dbacef88e2aecbd6eaf89b63003
+### npm license 29
 
 - `croner@10.0.1` published `LICENSE`
 
@@ -4319,7 +4261,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 d25671e869bf68a29eac73372456b5207b6c84612f4d343d1062f503e89f05ec
+### npm license 30
 
 - `chat@4.45.0` published `LICENSE`
 
@@ -4336,7 +4278,7 @@ THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR I
 ~~~
 
 
-### npm license SHA-256 d3fb92ac01f0bef4078f89aac9f20f76da3383ad45becf6204abdf5495f43f8f
+### npm license 31
 
 - `@posthog/core@1.69.2` published `LICENSE`
 - `posthog-node@5.74.0` published `LICENSE`
@@ -4762,7 +4704,7 @@ SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 dd1081884a92952802f4803110a6bb543acea9a814c786d58605b4c1219b5ebb
+### npm license 32
 
 - `decode-named-character-reference@1.3.0` published `license`
 - `markdown-table@3.0.4` published `license`
@@ -4818,7 +4760,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ~~~
 
 
-### npm license SHA-256 f0351b469d1548e547882f01d2486a90f6bd0ff3c89defec841bbf5641265776
+### npm license 33
 
 - `@mastra/core@1.85.0` published `LICENSE.md`
 - `@mastra/schema-compat@1.4.0` published `LICENSE.md`
@@ -4859,7 +4801,7 @@ limitations under the License.
 ~~~
 
 
-### npm notice SHA-256 39248a57eaac37e120c65bae851c6382bf722fc87c3452bf6a245caef96db739
+### npm notice 1
 
 - `@workflow/serde@4.1.0-beta.2` published repository license pointer `LICENSE.md`
 - `@workflow/serde@4.1.0` published repository license pointer `LICENSE.md`
@@ -4871,7 +4813,7 @@ See the LICENSE file in the root of this repository.
 ~~~
 
 
-### npm notice SHA-256 6dd0d97acd4d13f4608a0f530f0487e0ff20812888bd1803aecfaaa17ff0f849
+### npm notice 2
 
 - `@ai-sdk/provider-utils@4.0.40` component notice from published `package/src/to-json-schema/zod3-to-json-schema/LICENSE`
 - `@ai-sdk/provider-utils@4.0.66` component notice from published `package/src/to-json-schema/zod3-to-json-schema/LICENSE`
@@ -4897,7 +4839,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ~~~
 
 
-### npm notice SHA-256 e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3
+### npm notice 3
 
 - `@ai-sdk/provider-utils@4.0.40` component notice from published `package/src/secure-json-parse.ts (license header)`
 - `@ai-sdk/provider-utils@4.0.66` component notice from published `package/src/secure-json-parse.ts (license header)`

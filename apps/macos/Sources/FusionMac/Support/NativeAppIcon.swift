@@ -7,6 +7,8 @@ enum NativeAppIcon: String, CaseIterable, Identifiable {
     case galaxy
     case drops
 
+    @MainActor private static var aboutWindow: NSWindow?
+
     var id: String { rawValue }
     var accessibilityLabel: String { "\(rawValue.capitalized) app icon" }
 
@@ -36,31 +38,50 @@ enum NativeAppIcon: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    static func currentAboutPanelOptions() -> [NSApplication.AboutPanelOptionKey: Any] {
+    static func showAbout(bundle: Bundle = .main) {
         let defaults = UserDefaults.standard
         let icon = Self(rawValue: defaults.string(forKey: storageKey) ?? "") ?? .galaxy
         let appearance = NativeAppearance(rawValue: defaults.string(forKey: NativeAppearance.storageKey) ?? "") ?? .system
-        let systemIsDark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        return aboutPanelOptions(icon, appearance: appearance, systemIsDark: systemIsDark,
-                                 loadImage: loadImage(named:))
+        let window: NSWindow
+        if let aboutWindow {
+            window = aboutWindow
+            configureAboutWindow(window, icon: icon, appearance: appearance, bundle: bundle)
+        } else {
+            window = makeAboutWindow(icon: icon, appearance: appearance, bundle: bundle)
+        }
+        if aboutWindow == nil { window.center() }
+        aboutWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @MainActor
-    static func aboutPanelOptions(_ icon: Self, appearance: NativeAppearance, systemIsDark: Bool,
-                                  loadImage: (String) -> NSImage?, bundle: Bundle = .main) -> [NSApplication.AboutPanelOptionKey: Any] {
-        var options: [NSApplication.AboutPanelOptionKey: Any] = [:]
-        if let image = loadImage(icon.assetName(isDark: isDark(appearance, systemIsDark: systemIsDark))) {
-            options[.applicationIcon] = image
+    static func makeAboutWindow(icon: Self, appearance: NativeAppearance, bundle: Bundle) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 320),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        configureAboutWindow(window, icon: icon, appearance: appearance, bundle: bundle)
+        return window
+    }
+
+    @MainActor
+    private static func configureAboutWindow(_ window: NSWindow, icon: Self,
+                                              appearance: NativeAppearance, bundle: Bundle) {
+        window.title = "About Fusion"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: aboutView(icon: icon, bundle: bundle))
+        switch appearance {
+        case .system: window.appearance = nil
+        case .light: window.appearance = NSAppearance(named: .aqua)
+        case .dark: window.appearance = NSAppearance(named: .darkAqua)
         }
-        if let noticeURL = bundle.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md"),
-           let notices = try? String(contentsOf: noticeURL, encoding: .utf8), !notices.isEmpty {
-            let credits = NSMutableAttributedString(string: "Acknowledgements\n\n",
-                attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)])
-            credits.append(NSAttributedString(string: notices,
-                attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)]))
-            options[.credits] = credits
-        }
-        return options
+    }
+
+    @MainActor
+    static func aboutView(icon: Self, bundle: Bundle) -> NativeAboutView {
+        NativeAboutView(icon: icon,
+            version: bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            build: bundle.infoDictionary?["CFBundleVersion"] as? String ?? "",
+            noticeURL: bundle.url(forResource: "THIRD-PARTY-NOTICES", withExtension: "md"))
     }
 
     @MainActor
@@ -76,6 +97,36 @@ enum NativeAppIcon: String, CaseIterable, Identifiable {
         case .light: false
         case .dark: true
         }
+    }
+}
+
+struct NativeAboutView: View {
+    let icon: NativeAppIcon
+    let version: String
+    let build: String
+    let noticeURL: URL?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let image = NativeAppIcon.loadImage(named: icon.assetName(isDark: colorScheme == .dark)) {
+                Image(nsImage: image).resizable().interpolation(.high)
+                    .frame(width: 112, height: 112).accessibilityHidden(true)
+            }
+            Text("Fusion").font(.system(size: 25, weight: .semibold))
+            Text("Version \(version) (\(build))")
+                .font(.callout).foregroundStyle(.secondary)
+            Text("Copyright © 2026 Obsidian Raven.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("Third-party notices") {
+                if let noticeURL { NSWorkspace.shared.open(noticeURL) }
+            }
+            .buttonStyle(.link)
+            .disabled(noticeURL == nil)
+            .accessibilityIdentifier("about.thirdPartyNotices")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(28)
     }
 }
 

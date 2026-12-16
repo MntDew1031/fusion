@@ -88,7 +88,7 @@ struct ChatCodeBlockView: View {
                     }
             }
             if let apply {
-                Button("Apply", systemImage: "doc.badge.plus", action: apply)
+                Button("Review Changes", systemImage: "doc.badge.plus", action: apply)
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .accessibilityIdentifier("chat.code.apply")
