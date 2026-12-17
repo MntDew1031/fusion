@@ -4,6 +4,7 @@ import SwiftUI
 struct NativeAccountSettingsView: View {
     @Environment(NativeConnectionStore.self) private var connection
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
 
     var body: some View {
         Form {
@@ -20,7 +21,11 @@ struct NativeAccountSettingsView: View {
                 }
             }
             if let linkedPhones {
-                NativeLinkedPhonesSettingsView(host: linkedPhones)
+                NativeLinkedPhonesSettingsView(
+                    host: linkedPhones,
+                    canOpenFolder: workspaceRouter?.canManageFolderAccess == true,
+                    onOpenFolder: { _ = workspaceRouter?.openProject() }
+                )
             }
         }
         .formStyle(.grouped)

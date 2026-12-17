@@ -133,6 +133,73 @@ final class NativeDeviceLinkCryptoTests: XCTestCase {
                                                                now: Vector.now, material: material))
     }
 
+    func testModelsBodiesMatchTheReferenceVectors() async throws {
+        let marker = "models-v1_00000000-0000-4000-8000-000000000078"
+        let catalog = [
+            NativeDeviceLinkBody.Model(id: "fixture-codex", name: "Fixture Codex", provider: "codex"),
+            .init(id: "fixture-local", name: "Fixture Local", provider: "custom")
+        ]
+        let vectors: [(NativeDeviceLinkBody, String)] = [
+            (.listProjects(requestId: marker),
+             #"{"type":"listProjects","requestId":"models-v1_00000000-0000-4000-8000-000000000078"}"#),
+            (.projects(requestId: marker, projects: [.init(id: "project", name: "Fixture")], supportsModels: true),
+             #"{"type":"projects","requestId":"models-v1_00000000-0000-4000-8000-000000000078","projects":[{"id":"project","name":"Fixture"}],"features":["models"]}"#),
+            (.listModels(requestId: "models-78o"),
+             #"{"type":"listModels","requestId":"models-78o"}"#),
+            (.models(requestId: "models-78o", models: catalog, defaultModelId: "fixture-codex"),
+             #"{"type":"models","requestId":"models-78o","models":[{"id":"fixture-codex","name":"Fixture Codex","provider":"codex"},{"id":"fixture-local","name":"Fixture Local","provider":"custom"}],"defaultModelId":"fixture-codex"}"#),
+            (.start(runId: "run-model", chatId: "chat", projectId: "project", mode: .askForApproval,
+                    prompt: "fixture", modelId: "fixture-codex"),
+             #"{"type":"start","runId":"run-model","chatId":"chat","projectId":"project","mode":"askForApproval","prompt":"fixture","modelId":"fixture-codex"}"#),
+            (.error(runId: "run-model", code: .modelUnavailable),
+             #"{"type":"error","runId":"run-model","code":"model_unavailable"}"#),
+        ]
+        for (body, json) in vectors {
+            let object = try NativeDeviceLinkWire.parseObject(Data(json.utf8))
+            XCTAssertEqual(try body.json(), json)
+            XCTAssertEqual(try NativeDeviceLinkBody.parse(object), body)
+        }
+    }
+
+    func testModelsWireRejectsInvalidNegotiationAndCatalogShapes() async throws {
+        let invalid = [
+            #"{"type":"projects","requestId":"legacy","projects":[],"features":["models"]}"#,
+            #"{"type":"projects","requestId":"models-v1_00000000-0000-5000-8000-000000000078","projects":[],"features":["models"]}"#,
+            #"{"type":"projects","requestId":"models-v1_00000000-0000-4000-8000-000000000078","projects":[],"features":["other","models"]}"#,
+            #"{"type":"start","runId":"run","chatId":"chat","projectId":"project","mode":"askForApproval","prompt":"fixture","modelId":null}"#,
+            #"{"type":"models","requestId":"list","models":[],"defaultModelId":"missing"}"#,
+            #"{"type":"models","requestId":"list","models":[],"modelKey":"synthetic-not-a-key","defaultModelId":null}"#,
+        ]
+        for json in invalid {
+            XCTAssertThrowsError(try NativeDeviceLinkBody.parse(NativeDeviceLinkWire.parseObject(Data(json.utf8))))
+        }
+        let oversized = NativeDeviceLinkBody.Model(id: "oversized", name: String(repeating: "é", count: 101), provider: "custom")
+        XCTAssertThrowsError(try NativeDeviceLinkBody.models(requestId: "list", models: [oversized], defaultModelId: nil).json())
+        let duplicate = NativeDeviceLinkBody.Model(id: "same", name: "Fixture", provider: "custom")
+        XCTAssertThrowsError(try NativeDeviceLinkBody.models(requestId: "list", models: [duplicate, duplicate], defaultModelId: nil).json())
+        let empty = NativeDeviceLinkBody.models(requestId: "list", models: [], defaultModelId: nil)
+        XCTAssertEqual(try empty.json(), #"{"type":"models","requestId":"list","models":[],"defaultModelId":null}"#)
+    }
+
+    func testModelCatalogFitsTheEncryptedFrameWithTheDefaultRetained() async throws {
+        let models = (0..<201).map {
+            NativeDeviceLinkBody.Model(id: "fixture-\($0)", name: String(repeating: "\"", count: 200), provider: "custom")
+        }
+        XCTAssertThrowsError(try NativeDeviceLinkBody.models(requestId: "list", models: models, defaultModelId: nil).json())
+        XCTAssertThrowsError(try NativeDeviceLinkBody.models(requestId: "list", models: Array(models.prefix(200)),
+                                                            defaultModelId: nil).json())
+        let preferred = try XCTUnwrap(models.last?.id)
+        let catalog = NativeDeviceLinkHost.ModelCatalog(models: models, defaultModelID: preferred)
+        XCTAssertEqual(catalog.defaultModelID, preferred)
+        XCTAssertEqual(catalog.models.first?.id, preferred)
+        XCTAssertLessThan(catalog.models.count, 200)
+        let body = NativeDeviceLinkBody.models(requestId: String(repeating: "r", count: 64),
+                                               models: catalog.models, defaultModelId: catalog.defaultModelID)
+        XCTAssertLessThanOrEqual(try body.json().utf8.count, NativeDeviceLinkWire.maximumModelsBodyBytes)
+        XCTAssertLessThan(try NativeDeviceLinkEnvelope.seal(body, counter: 1, timestamp: Vector.now,
+                                                            material: qrMaterial()).utf8.count, 90_000)
+    }
+
     func testEnvelopeRejectsWrongContextAndAuthenticatedInvalidBodyShapes() async throws {
         let material = try qrMaterial()
         let wrongOrigin = NativeDeviceLinkMaterial(origin: "http://127.0.0.1:3411",

@@ -31,6 +31,11 @@ struct FusionMacApp: App {
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
     @State private var linkedPhones = NativeDeviceLinkHost(localSuppression: .standard)
     @State private var linkedPhonesBinding = NativeDeviceLinkAppBinding()
+
+    private var linkedPhoneModels: NativeDeviceLinkModelCatalogSource {
+        .init(selection: chatModels, local: modelConnections, codex: subscriptions,
+              claude: claudeSubscription, chatGPT: chatGPTConnections)
+    }
 #endif
 #if FUSION_QA_PROFILE
     @State private var chatNotifications = NativeChatNotificationCoordinator(
@@ -104,7 +109,7 @@ struct FusionMacApp: App {
             .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
                 deviceServices: deviceServices, connection: connection, router: settingsRouter,
                 quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
-                notifications: chatNotifications, makeWorkspace: makeLinkedPhoneWorkspace))
+                notifications: chatNotifications, models: linkedPhoneModels, makeWorkspace: makeLinkedPhoneWorkspace))
             .task(id: deviceServices.state == .ready) {
 #if !FUSION_QA_PROFILE
                 guard Bundle.main.bundleURL.pathExtension == "app", deviceServices.state == .ready, let library = deviceServices.chats else { return }
@@ -211,7 +216,7 @@ struct FusionMacApp: App {
                 .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
                     deviceServices: deviceServices, connection: connection, router: settingsRouter,
                     quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
-                    notifications: chatNotifications, makeWorkspace: makeLinkedPhoneWorkspace))
+                    notifications: chatNotifications, models: linkedPhoneModels, makeWorkspace: makeLinkedPhoneWorkspace))
                 .task(id: deviceServices.profileID) { await linkedPhones.refreshProjects() }
 #endif
                 .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in

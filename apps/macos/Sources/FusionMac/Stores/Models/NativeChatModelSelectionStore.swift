@@ -19,6 +19,21 @@ struct NativeChatModelOption: Identifiable, Equatable, Sendable {
     var isHidden = false
     var reportedResolvedModelID: String? = nil
     var reportedResolvedLabel: String? { reportedResolvedModelID.map { "Catalog reports: \($0)" } }
+    static func codexOptions(_ models: [NativeCodexModel]) -> [Self] {
+        models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts, defaultReasoningEffort: $0.defaultReasoningEffort,
+                  isHidden: $0.isHidden)
+        }
+    }
+
+    static func claudeOptions(_ models: [NativeClaudeModel]) -> [Self] {
+        models.map {
+            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
+                  reasoningEfforts: $0.reasoningEfforts, reportedResolvedModelID: $0.resolvedModel)
+        }
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.wireID == rhs.wireID && lhs.displayName == rhs.displayName &&
             lhs.contextAdvertisement == rhs.contextAdvertisement &&
@@ -738,14 +753,7 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             if route.provider != .custom, catalog != nil, option == nil {
                 throw NativeModelConnectionError.modelNoLongerListed
             }
-            let override = route.endpoint.flatMap { modelLimitOverride(kind: route.provider, endpoint: $0, modelID: model) }
-            return try local.chatConfiguration(choice: route, refreshNetwork: refreshNetwork,
-                                               supportsFunctionCalling: option?.supportsFunctionCalling,
-                                               supportsVision: option?.supportsVision,
-                                               providerMaximumOutputTokens: option?.providerMaximumOutputTokens,
-                                               settingsContextLimit: option?.contextAdvertisement.limit == nil ? override?.contextLimit : nil,
-                                               requestedOutputOverrideTokens: option?.providerMaximumOutputTokens == nil
-                                                   ? override?.requestedReplyLimitTokens : nil)
+            return try localConfiguration(local: local, route: route, option: option, refreshNetwork: refreshNetwork)
         }
         let effectiveConnection = route.provider == .codex ? effectiveCodexConnection(for: key) : nil
         if route.provider == .codex, case .some(.chatGPTRegistration(_)) = effectiveConnection {
@@ -769,6 +777,19 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         return .init(provider: .init(kind: route.provider, providerId: route.provider.rawValue, modelId: model, baseUrl: ""),
                      reasoningEffort: route.reasoningEffort, supportsVision: option.supportsVision)
     }
+    func localConfiguration(local: NativeModelConnectionStore, route: NativeChatModelChoice,
+                            option: NativeChatModelOption?, refreshNetwork: Bool) throws -> NativeModelConfiguration {
+        guard let model = route.modelID else { throw NativeModelConnectionError.notConfigured }
+        let override = route.endpoint.flatMap { modelLimitOverride(kind: route.provider, endpoint: $0, modelID: model) }
+        return try local.chatConfiguration(choice: route, refreshNetwork: refreshNetwork,
+                                           supportsFunctionCalling: option?.supportsFunctionCalling,
+                                           supportsVision: option?.supportsVision,
+                                           providerMaximumOutputTokens: option?.providerMaximumOutputTokens,
+                                           settingsContextLimit: option?.contextAdvertisement.limit == nil ? override?.contextLimit : nil,
+                                           requestedOutputOverrideTokens: option?.providerMaximumOutputTokens == nil
+                                               ? override?.requestedReplyLimitTokens : nil)
+    }
+
     private func validate(_ value: SavedChoices) throws {
         guard value.version == 4, value.owners.count <= 128,
               value.owners.values.reduce(0, { $0 + $1.count }) <= 20_000 else { throw NativeModelConnectionError.preferencesUnavailable }

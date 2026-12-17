@@ -101,7 +101,7 @@ final class NativeHostedSession {
     var advertisesDeviceLink: Bool {
 #if FUSION_QA_DEVICE_LINK
         _ = deviceLinkGrantID
-        !isBlocked && grant?.session.issuer == NativeDeviceLinkQA.issuer &&
+        return !isBlocked && grant?.session.issuer == NativeDeviceLinkQA.issuer &&
             grant?.session.consentScopes == [.deviceLink]
 #else
         !isBlocked && handshake?.isCompatible == true &&

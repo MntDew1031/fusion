@@ -470,6 +470,8 @@ final class NativeConnectionStore {
                     finish(id, notice: cleanupSucceeded ? "Sign-in cancelled." : "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends.")
                 } else if let serverError = (error as? ConnectionError)?.serverSelectionMessage {
                     finish(id, error: serverError)
+                } else if cleanupSucceeded, let rateLimitMessage = Self.rateLimitMessage(for: error) {
+                    finish(id, error: rateLimitMessage)
                 } else if cleanupSucceeded, let identityError = error as? NativeIdentityError {
                     finish(id, error: identityError.localizedDescription)
                 } else if cleanupSucceeded, let presentationError = error as? NativeBrowserAuthentication.PresentationError {
@@ -559,6 +561,10 @@ final class NativeConnectionStore {
                 else if error as? NativeIdentityError == .signedOut || savedCredentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true {
                     await forgetDenied(account, credentials: savedCredentials)
                     finish(id, error: "Signed out, sign in again")
+                }
+                else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
+                    clearConnection()
+                    finish(id, error: rateLimitMessage)
                 }
                 else if let savedCredentials, retryRenewal(error, session: account.session, credentials: savedCredentials) {
                     finish(id, notice: "Session renewal is waiting for the server. Retrying automatically.")
@@ -779,6 +785,9 @@ final class NativeConnectionStore {
                     (credentials?.accessToken == token && credentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true) {
                     await forgetDenied(NativeStoredAccount(session: session), credentials: credentials)
                     finish(id, error: "Signed out, sign in again")
+                } else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
+                    clearConnection()
+                    finish(id, error: rateLimitMessage)
                 } else if let credentials, retryRenewal(error, session: session, credentials: credentials) {
                     finish(id, notice: "Session renewal is waiting for the server. Retrying automatically.")
                 } else {
@@ -858,8 +867,19 @@ final class NativeConnectionStore {
         if let saved = try? await metadata.load() { accounts = saved }
     }
 
+    private static func rateLimitMessage(for error: Error) -> String? {
+        if let rateLimit = error as? NativeAuthRateLimitError { return rateLimit.errorDescription }
+        if error as? NativeAuthStatus == .http(429) { return NativeAuthRateLimitError.fallbackMessage }
+        return nil
+    }
+
     private func record(_ stage: NativeAuthDiagnostic.Stage, error: Error) {
-        let diagnostic = NativeAuthDiagnostic(stage: stage, status: error as? NativeAuthStatus)
+        let status: NativeAuthStatus? = switch error {
+        case let authStatus as NativeAuthStatus: authStatus
+        case is NativeAuthRateLimitError: .http(429)
+        default: nil
+        }
+        let diagnostic = NativeAuthDiagnostic(stage: stage, status: status)
         // Bound the Account summary to one entry for each fixed failure stage.
         if let index = diagnostics.firstIndex(where: { $0.stage == stage }) {
             if diagnostics[index].status == nil { diagnostics[index] = diagnostic }

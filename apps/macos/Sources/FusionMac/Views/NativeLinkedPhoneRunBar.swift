@@ -2,13 +2,22 @@ import SwiftUI
 
 struct NativeLinkedPhoneRunBar: View {
     let phoneName: String
+    var modelName: String? = nil
     let onStop: () -> Void
 
     var body: some View {
         HStack(spacing: Spectrum.Space.sm) {
-            Label("Running from \(phoneName)", systemImage: "iphone")
-                .font(.callout.weight(.medium))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                Label("Running from \(phoneName)", systemImage: "iphone")
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                if let modelName {
+                    Text(modelName)
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: Spectrum.Space.sm)
             Button("Stop", systemImage: "stop.fill", action: onStop)
                 .accessibilityLabel("Stop phone run")

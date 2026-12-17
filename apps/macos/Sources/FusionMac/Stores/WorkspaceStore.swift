@@ -1884,6 +1884,8 @@ final class WorkspaceStore {
         }
     }
 
+    @ObservationIgnored private var linkedPhoneModelCatalog: NativeDeviceLinkModelCatalogSource?
+    @ObservationIgnored private var linkedPhoneModelOverride: (threadID: UUID, modelID: String)?
     @ObservationIgnored private var selectedCodexAccount: ((NativeChatModelSelectionKey?) -> NativeCodexSubscriptionStore?)?
     @ObservationIgnored private var subscriptionRuntime: ((NativeLocalProviderKind, String?) -> (any NativeChatRuntime)?)?
     func bindChatModels(_ models: NativeChatModelSelectionStore, local: NativeModelConnectionStore,
@@ -1970,6 +1972,9 @@ final class WorkspaceStore {
             return matches.count == 1 ? matches[0].makeChatRuntime() : nil
         }
         chatModelChoices = models
+        if isLinkedPhoneWorkspace {
+            linkedPhoneModelCatalog = .init(selection: models, local: local, codex: codex, claude: claude, chatGPT: chatGPT)
+        }
         let bindingRevision = chatConfigurationRevision
         chatProjectToolMetadata = { key in
             guard models.isLoaded, let choices = models.choices(for: key) else { return nil }
@@ -2032,18 +2037,12 @@ final class WorkspaceStore {
             }
             let accountModels: [NativeChatModelOption]?
             if provider == .codex {
-                accountModels = account?.models.map {
-                    .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                        reasoningEfforts: $0.reasoningEfforts,
-                          defaultReasoningEffort: $0.defaultReasoningEffort, isHidden: $0.isHidden)
-                }
+                accountModels = account.map { NativeChatModelOption.codexOptions($0.models) }
+            } else if provider == .claude {
+                accountModels = NativeChatModelOption.claudeOptions(claude.models)
+            } else {
+                accountModels = nil
             }
-            else if provider == .claude { accountModels = claude.models.map {
-                .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                        reasoningEfforts: $0.reasoningEfforts,
-                      reportedResolvedModelID: $0.resolvedModel)
-            } }
-            else { accountModels = nil }
             let reference = models.effectiveCodexConnection(for: key)
             let isChatGPT: Bool
             if provider == .codex, case .chatGPTRegistration(let id) = reference {
@@ -2073,6 +2072,9 @@ final class WorkspaceStore {
     private func currentChatConfiguration(for chat: NativeChatPaneStore?,
                                           checkProjectCatalog: Bool = true) throws -> NativeModelConfiguration {
         _ = chatConfigurationRevision
+        if let run = linkedPhoneModelOverride, chat?.selectedThreadID == run.threadID {
+            return try resolveLinkedPhoneModel(run.modelID, refreshNetwork: checkProjectCatalog).configuration
+        }
 #if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
         return linkedPhoneQAConfiguration ?? NativeDeviceLinkQAEngine.localConfiguration
 #elseif FUSION_CHATSTORE_69E_QA_PROFILE
@@ -2586,12 +2588,14 @@ final class WorkspaceStore {
 
         var newThreadID: UUID?
         var prepared = false
-        defer {
-            if !prepared, let newThreadID {
-                if chat.selectedThreadID == newThreadID { chat.select(threadID: nil) }
-                Task { try? await library.cleanupAbandonedEmptyChat(threadID: newThreadID) }
-            }
+        var began = false
+        let discardAbandonedThread: @MainActor () -> Void = { [weak chat, weak library] in
+            guard !began, let threadID = newThreadID, let library else { return }
+            newThreadID = nil
+            if chat?.selectedThreadID == threadID { chat?.select(threadID: nil) }
+            Task { try? await library.cleanupAbandonedEmptyChat(threadID: threadID) }
         }
+        defer { if !prepared { discardAbandonedThread() } }
         let threadID: UUID
         if let existing = request.threadID {
             guard library.thread(id: existing)?.project?.key == reference.key else { throw unavailable }
@@ -2645,10 +2649,12 @@ final class WorkspaceStore {
 #if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
         linkedPhoneQAConfiguration = NativeDeviceLinkQAEngine.subscriptionConfiguration(prompt: request.prompt)
 #endif
-        let configuration = try linkedPhoneConfiguration(for: chat)
+        let modelSelection = try linkedPhoneConfiguration(for: chat, modelID: request.modelID)
+        let configuration = modelSelection.configuration
         let (events, continuation) = AsyncStream.makeStream(of: NativePhoneRunEvent.self)
         let previousAnswer = chat.messages.last(where: { $0.role == .assistant })?.id
         let stop: @MainActor () -> Void = { [weak chat, weak access] in
+            if !began { discardAbandonedThread(); return }
             guard let chat, access?.linkedPhoneReview?.id == request.id else { return }
             chat.cancel()
         }
@@ -2661,8 +2667,13 @@ final class WorkspaceStore {
             guard !chat.isRunning, !library.hasRunningResponse(threadID: threadID),
                   library.runtimeCleanupState(threadID: threadID) == nil else { throw busy }
             guard library.canStartRun(threadID: threadID) else { throw NativePhoneRunAdmissionError(.deviceOff) }
-            guard try self.linkedPhoneConfiguration(for: chat) == configuration else {
-                throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "The model connection is unavailable. Check Models in Settings.")
+            let currentConfiguration = try self.linkedPhoneConfiguration(for: chat, modelID: request.modelID).configuration
+            guard currentConfiguration == configuration else {
+                throw NativePhoneRunAdmissionError(request.modelID == nil ? .deviceOff : .modelUnavailable,
+                    localNotice: "The model connection changed. Check Models in Settings.")
+            }
+            if let modelID = request.modelID {
+                self.linkedPhoneModelOverride = (threadID, modelID)
             }
             access.linkedPhoneReview = .init(id: request.id, mode: mode, isCurrent: current,
                 decideLocally: { decideLocally(threadID, $0, $1) }, event: { event in
@@ -2675,17 +2686,20 @@ final class WorkspaceStore {
                 access.linkedPhoneReview = nil
                 chat.linkedPhoneRunIsCurrent = nil
                 chat.linkedPhoneStopRequested = nil
+                self.linkedPhoneModelOverride = nil
                 continuation.finish()
                 if library.hasRunningResponse(threadID: threadID) { throw busy }
                 throw NativePhoneRunAdmissionError(.deviceOff)
             }
-            Task { @MainActor [weak chat, weak access] in
+            began = true
+            Task { @MainActor [weak self, weak chat, weak access] in
                 defer {
                     if access?.linkedPhoneReview?.id == request.id {
                         access?.linkedPhoneReview = nil
                         chat?.linkedPhoneRunIsCurrent = nil
                         chat?.linkedPhoneStopRequested = nil
                         chat?.clearLinkedPhoneInput()
+                        self?.linkedPhoneModelOverride = nil
                     }
                     continuation.finish()
                     onFinish()
@@ -2711,7 +2725,7 @@ final class WorkspaceStore {
                     try? await Task.sleep(for: .milliseconds(75))
                 }
             }
-        })
+        }, modelName: modelSelection.name)
     }
 
     func canRetainLinkedPhoneProject(threadID: UUID) -> Bool {
@@ -2723,19 +2737,36 @@ final class WorkspaceStore {
 
     func releaseLinkedPhoneRunAccess() {
         guard isLinkedPhoneWorkspace else { return }
+        linkedPhoneModelOverride = nil
         chatAccess.disconnectAll()
     }
 
-    private func linkedPhoneConfiguration(for chat: NativeChatPaneStore) throws -> NativeModelConfiguration {
+    private func resolveLinkedPhoneModel(_ id: String, refreshNetwork: Bool) throws
+        -> (configuration: NativeModelConfiguration, name: String) {
+        guard let source = linkedPhoneModelCatalog, let profile = chatLibrary?.ownerID else {
+            throw NativePhoneRunAdmissionError(.modelUnavailable)
+        }
+        return try source.resolve(id, profile: profile, refreshNetwork: refreshNetwork)
+    }
+
+    private func linkedPhoneConfiguration(for chat: NativeChatPaneStore, modelID: String?) throws
+        -> (configuration: NativeModelConfiguration, name: String?) {
+        if let modelID {
+            let selected = try resolveLinkedPhoneModel(modelID, refreshNetwork: true)
+            return (selected.configuration, selected.name)
+        }
 #if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
-        return try currentChatConfiguration(for: chat)
+        let configuration = try currentChatConfiguration(for: chat)
+        return (configuration, linkedPhoneModelCatalog?.name(for: configuration))
 #else
         let threadID = chat.selectedThreadID
         if chatSubscriptionReadiness?(threadID)?.isPending == true || chatDiscoveryIsLoading?(threadID) == true {
             throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "Fusion is still opening this chat.")
         }
-        do { return try currentChatConfiguration(for: chat) }
-        catch is ClaudeConnectionUnavailable {
+        do {
+            let configuration = try currentChatConfiguration(for: chat)
+            return (configuration, linkedPhoneModelCatalog?.name(for: configuration))
+        } catch is ClaudeConnectionUnavailable {
             throw NativePhoneRunAdmissionError(.deviceOff, localNotice: ClaudeConnectionUnavailable().errorDescription)
         } catch {
             let provider = chatModelChoices?.provider(for: chatAccessKey(for: chat))

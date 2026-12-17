@@ -131,16 +131,12 @@ struct ChatModelPicker: View {
         if provider == .codex, isChatGPTChoice {
             return selection.currentCatalog(for: .codex, local: local, codexConnection: codexReference)
         }
-        if provider == .codex { return codex.isConnected && codex.hasLoadedModels ? codex.models.map {
-            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                  reasoningEfforts: $0.reasoningEfforts,
-                  defaultReasoningEffort: $0.defaultReasoningEffort, isHidden: $0.isHidden)
-        } : nil }
-        if provider == .claude { return claude.isConnected && claude.hasLoadedModels ? claude.models.map {
-            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                  reasoningEfforts: $0.reasoningEfforts,
-                  reportedResolvedModelID: $0.resolvedModel)
-        } : nil }
+        if provider == .codex {
+            return codex.hasUsableModelCatalog ? NativeChatModelOption.codexOptions(codex.models) : nil
+        }
+        if provider == .claude {
+            return claude.hasUsableModelCatalog ? NativeChatModelOption.claudeOptions(claude.models) : nil
+        }
         return selection.currentCatalog(for: provider, local: local)
     }
     private var catalogError: String? {
@@ -547,11 +543,8 @@ struct ChatModelPicker: View {
         }
         guard selection.isLoaded, active?.isConnected == true,
               connection == .managedCodex || generation != nil else { return }
-        do { try selection.updateCatalog(models.map {
-            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                  reasoningEfforts: $0.reasoningEfforts,
-                  defaultReasoningEffort: $0.defaultReasoningEffort, isHidden: $0.isHidden)
-        }, for: .codex, routeID: generation, codexConnection: connection,
+        do { try selection.updateCatalog(NativeChatModelOption.codexOptions(models), for: .codex,
+            routeID: generation, codexConnection: connection,
             persistObservation: persistCatalogObservations)
             replaceUnavailableModel()
         }
@@ -572,11 +565,8 @@ struct ChatModelPicker: View {
 
     private func updateClaude() {
         guard selection.isLoaded, claude.isConnected else { return }
-        do { try selection.updateCatalog(claude.models.map {
-            .init(id: $0.id, displayName: $0.displayName, supportsVision: $0.supportsImageInput,
-                  reasoningEfforts: $0.reasoningEfforts,
-                  reportedResolvedModelID: $0.resolvedModel)
-        }, for: .claude, persistObservation: persistCatalogObservations) }
+        do { try selection.updateCatalog(NativeChatModelOption.claudeOptions(claude.models),
+            for: .claude, persistObservation: persistCatalogObservations) }
         catch { selection.catalogFailed(.claude, message: "Claude model choices are unavailable.") }
     }
     private func refresh(onlyIfUnchecked: Bool = false) async {

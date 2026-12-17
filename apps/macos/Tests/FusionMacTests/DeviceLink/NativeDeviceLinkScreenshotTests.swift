@@ -20,8 +20,8 @@ final class NativeDeviceLinkScreenshotTests: XCTestCase {
 
         for (scheme, appearance, suffix) in [(ColorScheme.light, NSAppearance.Name.aqua, "light"),
                                               (.dark, .darkAqua, "dark")] {
-            try await capture(Form { NativeLinkedPhonesSettingsView(host: host) }.formStyle(.grouped),
-                size: .init(width: 640, height: 620), name: "linked-phones-settings-\(suffix)",
+            try await capture(Form { NativeLinkedPhonesSettingsView(host: host, canOpenFolder: true, onOpenFolder: {}) }.formStyle(.grouped),
+                size: .init(width: 640, height: 680), name: "linked-phones-settings-\(suffix)",
                 scheme: scheme, appearance: appearance, output: output)
 
             try await capture(pairingPreview {
@@ -50,7 +50,7 @@ final class NativeDeviceLinkScreenshotTests: XCTestCase {
         let shared = try XCTUnwrap(environment["FUSION_BUILD_SHARED"], "Source the SSD build environment")
         let sharedFolder = URL(fileURLWithPath: shared, isDirectory: true).standardizedFileURL
         let folder = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-        let isUnderCaptureRoot = ["78j", "78j2", "78j3"].contains { gate in
+        let isUnderCaptureRoot = ["78j", "78j2", "78j3", "78n"].contains { gate in
             folder.path.hasPrefix(sharedFolder.appendingPathComponent(gate, isDirectory: true).path + "/")
         }
         guard isUnderCaptureRoot, folder.resolvingSymlinksInPath().path == folder.path else {

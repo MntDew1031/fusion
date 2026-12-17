@@ -55,6 +55,15 @@ private final class NativeRedirectDelegate: NSObject, URLSessionTaskDelegate, @u
     }
 }
 
+/// Rate-limit failure for auth start, exchange and refresh endpoints.
+/// Keeps the diagnostic closed to HTTP 429 while exposing a bounded server message when provided.
+struct NativeAuthRateLimitError: Error, LocalizedError, Equatable, Sendable {
+    static let fallbackMessage = "Your Fusion server is busy. Try again in a minute."
+    let serverMessage: String?
+
+    var errorDescription: String? { serverMessage ?? Self.fallbackMessage }
+}
+
 /// Numeric response status plus a closed fallback for callers that do not opt in.
 private struct NativeHTTPResponseFailure: Error, Sendable {
     let status: Int
@@ -275,6 +284,9 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
            (300...399).contains(result.statusCode) || ["text/html", "application/xhtml+xml"].contains(result.mimeType?.lowercased() ?? "") {
             throw NativeIdentityError.nativeSignInUnsupported
         }
+        if result.statusCode == 429, Self.rateLimitMessagePaths.contains(path) {
+            throw NativeAuthRateLimitError(serverMessage: rateLimitMessage(from: result))
+        }
         if reportsStatus, result.statusCode != expectedStatus { throw NativeAuthStatus.http(result.statusCode) }
         guard !(300...399).contains(result.statusCode) else { throw NativeIdentityError.redirectRejected }
         if result.statusCode != expectedStatus {
@@ -303,7 +315,37 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         return result.data
     }
 
+    private static let rateLimitMessagePaths: Set<String> = [
+        "/api/native/v1/auth/start",
+        "/api/native/v1/auth/exchange",
+        "/api/native/v1/auth/refresh",
+    ]
     private static let sessionKeys: Set<String> = ["protocolVersion", "issuer", "sessionId", "account", "expiresAt", "capabilities"]
+
+    private func rateLimitMessage(from result: NativeHTTPResult) -> String? {
+        guard result.mimeType?.lowercased() == "application/json",
+              let object = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any] else {
+            return nil
+        }
+        if let version = object["protocolVersion"] {
+            guard let number = version as? NSNumber, integerOne(number) else { return nil }
+        }
+        let raw: String?
+        if let error = object["error"] as? [String: Any], let message = error["message"] as? String {
+            raw = message
+        } else if let message = object["message"] as? String {
+            raw = message
+        } else {
+            raw = nil
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.utf8.count <= 300,
+              !trimmed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return nil
+        }
+        return trimmed
+    }
     private func decodeGrant(_ data: Data, issuer: NativeIssuer) throws -> NativeSessionGrant {
         let base = Self.sessionKeys.union(["tokenType", "accessToken"])
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

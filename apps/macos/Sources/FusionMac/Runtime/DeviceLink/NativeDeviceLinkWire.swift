@@ -27,6 +27,20 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         let name: String
     }
 
+    struct Model: Equatable, Sendable {
+        let id: String
+        let name: String
+        let provider: String
+
+        func json() throws -> String {
+            typealias Wire = NativeDeviceLinkWire
+            try Wire.requireID(id)
+            try Wire.requireText(name, limit: 200)
+            try Wire.requireProvider(provider)
+            return "{\"id\":\(Wire.quoted(id)),\"name\":\(Wire.quoted(name)),\"provider\":\(Wire.quoted(provider))}"
+        }
+    }
+
     enum FinishReason: String, Sendable {
         case complete, stopped, failed
     }
@@ -36,11 +50,14 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         case projectUnavailable = "project_unavailable"
         case approvalModeForbidden = "approval_mode_forbidden"
         case runBusy = "run_busy"
+        case modelUnavailable = "model_unavailable"
     }
 
     case listProjects(requestId: String)
-    case projects(requestId: String, projects: [Project])
-    case start(runId: String, chatId: String, projectId: String, mode: NativeDeviceLinkMode, prompt: String)
+    case projects(requestId: String, projects: [Project], supportsModels: Bool = false)
+    case listModels(requestId: String)
+    case models(requestId: String, models: [Model], defaultModelId: String?)
+    case start(runId: String, chatId: String, projectId: String, mode: NativeDeviceLinkMode, prompt: String, modelId: String? = nil)
     case started(runId: String)
     case reply(runId: String, text: String)
     case stop(runId: String)
@@ -52,7 +69,7 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
 
     var originatesFromPhone: Bool {
         switch self {
-        case .listProjects, .start, .stop, .decision: true
+        case .listProjects, .listModels, .start, .stop, .decision: true
         default: false
         }
     }
@@ -73,20 +90,39 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             return string(key, value)
         }
         func flag(_ allow: Bool) -> String { "\"allow\":\(allow ? "true" : "false")" }
-        let fields: [String]
+        var fields: [String]
         switch self {
         case .listProjects(let requestId):
             fields = [string("type", "listProjects"), try id("requestId", requestId)]
-        case .projects(let requestId, let projects):
-            guard projects.count <= 48 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        case .projects(let requestId, let projects, let supportsModels):
+            guard projects.count <= 48, !supportsModels || Wire.isModelDiscoveryRequest(requestId) else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
             let entries = try projects.map { project in
                 try "{" + id("id", project.id) + "," + text("name", project.name, 96) + "}"
             }
             fields = [string("type", "projects"), try id("requestId", requestId),
                       "\"projects\":[" + entries.joined(separator: ",") + "]"]
-        case .start(let runId, let chatId, let projectId, let mode, let prompt):
+            if supportsModels { fields.append("\"features\":[\"models\"]") }
+        case .listModels(let requestId):
+            fields = [string("type", "listModels"), try id("requestId", requestId)]
+        case .models(let requestId, let models, let defaultModelId):
+            let ids = Set(models.map(\.id))
+            guard models.count <= Wire.maximumModels, ids.count == models.count,
+                  defaultModelId.map(ids.contains) ?? true else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            let entries = try models.map { try $0.json() }
+            let selected = try defaultModelId.map { try id("defaultModelId", $0) } ?? "\"defaultModelId\":null"
+            fields = [string("type", "models"), try id("requestId", requestId),
+                      "\"models\":[" + entries.joined(separator: ",") + "]", selected]
+            let json = "{" + fields.joined(separator: ",") + "}"
+            guard json.utf8.count <= Wire.maximumModelsBodyBytes else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            return json
+        case .start(let runId, let chatId, let projectId, let mode, let prompt, let modelId):
             fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId),
                       try id("projectId", projectId), string("mode", mode.rawValue), try text("prompt", prompt, 16_384)]
+            if let modelId { fields.append(try id("modelId", modelId)) }
         case .started(let runId):
             fields = [string("type", "started"), try id("runId", runId)]
         case .reply(let runId, let value):
@@ -124,7 +160,14 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             try keys(["requestId"])
             return try .listProjects(requestId: id("requestId"))
         case "projects":
-            try keys(["requestId", "projects"])
+            let requestId = try id("requestId")
+            let supportsModels = fields["features"] != nil
+            try keys(supportsModels ? ["requestId", "projects", "features"] : ["requestId", "projects"])
+            if supportsModels {
+                guard Wire.isModelDiscoveryRequest(requestId), fields["features"] as? [String] == ["models"] else {
+                    throw NativeDeviceLinkWireError.invalidEnvelope
+                }
+            }
             guard let rows = fields["projects"] as? [[String: Any]], rows.count <= 48 else {
                 throw NativeDeviceLinkWireError.invalidEnvelope
             }
@@ -132,14 +175,32 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
                 try Wire.requireKeys(row, ["id", "name"])
                 return try Project(id: Wire.id(row["id"]), name: Wire.text(row["name"], limit: 96))
             }
-            return try .projects(requestId: id("requestId"), projects: projects)
+            return .projects(requestId: requestId, projects: projects, supportsModels: supportsModels)
+        case "listModels":
+            try keys(["requestId"])
+            return try .listModels(requestId: id("requestId"))
+        case "models":
+            try keys(["requestId", "models", "defaultModelId"])
+            guard let rows = fields["models"] as? [[String: Any]], rows.count <= Wire.maximumModels else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            let models = try rows.map { row in
+                try Wire.requireKeys(row, ["id", "name", "provider"])
+                return try Model(id: Wire.id(row["id"]), name: Wire.text(row["name"], limit: 200), provider: Wire.id(row["provider"]))
+            }
+            let defaultID = fields["defaultModelId"] is NSNull ? nil : try id("defaultModelId")
+            let body = try Self.models(requestId: id("requestId"), models: models, defaultModelId: defaultID)
+            _ = try body.json()
+            return body
         case "start":
-            try keys(["runId", "chatId", "projectId", "mode", "prompt"])
+            let hasModel = fields["modelId"] != nil
+            let base: Set<String> = ["runId", "chatId", "projectId", "mode", "prompt"]
+            try keys(hasModel ? base.union(["modelId"]) : base)
             guard let raw = fields["mode"] as? String, let mode = NativeDeviceLinkMode(rawValue: raw) else {
                 throw NativeDeviceLinkWireError.invalidEnvelope
             }
             return try .start(runId: id("runId"), chatId: id("chatId"), projectId: id("projectId"),
-                              mode: mode, prompt: text("prompt", 16_384))
+                              mode: mode, prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
         case "started":
             try keys(["runId"])
             return try .started(runId: id("runId"))
@@ -179,6 +240,24 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
 
 enum NativeDeviceLinkWire {
     static let maximumSafeTimestamp: Int64 = 9_007_199_254_740_991
+    static let maximumModels = 200
+    static let maximumModelsBodyBytes = 64_000
+
+    static func isModelDiscoveryRequest(_ id: String) -> Bool {
+        let prefix = "models-v1_"
+        guard id.hasPrefix(prefix) else { return false }
+        let request = String(id.dropFirst(prefix.count))
+        guard let uuid = UUID(uuidString: request), uuid.uuidString.lowercased() == request else { return false }
+        let components = request.split(separator: "-")
+        return components[2].first == "4" && components[3].first.map { "89ab".contains($0) } == true
+    }
+
+    static func requireProvider(_ provider: String) throws {
+        try requireID(provider)
+        guard provider.utf8.allSatisfy({ !(65...90).contains($0) }) else {
+            throw NativeDeviceLinkWireError.invalidEnvelope
+        }
+    }
 
     static func parseObject(_ bytes: Data) throws -> [String: Any] {
         guard String(data: bytes, encoding: .utf8) != nil else { throw NativeDeviceLinkWireError.invalidEnvelope }

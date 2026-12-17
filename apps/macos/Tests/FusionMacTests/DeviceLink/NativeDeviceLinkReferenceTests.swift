@@ -6,6 +6,165 @@ import XCTest
 #if DEBUG
 @MainActor
 final class NativeDeviceLinkReferenceTests: XCTestCase {
+    func testModelAdvertisementOnlyReachesAnOptedInPhone() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        let local = NativeDeviceLinkBody.Model(id: "fixture-local", name: "Fixture Local", provider: "custom")
+        let subscription = NativeDeviceLinkBody.Model(id: "fixture-codex", name: "Fixture Codex", provider: "codex")
+        var currentModels = [local, subscription]
+        let engine = ReferenceRunEngine()
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, models: {
+            .init(models: currentModels, defaultModelID: local.id)
+        }, start: { try engine.begin($0, isCurrent: $1) })
+        let modernLink = relay.firstLink
+        let legacyLink = relay.secondLink
+        let markedRequest = "models-v1_00000000-0000-4000-8000-000000000078"
+        let legacyRequest = "00000000-0000-4000-8000-000000000013"
+        let projects = [NativeDeviceLinkBody.Project(id: "primary", name: "Fixture")]
+
+        try relay.sendPhone(.listModels(requestId: "premature"), linkID: modernLink)
+        await relay.waitForDelivery()
+        XCTAssertNil(relay.sent[modernLink])
+        try relay.sendPhone(.listProjects(requestId: markedRequest), linkID: modernLink)
+        try await waitUntil("opt-in model advertisement") {
+            relay.sent[modernLink] == [.projects(requestId: markedRequest, projects: projects, supportsModels: true)]
+        }
+        try relay.sendPhone(.listProjects(requestId: legacyRequest), linkID: legacyLink)
+        try await waitUntil("legacy projects response has the old shape") {
+            relay.sent[legacyLink] == [.projects(requestId: legacyRequest, projects: projects)]
+        }
+        try relay.sendPhone(.listModels(requestId: "must-not-reply"), linkID: legacyLink)
+        await relay.waitForDelivery()
+        XCTAssertEqual(relay.sent[legacyLink], [.projects(requestId: legacyRequest, projects: projects)])
+        try relay.sendPhone(.listModels(requestId: "models-78o"), linkID: modernLink)
+        try await waitUntil("selected default and configured subscription are sent only when requested") {
+            relay.sent[modernLink]?.last == .models(requestId: "models-78o", models: [local, subscription],
+                                                   defaultModelId: local.id)
+        }
+        currentModels = [subscription]
+        try relay.sendPhone(.listModels(requestId: "refreshed"), linkID: modernLink)
+        try await waitUntil("fresh inventory omits models that were removed") {
+            relay.sent[modernLink]?.last == .models(requestId: "refreshed", models: [subscription], defaultModelId: nil)
+        }
+
+        try relay.start("Synthetic legacy run", runID: "legacy-run", linkID: legacyLink)
+        try await waitUntil("legacy start after modern negotiation") {
+            relay.sent[legacyLink]?.contains(.started(runId: "legacy-run")) == true
+        }
+        engine.approval(UUID())
+        try await waitUntil("legacy phone receives an approval") { relay.approvalID(linkID: legacyLink) != nil }
+        let approval = try XCTUnwrap(relay.approvalID(linkID: legacyLink))
+        try relay.sendPhone(.decision(runId: "legacy-run", approvalId: approval, allow: true), linkID: legacyLink)
+        try await waitUntil("legacy phone receives its approval result") {
+            relay.sent[legacyLink]?.contains(.approvalResult(runId: "legacy-run", approvalId: approval, allow: true)) == true
+        }
+    }
+
+    func testModelChoiceReachesTheRunAndMissingChoiceUsesTheDefault() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        let local = NativeDeviceLinkBody.Model(id: "fixture-local", name: "Fixture Local", provider: "custom")
+        let subscription = NativeDeviceLinkBody.Model(id: "fixture-codex", name: "Fixture Codex", provider: "codex")
+        var requests: [NativePhoneRunRequest] = []
+        let engine = ReferenceRunEngine()
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, models: {
+            .init(models: [local, subscription], defaultModelID: local.id)
+        }, start: { request, isCurrent in
+            requests.append(request)
+            var handle = try engine.begin(request, isCurrent: isCurrent)
+            handle.modelName = request.modelID == subscription.id ? subscription.name : local.name
+            return handle
+        })
+        let link = relay.firstLink
+        try relay.sendPhone(.start(runId: "unnegotiated", chatId: "chat", projectId: "primary",
+                                   mode: .askForApproval, prompt: "fixture", modelId: subscription.id), linkID: link)
+        await relay.waitForDelivery()
+        XCTAssertTrue(requests.isEmpty)
+        let marked = "models-v1_00000000-0000-4000-8000-000000000078"
+        try relay.sendPhone(.listProjects(requestId: marked), linkID: link)
+        await relay.waitForDelivery()
+        try relay.sendPhone(.start(runId: "explicit", chatId: "chat", projectId: "primary",
+                                   mode: .askForApproval, prompt: "fixture", modelId: subscription.id), linkID: link)
+        try await waitUntil("explicit model run") { host.visibleRuns.first?.id == "explicit" }
+        XCTAssertEqual(requests.map(\.modelID), [subscription.id])
+        XCTAssertEqual(host.visibleRuns.first?.modelName, subscription.name)
+        try relay.sendPhone(.stop(runId: "explicit"), linkID: link)
+        try await waitUntil("explicit model run stops") { host.visibleRuns.isEmpty }
+
+        try relay.start("Synthetic default run", runID: "default", linkID: link)
+        try await waitUntil("legacy default path starts") { host.visibleRuns.first?.id == "default" }
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertNil(requests.last?.modelID)
+        XCTAssertEqual(host.visibleRuns.first?.modelName, local.name)
+    }
+
+    func testRemovedModelRefusesAdmissionBeforeAndDuringPreparation() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        let model = NativeDeviceLinkBody.Model(id: "fixture-codex", name: "Fixture Codex", provider: "codex")
+        var currentModels = [model]
+        var suspended: CheckedContinuation<Void, Never>?
+        var attempts = 0
+        var begins = 0
+        var stops = 0
+        defer { suspended?.resume() }
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, models: {
+            .init(models: currentModels, defaultModelID: model.id)
+        }, start: { _, _ in
+            attempts += 1
+            await withCheckedContinuation { suspended = $0 }
+            return .init(threadID: UUID(), events: AsyncStream { $0.finish() }, decide: { _, _ in },
+                         stop: { stops += 1 }, begin: { begins += 1 })
+        })
+        let link = relay.firstLink
+        let marked = "models-v1_00000000-0000-4000-8000-000000000078"
+        try relay.sendPhone(.listProjects(requestId: marked), linkID: link)
+        await relay.waitForDelivery()
+        try relay.sendPhone(.listModels(requestId: "list"), linkID: link)
+        try await waitUntil("model is listed") {
+            relay.sent[link]?.last == .models(requestId: "list", models: [model], defaultModelId: model.id)
+        }
+        func start(_ runID: String) throws {
+            try relay.sendPhone(.start(runId: runID, chatId: "chat", projectId: "primary",
+                                       mode: .askForApproval, prompt: "fixture", modelId: model.id), linkID: link)
+        }
+        currentModels = []
+        try start("removed-before")
+        try await waitUntil("stale model admission error") {
+            relay.sent[link]?.contains(.error(runId: "removed-before", code: .modelUnavailable)) == true
+        }
+        XCTAssertEqual(attempts, 0)
+        currentModels = [model]
+        try start("removed-during")
+        try await waitUntil("run preparation suspends") { suspended != nil }
+        currentModels = []
+        let resume = suspended
+        suspended = nil
+        resume?.resume()
+        try await waitUntil("late model removal before execution") {
+            relay.sent[link]?.contains(.error(runId: "removed-during", code: .modelUnavailable)) == true
+        }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(begins, 0)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+    }
+
     func testDisablingStopsLocallyAndDeliversStoppedFrameWithoutReenabling() async throws {
         let relay = try ReferenceRunRelay()
         let vault = ReferenceKeyStore()

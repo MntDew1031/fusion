@@ -215,8 +215,12 @@ final class NativeSettingsWorkspaceRouter {
                         })
                 }
             }, onFinish: finish)
-            guard mayContinue() else { throw NativePhoneRunAdmissionError(.deviceOff) }
+            guard mayContinue() else {
+                handle.stop()
+                throw NativePhoneRunAdmissionError(.deviceOff)
+            }
             if let owner = phoneWorkspaces[handle.threadID], owner !== chat {
+                handle.stop()
                 throw NativePhoneRunAdmissionError(.runBusy)
             }
             if retained == nil {
@@ -225,6 +229,7 @@ final class NativeSettingsWorkspaceRouter {
             }
             var started = false
             let abandonAdmission: @MainActor () -> Void = { [weak self, weak chat] in
+                handle.stop()
                 finish()
                 guard retained == nil, let self, let chat, self.phoneWorkspaces[handle.threadID] === chat else { return }
                 self.retirePhoneChat(handle.threadID)
@@ -241,7 +246,7 @@ final class NativeSettingsWorkspaceRouter {
                         abandonAdmission()
                         throw error
                     }
-                })
+                }, modelName: handle.modelName)
         } catch {
             finish()
             if retained == nil { chat.retire() }
@@ -415,13 +420,18 @@ final class NativeSettingsWorkspaceRouter {
     }
 
     @discardableResult
-    func openProjectFromSetupGuide() -> Bool {
+    func openProject() -> Bool {
         guard canManageFolderAccess, let activeWorkspaceID,
               let registration = registrations[activeWorkspaceID],
               let window = registration.window, let workspace = registration.workspace else { return false }
         window.makeKeyAndOrderFront(nil)
         workspace.openProject()
         return true
+    }
+
+    @discardableResult
+    func openProjectFromSetupGuide() -> Bool {
+        openProject()
     }
 
     func dismissFolderAccess(for workspace: WorkspaceStore) {

@@ -13,9 +13,10 @@ struct NativePhoneRunRequest {
     let prompt: String
     let threadID: UUID?
     let legacyThreadID: UUID?
+    let modelID: String?
 
     init(id: String, chatID: String, projectID: String, mode: NativeDeviceLinkMode,
-         prompt: String, threadID: UUID?, legacyThreadID: UUID? = nil, linkID: String = "") {
+         prompt: String, threadID: UUID?, legacyThreadID: UUID? = nil, linkID: String = "", modelID: String? = nil) {
         self.id = id
         self.chatID = chatID
         self.linkID = linkID
@@ -24,6 +25,7 @@ struct NativePhoneRunRequest {
         self.prompt = prompt
         self.threadID = threadID
         self.legacyThreadID = legacyThreadID
+        self.modelID = modelID
     }
 }
 
@@ -41,6 +43,7 @@ struct NativePhoneRunHandle {
     let decide: (UUID, Bool) -> Void
     let stop: () -> Void
     var begin: () throws -> Void = {}
+    var modelName: String? = nil
 }
 
 enum NativePhoneChatAccessEnd {
@@ -74,6 +77,36 @@ final class NativeDeviceLinkHost {
         let id: String
         let phoneName: String
         let threadID: UUID
+        let modelName: String?
+    }
+
+    struct ModelCatalog {
+        let models: [NativeDeviceLinkBody.Model]
+        let defaultModelID: String?
+
+        static let empty = Self(models: [], defaultModelID: nil)
+
+        init(models: [NativeDeviceLinkBody.Model], defaultModelID: String?) {
+            // Reserve space for the body keys, the longest request/default IDs and array punctuation.
+            var remaining = NativeDeviceLinkWire.maximumModelsBodyBytes - 200
+            var ids = Set<String>()
+            var accepted: [NativeDeviceLinkBody.Model] = []
+            let sorted = models.sorted {
+                if ($0.id == defaultModelID) != ($1.id == defaultModelID) { return $0.id == defaultModelID }
+                return $0.id < $1.id
+            }
+            for model in sorted {
+                guard accepted.count < NativeDeviceLinkWire.maximumModels else { break }
+                guard !ids.contains(model.id), let row = try? model.json() else { continue }
+                let size = row.utf8.count + 1
+                guard size <= remaining else { continue }
+                remaining -= size
+                ids.insert(model.id)
+                accepted.append(model)
+            }
+            self.models = accepted
+            self.defaultModelID = defaultModelID.flatMap { ids.contains($0) ? $0 : nil }
+        }
     }
 
     typealias StartRun = @MainActor (NativePhoneRunRequest, @escaping @MainActor () -> Bool) async throws -> NativePhoneRunHandle
@@ -88,6 +121,7 @@ final class NativeDeviceLinkHost {
         var proofSent = false
         var sendCounter: UInt64 = 1
         var receiveCounter: UInt64 = 1
+        var supportsModels: Bool?
         var receivedDigests: [Data] = []
         var outbox: [String] = []
         var admittedRuns: Set<String> = []
@@ -178,6 +212,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var projectsRequest = UUID()
     @ObservationIgnored private var projectRefresh: Task<Void, Never>?
     @ObservationIgnored private var loadProjects: (@MainActor () async throws -> [ProjectChoice])?
+    @ObservationIgnored private var loadModels: (@MainActor () -> ModelCatalog)?
     @ObservationIgnored private var startRun: StartRun?
     @ObservationIgnored private var stoppedDeliveryTimeout: Task<Void, Never>?
     @ObservationIgnored var endChatAccess: (@MainActor (NativePhoneChatAccessEnd) -> Void)?
@@ -198,6 +233,7 @@ final class NativeDeviceLinkHost {
 
     func bind(connection: NativeConnectionStore, profileID: LocalProfileID?,
               projects: @escaping @MainActor () async throws -> [ProjectChoice],
+              models: @escaping @MainActor () -> ModelCatalog = { .empty },
               start: @escaping StartRun) {
         if self.profileID != profileID {
             suspendConnection()
@@ -209,6 +245,7 @@ final class NativeDeviceLinkHost {
         }
         self.connection = connection
         loadProjects = projects
+        loadModels = models
         startRun = start
         guard let profileID else { isEnabled = false; phones = []; return }
         guard connection.hostedSession?.advertisesDeviceLink == true else {
@@ -319,10 +356,12 @@ final class NativeDeviceLinkHost {
     // and an in-memory vault. The app always goes through setEnabled.
     func useFixture(relay: any NativeDeviceLinkRelaying,
                     projects: @escaping @MainActor () async throws -> [ProjectChoice],
+                    models: @escaping @MainActor () -> ModelCatalog = { .empty },
                     start: @escaping StartRun) throws {
         isFixture = true
         try loadState()
         loadProjects = projects
+        loadModels = models
         startRun = start
         try change { $0.enabled = true }
         connect(relay)
@@ -803,9 +842,17 @@ final class NativeDeviceLinkHost {
             let projects = availableProjects.filter(\.isAllowed).prefix(48).map {
                 NativeDeviceLinkBody.Project(id: $0.id, name: $0.name)
             }
-            enqueue(.projects(requestId: requestID, projects: projects), linkID: linkID)
-        case .start(let runID, let chatID, let projectID, let mode, let prompt):
-            admit(runID: runID, chatID: chatID, project: projectID, mode: mode, prompt: prompt, linkID: linkID)
+            let advertisesModels = NativeDeviceLinkWire.isModelDiscoveryRequest(requestID)
+            enqueue(.projects(requestId: requestID, projects: projects, supportsModels: advertisesModels),
+                    linkID: linkID, advertisesModels: advertisesModels)
+        case .listModels(let requestID):
+            guard state?.links[linkID]?.supportsModels == true else { return }
+            let catalog = loadModels?() ?? .empty
+            enqueue(.models(requestId: requestID, models: catalog.models, defaultModelId: catalog.defaultModelID), linkID: linkID)
+        case .start(let runID, let chatID, let projectID, let mode, let prompt, let modelID):
+            guard modelID == nil || state?.links[linkID]?.supportsModels == true else { return }
+            admit(runID: runID, chatID: chatID, project: projectID, mode: mode, prompt: prompt, linkID: linkID,
+                  modelID: modelID)
         case .stop(let runID):
             if let run = runs[.init(linkID: linkID, id: runID)] { complete(run, reason: .stopped, cancel: true) }
         case .decision(let runID, let approvalID, let allow):
@@ -816,7 +863,7 @@ final class NativeDeviceLinkHost {
         }
     }
 
-    private func enqueue(_ body: NativeDeviceLinkBody, linkID: String) {
+    private func enqueue(_ body: NativeDeviceLinkBody, linkID: String, advertisesModels: Bool = false) {
         guard state?.links[linkID]?.confirmed == true else { return }
         do {
             try change { state in
@@ -827,6 +874,7 @@ final class NativeDeviceLinkHost {
                                                               material: link.material)
                 link.sendCounter += 1
                 link.outbox.append(wire)
+                if advertisesModels { link.supportsModels = true }
                 state.links[linkID] = link
             }
         } catch { removeLink(linkID, notifyRelay: true); return }
@@ -961,7 +1009,7 @@ private extension NativeDeviceLinkHost {
     }
 
     func admit(runID: String, chatID: String, project: String, mode: NativeDeviceLinkMode,
-               prompt: String, linkID: String) {
+               prompt: String, linkID: String, modelID: String?) {
         guard let link = state?.links[linkID], link.confirmed,
               !link.admittedRuns.contains(runID) else { return }
         guard isEnabled else { enqueue(.error(runId: runID, code: .deviceOff), linkID: linkID); return }
@@ -985,7 +1033,7 @@ private extension NativeDeviceLinkHost {
         let request = NativePhoneRunRequest(id: runID, chatID: chatID, projectID: project, mode: mode,
                                             prompt: prompt, threadID: mappedThread,
                                             legacyThreadID: mappedThread == nil ? link.threads[chatID] : nil,
-                                            linkID: linkID)
+                                            linkID: linkID, modelID: modelID)
         let key = RunKey(linkID: linkID, id: runID)
         let current = Run(key: key, project: project, chatID: chatID, mode: mode)
         runs[key] = current
@@ -995,6 +1043,10 @@ private extension NativeDeviceLinkHost {
             guard self.runs[key] === current else { return }
             guard self.mayUse(project: project, mode: mode) else {
                 self.rejectRun(current, failure: .init(.projectUnavailable))
+                return
+            }
+            if let modelID, self.loadModels?().models.contains(where: { $0.id == modelID }) != true {
+                self.rejectRun(current, failure: .init(.modelUnavailable))
                 return
             }
 
@@ -1014,6 +1066,10 @@ private extension NativeDeviceLinkHost {
                     handle.stop()
                     throw NativePhoneRunAdmissionError(.runBusy)
                 }
+                if let modelID, self.loadModels?().models.contains(where: { $0.id == modelID }) != true {
+                    handle.stop()
+                    throw NativePhoneRunAdmissionError(.modelUnavailable)
+                }
                 do {
                     try self.change { state in
                         state.links[linkID]?.threads[mappingKey] = handle.threadID
@@ -1024,11 +1080,24 @@ private extension NativeDeviceLinkHost {
                 }
                 catch { handle.stop(); return }
                 do { try handle.begin() }
-                catch { handle.stop(); throw error }
+                catch {
+                    if modelID != nil, self.state?.links[linkID]?.threads[mappingKey] == handle.threadID {
+                        // An explicit route can disappear during the final admission check.
+                        // Keep the previous chat binding if the prepared handle never starts.
+                        try? self.change { state in
+                            state.links[linkID]?.threads[mappingKey] = mappedThread
+                            if link.threads[chatID] == handle.threadID {
+                                state.links[linkID]?.threads[chatID] = handle.threadID
+                            }
+                        }
+                    }
+                    handle.stop()
+                    throw error
+                }
                 current.handle = handle
                 self.runAdmissionNotice = nil
                 self.visibleRuns.append(.init(id: runID, phoneName: self.state?.links[linkID]?.name ?? "Phone",
-                                              threadID: handle.threadID))
+                                              threadID: handle.threadID, modelName: handle.modelName))
                 self.enqueue(.started(runId: runID), linkID: linkID)
                 for await event in handle.events {
                     guard valid() else { break }
