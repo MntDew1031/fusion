@@ -133,11 +133,25 @@ public struct NativeSession: Codable, Equatable, Sendable {
                 consentScope: NativeHostedConsentScope? = nil,
                 consentScopes: Set<NativeHostedConsentScope> = []) throws {
         try account.validate()
-        guard expiresAt.timeIntervalSince1970.isFinite, capabilities.count == NativeCapability.allCases.count,
-              Set(capabilities) == Set(NativeCapability.allCases) else { throw NativeIdentityError.invalidResponse }
+        let uniqueCapabilities = Set(capabilities)
+        guard expiresAt.timeIntervalSince1970.isFinite, uniqueCapabilities.count == capabilities.count,
+              Set(NativeCapability.allCases).isSubset(of: uniqueCapabilities) else { throw NativeIdentityError.invalidResponse }
         self.issuer = issuer; self.sessionId = sessionId; self.account = account
         self.expiresAt = expiresAt; self.capabilities = capabilities
         self.consentScopes = try NativeHostedConsentScope.validated(single: consentScope, multiple: consentScopes)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let raw = try container.decode([String].self, forKey: .capabilities)
+        guard Set(raw).count == raw.count else { throw NativeIdentityError.invalidResponse }
+        try self.init(
+            issuer: try container.decode(NativeIssuer.self, forKey: .issuer),
+            sessionId: try container.decode(UUID.self, forKey: .sessionId),
+            account: try container.decode(NativeAccount.self, forKey: .account),
+            expiresAt: try container.decode(Date.self, forKey: .expiresAt),
+            capabilities: raw.compactMap(NativeCapability.init(rawValue:))
+        )
     }
 
     public func validate() throws {

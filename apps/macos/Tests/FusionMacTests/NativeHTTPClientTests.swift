@@ -382,6 +382,107 @@ final class NativeHTTPClientTests: XCTestCase {
         } catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
     }
 
+    func testCapabilitiesAndSessionAcceptUnknownExtrasAndRejectInvalidLists() async throws {
+        let issuer = try NativeIssuer("https://fusion.example")
+        let token = try NativeAccessToken("fna1_" + String(repeating: "a", count: 43))
+        let core = ["identity.read", "capabilities.read", "session.revoke"]
+        let liveFive = core + ["chat-run-v1", "models-v1"]
+        let corePlusFiveUnknown = core + ["future-a", "future-b", "future-c", "future-d", "future-e"]
+
+        for list in [liveFive, core, corePlusFiveUnknown] {
+            let capBody: [String: Any] = [
+                "protocolVersion": 1, "issuer": issuer.rawValue, "supportedProtocolVersions": [1],
+                "authentication": ["method": "browser-pkce-broker", "refreshSupported": true],
+                "capabilities": list,
+            ]
+            let capData = try JSONSerialization.data(withJSONObject: capBody)
+            let capClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+                NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: capData)
+            }, now: { self.now })
+            let descriptor = try await capClient.capabilities(issuer: issuer)
+            XCTAssertEqual(Set(descriptor.capabilities), Set(NativeCapability.allCases))
+
+            var sesBody = sessionObject(issuer: issuer)
+            sesBody["capabilities"] = list
+            let sesData = try JSONSerialization.data(withJSONObject: sesBody)
+            let sesClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+                NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: sesData)
+            }, now: { self.now })
+            let session = try await sesClient.session(issuer: issuer, accessToken: token)
+            XCTAssertEqual(Set(session.capabilities), Set(NativeCapability.allCases))
+        }
+
+        let invalidCapabilities: [[Any]] = [
+            ["identity.read", "capabilities.read"],
+            core + ["identity.read"],
+            core + ["future-a", "future-a"],
+            core + [42],
+            core + [true],
+            core + [NSNull()],
+        ]
+        for bad in invalidCapabilities {
+            let capBody: [String: Any] = [
+                "protocolVersion": 1, "issuer": issuer.rawValue, "supportedProtocolVersions": [1],
+                "authentication": ["method": "browser-pkce-broker", "refreshSupported": true],
+                "capabilities": bad,
+            ]
+            let capData = try JSONSerialization.data(withJSONObject: capBody)
+            let capClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+                NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: capData)
+            }, now: { self.now })
+            do { _ = try await capClient.capabilities(issuer: issuer); XCTFail("Accepted invalid capabilities") }
+            catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
+
+            var sesBody = sessionObject(issuer: issuer)
+            sesBody["capabilities"] = bad
+            let sesData = try JSONSerialization.data(withJSONObject: sesBody)
+            let sesClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+                NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: sesData)
+            }, now: { self.now })
+            do { _ = try await sesClient.session(issuer: issuer, accessToken: token); XCTFail("Accepted invalid session capabilities") }
+            catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
+        }
+
+        let wrongIssuerCap: [String: Any] = [
+            "protocolVersion": 1, "issuer": "https://other.example", "supportedProtocolVersions": [1],
+            "authentication": ["method": "browser-pkce-broker", "refreshSupported": true],
+            "capabilities": liveFive,
+        ]
+        let wrongIssuerData = try JSONSerialization.data(withJSONObject: wrongIssuerCap)
+        let wrongIssuerClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+            NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: wrongIssuerData)
+        }, now: { self.now })
+        do { _ = try await wrongIssuerClient.capabilities(issuer: issuer); XCTFail("Accepted wrong issuer") }
+        catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
+
+        var wrongIssuerSes = sessionObject(issuer: issuer)
+        wrongIssuerSes["issuer"] = "https://other.example"
+        wrongIssuerSes["capabilities"] = liveFive
+        let wrongIssuerSesData = try JSONSerialization.data(withJSONObject: wrongIssuerSes)
+        let wrongIssuerSesClient = URLSessionNativeAuthClient(transport: StubNativeHTTPTransport { request in
+            NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: wrongIssuerSesData)
+        }, now: { self.now })
+        do { _ = try await wrongIssuerSesClient.session(issuer: issuer, accessToken: token); XCTFail("Accepted wrong session issuer") }
+        catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
+
+        // Direct NativeSession Codable decode ignores unknown strings and rejects duplicates/missing core/non-strings.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let rawSession: [String: Any] = [
+            "issuer": issuer.rawValue, "sessionId": UUID().uuidString,
+            "account": ["ownerId": "alice", "displayName": "Alice", "email": "alice@example.com"],
+            "expiresAt": now.addingTimeInterval(300).timeIntervalSince1970 * 1000,
+            "capabilities": liveFive,
+        ]
+        let decoded = try decoder.decode(NativeSession.self, from: JSONSerialization.data(withJSONObject: rawSession))
+        XCTAssertEqual(Set(decoded.capabilities), Set(NativeCapability.allCases))
+        for bad in invalidCapabilities {
+            var badSession = rawSession
+            badSession["capabilities"] = bad
+            XCTAssertThrowsError(try decoder.decode(NativeSession.self, from: JSONSerialization.data(withJSONObject: badSession)))
+        }
+    }
+
     private func sessionObject(issuer: NativeIssuer) -> [String: Any] {
         ["protocolVersion": 1, "issuer": issuer.rawValue, "sessionId": UUID().uuidString,
          "account": ["ownerId": "alice", "displayName": "Alice", "email": "alice@example.com", "organizationId": NSNull()],

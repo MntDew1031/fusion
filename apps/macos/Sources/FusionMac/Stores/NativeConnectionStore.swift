@@ -502,7 +502,8 @@ final class NativeConnectionStore {
         do {
             let capabilities = try await client.capabilities(issuer: issuer)
             guard capabilities.issuer == issuer,
-                  Set(capabilities.capabilities) == Set(NativeCapability.allCases) else { throw ConnectionError.notFusionServer }
+                  Set(capabilities.capabilities).count == capabilities.capabilities.count,
+                  Set(NativeCapability.allCases).isSubset(of: capabilities.capabilities) else { throw ConnectionError.notFusionServer }
             return capabilities
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
