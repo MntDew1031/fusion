@@ -334,8 +334,7 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
               scopes.count <= 1 || Set(scopes) == [.chatSync, .vaultSync] else { throw NativeIdentityError.invalidProtocol }
         let identity = raw.filter { NativeHostedConsentScope(rawValue: $0) == nil }
         let values = identity.compactMap(NativeCapability.init(rawValue:))
-        guard values.count == identity.count,
-              Set(values) == Set(NativeCapability.allCases) else { throw NativeIdentityError.invalidProtocol }
+        guard Set(NativeCapability.allCases).isSubset(of: values) else { throw NativeIdentityError.invalidProtocol }
         return (values, Set(scopes))
     }
     private func envelope(_ object: [String: Any], issuer: NativeIssuer) throws {
