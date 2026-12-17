@@ -605,7 +605,8 @@ private final class SnapshotFixture {
     let taskID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     init() throws {
-        root = URL(fileURLWithPath: "/private/tmp/FusionLocalWorkerSnapshot-" + UUID().uuidString, isDirectory: true)
+        root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("FusionLocalWorkerSnapshot-" + UUID().uuidString, isDirectory: true)
         privateParent = root.appendingPathComponent("private", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: privateParent, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

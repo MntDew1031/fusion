@@ -28,6 +28,10 @@ struct FusionMacApp: App {
     @State private var chatModels = NativeChatModelSelectionStore()
     @State private var subscriptionStartup = NativeSubscriptionStartupRestorer()
     @State private var settingsRouter = NativeSettingsWorkspaceRouter()
+#if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
+    @State private var linkedPhones = NativeDeviceLinkHost(localSuppression: .standard)
+    @State private var linkedPhonesBinding = NativeDeviceLinkAppBinding()
+#endif
 #if FUSION_QA_PROFILE
     @State private var chatNotifications = NativeChatNotificationCoordinator(
         center: NativeInertChatNotificationCenter(), isActive: { true }, isEnabled: { _ in false })
@@ -95,16 +99,20 @@ struct FusionMacApp: App {
             .environment(updates)
             .environment(settingsRouter)
             .environment(\.chatNotifications, chatNotifications)
-#if !FUSION_QA_PROFILE
+#if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
+            .environment(linkedPhones)
+            .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
+                deviceServices: deviceServices, connection: connection, router: settingsRouter,
+                quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
+                notifications: chatNotifications, makeWorkspace: makeLinkedPhoneWorkspace))
             .task(id: deviceServices.state == .ready) {
-                guard Bundle.main.bundleURL.pathExtension == "app",
-                      deviceServices.state == .ready, let library = deviceServices.chats else { return }
+#if !FUSION_QA_PROFILE
+                guard Bundle.main.bundleURL.pathExtension == "app", deviceServices.state == .ready, let library = deviceServices.chats else { return }
                 NativeSystemNotificationDelegate.setOpenChat { [weak settingsRouter, weak deviceServices] ownerID, threadID in
                     guard let settingsRouter, let deviceServices, let library = deviceServices.chats,
                           library.state == .ready, library.ownerID == ownerID,
                           library.thread(id: threadID) != nil else { return }
-                    settingsRouter.openNotificationChat(ownerID: ownerID, threadID: threadID,
-                        currentOwnerID: deviceServices.profileID)
+                    settingsRouter.openNotificationChat(ownerID: ownerID, threadID: threadID, currentOwnerID: deviceServices.profileID)
                 }
                 NativeSystemNotificationDelegate.installIfNeeded()
                 library.onCompletedReply = { [weak chatNotifications] ownerID, threadID, eventID in
@@ -113,6 +121,7 @@ struct FusionMacApp: App {
                             threadID: threadID, eventID: eventID)
                     }
                 }
+#endif
             }
 #endif
             .modifier(NativeSetupGuideAutomaticPresentation(device: deviceServices, models: modelConnections))
@@ -197,6 +206,14 @@ struct FusionMacApp: App {
             FusionSettingsView(browserProfileID: deviceServices.profileID?.rawValue.uuidString.lowercased(),
                 modelUsage: deviceServices.chats?.modelUsage, extensions: deviceServices.chats?.extensions)
                 .environment(settingsRouter)
+#if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
+                .environment(linkedPhones)
+                .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
+                    deviceServices: deviceServices, connection: connection, router: settingsRouter,
+                    quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
+                    notifications: chatNotifications, makeWorkspace: makeLinkedPhoneWorkspace))
+                .task(id: deviceServices.profileID) { await linkedPhones.refreshProjects() }
+#endif
                 .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
                     deviceServices.chats?.modelUsage?.refreshCalendar()
                 }
@@ -253,6 +270,22 @@ struct FusionMacApp: App {
         .windowResizability(.contentSize)
 #endif
     }
+
+#if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
+    @MainActor
+    private func makeLinkedPhoneWorkspace(library: NativeChatLibraryService, projects: NativeProjectServices) -> WorkspaceStore {
+        let workspace = WorkspaceStore(agentApprovalSettings: .shared, chatApprovalPreferences: .shared,
+                                       isLinkedPhoneWorkspace: true)
+        workspace.configureAgentLeases(projectServices: projects)
+        workspace.bindChatModels(chatModels, local: modelConnections, codex: subscriptions,
+                                 claude: claudeSubscription, chatGPT: chatGPTConnections)
+        workspace.bindChatLibrary(library)
+        let project = projects.makeWindow()
+        project.reviewedFileCheckpoints = workspace.projectCheckpoints
+        workspace.projects = project
+        return workspace
+    }
+#endif
 
     @ViewBuilder private func workspaceView(sceneID: Binding<UUID?>) -> some View {
         if let presentations = deviceServices.presentations {

@@ -4,7 +4,8 @@ import XCTest
 
 final class NativeMemoryVaultTransferTests: XCTestCase {
     private func fixture() throws -> URL {
-        let url = URL(fileURLWithPath: "/private/tmp/fusion-vault318-" + UUID().uuidString)
+        let url = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("fusion-vault318-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
     }

@@ -506,7 +506,9 @@ final class NativeChatFolderServiceTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         root.layoutSubtreeIfNeeded()
         XCTAssertTrue(container.isSideChatVisible)
-        let sideHost = try XCTUnwrap(container.subviews.compactMap { $0 as? NSHostingView<NativeSideChatView> }.first)
+        let sideHost = try XCTUnwrap(container.subviews.first {
+            String(describing: type(of: $0)).contains("NativeSideChatView")
+        })
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let editors = descendants(sideHost).compactMap { $0 as? NSTextView }.filter(\.isEditable)
         let fields = descendants(sideHost).compactMap { $0 as? NSTextField }.filter(\.isEditable)
@@ -583,7 +585,9 @@ final class NativeChatFolderServiceTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(80))
         root.layoutSubtreeIfNeeded()
-        let sideHost = try XCTUnwrap(container.subviews.compactMap { $0 as? NSHostingView<NativeSideChatView> }.first)
+        let sideHost = try XCTUnwrap(container.subviews.first {
+            String(describing: type(of: $0)).contains("NativeSideChatView")
+        })
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let textView = descendants(sideHost).compactMap { $0 as? NSTextView }.first { $0.isEditable }
         let field = descendants(sideHost).compactMap { $0 as? NSTextField }.first { $0.isEditable }

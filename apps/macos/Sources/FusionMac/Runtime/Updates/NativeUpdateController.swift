@@ -182,7 +182,7 @@ final class NativeUpdateController {
         lastCheck = defaults.object(forKey: Self.lastCheckKey) as? Date
         feed = NativeUpdateFeed()
         let packagedScript = Bundle.main.resourceURL?.appendingPathComponent("Updater/script/update_candidate.sh")
-#if FUSION_RELEASE_BUILD
+#if FUSION_RELEASE_BUILD || FUSION_QA_DEVICE_LINK
         let selectedScript = packagedScript
 #else
         let selectedScript = packagedScript.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }

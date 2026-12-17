@@ -350,7 +350,8 @@ private final class Branch74VFixture {
     static func make(mode: NativeAgentApprovalMode, allowCommands: Bool = true,
                      runtime: AutomaticMemoryRuntime? = nil,
                      configuration: (@MainActor () throws -> NativeModelConfiguration)? = nil) async throws -> Branch74VFixture {
-        let root = URL(fileURLWithPath: "/private/tmp/Fusion74VBranch-" + UUID().uuidString, isDirectory: true)
+        let root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("Fusion74VBranch-" + UUID().uuidString, isDirectory: true)
         let project = root.appendingPathComponent("project")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         let ownerID = LocalProfileID(), threadID = UUID()

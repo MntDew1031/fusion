@@ -1,0 +1,679 @@
+import Foundation
+import FusionCore
+import XCTest
+@testable import FusionMac
+
+#if DEBUG
+@MainActor
+final class NativeDeviceLinkReferenceTests: XCTestCase {
+    func testDisablingStopsLocallyAndDeliversStoppedFrameWithoutReenabling() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let clock = ReferenceClock()
+        clock.holdReplyFlushes = true
+        let host = makeHost(vault, clock)
+        defer { clock.holdReplyFlushes = false; host.disconnectFixture() }
+        let engine = ReferenceRunEngine()
+        let pendingRun = "disable-during-admission"
+        var pendingAdmission: CheckedContinuation<Void, Never>?
+        var pendingBegins = 0
+        var pendingStops = 0
+        defer { pendingAdmission?.resume() }
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Synthetic project", isAllowed: true)]
+        }, start: { request, isCurrent in
+            if request.id == pendingRun {
+                await withCheckedContinuation { pendingAdmission = $0 }
+                return .init(threadID: UUID(), events: AsyncStream { $0.finish() }, decide: { _, _ in },
+                    stop: { pendingStops += 1 }, begin: { pendingBegins += 1 })
+            }
+            return try engine.begin(request, isCurrent: isCurrent)
+        })
+        await host.refreshProjects()
+        let link = relay.firstLink
+        let run = "disable-mid-run"
+        try relay.start("Synthetic pending request", runID: run, linkID: link)
+        try await waitUntil("the phone receives the started frame") {
+            relay.sent[link]?.contains(.started(runId: run)) == true
+        }
+        XCTAssertEqual(engine.runCount, 1)
+        let nativeApproval = UUID()
+        engine.reply("Synthetic reply still waiting in the unsealed buffer")
+        engine.approval(nativeApproval)
+        try await waitUntil("the phone receives the pending approval") {
+            relay.approvalID(linkID: link) != nil
+        }
+        let approval = try XCTUnwrap(relay.approvalID(linkID: link))
+        // Receipt of the following approval proves the earlier reply event
+        // reached the host. Its batching timer remains held until cancellation.
+        XCTAssertFalse((relay.sent[link] ?? []).contains { body in
+            if case .reply(let runID, _) = body { return runID == run }; return false
+        })
+        try relay.start("Synthetic suspended admission", runID: pendingRun,
+                        chatID: "pending-chat", linkID: link)
+        try await waitUntil("the second chat is suspended before admission completes") { pendingAdmission != nil }
+        XCTAssertFalse(relay.sent[link]?.contains(.started(runId: pendingRun)) == true)
+
+        let disabledAt = ContinuousClock.now
+        host.setEnabled(false)
+        XCTAssertFalse(host.isEnabled)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertEqual(engine.stopCount, 1, "Local cancellation must not wait for relay delivery")
+        // No reconnect, fixture reattachment or enable call is allowed between
+        // disabling the host and receiving its terminal encrypted frame.
+        try await waitUntil("the disabled host delivers its terminal frame on the existing relay") {
+            relay.sent[link]?.contains(.finished(runId: run, reason: .stopped)) == true &&
+                relay.sent[link]?.contains(.error(runId: pendingRun, code: .deviceOff)) == true
+        }
+        XCTAssertLessThan(disabledAt.duration(to: ContinuousClock.now), .seconds(5))
+        let sent = relay.sent[link] ?? []
+        let denial = try XCTUnwrap(sent.firstIndex(of: .approvalResult(runId: run, approvalId: approval, allow: false)))
+        let terminal = try XCTUnwrap(sent.firstIndex(of: .finished(runId: run, reason: .stopped)))
+        XCTAssertLessThan(denial, terminal, "Pending approvals must settle before the stopped frame")
+        XCTAssertEqual(sent.filter { $0 == .finished(runId: run, reason: .stopped) }.count, 1)
+        XCTAssertFalse(sent.contains { body in
+            if case .reply(let runID, _) = body { return runID == run }; return false
+        }, "Opting out must discard reply text that was not already sealed into the outbox")
+        XCTAssertEqual(sent.filter { $0 == .error(runId: pendingRun, code: .deviceOff) }.count, 1)
+        XCTAssertFalse(sent.contains(.started(runId: pendingRun)))
+        XCTAssertFalse(sent.contains { body in
+            if case .finished(let runID, _) = body { return runID == pendingRun }; return false
+        }, "A phone that has not received started needs an admission error, not a finished event")
+        XCTAssertFalse(host.isEnabled)
+
+        // An admission that eventually returns after opt-out must dispose its
+        // prepared handle without starting it or emitting another terminal.
+        let resumeAdmission = pendingAdmission
+        pendingAdmission = nil
+        resumeAdmission?.resume()
+        try await waitUntil("the late prepared handle is discarded") { pendingStops == 1 }
+        XCTAssertEqual(pendingBegins, 0)
+        XCTAssertEqual(relay.sent[link]?.filter { $0 == .error(runId: pendingRun, code: .deviceOff) }.count, 1)
+        XCTAssertFalse(relay.sent[link]?.contains(.started(runId: pendingRun)) == true)
+
+        try await waitUntil("disabling cancels the incoming relay listener") { !relay.isReceiving }
+        try relay.start("Must not run while disabled", runID: "after-disable", linkID: link)
+        await Task.yield()
+        XCTAssertEqual(engine.runCount, 1)
+        XCTAssertEqual(engine.stopCount, 1)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertFalse(relay.sent[link]?.contains(.started(runId: "after-disable")) == true)
+    }
+
+    func testQRCodeRunPolicyDecisionsTimeoutStopsRestartAndBothUnlinks() async throws {
+        let phone = try ReferencePhone()
+        defer { phone.close() }
+        let relay = try await makeRelay(phone)
+        let vault = ReferenceKeyStore()
+        let engine = ReferenceRunEngine()
+        let clock = ReferenceClock()
+        var host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        try await attach(host, relay: relay, engine: engine)
+        host.setProjectAllowed("fixture-project", allowed: true)
+        try await pair(host, phone: phone)
+
+        let projects = try await phone.send(.init(action: "list"))
+        XCTAssertEqual(projects.projectIds, ["fixture-project"])
+        _ = try await phone.send(.init(action: "staleStart"))
+        let afterStale = try await phone.send(.init(action: "list"))
+        XCTAssertEqual(afterStale.projectIds, ["fixture-project"])
+        let aboveCeiling = try await phone.send(.init(action: "start", projectId: "fixture-project", mode: "fullAccessV2"))
+        XCTAssertEqual(aboveCeiling.code, "approval_mode_forbidden")
+        let ungranted = try await phone.send(.init(action: "start", projectId: "other-project", mode: "askForApproval"))
+        XCTAssertEqual(ungranted.code, "project_unavailable")
+        XCTAssertEqual(engine.runCount, 0)
+
+        let start = ReferencePhone.Command(action: "start", projectId: "fixture-project", mode: "askForApproval")
+        _ = try await phone.send(start)
+        let localApproval = try await triggerApproval(engine, phone: phone)
+        XCTAssertTrue(host.authorizeLocalApproval(threadID: engine.threadID, approvalID: localApproval, allow: true))
+        XCTAssertFalse(host.authorizeLocalApproval(threadID: engine.threadID, approvalID: localApproval, allow: false))
+        engine.endApproval(localApproval, allow: true)
+        _ = try await phone.send(.init(action: "decide", allow: false))
+        let localResult = try await phone.send(.init(action: "approvalResult"))
+        XCTAssertEqual(localResult.allow, true)
+        let remoteStop = try await phone.send(.init(action: "stop"))
+        XCTAssertEqual(remoteStop.reason, "stopped")
+        XCTAssertEqual(engine.stopCount, 1)
+
+        _ = try await phone.send(start)
+        let remoteApproval = try await triggerApproval(engine, phone: phone)
+        _ = try await phone.send(.init(action: "decide", allow: true))
+        let remoteResult = try await phone.send(.init(action: "approvalResult"))
+        XCTAssertEqual(remoteResult.allow, true)
+        XCTAssertFalse(host.authorizeLocalApproval(threadID: engine.threadID, approvalID: remoteApproval, allow: false))
+        host.stopPhoneRun(threadID: engine.threadID)
+        let localStop = try await phone.send(.init(action: "finished"))
+        XCTAssertEqual(localStop.reason, "stopped")
+        XCTAssertEqual(engine.stopCount, 2)
+
+        _ = try await phone.send(start)
+        _ = try await triggerApproval(engine, phone: phone)
+        try await waitUntil("approval clock was installed") { clock.waiting }
+        clock.expireApproval()
+        let timedOut = try await phone.send(.init(action: "approvalResult"))
+        XCTAssertEqual(timedOut.allow, false)
+        _ = try await phone.send(.init(action: "stop"))
+
+        // Keep the same synthetic native session and storage while replacing the host.
+        host.disconnectFixture()
+        host = makeHost(vault, clock)
+        try await attach(host, relay: relay, engine: engine)
+        let next = try await phone.send(.init(action: "list"))
+        XCTAssertEqual(next.projectIds, ["fixture-project"])
+        let afterRestart = try await phone.send(start)
+        XCTAssertEqual(afterRestart.event, "started")
+        XCTAssertEqual(engine.lastContinuationThreadID, engine.threadID)
+        _ = try await triggerApproval(engine, phone: phone)
+        host.setEnabled(false)
+        XCTAssertFalse(host.isEnabled)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertEqual(engine.stopCount, 4)
+
+        // Reopen with the existing counters. The encrypted terminal frames are
+        // delivered from the durable outbox when the stream is available again.
+        try await attach(host, relay: relay, engine: engine)
+        let drained = try await phone.send(.init(action: "finished"))
+        XCTAssertEqual(drained.reason, "stopped")
+        XCTAssertEqual(drained.deniedPendingApproval, true)
+        _ = try await phone.send(.init(action: "unlink"))
+        try await waitUntil("phone unlink reaches Mac") { host.phones.isEmpty }
+        try await pair(host, phone: phone)
+        let id = try XCTUnwrap(host.phones.first?.id)
+        host.unlink(id)
+        let revoked = try await phone.send(.init(action: "observeRevoked"))
+        XCTAssertEqual(revoked.event, "revoked")
+        XCTAssertTrue(host.phones.isEmpty)
+        let closed = try await phone.send(.init(action: "shutdown"))
+        XCTAssertEqual(closed.event, "closed")
+    }
+
+    func testTypedPairingMatchesReferenceWords() async throws {
+        let phone = try ReferencePhone()
+        defer { phone.close() }
+        let relay = try await makeRelay(phone)
+        let host = makeHost(ReferenceKeyStore(), ReferenceClock())
+        defer { host.disconnectFixture() }
+        try await attach(host, relay: relay, engine: ReferenceRunEngine())
+        host.beginPairing()
+        try await waitUntil("typed offer") { host.pairing?.code != nil }
+        let offer = try XCTUnwrap(host.pairing)
+        let code = try XCTUnwrap(offer.code)
+        let comparison = try await phone.send(.init(action: "typedBegin", offerId: offer.id, code: code))
+        try await waitUntil("typed comparison words") { host.pairing?.words.count == 4 }
+        // Do not put issued words in XCTest failure output.
+        XCTAssertTrue(comparison.words == host.pairing?.words)
+        host.confirmWords(true)
+        let paired = try await phone.send(.init(action: "typedConfirm", match: true))
+        XCTAssertEqual(paired.event, "paired")
+        try await waitUntil("typed link is confirmed") { host.phones.count == 1 }
+        _ = try await phone.send(.init(action: "shutdown"))
+    }
+
+    func testWrongCodesRetireOffersAndFifthLocksOverReferenceRelay() async throws {
+        let phone = try ReferencePhone()
+        defer { phone.close() }
+        let relay = try await makeRelay(phone)
+        let host = makeHost(ReferenceKeyStore(), ReferenceClock())
+        defer { host.disconnectFixture() }
+        try await attach(host, relay: relay, engine: ReferenceRunEngine())
+        host.beginPairing()
+        var previous: String?
+        for _ in 0..<5 {
+            try await waitUntil("fresh offer after failure") {
+                host.pairing?.code != nil && host.pairing?.id != previous
+            }
+            let offer = try XCTUnwrap(host.pairing)
+            let code = try XCTUnwrap(offer.code)
+            let wrongCode = (code.first == "0" ? "1" : "0") + String(code.dropFirst())
+            let typed = try await phone.send(.init(action: "typedBegin", offerId: offer.id, code: wrongCode))
+            XCTAssertEqual(typed.event, "typedWords")
+            try await waitUntil("Mac displays comparison") { host.pairing?.words.count == 4 }
+            host.confirmWords(true)
+            let rejected = try await phone.send(.init(action: "typedWrongCode"))
+            XCTAssertEqual(rejected.event, "typedRejected")
+            previous = offer.id
+        }
+        try await waitUntil("fifth failure locks pairing") { host.pairing?.isLockedOut == true }
+        XCTAssertTrue(host.phones.isEmpty)
+        XCTAssertNil(host.pairing?.qrPayload)
+        try await pair(host, phone: phone)
+        _ = try await phone.send(.init(action: "shutdown"))
+    }
+
+    func testSimultaneousChatsKeepRepliesApprovalsAndStopsWithinTheirLinkAndChat() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        var threads: [String: UUID] = [:]
+        var streams: [String: AsyncStream<NativePhoneRunEvent>.Continuation] = [:]
+        var stopped: Set<String> = []
+        var decisions: [String: Bool] = [:]
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Primary", isAllowed: true),
+             .init(id: "secondary", name: "Secondary", isAllowed: true)]
+        }, start: { request, isCurrent in
+            let prompt = request.prompt
+            if prompt == "not-ready" {
+                throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "Connect the selected model on this Mac.")
+            }
+            let (stream, continuation) = AsyncStream.makeStream(of: NativePhoneRunEvent.self)
+            let legacy = request.projectID == "primary" ? request.legacyThreadID : nil
+            let threadID = request.threadID ?? legacy ?? UUID()
+            return .init(threadID: threadID, events: stream, decide: { id, allow in
+                decisions[prompt] = allow
+                continuation.yield(.approvalEnded(id, allow))
+            }, stop: {
+                stopped.insert(prompt)
+                continuation.finish()
+            }, begin: {
+                guard isCurrent() else { throw NativePhoneRunAdmissionError(.runBusy) }
+                threads[prompt] = threadID
+                streams[prompt] = continuation
+            })
+        })
+        await host.refreshProjects()
+        let first = relay.firstLink
+        let second = relay.secondLink
+        try relay.start("first", runID: "same-run", linkID: first)
+        try relay.start("second", runID: "same-run", linkID: second)
+        try relay.start("third", runID: "other-project", projectID: "secondary", linkID: first)
+        try relay.start("fourth", runID: "other-chat", chatID: "other-chat", linkID: first)
+        try await waitUntil("four unrelated runs are visible") { host.visibleRuns.count == 4 }
+        XCTAssertEqual(threads["first"], relay.legacyThreadID)
+        XCTAssertEqual(Set(threads.values).count, 4)
+
+        try relay.start("busy", runID: "occupied", linkID: first)
+        try await waitUntil("an overlapping chat is rejected") {
+            relay.sent[first]?.contains(.error(runId: "occupied", code: .runBusy)) == true
+        }
+        XCTAssertNil(threads["busy"])
+        try relay.start("not-ready", runID: "not-ready", chatID: "unavailable-chat", linkID: first)
+        try await waitUntil("the unavailable model produces a generic phone error and a Mac notice") {
+            relay.sent[first]?.contains(.error(runId: "not-ready", code: .deviceOff)) == true
+        }
+        XCTAssertEqual(host.runAdmissionNotice, "Connect the selected model on this Mac.")
+        XCTAssertNil(threads["not-ready"])
+
+        let nativeApproval = UUID()
+        streams["first"]?.yield(.reply("only first"))
+        streams["second"]?.yield(.reply("only second"))
+        streams["first"]?.yield(.approval(nativeApproval, "First review"))
+        streams["second"]?.yield(.approval(nativeApproval, "Second review"))
+        try await waitUntil("both phones receive separate approvals") {
+            relay.approvalID(linkID: first) != nil && relay.approvalID(linkID: second) != nil
+        }
+        let firstApproval = try XCTUnwrap(relay.approvalID(linkID: first))
+        let secondApproval = try XCTUnwrap(relay.approvalID(linkID: second))
+        XCTAssertNotEqual(firstApproval, secondApproval)
+        try relay.sendPhone(.decision(runId: "same-run", approvalId: firstApproval, allow: false), linkID: second)
+        await relay.waitForDelivery()
+        XCTAssertTrue(decisions.isEmpty)
+
+        let firstThread = try XCTUnwrap(threads["first"])
+        XCTAssertTrue(host.authorizeLocalApproval(threadID: firstThread, approvalID: nativeApproval, allow: true))
+        streams["first"]?.yield(.approvalEnded(nativeApproval, true))
+        try relay.sendPhone(.decision(runId: "same-run", approvalId: secondApproval, allow: false), linkID: second)
+        try await waitUntil("the respective approval outcomes are returned") {
+            relay.sent[first]?.contains(.approvalResult(runId: "same-run", approvalId: firstApproval, allow: true)) == true &&
+                relay.sent[second]?.contains(.approvalResult(runId: "same-run", approvalId: secondApproval, allow: false)) == true
+        }
+        XCTAssertEqual(decisions, ["second": false])
+
+        try relay.sendPhone(.stop(runId: "same-run"), linkID: first)
+        try await waitUntil("first run stops and both replies remain separate") {
+            relay.sent[first]?.contains(.finished(runId: "same-run", reason: .stopped)) == true &&
+                relay.sent[second]?.contains(.reply(runId: "same-run", text: "only second")) == true
+        }
+        XCTAssertTrue(relay.sent[first]?.contains(.reply(runId: "same-run", text: "only first")) == true)
+        XCTAssertFalse(relay.sent[second]?.contains(.finished(runId: "same-run", reason: .stopped)) == true)
+        XCTAssertEqual(stopped, ["first"])
+
+        try relay.start("continued", runID: "follow-up", linkID: first)
+        try await waitUntil("the stopped chat can be continued") { threads["continued"] != nil }
+        XCTAssertEqual(threads["continued"], firstThread)
+        host.setProjectAllowed("primary", allowed: false)
+        XCTAssertEqual(stopped, ["first", "second", "fourth", "continued"])
+        XCTAssertEqual(host.visibleRuns.map(\.threadID), [try XCTUnwrap(threads["third"])])
+        host.setEnabled(false)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertEqual(stopped, ["first", "second", "third", "fourth", "continued"])
+    }
+
+    private func makeRelay(_ phone: ReferencePhone) async throws -> NativeDeviceLinkRelay {
+        let ready = try await phone.send(nil)
+        XCTAssertEqual(ready.event, "ready")
+        XCTAssertEqual(ready.origin, "http://127.0.0.1:3410")
+        let issuer = try NativeIssuer(try XCTUnwrap(ready.issuer))
+        let owner = try NativeAccount(ownerId: try XCTUnwrap(ready.ownerId), displayName: "Fixture", email: "fixture@example.test")
+        let sessionID = try XCTUnwrap(ready.sessionId.flatMap(UUID.init(uuidString:)))
+        let date = ISO8601DateFormatter()
+        date.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let expiry = try XCTUnwrap(ready.expiresAt.flatMap { date.date(from: $0) })
+        let session = try NativeSession(issuer: issuer, sessionId: sessionID, account: owner, expiresAt: expiry,
+                                        capabilities: NativeCapability.allCases, consentScopes: [.deviceLink])
+        let relay = try NativeDeviceLinkRelay(fixtureGrant: .init(session: session,
+            accessToken: NativeAccessToken(try XCTUnwrap(ready.accessToken))))
+        XCTAssertTrue(ready.accountBinding == relay.binding.accountBinding)
+        return relay
+    }
+
+    private func makeHost(_ vault: ReferenceKeyStore, _ clock: ReferenceClock) -> NativeDeviceLinkHost {
+        NativeDeviceLinkHost(storage: vault, now: { clock.now }, sleep: { try await clock.sleep($0) })
+    }
+
+    private func attach(_ host: NativeDeviceLinkHost, relay: NativeDeviceLinkRelay, engine: ReferenceRunEngine) async throws {
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "fixture-project", name: "Trail Distance", isAllowed: false),
+             .init(id: "other-project", name: "Other Project", isAllowed: false)]
+        }, start: { try engine.begin($0, isCurrent: $1) })
+        await host.refreshProjects()
+    }
+
+    private func pair(_ host: NativeDeviceLinkHost, phone: ReferencePhone) async throws {
+        host.beginPairing()
+        try await waitUntil("QR offer") { host.pairing?.qrPayload != nil }
+        let qr = try XCTUnwrap(host.pairing?.qrPayload)
+        let result = try await phone.send(.init(action: "pair", qr: qr))
+        XCTAssertEqual(result.event, "paired")
+        try await waitUntil("link is confirmed") { host.phones.count == 1 }
+    }
+
+    private func triggerApproval(_ engine: ReferenceRunEngine, phone: ReferencePhone) async throws -> UUID {
+        let id = UUID()
+        engine.approval(id)
+        let approval = try await phone.send(.init(action: "approval"))
+        XCTAssertNotNil(approval.approvalId.flatMap(UUID.init(uuidString:)))
+        XCTAssertNotEqual(approval.approvalId, id.uuidString.lowercased())
+        return id
+    }
+
+    private func waitUntil(_ description: String, _ predicate: () -> Bool) async throws {
+        for _ in 0..<400 {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTFail("Timed out waiting for \(description)")
+        throw ReferencePhone.Failure.invalidResponse
+    }
+}
+
+@MainActor
+private final class ReferenceRunEngine {
+    let threadID = UUID()
+    private(set) var lastContinuationThreadID: UUID?
+    private(set) var runCount = 0
+    private(set) var stopCount = 0
+    private var events: AsyncStream<NativePhoneRunEvent>.Continuation?
+
+    func begin(_ request: NativePhoneRunRequest, isCurrent: @escaping @MainActor () -> Bool) throws -> NativePhoneRunHandle {
+        let (stream, continuation) = AsyncStream.makeStream(of: NativePhoneRunEvent.self)
+        return .init(threadID: threadID, events: stream, decide: { [weak self] id, allow in
+            self?.endApproval(id, allow: allow)
+        }, stop: { [weak self] in
+            self?.stopCount += 1
+            self?.events = nil
+            continuation.finish()
+        }, begin: { [weak self] in
+            guard isCurrent(), let self else { throw NativePhoneRunAdmissionError(.runBusy) }
+            self.events = continuation
+            self.lastContinuationThreadID = request.threadID
+            self.runCount += 1
+        })
+    }
+
+    func reply(_ text: String) { events?.yield(.reply(text)) }
+    func approval(_ id: UUID) { events?.yield(.approval(id, "Fixture review")) }
+    func endApproval(_ id: UUID, allow: Bool) { events?.yield(.approvalEnded(id, allow)) }
+}
+
+@MainActor
+private final class ReferenceClock {
+    private var generation = 0
+    private var waitingCount = 0
+    var holdReplyFlushes = false
+    var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+    var waiting: Bool { waitingCount > 0 }
+
+    func sleep(_ duration: Duration) async throws {
+        if duration == .milliseconds(1600) {
+            while holdReplyFlushes { try await Task.sleep(for: .milliseconds(15)) }
+        }
+        guard duration > .seconds(590), duration <= .seconds(600) else {
+            return try await Task.sleep(for: duration)
+        }
+        let current = generation
+        waitingCount += 1
+        defer { waitingCount -= 1 }
+        while generation == current { try await Task.sleep(for: .milliseconds(15)) }
+    }
+
+    func expireApproval() { generation += 1 }
+}
+
+private final class ReferenceKeyStore: NativeDeviceLinkSecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes: Data?
+
+    func load() throws -> Data? { lock.withLock { bytes } }
+    func save(_ data: Data) throws { lock.withLock { bytes = data } }
+    func delete() throws { lock.withLock { bytes = nil } }
+}
+
+@MainActor
+private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
+    private struct SavedLink: Encodable {
+        let material: NativeDeviceLinkMaterial
+        let session: UUID
+        let date = Date()
+        let name: String
+        let confirmed = true
+        let proofSent = false
+        let sendCounter: UInt64 = 1
+        let receiveCounter: UInt64 = 1
+        let receivedDigests: [Data] = []
+        let outbox: [String] = []
+        let admittedRuns: Set<String> = []
+        let threads: [String: UUID]
+    }
+
+    private struct SavedState: Encodable {
+        let identity = NativeDeviceLinkPairing.newIdentity()
+        let enabled = true
+        let ceiling = NativeDeviceLinkMode.askForApproval
+        let projects = ["primary", "secondary"]
+        let links: [String: SavedLink]
+        let revocations: [String] = []
+        let approvals: [String] = []
+    }
+
+    nonisolated let binding: NativeDeviceLinkBinding
+    let firstLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 1, count: 24))
+    let secondLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 2, count: 24))
+    let legacyThreadID = UUID()
+    private let input = AsyncStream.makeStream(of: NativeDeviceLinkEvent.self)
+    private var linksByID: [String: SavedLink] = [:]
+    private var phoneCounter: [String: UInt64] = [:]
+    private var macCounter: [String: UInt64] = [:]
+    private var lastDelivery: String?
+    private var acknowledgements: Set<String> = []
+    private(set) var sent: [String: [NativeDeviceLinkBody]] = [:]
+    private(set) var isReceiving = false
+
+    private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+
+    init() throws {
+        let issuer = try NativeIssuer("https://fixture.example.test")
+        binding = .init(issuer: issuer, sessionID: UUID(),
+            accountBinding: NativeDeviceLinkCrypto.accountBinding(issuer: issuer.description, ownerID: "fixture-owner"))
+        for (index, linkID) in [firstLink, secondLink].enumerated() {
+            let firstByte = UInt8(index * 4 + 1)
+            let material = NativeDeviceLinkMaterial(origin: issuer.description,
+                accountBinding: binding.accountBinding, linkId: linkID,
+                localPublicKey: NativeDeviceLinkCrypto.base64url(Data(repeating: firstByte, count: 32)),
+                peerPublicKey: NativeDeviceLinkCrypto.base64url(Data(repeating: firstByte + 1, count: 32)),
+                sendKey: Data(repeating: firstByte + 2, count: 32),
+                receiveKey: Data(repeating: firstByte + 3, count: 32))
+            linksByID[linkID] = .init(material: material, session: binding.sessionID,
+                name: "Phone \(index + 1)", threads: index == 0 ? ["chat": legacyThreadID] : [:])
+        }
+    }
+
+    func seed(_ storage: ReferenceKeyStore) throws {
+        try storage.save(JSONEncoder().encode(SavedState(links: linksByID)))
+    }
+
+    func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
+        isReceiving = true
+        defer { isReceiving = false }
+        try await event(.ready)
+        for await frame in input.stream { try await event(frame) }
+    }
+
+    func offer() async throws -> NativeDeviceLinkOffer { throw ReferencePhone.Failure.invalidResponse }
+    func links() async throws -> [NativeDeviceLinkRelayLink] {
+        linksByID.map { .init(linkID: $0.key, createdAt: $0.value.date) }
+    }
+    func confirm(linkID: String) async throws -> Bool { false }
+    func acknowledge(id: String) async throws { acknowledgements.insert(id) }
+    func revoke(linkID: String) async throws { linksByID[linkID] = nil }
+
+    func send(linkID: String, frame: String) async throws {
+        let sequence = macCounter[linkID, default: 1]
+        let body = try NativeDeviceLinkEnvelope.open(frame, expectedCounter: sequence, now: now,
+                                                    material: peerMaterial(linkID))
+        macCounter[linkID] = sequence + 1
+        if case .message(let message) = body { sent[linkID, default: []].append(message) }
+    }
+
+    func start(_ prompt: String, runID: String, projectID: String = "primary", chatID: String = "chat",
+               linkID: String) throws {
+        try sendPhone(.start(runId: runID, chatId: chatID, projectId: projectID,
+                             mode: .askForApproval, prompt: prompt), linkID: linkID)
+    }
+
+    func sendPhone(_ body: NativeDeviceLinkBody, linkID: String) throws {
+        let sequence = phoneCounter[linkID, default: 1]
+        let frame = try NativeDeviceLinkEnvelope.seal(body, counter: sequence, timestamp: now,
+                                                    material: peerMaterial(linkID))
+        phoneCounter[linkID] = sequence + 1
+        let id = UUID().uuidString
+        lastDelivery = id
+        input.continuation.yield(.frame(id: id, linkID: linkID, frame: frame))
+    }
+
+    func waitForDelivery() async {
+        guard let id = lastDelivery else { return }
+        for _ in 0..<100 {
+            if acknowledgements.contains(id) { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("The encrypted frame was not acknowledged")
+    }
+
+    func approvalID(linkID: String) -> String? {
+        sent[linkID]?.compactMap { event in
+            if case .approval(_, let id, _, _) = event { return id }
+            return nil
+        }.first
+    }
+
+    private func peerMaterial(_ linkID: String) throws -> NativeDeviceLinkMaterial {
+        guard let material = linksByID[linkID]?.material else { throw ReferencePhone.Failure.invalidResponse }
+        return .init(origin: material.origin, accountBinding: material.accountBinding, linkId: material.linkId,
+            localPublicKey: material.peerPublicKey, peerPublicKey: material.localPublicKey,
+            sendKey: material.receiveKey, receiveKey: material.sendKey)
+    }
+}
+
+private final class ReferencePhone: @unchecked Sendable {
+    enum Failure: Error { case invalidResponse }
+    struct Command: Encodable, Sendable {
+        let action: String
+        var qr: String?
+        var projectId: String?
+        var mode: String?
+        var allow: Bool?
+        var offerId: String?
+        var code: String?
+        var match: Bool?
+    }
+    struct Response: Decodable, Sendable {
+        let ok: Bool
+        var event: String?
+        var origin: String?
+        var issuer: String?
+        var ownerId: String?
+        var sessionId: String?
+        var accessToken: String?
+        var expiresAt: String?
+        var accountBinding: String?
+        var projectIds: [String]?
+        var code: String?
+        var runId: String?
+        var approvalId: String?
+        var allow: Bool?
+        var reason: String?
+        var deniedPendingApproval: Bool?
+        var words: [String]?
+    }
+
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private let io = DispatchQueue(label: "FusionDeviceLinkReferencePhone")
+
+    init() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let directory = env["FUSION_DEVICE_LINK_QA_DIR"], let home = env["QA_EXPECTED_HOME"],
+              home == NSHomeDirectory(), home.hasPrefix(directory + "/") else {
+            throw XCTSkip("The pinned loopback phone requires the isolated 78J checkpoint.")
+        }
+        let executable = URL(fileURLWithPath: directory).appendingPathComponent("web-peer/run-swift-peer")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw XCTSkip("The pinned TypeScript peer fixture is unavailable.")
+        }
+        process.executableURL = executable
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    func send(_ command: Command?) async throws -> Response {
+        try await withCheckedThrowingContinuation { continuation in
+            io.async {
+                do {
+                    if let command {
+                        var bytes = try JSONEncoder().encode(command)
+                        bytes.append(10)
+                        try self.input.fileHandleForWriting.write(contentsOf: bytes)
+                    }
+                    var line = Data()
+                    while line.count < 8192 {
+                        guard let fragment = try self.output.fileHandleForReading.read(upToCount: 1),
+                              let byte = fragment.first else { throw Failure.invalidResponse }
+                        if byte == 10 {
+                            let response = try JSONDecoder().decode(Response.self, from: line)
+                            guard response.ok else { throw Failure.invalidResponse }
+                            continuation.resume(returning: response)
+                            return
+                        }
+                        line.append(byte)
+                    }
+                    throw Failure.invalidResponse
+                } catch { continuation.resume(throwing: Failure.invalidResponse) }
+            }
+        }
+    }
+
+    func close() {
+        try? input.fileHandleForWriting.close()
+        process.waitUntilExit()
+    }
+}
+#endif

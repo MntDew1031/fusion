@@ -16,6 +16,9 @@
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE && (!FUSION_QA_PROFILE || FUSION_OFFLINE_QA_PROFILE || FUSION_VISUAL_QA_PROFILE || FUSION_CHATGPT_CATALOG_QA || FUSION_FAKE_MODEL_QA_PROFILE)
 #error("Custom catalog QA requires the ordinary private QA composition.")
 #endif
+#if FUSION_QA_DEVICE_LINK && (!FUSION_QA_PROFILE || !DEBUG || FUSION_RELEASE_BUILD || FUSION_VISUAL_QA_PROFILE || FUSION_OFFLINE_QA_PROFILE || FUSION_FAKE_MODEL_QA_PROFILE || FUSION_CUSTOM_CATALOG_QA_PROFILE || FUSION_CHATGPT_CATALOG_QA)
+#error("Device-link QA requires its dedicated private QA composition.")
+#endif
 #if FUSION_QA_PROFILE
 import Darwin
 import Foundation
@@ -24,7 +27,9 @@ import FusionCore
 /// A compile-only chat acceptance composition. Broader workspace features are
 /// outside this harness; this is not a whole-app sandbox.
 @MainActor enum NativeQAProfile {
-#if FUSION_OFFLINE_QA_PROFILE
+#if FUSION_QA_DEVICE_LINK
+    nonisolated static let modelID = "fusion-xd1r-device-link-model"
+#elseif FUSION_OFFLINE_QA_PROFILE
     nonisolated static let modelID = "fusion-offline-fixture"
 #elseif FUSION_RENDER328_QA_PROFILE
     nonisolated static let modelID = "fusion-render328-fixture"
@@ -125,7 +130,14 @@ import FusionCore
                   bundleIdentifier: identifier, metadataURL: metadata) else {
             preconditionFailure("Fusion Chat QA requires its own signed bundle and private profile layout.")
         }
-#if FUSION_OFFLINE_QA_PROFILE
+#if FUSION_QA_DEVICE_LINK
+        let environment = ProcessInfo.processInfo.environment
+        guard configuration.endpoint == "http://127.0.0.1:1/v1",
+              environment["HOME"] == configuration.root.path,
+              environment["CFFIXED_USER_HOME"] == configuration.root.path else {
+            preconditionFailure("Device-link QA requires its inert model endpoint and private process home.")
+        }
+#elseif FUSION_OFFLINE_QA_PROFILE
         guard configuration.endpoint == "http://127.0.0.1:1/v1" else {
             preconditionFailure("Offline QA requires its inert fixture route.")
         }
@@ -227,11 +239,19 @@ import FusionCore
     }
 
     static func connection() -> NativeConnectionStore {
+#if FUSION_QA_DEVICE_LINK
+        return NativeConnectionStore(client: URLSessionNativeAuthClient(transport: DeniedHTTP()),
+            handshakeClient: URLSessionNativeHostedHandshakeClient(transport: DeniedHTTP()),
+            vault: KeychainNativeCredentialVault(backend: EmptyKeys()),
+            metadata: NativeAccountMetadataStore(rootURL: configuration.root.appendingPathComponent("accounts")),
+            browser: DeniedBrowser(), diagnosticLog: { _ in })
+#else
         if let fixture = NativeChatSyncLoopbackQA.connection() { return fixture }
         return NativeConnectionStore(client: URLSessionNativeAuthClient(transport: DeniedHTTP()),
             vault: KeychainNativeCredentialVault(backend: EmptyKeys()),
             metadata: NativeAccountMetadataStore(rootURL: configuration.root.appendingPathComponent("accounts")),
             browser: DeniedBrowser())
+#endif
     }
     static func models() -> NativeModelConnectionStore {
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE

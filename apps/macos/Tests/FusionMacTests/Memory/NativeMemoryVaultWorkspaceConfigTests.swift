@@ -4,7 +4,8 @@ import XCTest
 
 final class NativeMemoryVaultWorkspaceConfigTests: XCTestCase {
     func testMixedWebPreferencesRoundTripAndApplyOnlyInMappedWorkspace() async throws {
-        let root = URL(fileURLWithPath: "/private/tmp/fusion-vault-workspace-" + UUID().uuidString)
+        let root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("fusion-vault-workspace-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

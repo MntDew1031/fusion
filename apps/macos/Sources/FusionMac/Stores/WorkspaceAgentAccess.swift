@@ -223,6 +223,7 @@ final class NativeAgentWorkspaceAccessStore {
     @ObservationIgnored private var chatApprovalRevision = UUID()
     var approvalMode: NativeAgentApprovalMode {
         if requiresApprovalForSession { return .askForApproval }
+        if let phone = linkedPhoneReview { return phone.mode }
         if let chatApprovalMode { return chatApprovalMode }
         // A saved default is a preference, never per-chat Full access consent.
         return approvalSettings.mode == .fullAccess ? .approveForMe : approvalSettings.mode
@@ -243,15 +244,47 @@ final class NativeAgentWorkspaceAccessStore {
     var allowsEditing: Bool { editingGranted && hasCurrentProjectAuthorization }
     var allowsCommands: Bool { commandsGranted && hasCurrentProjectAuthorization }
     private var allowsDirectFullAccess: Bool {
-        approvalMode == .fullAccess && !requiresApprovalForSession && hasCurrentProjectAuthorization
+        approvalMode == .fullAccess && hasCurrentProjectAuthorization && linkedPhoneReview?.isCurrent() != false
     }
+    struct LinkedPhoneReview {
+        let id: String
+        let mode: NativeAgentApprovalMode
+        let isCurrent: @MainActor () -> Bool
+        let decideLocally: @MainActor (UUID, Bool) -> Bool
+        let event: @MainActor (NativePhoneRunEvent) -> Void
+    }
+    @ObservationIgnored var linkedPhoneReview: LinkedPhoneReview?
     private var pendingReadSelection: ProjectSelectionContext?
     @ObservationIgnored private var pendingReadID: UUID?
     private(set) var pendingCommandReview: NativeAgentCommandReview? {
         willSet { if newValue != nil { inputBlockWillBegin() } }
+        didSet {
+            guard let review = pendingCommandReview, let phone = linkedPhoneReview else { return }
+            let action: String
+            if review.gitCommitMessage != nil {
+                action = "Open Git Changes on the Mac to review staged changes."
+            } else if review.initializesGitRepository {
+                action = "Initialize a Git repository in this project."
+            } else if let request = review.networkRequest {
+                action = "Allow one \(request.method) request to \(request.destination). \(request.riskReason)"
+            } else if let network = review.shellNetwork {
+                action = "Allow outbound network access for this command. \(network.reason)"
+            } else if phone.mode == .fullAccess {
+                action = "Run with Full access, including network access."
+            } else {
+                action = "Run in this project."
+            }
+            let tabs = review.tabBlockers.isEmpty ? "" : " Fusion will preserve drafts and close \(review.tabBlockers.count) affected tabs."
+            phone.event(.approval(review.id, "\(action)\(tabs) \(review.command)"))
+        }
     }
     private(set) var pendingExternalActionReview: NativeAgentDockerActionReview? {
         willSet { if newValue != nil { inputBlockWillBegin() } }
+        didSet {
+            guard let review = pendingExternalActionReview else { return }
+            linkedPhoneReview?.event(.approval(review.id,
+                "Run in Docker Desktop. Stopping the client can leave containers running. \(review.approvalReason) \(review.command)"))
+        }
     }
     private(set) var lastCommandOutput: String?
     private(set) var lastCommandStatus: NativeAgentCommandOutputStatus?
@@ -270,6 +303,12 @@ final class NativeAgentWorkspaceAccessStore {
     @ObservationIgnored var inputBlockWillBegin: @MainActor () -> Void = {}
     private(set) var pendingReview: NativeAgentMutationReview? {
         willSet { if newValue != nil { inputBlockWillBegin() } }
+        didSet {
+            if let review = pendingReview {
+                let names = review.affectedPaths.map { URL(fileURLWithPath: $0).lastPathComponent }
+                linkedPhoneReview?.event(.approval(review.id, "Change project files: \(names.joined(separator: ", "))"))
+            }
+        }
     }
     private(set) var pendingHunkPlan: NativeAgentMutationHunkPlan?
     private enum HunkChoice { case selected(Set<Int>), rejected }
@@ -806,22 +845,27 @@ final class NativeAgentWorkspaceAccessStore {
         let capturedEpoch = epoch
         let commands = commandHost
         let docker = dockerHost
+        let phoneRunID = linkedPhoneReview?.id
         let configuration = try currentToolConfiguration(host: host)
         // Recheck canonical per-chat confirmation and the exact saved folder
         // binding at every admission and after each asynchronous review boundary.
         // Native hosts additionally verify the open root and pathname identities.
         let admissionIsCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
-            self?.isEnabled(for: current) == true && isCurrent()
+            guard let self else { return false }
+            return self.isEnabled(for: current) && self.linkedPhoneReview?.id == phoneRunID &&
+                self.linkedPhoneReview?.isCurrent() != false && isCurrent()
         }
         let binding = try NativeWorkspaceRunBinding(configuration: configuration, projectLiveness: selection?.agentLiveness,
                                                     handler: { [weak self] call, context in
             guard let owner = self, let fence = context.publicationFence else {
                 return .init(success: false, output: "Project access is no longer available.")
             }
-            let (permitted, allowOutside) = await MainActor.run {
-                (
+            let (permitted, fullAccess, allowOutside) = await MainActor.run {
+                let fullAccess = owner.allowsDirectFullAccess
+                return (
                     owner.epoch == capturedEpoch && owner.host === host && admissionIsCurrent(),
-                    owner.allowsDirectFullAccess && owner.allowsEditing
+                    fullAccess,
+                    fullAccess && owner.allowsEditing
                 )
             }
             guard permitted, !Task.isCancelled, fence.authorize(grantID: host.grantID) else {
@@ -833,6 +877,9 @@ final class NativeAgentWorkspaceAccessStore {
                 guard let commands else { return .init(success: false, output: "Command access has not been granted.") }
                 guard let command = call.arguments.command else { return .init(success: false, output: "The command is invalid.") }
                 if NativeAgentDockerCommandPolicy.recognizes(command: command) {
+                    guard phoneRunID == nil || fullAccess else {
+                        return .init(success: false, output: "Linked phones can only run commands inside the granted project.")
+                    }
                     guard let docker else { return .init(success: false, output: "External Docker actions require command access for this project.") }
                     return await owner.performDockerAction(host: docker, call: call, context: context,
                                                            epoch: capturedEpoch, isCurrent: admissionIsCurrent)
@@ -865,13 +912,15 @@ final class NativeAgentWorkspaceAccessStore {
     }
 
     private func currentToolConfiguration(host: NativeAgentWorkspaceHost) throws -> NativeWorkspaceConfiguration {
-        let full = allowsDirectFullAccess && allowsEditing
+        let full = allowsDirectFullAccess
+        let fullFileAccess = full && allowsEditing
+        let allowsDocker = dockerHost != nil && commandHost != nil && (linkedPhoneReview == nil || full)
         return try NativeWorkspaceConfiguration(grantID: host.grantID,
             tools: host.enabledToolNames + (commandHost == nil ? [] : ["runCommand"]),
             projectName: Self.projectLabel(selection?.displayName ?? host.displayName),
-            allowsOutsidePaths: full ? true : nil,
-            allowsOutsideEdits: allowsEditing && !full ? true : nil,
-            dockerApprovalMode: dockerHost == nil || commandHost == nil ? nil : dockerApprovalMode)
+            allowsOutsidePaths: fullFileAccess ? true : nil,
+            allowsOutsideEdits: allowsEditing && !fullFileAccess && linkedPhoneReview == nil ? true : nil,
+            dockerApprovalMode: allowsDocker ? dockerApprovalMode : nil)
     }
 
     private var dockerApprovalMode: NativeAgentApprovalMode {
@@ -894,8 +943,13 @@ final class NativeAgentWorkspaceAccessStore {
         return result.isEmpty ? "Selected project" : result
     }
 
-    func resolveReview(id: UUID? = nil, approved: Bool) {
-        guard id == nil || pendingReview?.id == id || pendingCommandReview?.id == id || pendingExternalActionReview?.id == id else { return }
+    func resolveReview(id: UUID? = nil, approved: Bool, linkedPhoneAuthorized: Bool = false) {
+        let pendingID = pendingReview?.id ?? pendingCommandReview?.id ?? pendingExternalActionReview?.id
+        guard id == nil || id == pendingID else { return }
+        if let phone = linkedPhoneReview, let id {
+            guard phone.isCurrent() else { finishReview(approved: false); return }
+            guard linkedPhoneAuthorized || phone.decideLocally(id, approved) else { return }
+        }
         guard let live = durableReview else { finishReview(approved: approved); return }
         // Scope revocation and dismissal remain immediate while a decision write is suspended.
         if !approved && (id == nil || live.decisionReserved) { finishReview(approved: false); return }
@@ -939,12 +993,14 @@ final class NativeAgentWorkspaceAccessStore {
         let continuation = approvalContinuation
         let durableContinuation = durableApprovalContinuation
         let selected = hunkChoice
+        let id = pendingReview?.id ?? pendingCommandReview?.id ?? pendingExternalActionReview?.id
         hunkChoice = nil; hunkTimeout?.cancel(); hunkTimeout = nil; pendingHunkPlan = nil
         durableReview?.timeout?.cancel(); durableReview = nil; isSavingReviewDecision = false
         approvalContinuation = nil; durableApprovalContinuation = nil; reviewPublication = nil; pendingReview = nil; pendingCommandReview = nil; pendingExternalActionReview = nil
         continuation?.resume(returning: approved)
         durableContinuation?.resume(returning: durableResult ?? (approved ? .accepted : .cancelled))
         selected?.resume(returning: hunkResult)
+        if let id { linkedPhoneReview?.event(.approvalEnded(id, approved)) }
     }
 
     private func cancelReview(id: UUID) {
@@ -1049,7 +1105,8 @@ final class NativeAgentWorkspaceAccessStore {
                                      epoch captured: UUID,
                                      isCurrent: @escaping @MainActor @Sendable () -> Bool) async -> NativeWorkspaceToolResult {
         guard reviewOperationID == nil, pendingReview == nil, pendingCommandReview == nil, pendingExternalActionReview == nil,
-              !isApplying, allowsCommands, dockerHost === host, let selected = selection, let fence = context.publicationFence else {
+              !isApplying, allowsCommands, dockerHost === host, let selected = selection, let fence = context.publicationFence,
+              isCurrent(), linkedPhoneReview == nil || allowsDirectFullAccess else {
             return .init(success: false, output: "External Docker actions are unavailable or another operation is awaiting review.")
         }
         let operationID = UUID(); reviewOperationID = operationID
@@ -1084,8 +1141,8 @@ final class NativeAgentWorkspaceAccessStore {
                         guard !Task.isCancelled, epoch == captured, chatApprovalRevision == policyRevision, isCurrent()
                         else { continuation.resume(returning: false); return }
                         reviewPublication = (prepared.id, fence)
-                        pendingExternalActionReview = prepared
                         approvalContinuation = continuation
+                        pendingExternalActionReview = prepared
                     }
                 } onCancel: {
                     Task { @MainActor [weak self] in self?.cancelReview(id: prepared.id) }
@@ -1163,7 +1220,7 @@ final class NativeAgentWorkspaceAccessStore {
                                 isCurrent: @escaping @MainActor @Sendable () -> Bool) async -> NativeWorkspaceToolResult {
         guard reviewOperationID == nil, pendingReview == nil, pendingCommandReview == nil, pendingExternalActionReview == nil, !isApplying, allowsCommands,
               commandHost === host, let selected = selection,
-              let fence = context.publicationFence,
+              let fence = context.publicationFence, isCurrent(),
               commandEditorControls != nil || acquireCommandLease != nil else {
             return .init(success: false, output: "Reviewed commands are unavailable or another operation is awaiting review.")
         }
@@ -1174,8 +1231,8 @@ final class NativeAgentWorkspaceAccessStore {
         let mode = approvalMode
         // A matching canonical confirmation restores the same mode as the
         // explicit picker. The binding rechecks that proof before admission.
-        let actionMode = mode
         let useFullAccess = allowsDirectFullAccess
+        let scopedPhoneRun = linkedPhoneReview != nil && !useFullAccess
         defer { if reviewOperationID == operationID { reviewOperationID = nil } }
         var review: NativeAgentCommandReview?
         var executionStarted = false
@@ -1193,9 +1250,13 @@ final class NativeAgentWorkspaceAccessStore {
             review = prepared
             try Task.checkCancellation()
             guard epoch == captured, commandHost === host, isCurrent() else { throw NativeRuntimeError.cancelled }
-            let sandboxVerified = (requiresApprovalForSession || useFullAccess)
+            let sandboxVerified = (!scopedPhoneRun && requiresApprovalForSession || useFullAccess)
                 ? false
                 : await host.verifyAutomaticSandbox(reviewID: prepared.id)
+            if scopedPhoneRun && (!sandboxVerified || prepared.networkRequest != nil || prepared.shellNetwork != nil ||
+                                  prepared.gitCommitMessage != nil || prepared.initializesGitRepository) {
+                throw NativeAgentCommandFailure.unavailable
+            }
             try Task.checkCancellation()
             guard epoch == captured, commandHost === host, selection == selected,
                   chatApprovalRevision == policyRevision, approvalMode == mode, isCurrent(),
@@ -1209,7 +1270,7 @@ final class NativeAgentWorkspaceAccessStore {
             prepared.tabBlockers = try editorControls?.blockers(selected, editorScope) ?? []
             review = prepared
             let required = requiresApprovalForSession || prepared.requiresApproval(
-                mode: actionMode,
+                mode: mode,
                 sandboxVerified: sandboxVerified
             )
             // Repository creation is a typed metadata publication, not a
@@ -1224,7 +1285,7 @@ final class NativeAgentWorkspaceAccessStore {
                 guard prepared.nodeRuntime == nil || prepared.nodeRuntime?.observation != nil else {
                     throw NativeAgentCommandFailure.unavailable
                 }
-                let reviewMode: NativeAgentApprovalMode = (actionMode == .fullAccess && prepared.nodeRuntime == nil) ? .askForApproval : actionMode
+                let reviewMode: NativeAgentApprovalMode = (mode == .fullAccess && prepared.nodeRuntime == nil) ? .askForApproval : mode
                 durableRequest = try .init(id: prepared.id, selection: selected, sessionEpoch: captured,
                     action: .init(toolName: call.toolName, relativePath: prepared.workingDirectory,
                         command: .init(observedUTF8: prepared.command), timeoutSeconds: prepared.timeoutSeconds,
@@ -1258,7 +1319,8 @@ final class NativeAgentWorkspaceAccessStore {
                         guard !Task.isCancelled, epoch == captured, chatApprovalRevision == policyRevision, isCurrent()
                         else { continuation.resume(returning: false); return }
                         reviewPublication = (offered.id, fence)
-                        pendingCommandReview = offered; approvalContinuation = continuation
+                        approvalContinuation = continuation
+                        pendingCommandReview = offered
                     }
                 } onCancel: {
                     Task { @MainActor [weak self] in self?.cancelReview(id: offered.id) }
@@ -1283,8 +1345,8 @@ final class NativeAgentWorkspaceAccessStore {
                         guard prepared.nodeRuntime == nil || prepared.nodeRuntime?.observation != nil else {
                             throw NativeAgentCommandFailure.unavailable
                         }
-                        let reviewMode: NativeAgentApprovalMode = (actionMode == .fullAccess && prepared.nodeRuntime == nil)
-                            ? .askForApproval : actionMode
+                        let reviewMode: NativeAgentApprovalMode = (mode == .fullAccess && prepared.nodeRuntime == nil)
+                            ? .askForApproval : mode
                         durableRequest = try .init(id: prepared.id, selection: selected, sessionEpoch: captured,
                             action: .init(toolName: call.toolName, relativePath: prepared.workingDirectory,
                                 command: .init(observedUTF8: prepared.command), timeoutSeconds: prepared.timeoutSeconds,
@@ -1308,8 +1370,8 @@ final class NativeAgentWorkspaceAccessStore {
                                     continuation.resume(returning: false); return
                                 }
                                 reviewPublication = (lateOffer.id, fence)
-                                pendingCommandReview = lateOffer
                                 approvalContinuation = continuation
+                                pendingCommandReview = lateOffer
                             }
                         } onCancel: {
                             Task { @MainActor [weak self] in self?.cancelReview(id: lateOffer.id) }
@@ -1526,7 +1588,7 @@ final class NativeAgentWorkspaceAccessStore {
                                  context: NativeWorkspaceToolExecutionContext, epoch captured: UUID,
                                  isCurrent: @escaping @MainActor @Sendable () -> Bool) async -> NativeWorkspaceToolResult {
         guard reviewOperationID == nil, pendingReview == nil, pendingCommandReview == nil, pendingExternalActionReview == nil, !isApplying, allowsEditing, let selected = selection,
-              let fence = context.publicationFence, let acquireMutationLease else {
+              let fence = context.publicationFence, let acquireMutationLease, isCurrent() else {
             return .init(success: false, output: "Reviewed file editing is unavailable or another edit is awaiting review.")
         }
         let operationID = UUID(); reviewOperationID = operationID
@@ -1545,6 +1607,9 @@ final class NativeAgentWorkspaceAccessStore {
                     isCurrent() && fence.authorize(grantID: host.grantID) && ContinuousClock.now < reviewDeadline
             }
             let paths = [call.arguments.path] + (call.arguments.destination.map { [$0] } ?? [])
+            if linkedPhoneReview != nil, !allowOutside, paths.contains(where: { $0.hasPrefix("/") }) {
+                return .init(success: false, output: "Linked phones can only edit relative paths inside the granted project.")
+            }
             let reviewPaths = paths.map { path in path.hasPrefix("/") ? path : host.rootURL.appendingPathComponent(path).path }
             let outsideAuthority: NativeAgentOutsideMutationAuthority?
             if !allowOutside, paths.contains(where: { $0.hasPrefix("/") }) {
@@ -1583,7 +1648,7 @@ final class NativeAgentWorkspaceAccessStore {
                 approvalOpen = true
             }
             var rejection = false
-            if required, initial.operation == .replaceFile,
+            if required, linkedPhoneReview == nil, initial.operation == .replaceFile,
                let plan = try await host.mutationHunkPlan(reviewID: initial.id), plan.hunks.count > 1 {
                 let choice = await awaitHunkChoice(plan, for: initial, fence: fence, deadline: reviewDeadline, isCurrent: { [weak self] in
                     guard let self else { return false }
@@ -1638,7 +1703,8 @@ final class NativeAgentWorkspaceAccessStore {
                         guard !Task.isCancelled, epoch == captured, chatApprovalRevision == policyRevision, isCurrent()
                         else { continuation.resume(returning: false); return }
                         reviewPublication = (prepared.id, fence)
-                        pendingReview = prepared; approvalContinuation = continuation
+                        approvalContinuation = continuation
+                        pendingReview = prepared
                     }
                 } onCancel: {
                     Task { @MainActor [weak self] in self?.cancelReview(id: prepared.id) }

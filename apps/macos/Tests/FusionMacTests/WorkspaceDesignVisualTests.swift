@@ -26,7 +26,8 @@ import XCTest
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/FusionMac/Views/WorkspaceChatControls.swift"), encoding: .utf8)
 
-        XCTAssertTrue(title.contains("Text(workspaceContextTitle)"), "The titlebar context must be static text")
+        XCTAssertTrue(title.contains("let title = workspaceContextTitle") && title.contains("Text(title)"),
+                      "The titlebar context must be static text")
         XCTAssertFalse(navigation.contains("WorkspaceChatActions("), "The context title must not open a menu")
         XCTAssertFalse(primaryActions.contains("WorkspaceChatModelPicker("), "The model picker belongs in the composer")
         XCTAssertTrue(primaryActions.contains("WorkspaceChatActions("), "Keep the more menu mounted for its history sheet")
@@ -46,7 +47,8 @@ import XCTest
         let title = try XCTUnwrap(source.components(separatedBy: "private var workspaceNavigationTitle: some View").last?
             .components(separatedBy: "@ToolbarContentBuilder").first)
         let icon = try XCTUnwrap(title.range(of: "Image(systemName: \"folder\")"))
-        let chat = try XCTUnwrap(title.range(of: "Text(workspaceContextTitle)"))
+        XCTAssertTrue(title.contains("let title = workspaceContextTitle"))
+        let chat = try XCTUnwrap(title.range(of: "Text(title)"))
 
         XCTAssertTrue(source.contains("workspace.projects?.selection?.displayName ?? \"No project\""))
         XCTAssertTrue(source.contains("workspace.associatedProject(for: paneID)?.displayName ?? \"No project\""))
@@ -64,7 +66,7 @@ import XCTest
         XCTAssertTrue(toolbar.contains("if #available(macOS 26.0, *)"))
         XCTAssertTrue(toolbar.contains(".sharedBackgroundVisibility(.hidden)"))
         XCTAssertTrue(source.contains(".accessibilityIdentifier(\"workspace.titlebar.context\")"))
-        XCTAssertTrue(source.contains(".accessibilityValue(workspaceContextTitle)"))
+        XCTAssertTrue(source.contains(".accessibilityValue(Text(verbatim: title))"))
         XCTAssertFalse(title.contains("Button("))
         XCTAssertFalse(title.contains("Menu("))
         XCTAssertFalse(title.contains("chevron"))

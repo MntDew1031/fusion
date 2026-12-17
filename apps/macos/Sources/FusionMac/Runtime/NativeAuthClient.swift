@@ -159,6 +159,7 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         var payload: [String: Any] = [
             "protocolVersion": 1, "state": attempt.state, "codeChallenge": attempt.codeChallenge, "codeChallengeMethod": "S256"
         ]
+        if attempt.consentScopes.contains(.deviceLink) { payload["client"] = "macos" }
         if let scope = attempt.consentScope { payload["scope"] = scope.rawValue }
         else if !attempt.consentScopes.isEmpty { payload["scopes"] = attempt.consentScopes.map(\.rawValue).sorted() }
         let data = try await request(issuer: attempt.issuer, path: "/api/native/v1/auth/start", method: "POST", body: payload)
@@ -217,7 +218,16 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
               authentication["method"] as? String == "browser-pkce-broker",
               let refresh = authentication["refreshSupported"] as? NSNumber, CFGetTypeID(refresh) == CFBooleanGetTypeID()
         else { throw NativeIdentityError.invalidProtocol }
-        return try NativeCapabilityDescriptor(issuer: issuer, capabilities: decodeCapabilities(object).identity, refreshSupported: refresh.boolValue)
+        guard let raw = object["capabilities"] as? [String], Set(raw).count == raw.count else {
+            throw NativeIdentityError.invalidProtocol
+        }
+        // Discovery is additive. Only the verified session response can grant a service.
+        let identity = raw.compactMap(NativeCapability.init(rawValue:))
+        guard Set(NativeCapability.allCases).isSubset(of: identity) else {
+            throw NativeIdentityError.invalidProtocol
+        }
+        return NativeCapabilityDescriptor(issuer: issuer, capabilities: identity, refreshSupported: refresh.boolValue,
+                                          advertisesDeviceLink: raw.contains(NativeSession.deviceLinkCapability))
     }
 
     private func request(issuer: NativeIssuer, path: String, method: String, body: [String: Any]? = nil,
@@ -331,7 +341,9 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         }
         let scopes = raw.compactMap(NativeHostedConsentScope.init(rawValue:))
         guard (allowScope || scopes.isEmpty),
-              scopes.count <= 1 || Set(scopes) == [.chatSync, .vaultSync] else { throw NativeIdentityError.invalidProtocol }
+              scopes.count <= 1 || Set(scopes).isSubset(of: [.chatSync, .vaultSync, .deviceLink]) else {
+            throw NativeIdentityError.invalidProtocol
+        }
         let identity = raw.filter { NativeHostedConsentScope(rawValue: $0) == nil }
         let values = identity.compactMap(NativeCapability.init(rawValue:))
         guard Set(NativeCapability.allCases).isSubset(of: values) else { throw NativeIdentityError.invalidProtocol }

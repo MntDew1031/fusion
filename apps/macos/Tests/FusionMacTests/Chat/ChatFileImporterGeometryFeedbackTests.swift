@@ -246,6 +246,9 @@ final class ChatFileImporterGeometryFeedbackTests: XCTestCase {
                 $0.contentView.bounds.width * $0.contentView.bounds.height <
                     $1.contentView.bounds.width * $1.contentView.bounds.height
             }))
+            // Per-view fixture; never changes the system preference. Matches the 17 pt legacy scrollbar budget.
+            transcriptScrollView.scrollerStyle = .legacy
+            hosting.layoutSubtreeIfNeeded()
             let verticalViewport = transcriptScrollView.contentView.bounds.width
             let transcriptContentWidth = verticalViewport - 2 * Spectrum.Space.lg
             let overflowingHorizontal = scrollViews.filter { scrollView in

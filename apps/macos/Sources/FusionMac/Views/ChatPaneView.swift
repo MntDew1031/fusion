@@ -106,7 +106,14 @@ struct ChatPaneView: View {
 
     var body: some View {
         if let chat = workspace.chatStore(for: paneID) {
-            chatContent(chat)
+            VStack(spacing: 0) {
+                if let linkedPhones = workspace.linkedPhoneHost, let threadID = chat.selectedThreadID,
+                   let run = linkedPhones.visibleRuns.first(where: { $0.threadID == threadID }) {
+                    NativeLinkedPhoneRunBar(phoneName: run.phoneName) { linkedPhones.stopPhoneRun(threadID: threadID) }
+                        .padding(.horizontal, Spectrum.Space.sm)
+                }
+                chatContent(chat)
+            }
         } else {
             UnavailableFeatureView(
                 title: "Local chat runtime unavailable",

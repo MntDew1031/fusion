@@ -19,6 +19,7 @@ struct WorkspaceRootView: View {
     @State private var installedUpdateNotice: String?
     @Environment(\.agentRunStopCoordinator) private var agentRunStop
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
+    @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
     private struct QuitRegistration {
         let windowID: UUID
         let id: UUID
@@ -86,7 +87,9 @@ struct WorkspaceRootView: View {
     }
 
     var body: some View {
-        let reviewAccess = workspace.agentAccess
+        let reviewWorkspace = !workspace.hasScheduledAgentReview
+            ? settingsRouter?.phoneReviewWorkspace(in: workspace) ?? workspace : workspace
+        let reviewAccess = reviewWorkspace.agentAccess
         let reviewID = reviewAccess.pendingReview?.id
             ?? reviewAccess.pendingCommandReview?.id
             ?? reviewAccess.pendingExternalActionReview?.id
@@ -133,6 +136,23 @@ struct WorkspaceRootView: View {
                     }
                 }
                 presentationNoticeBanner
+                if let notice = linkedPhones?.runAdmissionNotice,
+                   settingsRouter?.activeWorkspaceID == ObjectIdentifier(workspace) {
+                    NativeDismissibleNoticeStrip(identity: "linked-phone-admission:\(notice)") {
+                        Text(notice).font(.callout).foregroundStyle(Spectrum.warning).padding(10)
+                    }
+                }
+                if let pendingThread = settingsRouter?.pendingPhoneReview(in: workspace) {
+                    NativeDismissibleNoticeStrip(identity: "linked-phone-review:\(pendingThread.uuidString)") {
+                        HStack {
+                            Label("A linked phone is waiting for approval.", systemImage: "hand.raised")
+                            Spacer()
+                            Button("Open chat") { workspace.selectChat(threadID: pendingThread) }
+                        }
+                        .font(.callout)
+                        .padding(10)
+                    }
+                }
                 FusionMotionPresence(isPresented: chatStorageIsLow && workspace.destination == .chat) {
                     if chatStorageIsLow, workspace.destination == .chat {
                         NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
@@ -277,7 +297,7 @@ struct WorkspaceRootView: View {
             if let review = reviewAccess.pendingReview {
                 NativeAgentMutationReviewView(review: review, decide: { approved in
                     reviewAccess.resolveReview(id: review.id, approved: approved)
-                }, stop: { workspace.stopAgentReview(id: review.id) },
+                }, stop: { reviewWorkspace.stopAgentReview(id: review.id) },
                    isSavingDecision: reviewAccess.isSavingReviewDecision,
                    hunkPlan: reviewAccess.pendingHunkPlan,
                    onChooseHunks: { reviewAccess.resolveHunkReview(id: review.id, hunkIDs: $0) },
@@ -286,12 +306,12 @@ struct WorkspaceRootView: View {
                 NativeAgentCommandReviewView(review: review, resolve: { approved in
                     guard reviewAccess.pendingCommandReview?.id == review.id else { return }
                     reviewAccess.resolveReview(id: review.id, approved: approved)
-                }, stop: { workspace.stopAgentReview(id: review.id) },
+                }, stop: { reviewWorkspace.stopAgentReview(id: review.id) },
                    isSavingDecision: reviewAccess.isSavingReviewDecision)
             } else if let review = reviewAccess.pendingExternalActionReview {
                 NativeAgentExternalActionReviewView(review: review, resolve: { approved in
                     reviewAccess.resolveReview(id: review.id, approved: approved)
-                }, stop: { workspace.stopAgentReview(id: review.id) })
+                }, stop: { reviewWorkspace.stopAgentReview(id: review.id) })
             } else if let request = workspace.browserTransferReviews.pending {
                 NativeBrowserTransferReviewView(request: request, resolve: { approved in
                     workspace.browserTransferReviews.resolve(id: request.id, approved: approved)
@@ -377,6 +397,9 @@ struct WorkspaceRootView: View {
             }
         }
         .task { await configureNativeWorkspace() }
+        .onChange(of: workspace.projects?.remembered.map { "\($0.id.rawValue):\($0.revision)" }) { _, _ in
+            if let linkedPhones { Task { await linkedPhones.refreshProjects() } }
+        }
         .task {
             while !Task.isCancelled {
                 let isLow = await deviceServices.chatStorageSpaceIsLow()
@@ -458,29 +481,8 @@ struct WorkspaceRootView: View {
     @MainActor
     private func configureNativeWorkspace() async {
         guard !workspace.isClosed, !Task.isCancelled else { return }
-        let acquireMutationLease: @MainActor (ProjectSelectionContext, NativeAgentMutationReview) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection, review in
-            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
-            return try projectServices.acquireAgentMutation(selection: selection, review: review)
-        }
-        let acquireCommandLease: @MainActor (ProjectSelectionContext) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection in
-            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
-            return try projectServices.acquireAgentCommand(selection: selection)
-        }
-        let commandEditors = NativeAgentCommandEditorControls(
-            blockers: { [weak projectServices] selection, scope in
-                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
-                return try projectServices.agentCommandTabBlockers(selection: selection, scope: scope)
-            },
-            closeTabs: { [weak projectServices] selection, scope, tabs, isCurrent in
-                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
-                try await projectServices.closeAgentCommandTabs(selection: selection, scope: scope,
-                    expected: tabs, isCurrent: isCurrent)
-            },
-            acquire: { [weak projectServices] selection, scope in
-                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
-                return try projectServices.acquireChatAgentCommand(selection: selection, scope: scope)
-            })
-        workspace.configureAgentLeases(mutation: acquireMutationLease, command: acquireCommandLease, commandEditors: commandEditors)
+        workspace.linkedPhoneHost = linkedPhones
+        workspace.configureAgentLeases(projectServices: projectServices)
         workspace.bindChatModels(chatModels, local: modelConnections, codex: codex, claude: claude, chatGPT: chatGPTConnections)
         if let id = admittedLegacyRegistration { try? chatModels.promoteManagedCodexChoices(to: id) }
         // Local projects, history and native quit ownership must be ready before

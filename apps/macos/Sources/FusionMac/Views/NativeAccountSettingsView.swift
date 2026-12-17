@@ -1,12 +1,13 @@
 import FusionCore
 import AppKit
 import SwiftUI
-
+#if !FUSION_QA_DEVICE_LINK
 struct NativeAccountSettingsView: View {
     @Environment(NativeConnectionStore.self) private var connection
     @Environment(NativeDeviceServices.self) private var deviceServices: NativeDeviceServices?
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
+    @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
     @State private var serverDraft: String?
     @State private var showsServerSwitch = false
     @State private var removal = NativeAccountRemovalState()
@@ -87,6 +88,10 @@ struct NativeAccountSettingsView: View {
             if let chatSync, connection.connected != nil || chatSync.signInAgainIssuer != nil {
                 NativeAccountSyncSection(connection: connection, chatSync: chatSync, vaultSync: vaultSync,
                                          library: deviceServices?.chats)
+            }
+
+            if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true {
+                NativeLinkedPhonesSettingsView(host: linkedPhones)
             }
 
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {
@@ -316,3 +321,4 @@ struct NativeAccountRemovalState {
     }
     mutating func cancel() { pending = nil; isPresented = false }
 }
+#endif

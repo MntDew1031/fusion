@@ -1,0 +1,476 @@
+import CryptoKit
+import Foundation
+import Security
+
+struct NativeDeviceLinkMaterial: Codable, Equatable, Sendable {
+    let origin: String
+    let accountBinding: String
+    let linkId: String
+    let localPublicKey: String
+    let peerPublicKey: String
+    let sendKey: Data
+    let receiveKey: Data
+}
+
+enum NativeDeviceLinkCrypto {
+    static let domain = "fusion-device-link-v1"
+
+    static func base64url(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func decodeBase64url(_ value: String, expectedLength: Int? = nil, limit: Int = 72 * 1024) throws -> Data {
+        guard !value.isEmpty, value.utf8.count <= ((expectedLength ?? limit) * 4 + 2) / 3,
+              value.utf8.allSatisfy(NativeDeviceLinkWire.isURLByte), value.utf8.count % 4 != 1 else {
+            throw NativeDeviceLinkWireError.invalidEnvelope
+        }
+        let restored = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let padding = (4 - restored.utf8.count % 4) % 4
+        guard let bytes = Data(base64Encoded: restored + String(repeating: "=", count: padding)),
+              expectedLength.map({ bytes.count == $0 }) ?? (bytes.count <= limit), base64url(bytes) == value else {
+            throw NativeDeviceLinkWireError.invalidEnvelope
+        }
+        return bytes
+    }
+
+    static func accountBinding(issuer: String, ownerID: String) -> String {
+        "fdla1_" + base64url(hash(Data("fusion-device-link-account-v1\0\(issuer)\0\(ownerID)".utf8)))
+    }
+
+    static func validate(origin: String, accountBinding: String, offerId: String) throws {
+        guard origin.utf8.count <= 500, origin.utf8.allSatisfy({ $0 > 32 && $0 < 127 }),
+              let parts = URLComponents(string: origin), let scheme = parts.scheme,
+              let rawHost = parts.host, !rawHost.isEmpty, parts.user == nil, parts.password == nil,
+              parts.path.isEmpty, parts.query == nil, parts.fragment == nil else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        let lowerHost = rawHost.lowercased()
+        let host = lowerHost.contains(":") && !lowerHost.hasPrefix("[") ? "[\(lowerHost)]" : lowerHost
+        let loopback = ["localhost", "127.0.0.1", "[::1]"].contains(host)
+        guard scheme == "https" || (scheme == "http" && loopback),
+              parts.port.map({ (1...65535).contains($0) }) ?? true else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        let defaultPort = scheme == "https" ? 443 : 80
+        let port = parts.port == defaultPort ? "" : parts.port.map { ":\($0)" } ?? ""
+        guard origin == "\(scheme)://\(host)\(port)", accountBinding.hasPrefix("fdla1_") else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        _ = try decodeBase64url(String(accountBinding.dropFirst(6)), expectedLength: 32)
+        _ = try decodeBase64url(offerId, expectedLength: 24)
+    }
+
+    static func randomBytes(count: Int) throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        return Data(bytes)
+    }
+
+    static func framed(_ fields: [Data]) -> Data {
+        var output = Data()
+        for bytes in fields {
+            var length = UInt32(bytes.count).bigEndian
+            withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }
+            output.append(bytes)
+        }
+        return output
+    }
+
+    static func utf8(_ value: String) -> Data { Data(value.utf8) }
+
+    static func hash(_ value: Data) -> Data { Data(SHA256.hash(data: value)) }
+
+    static func transcript(mode: String, origin: String, accountBinding: String, offerId: String,
+                           deviceKey: Data, phoneKey: Data, typedFields: [Data] = []) -> Data {
+        framed([domain, mode, origin, accountBinding, offerId].map(utf8)
+               + [deviceKey, phoneKey] + typedFields)
+    }
+
+    static func typedCommitment(origin: String, accountBinding: String, offerId: String,
+                                phoneKey: Data, phoneNonce: Data) -> Data {
+        hash(framed([domain, "typed-commit", origin, accountBinding, offerId].map(utf8) + [phoneKey, phoneNonce]))
+    }
+
+    static func root(identity: Curve25519.KeyAgreement.PrivateKey, phoneKey: Data,
+                     transcript: Data, qrSecret: Data?) throws -> SymmetricKey {
+        let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: phoneKey)
+        let agreement = try identity.sharedSecretFromKeyAgreement(with: peer)
+        guard agreement.withUnsafeBytes({ !$0.allSatisfy({ $0 == 0 }) }) else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        let salt = qrSecret.map { Data(HMAC<SHA256>.authenticationCode(for: transcript, using: SymmetricKey(data: $0))) }
+            ?? hash(transcript)
+        return agreement.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt,
+                                                sharedInfo: framed([domain, "pairing-root"].map(utf8)),
+                                                outputByteCount: 32)
+    }
+
+    static func key(root: SymmetricKey, transcript: Data, role: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: root, salt: hash(transcript),
+                              info: framed([domain, role].map(utf8)), outputByteCount: 32)
+    }
+
+    static func proof(root: SymmetricKey, transcript: Data, role: String) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: framed([utf8(domain), utf8(role), transcript]),
+                                             using: key(root: root, transcript: transcript, role: role)))
+    }
+
+    static func verify(_ mac: Data, root: SymmetricKey, transcript: Data, role: String) -> Bool {
+        HMAC<SHA256>.isValidAuthenticationCode(mac, authenticating: framed([utf8(domain), utf8(role), transcript]),
+                                              using: key(root: root, transcript: transcript, role: role))
+    }
+
+    static func equalCode(_ received: Data, _ expected: Data, root: SymmetricKey) -> Bool {
+        let verifier = HMAC<SHA256>.authenticationCode(for: expected, using: root)
+        return HMAC<SHA256>.isValidAuthenticationCode(verifier, authenticating: received, using: root)
+    }
+
+    static func comparisonWords(_ transcript: Data) -> [String] {
+        let prefixes = "amber azure brisk bronze calm cedar coral crisp dawn deep dusk fair fern frost gold green ivory jade lake light lilac lime lunar mist navy oak pale pine plum rose ruby silver".split(separator: " ")
+        let nouns = "acorn apple arch badger bay beach birch bird brook cloud crane dune eagle elm field finch fox grove hare hill iris kite leaf moon moss otter owl pear reed rock seal star".split(separator: " ")
+        let bits = hash(transcript).prefix(5).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        return [30, 20, 10, 0].map { shift in
+            let index = Int((bits >> shift) & 1023)
+            return String(prefixes[index >> 5]) + String(nouns[index & 31])
+        }
+    }
+}
+
+enum NativeDeviceLinkEnvelope {
+    enum Opened: Equatable, Sendable {
+        case message(NativeDeviceLinkBody)
+        case stale
+    }
+
+    static func seal(_ body: NativeDeviceLinkBody, counter: UInt64, timestamp: Int64,
+                     material: NativeDeviceLinkMaterial) throws -> String {
+        guard counter > 0 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        try NativeDeviceLinkWire.requireTimestamp(timestamp)
+        try validate(material)
+        let plaintext = try Data("{\"counter\":\"\(counter)\",\"timestamp\":\(timestamp),\"body\":\(body.json())}".utf8)
+        let sealed = try ChaChaPoly.seal(plaintext, using: SymmetricKey(data: material.sendKey),
+                                         nonce: nonce(counter), authenticating: associatedData(material, sending: true))
+        return NativeDeviceLinkCrypto.base64url(sealed.ciphertext + sealed.tag)
+    }
+
+    /// A stale authenticated frame occupies its counter but yields no message.
+    /// The caller persists that counter before ACK or permitting a side effect.
+    static func open(_ frame: String, expectedCounter: UInt64, now: Int64,
+                     material: NativeDeviceLinkMaterial) throws -> Opened {
+        do {
+            guard expectedCounter > 0 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            try NativeDeviceLinkWire.requireTimestamp(now)
+            try validate(material)
+            let bytes = try NativeDeviceLinkCrypto.decodeBase64url(frame)
+            guard bytes.count > 16 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            let sealed = try ChaChaPoly.SealedBox(nonce: nonce(expectedCounter),
+                                                  ciphertext: bytes.dropLast(16), tag: bytes.suffix(16))
+            let plaintext = try ChaChaPoly.open(sealed, using: SymmetricKey(data: material.receiveKey),
+                                                authenticating: associatedData(material, sending: false))
+            let object = try NativeDeviceLinkWire.parseObject(plaintext)
+            try NativeDeviceLinkWire.requireKeys(object, ["counter", "timestamp", "body"])
+            guard (object["counter"] as? String) == String(expectedCounter) else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            let timestamp = try NativeDeviceLinkWire.timestamp(object["timestamp"])
+            let body = try NativeDeviceLinkBody.parse(object["body"])
+            let age = now - timestamp
+            return age > 120_000 || age < -30_000 ? .stale : .message(body)
+        } catch {
+            throw NativeDeviceLinkWireError.invalidEnvelope
+        }
+    }
+
+    private static func validate(_ material: NativeDeviceLinkMaterial) throws {
+        guard material.sendKey.count == 32, material.receiveKey.count == 32,
+              material.sendKey != material.receiveKey else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        try NativeDeviceLinkCrypto.validate(origin: material.origin, accountBinding: material.accountBinding,
+                                            offerId: material.linkId)
+        _ = try NativeDeviceLinkCrypto.decodeBase64url(material.localPublicKey, expectedLength: 32)
+        _ = try NativeDeviceLinkCrypto.decodeBase64url(material.peerPublicKey, expectedLength: 32)
+    }
+
+    private static func nonce(_ counter: UInt64) throws -> ChaChaPoly.Nonce {
+        var value = counter.bigEndian
+        var bytes = Data(repeating: 0, count: 4)
+        withUnsafeBytes(of: &value) { bytes.append(contentsOf: $0) }
+        return try ChaChaPoly.Nonce(data: bytes)
+    }
+
+    private static func associatedData(_ material: NativeDeviceLinkMaterial, sending: Bool) -> Data {
+        let keys = sending ? [material.localPublicKey, material.peerPublicKey] : [material.peerPublicKey, material.localPublicKey]
+        let fields = ["fusion-device-link-envelope-v1", material.origin, material.accountBinding, material.linkId] + keys
+        return Data(("[" + fields.map(NativeDeviceLinkWire.quoted).joined(separator: ",") + "]").utf8)
+    }
+}
+
+@MainActor final class NativeDeviceLinkPairing {
+    struct Display: Equatable, Sendable {
+        let qrPayload: String
+        let code: String
+        let offerId: String
+        let expiresAt: Int64
+    }
+
+    enum Step: Equatable, Sendable {
+        case send(frame: String)
+        case words([String])
+        case completed(frame: String, material: NativeDeviceLinkMaterial)
+        case waiting
+    }
+
+    private struct Offer {
+        let origin: String
+        let accountBinding: String
+        let id: String
+        let expiresAt: Int64
+    }
+
+    private struct Comparison {
+        let phoneKey: String
+        let transcript: Data
+        let root: SymmetricKey
+        var localApproved = false
+        var phoneApproved = false
+    }
+
+    private enum State {
+        case offered(qrSecret: Data, code: Data)
+        case committed(code: Data, commitment: Data, deviceNonce: Data)
+        case comparing(code: Data, comparison: Comparison)
+
+        var admitted: Bool {
+            switch self {
+            case .offered: false
+            case .committed, .comparing: true
+            }
+        }
+    }
+
+    private let identity: Curve25519.KeyAgreement.PrivateKey
+    private let sample: (Int) throws -> Data
+    private var offer: Offer?
+    private var state: State?
+    private var issuedIDs: Set<String> = []
+    private(set) var failureCount = 0
+
+    var activeOfferID: String? { offer?.id }
+    var hasAdmittedAttempt: Bool { state?.admitted == true }
+    var isLocked: Bool { failureCount >= 5 }
+
+    nonisolated static func newIdentity() -> Data { Curve25519.KeyAgreement.PrivateKey().rawRepresentation }
+
+    init(identity: Data, randomBytes: @escaping (Int) throws -> Data = NativeDeviceLinkCrypto.randomBytes) throws {
+        self.identity = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: identity)
+        self.sample = randomBytes
+    }
+
+    func begin(origin: String, accountBinding: String, offerId: String, expiresAt: Int64, now: Int64) throws -> Display {
+        try NativeDeviceLinkCrypto.validate(origin: origin, accountBinding: accountBinding, offerId: offerId)
+        try NativeDeviceLinkWire.requireTimestamp(now)
+        try NativeDeviceLinkWire.requireTimestamp(expiresAt)
+        let deadline = min(expiresAt, now + 300_000)
+        guard state == nil, !isLocked, deadline > now, !issuedIDs.contains(offerId) else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        let qrSecret = try random(16)
+        let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
+        let code = try Data(random(6).map { alphabet[Int($0 & 31)] })
+        let qr = try JSONSerialization.data(withJSONObject: [
+            "version": 1, "mode": "qr", "origin": origin, "offerId": offerId,
+            "devicePublicKey": publicKey, "secret": NativeDeviceLinkCrypto.base64url(qrSecret)
+        ], options: [.sortedKeys, .withoutEscapingSlashes])
+        issuedIDs.insert(offerId)
+        offer = Offer(origin: origin, accountBinding: accountBinding, id: offerId, expiresAt: deadline)
+        state = .offered(qrSecret: qrSecret, code: code)
+        return Display(qrPayload: String(decoding: qr, as: UTF8.self), code: String(decoding: code, as: UTF8.self),
+                       offerId: offerId, expiresAt: deadline)
+    }
+
+    func receive(_ frame: String, offerId: String, now: Int64) throws -> Step {
+        guard let offer, let state, offer.id == offerId, !expire(now: now) else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        do {
+            let bytes = try NativeDeviceLinkCrypto.decodeBase64url(frame, limit: 4096)
+            let fields = try NativeDeviceLinkWire.parseObject(bytes)
+            guard fields["offerId"] as? String == offer.id else { throw NativeDeviceLinkWireError.invalidPairing }
+            switch state {
+            case .offered(let qrSecret, let code):
+                if fields["type"] as? String == "qr-phone-proof" {
+                    return try acceptQR(fields, offer: offer, secret: qrSecret)
+                }
+                try require(fields, type: "typed-commit", extras: ["commitment"])
+                let commitment = try decodedField("commitment", length: 32, in: fields)
+                let deviceNonce = try random(32)
+                self.state = .committed(code: code, commitment: commitment, deviceNonce: deviceNonce)
+                return try .send(frame: encode(type: "typed-frozen-key", offer: offer, fields: [
+                    "devicePublicKey": publicKey, "deviceNonce": NativeDeviceLinkCrypto.base64url(deviceNonce)
+                ]))
+            case .committed(let code, let commitment, let deviceNonce):
+                try require(fields, type: "typed-reveal", extras: ["phonePublicKey", "nonce"])
+                let peer = try decodedField("phonePublicKey", length: 32, in: fields)
+                let nonce = try decodedField("nonce", length: 32, in: fields)
+                let actual = NativeDeviceLinkCrypto.typedCommitment(origin: offer.origin,
+                    accountBinding: offer.accountBinding, offerId: offer.id, phoneKey: peer, phoneNonce: nonce)
+                guard commitment == actual else { throw NativeDeviceLinkWireError.invalidPairing }
+                let transcript = transcript(offer, mode: "typed", phoneKey: peer, typedFields: [nonce, commitment, deviceNonce])
+                let root = try NativeDeviceLinkCrypto.root(identity: identity, phoneKey: peer, transcript: transcript, qrSecret: nil)
+                let comparison = Comparison(phoneKey: NativeDeviceLinkCrypto.base64url(peer), transcript: transcript, root: root)
+                self.state = .comparing(code: code, comparison: comparison)
+                return .words(NativeDeviceLinkCrypto.comparisonWords(transcript))
+            case .comparing(let code, var comparison):
+                if fields["type"] as? String == "typed-phone-rejection" {
+                    try require(fields, type: "typed-phone-rejection", extras: ["mac"])
+                    let mac = try decodedField("mac", length: 32, in: fields)
+                    guard NativeDeviceLinkCrypto.verify(mac, root: comparison.root, transcript: comparison.transcript,
+                                                       role: "typed-phone-rejected") else {
+                        throw NativeDeviceLinkWireError.invalidPairing
+                    }
+                    throw NativeDeviceLinkWireError.invalidPairing
+                }
+                guard !comparison.phoneApproved else { throw NativeDeviceLinkWireError.invalidPairing }
+                try require(fields, type: "typed-phone-approval", extras: ["nonce", "ciphertext", "tag"])
+                let receivedCode = try openApproval(fields, comparison: comparison)
+                guard NativeDeviceLinkCrypto.equalCode(receivedCode, code, root: comparison.root) else {
+                    throw NativeDeviceLinkWireError.invalidPairing
+                }
+                comparison.phoneApproved = true
+                self.state = .comparing(code: code, comparison: comparison)
+                return try completeComparison(comparison, offer: offer)
+            }
+        } catch {
+            fail()
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+    }
+
+    func approveWords(now: Int64) throws -> Step {
+        guard let offer, case .comparing(let code, var comparison) = state, !comparison.localApproved,
+              !expire(now: now) else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        comparison.localApproved = true
+        state = .comparing(code: code, comparison: comparison)
+        do {
+            return try completeComparison(comparison, offer: offer)
+        } catch {
+            fail()
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+    }
+
+    func rejectWords(now: Int64) throws {
+        guard case .comparing = state, !expire(now: now) else { throw NativeDeviceLinkWireError.invalidPairing }
+        fail()
+    }
+
+    @discardableResult
+    func expire(now: Int64) -> Bool {
+        guard let offer, offer.expiresAt <= now else { return false }
+        cancel()
+        return true
+    }
+
+    func cancel() {
+        if state?.admitted == true { failureCount += 1 }
+        clear()
+    }
+
+    func resetFailures() {
+        clear()
+        failureCount = 0
+    }
+
+    private var publicKey: String { NativeDeviceLinkCrypto.base64url(identity.publicKey.rawRepresentation) }
+
+    private func acceptQR(_ fields: [String: Any], offer: Offer, secret: Data) throws -> Step {
+        try require(fields, type: "qr-phone-proof", extras: ["phonePublicKey", "mac"])
+        let peer = try decodedField("phonePublicKey", length: 32, in: fields)
+        let mac = try decodedField("mac", length: 32, in: fields)
+        let transcript = transcript(offer, mode: "qr", phoneKey: peer)
+        let root = try NativeDeviceLinkCrypto.root(identity: identity, phoneKey: peer, transcript: transcript, qrSecret: secret)
+        guard NativeDeviceLinkCrypto.verify(mac, root: root, transcript: transcript, role: "qr-phone-confirmation") else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+        return try complete(offer: offer, comparison: Comparison(phoneKey: NativeDeviceLinkCrypto.base64url(peer),
+                            transcript: transcript, root: root), proofType: "qr-device-proof", role: "qr-device-confirmation")
+    }
+
+    private func openApproval(_ fields: [String: Any], comparison: Comparison) throws -> Data {
+        let envelope = try ChaChaPoly.SealedBox(
+            nonce: ChaChaPoly.Nonce(data: decodedField("nonce", length: 12, in: fields)),
+            ciphertext: decodedField("ciphertext", length: 6, in: fields),
+            tag: decodedField("tag", length: 16, in: fields)
+        )
+        let key = NativeDeviceLinkCrypto.key(root: comparison.root, transcript: comparison.transcript,
+                                             role: "typed-phone-approval-aead")
+        let aad = NativeDeviceLinkCrypto.framed(
+            [NativeDeviceLinkCrypto.domain, "typed-phone-approval"].map(NativeDeviceLinkCrypto.utf8)
+            + [comparison.transcript])
+        return try ChaChaPoly.open(envelope, using: key, authenticating: aad)
+    }
+
+    private func completeComparison(_ comparison: Comparison, offer: Offer) throws -> Step {
+        guard comparison.localApproved, comparison.phoneApproved else { return .waiting }
+        return try complete(offer: offer, comparison: comparison, proofType: "typed-device-proof", role: "typed-device-approved")
+    }
+
+    private func complete(offer: Offer, comparison: Comparison, proofType: String, role: String) throws -> Step {
+        let mac = NativeDeviceLinkCrypto.proof(root: comparison.root, transcript: comparison.transcript, role: role)
+        let frame = try encode(type: proofType, offer: offer, fields: ["mac": NativeDeviceLinkCrypto.base64url(mac)])
+        func keyBytes(_ role: String) -> Data {
+            let key = NativeDeviceLinkCrypto.key(root: comparison.root, transcript: comparison.transcript, role: role)
+            return key.withUnsafeBytes { Data($0) }
+        }
+        let material = NativeDeviceLinkMaterial(origin: offer.origin, accountBinding: offer.accountBinding,
+                                               linkId: offer.id, localPublicKey: publicKey, peerPublicKey: comparison.phoneKey,
+                                               sendKey: keyBytes("device-to-phone"), receiveKey: keyBytes("phone-to-device"))
+        clear()
+        return .completed(frame: frame, material: material)
+    }
+
+    private func transcript(_ offer: Offer, mode: String, phoneKey: Data, typedFields: [Data] = []) -> Data {
+        NativeDeviceLinkCrypto.transcript(mode: mode, origin: offer.origin, accountBinding: offer.accountBinding,
+                                         offerId: offer.id, deviceKey: identity.publicKey.rawRepresentation,
+                                         phoneKey: phoneKey, typedFields: typedFields)
+    }
+
+    private func encode(type: String, offer: Offer, fields: [String: String]) throws -> String {
+        var message = fields
+        message["type"] = type
+        message["offerId"] = offer.id
+        return try NativeDeviceLinkCrypto.base64url(JSONSerialization.data(withJSONObject: message, options: [.sortedKeys]))
+    }
+
+    private func require(_ fields: [String: Any], type: String, extras: Set<String>) throws {
+        try NativeDeviceLinkWire.requireKeys(fields, extras.union(["type", "offerId"]))
+        guard fields["type"] as? String == type else { throw NativeDeviceLinkWireError.invalidPairing }
+    }
+
+    private func decodedField(_ field: String, length: Int, in fields: [String: Any]) throws -> Data {
+        guard let value = fields[field] as? String else { throw NativeDeviceLinkWireError.invalidPairing }
+        return try NativeDeviceLinkCrypto.decodeBase64url(value, expectedLength: length)
+    }
+
+    private func random(_ count: Int) throws -> Data {
+        let bytes = try sample(count)
+        guard bytes.count == count else { throw NativeDeviceLinkWireError.invalidPairing }
+        return bytes
+    }
+
+    private func fail() {
+        failureCount += 1
+        clear()
+    }
+
+    private func clear() {
+        offer = nil
+        state = nil
+    }
+}

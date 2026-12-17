@@ -100,13 +100,16 @@ public enum NativeHostedConsentScope: String, Sendable {
     case vaultSync = "vault-sync-v1"
     case share = "share-v1"
     case chatSync = "chat-sync-v1"
+    case deviceLink = "device-link-v1"
 
     static func validated(single: Self?, multiple: Set<Self>) throws -> Set<Self> {
         if let single {
             guard multiple.isEmpty else { throw NativeIdentityError.invalidResponse }
             return [single]
         }
-        guard multiple.count <= 1 || multiple == [.vaultSync, .chatSync] else { throw NativeIdentityError.invalidResponse }
+        guard multiple.count <= 1 || multiple.isSubset(of: [.vaultSync, .chatSync, .deviceLink]) else {
+            throw NativeIdentityError.invalidResponse
+        }
         return multiple
     }
 }
@@ -120,11 +123,13 @@ public struct NativeSession: Codable, Equatable, Sendable {
     public static let vaultSyncCapability = NativeHostedConsentScope.vaultSync.rawValue
     public static let shareCapability = NativeHostedConsentScope.share.rawValue
     public static let chatSyncCapability = NativeHostedConsentScope.chatSync.rawValue
+    public static let deviceLinkCapability = NativeHostedConsentScope.deviceLink.rawValue
     public fileprivate(set) var consentScopes: Set<NativeHostedConsentScope> = []
     public var consentScope: NativeHostedConsentScope? { consentScopes.count == 1 ? consentScopes.first : nil }
     public var hasVaultSyncConsent: Bool { consentScopes.contains(.vaultSync) }
     public var hasShareConsent: Bool { consentScopes.contains(.share) }
     public var hasChatSyncConsent: Bool { consentScopes.contains(.chatSync) }
+    public var hasDeviceLinkConsent: Bool { consentScopes.contains(.deviceLink) }
     private enum CodingKeys: String, CodingKey { case issuer, sessionId, account, expiresAt, capabilities }
     public var key: NativeAccountKey { NativeAccountKey(issuer: issuer, ownerId: account.ownerId) }
     public var credentialKey: NativeCredentialKey { NativeCredentialKey(account: key, sessionId: sessionId) }
@@ -198,8 +203,11 @@ public struct NativeCapabilityDescriptor: Equatable, Sendable {
     public let issuer: NativeIssuer
     public let capabilities: [NativeCapability]
     public let refreshSupported: Bool
-    public init(issuer: NativeIssuer, capabilities: [NativeCapability], refreshSupported: Bool = false) {
+    public let advertisesDeviceLink: Bool
+    public init(issuer: NativeIssuer, capabilities: [NativeCapability], refreshSupported: Bool = false,
+                advertisesDeviceLink: Bool = false) {
         self.issuer = issuer; self.capabilities = capabilities; self.refreshSupported = refreshSupported
+        self.advertisesDeviceLink = advertisesDeviceLink
     }
 }
 

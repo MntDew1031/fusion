@@ -9,6 +9,10 @@ enum FusionMacEntry {
 #if FUSION_CHATGPT_CATALOG_QA
         guard CommandLine.arguments.dropFirst().isEmpty else { Darwin.exit(EX_USAGE) }
         NativeChatGPTCatalogQAApp.main()
+#elseif FUSION_QA_DEVICE_LINK
+        guard CommandLine.arguments.dropFirst().isEmpty else { Darwin.exit(EX_USAGE) }
+        _ = NativeQAProfile.configuration
+        FusionMacApp.main()
 #else
 #if FUSION_VISUAL_QA_PROFILE
         NativeQAProfile.installVisualSandbox()

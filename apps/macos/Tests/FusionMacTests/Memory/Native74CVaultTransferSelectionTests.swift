@@ -15,7 +15,7 @@ final class Native74CVaultTransferSelectionTests: XCTestCase {
     }
 
     private func directory() throws -> URL {
-        let url = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        let url = FusionTestHomeVolume.baseDirectory
             .appendingPathComponent("fusion-74c-vault-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
