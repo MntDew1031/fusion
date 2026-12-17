@@ -109,8 +109,10 @@ struct ChatPaneView: View {
             VStack(spacing: 0) {
                 if let linkedPhones = workspace.linkedPhoneHost, let threadID = chat.selectedThreadID,
                    let run = linkedPhones.visibleRuns.first(where: { $0.threadID == threadID }) {
-                    NativeLinkedPhoneRunBar(phoneName: run.phoneName) { linkedPhones.stopPhoneRun(threadID: threadID) }
-                        .padding(.horizontal, Spectrum.Space.sm)
+                    NativeLinkedPhoneRunBar(phoneName: run.phoneName, modelName: run.modelName) {
+                        linkedPhones.stopPhoneRun(threadID: threadID)
+                    }
+                    .padding(.horizontal, Spectrum.Space.sm)
                 }
                 chatContent(chat)
             }

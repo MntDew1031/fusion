@@ -13,18 +13,20 @@ final class NativeDeviceLinkAppBinding {
     func start(host: NativeDeviceLinkHost, deviceServices: NativeDeviceServices,
                connection: NativeConnectionStore, router: NativeSettingsWorkspaceRouter,
                quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
-               notifications: NativeChatNotificationCoordinator, makeWorkspace: @escaping MakeWorkspace) {
+               notifications: NativeChatNotificationCoordinator, models: NativeDeviceLinkModelCatalogSource,
+               makeWorkspace: @escaping MakeWorkspace) {
         guard !started else { return }
         started = true
         host.endChatAccess = { [weak router] end in router?.endPhoneChatAccess(end) }
         observe(host: host, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
-            agentStop: agentStop, notifications: notifications, makeWorkspace: makeWorkspace)
+            agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
     }
 
     private func observe(host: NativeDeviceLinkHost, deviceServices: NativeDeviceServices,
                          connection: NativeConnectionStore, router: NativeSettingsWorkspaceRouter,
                          quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
-                         notifications: NativeChatNotificationCoordinator, makeWorkspace: @escaping MakeWorkspace) {
+                         notifications: NativeChatNotificationCoordinator, models: NativeDeviceLinkModelCatalogSource,
+                         makeWorkspace: @escaping MakeWorkspace) {
         let profileID = withObservationTracking {
             _ = connection.connected?.credentialKey
             _ = connection.hostedSession?.deviceLinkGrantID
@@ -37,7 +39,7 @@ final class NativeDeviceLinkAppBinding {
             Task { @MainActor in
                 guard let self, let host, let deviceServices, let connection, let router, let quit, let agentStop, let notifications else { return }
                 self.observe(host: host, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
-                    agentStop: agentStop, notifications: notifications, makeWorkspace: makeWorkspace)
+                    agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
             }
         }
 #if !FUSION_QA_DEVICE_LINK
@@ -53,6 +55,14 @@ final class NativeDeviceLinkAppBinding {
             guard deviceServices.state == .ready, deviceServices.profileID == profileID,
                   deviceServices.projects === projects else { return [] }
             return choices
+        }, models: { [weak deviceServices] in
+#if FUSION_QA_DEVICE_LINK
+            return .empty
+#else
+            guard let profileID, let deviceServices, deviceServices.state == .ready,
+                  deviceServices.profileID == profileID else { return .empty }
+            return models.catalog(profile: profileID)
+#endif
         }, start: { [weak host, weak deviceServices, weak router, weak quit, weak agentStop, weak notifications] request, isCurrent in
             guard let profileID, let deviceServices, let host, let router, let quit, let agentStop, let notifications,
                   deviceServices.state == .ready, deviceServices.profileID == profileID,
@@ -83,12 +93,13 @@ struct NativeDeviceLinkAppHookup: ViewModifier {
     let quit: NativeQuitCoordinator
     let agentStop: NativeAgentRunStopCoordinator
     let notifications: NativeChatNotificationCoordinator
+    let models: NativeDeviceLinkModelCatalogSource
     let makeWorkspace: NativeDeviceLinkAppBinding.MakeWorkspace
 
     func body(content: Content) -> some View {
         content.task {
             binding.start(host: host, deviceServices: deviceServices, connection: connection, router: router,
-                quit: quit, agentStop: agentStop, notifications: notifications, makeWorkspace: makeWorkspace)
+                quit: quit, agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
         }
     }
 }

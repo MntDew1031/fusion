@@ -59,7 +59,7 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
         XCTAssertEqual(records.first?.ticket, ticket)
     }
 
-    func testPhoneProducerUsesSelectedClaudeAccount() async throws {
+    func testPhoneProducerUsesExplicitClaudeModelWithoutSavingChoice() async throws {
         let recorder = PhoneSubscriptionRecorder()
         let client = PhoneClaudeAccount(recorder: recorder)
         let claude = NativeClaudeSubscriptionStore(factory: { client },
@@ -76,7 +76,7 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
         }
         let ticket = try XCTUnwrap(claude.chatAdmissionID)
         try await exercise(provider: .claude, model: PhoneClaudeAccount.model, recorder: recorder,
-            codex: codex, claude: claude) { models, _ in
+            codex: codex, claude: claude, usesExplicitModel: true) { models, _ in
             try models.updateCatalog([.init(id: PhoneClaudeAccount.model, displayName: "Fixture Claude")],
                                      for: .claude)
         }
@@ -86,7 +86,7 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
 
     private func exercise(provider: NativeLocalProviderKind, model: String, recorder: PhoneSubscriptionRecorder,
                           codex: NativeCodexSubscriptionStore, claude: NativeClaudeSubscriptionStore,
-                          chatGPT: NativeChatGPTConnectionStore? = nil,
+                          chatGPT: NativeChatGPTConnectionStore? = nil, usesExplicitModel: Bool = false,
                           configure: (NativeChatModelSelectionStore, NativeChatModelSelectionKey) throws -> Void)
         async throws {
         let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
@@ -144,17 +144,29 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
         let thread = try await library.createThread(project: reference)
         try models.initializeLibrary(library)
         let key = NativeChatModelSelectionKey(ownerID: owner, threadID: thread.id)
-        try models.selectProvider(provider, for: key)
         try configure(models, key)
-        try models.selectModel(model, local: local, chat: key)
+        let phoneModel: NativeDeviceLinkBody.Model?
+        if usesExplicitModel {
+            let source = NativeDeviceLinkModelCatalogSource(selection: models, local: local,
+                                                               codex: codex, claude: claude, chatGPT: chatGPT)
+            phoneModel = try XCTUnwrap(source.catalog(profile: owner).models.first { $0.provider == provider.rawValue })
+            XCTAssertNotEqual(models.provider(for: key), provider)
+        } else {
+            phoneModel = nil
+            try models.selectProvider(provider, for: key)
+            try models.selectModel(model, local: local, chat: key)
+        }
+        let priorChoice = models.choice(for: key)
+        let priorDefault = models.choice(for: nil)
 
         let request = NativePhoneRunRequest(id: UUID().uuidString.lowercased(), chatID: "fixture-phone-chat",
             projectID: selected.grantID.rawValue.uuidString.lowercased(), mode: .approveForMe,
-            prompt: PhoneSubscriptionRecorder.prompt, threadID: thread.id)
+            prompt: PhoneSubscriptionRecorder.prompt, threadID: thread.id, modelID: phoneModel?.id)
         let handle = try await workspace.startLinkedPhoneRun(request, isCurrent: { true },
             decideLocally: { _, _, _ in false })
         defer { handle.stop() }
         XCTAssertEqual(handle.threadID, thread.id)
+        if let phoneModel { XCTAssertEqual(handle.modelName, phoneModel.name) }
         let preparedRecords = await recorder.records
         XCTAssertTrue(preparedRecords.isEmpty, "The producer must wait for the host to make its mapping durable")
         try handle.begin()
@@ -189,6 +201,8 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
         XCTAssertEqual(records.count, 1)
         let record = try XCTUnwrap(records.first)
         XCTAssertEqual(record.model, model)
+        XCTAssertEqual(models.choice(for: key), priorChoice)
+        XCTAssertEqual(models.choice(for: nil), priorDefault)
         XCTAssertEqual(record.project, reference.displayName)
         XCTAssertTrue(record.input.contains(PhoneSubscriptionRecorder.prompt))
         XCTAssertTrue(record.readSucceeded)

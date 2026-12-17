@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FusionCore
 import XCTest
@@ -127,6 +128,85 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertEqual(bookmarks.counts().stops, 1)
         let remaining = try await access.rememberedGrants()
         XCTAssertEqual(remaining, [record], "Ending a link releases live access without forgetting user consent")
+    }
+
+    func testLinkedPhonesOpenFolderRemembersProjectAndRefreshesAvailableList() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("fusion-linked-phones-open-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+
+        let owner = LocalProfileID()
+        let budget = ProjectResourceBudget()
+        let bookmarks = PhoneRouterBookmarks(project: projectURL)
+        let storage = ProjectGrantStorage(rootURL: root.appendingPathComponent("grants"), budget: budget)
+        let access = ProjectAccessService(storage: storage, bookmarks: bookmarks, budget: budget, profileID: owner)
+        _ = try await access.loadProfile()
+        let services = NativeProjectServices(profileID: owner, budget: budget, access: access,
+            readerFactory: { _ in RecoveryReaderStub(label: "linked-phones-open", gates: RecoveryTestGates()) })
+
+        let router = NativeSettingsWorkspaceRouter()
+        XCTAssertFalse(router.canManageFolderAccess)
+        XCTAssertFalse(router.openProject())
+
+        let workspace = WorkspaceStore(agentApprovalSettings: NativeAgentApprovalSettings(),
+                                       chatApprovalPreferences: NativeChatApprovalPreferences())
+        let projects = services.makeWindow()
+        workspace.projects = projects
+        addTeardownBlock { @MainActor in
+            router.unregister(workspace: workspace)
+            _ = await workspace.finishNativeClose()?.value
+        }
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+        router.register(window: window, workspace: workspace)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+
+        let host = NativeDeviceLinkHost(storage: PhoneRouterUnusedSecretStorage())
+        let connection = NativeConnectionStore(
+            client: LinkedPhonesInertAuthClient(),
+            vault: LinkedPhonesInertVault(),
+            metadata: LinkedPhonesInertMetadata(),
+            browser: LinkedPhonesInertBrowser()
+        )
+        host.bind(connection: connection, profileID: owner, projects: {
+            try await NativeSettingsWorkspaceRouter.phoneProjects(profileID: owner, projectServices: services)
+        }, start: { _, _ in throw NativePhoneRunAdmissionError(.deviceOff) })
+        await host.refreshProjects()
+        XCTAssertTrue(host.availableProjects.isEmpty)
+        XCTAssertTrue(router.canManageFolderAccess)
+
+        // Run the exact action wired to the Linked phones empty-state "Open folder…" button.
+        let view = NativeLinkedPhonesSettingsView(
+            host: host,
+            canOpenFolder: router.canManageFolderAccess,
+            onOpenFolder: { _ = router.openProject() }
+        )
+        XCTAssertTrue(view.canOpenFolder)
+        view.onOpenFolder?()
+        XCTAssertTrue(projects.isChoosingFolder)
+        XCTAssertTrue(projects.rememberAccess, "Linked phones Open folder flow must default Remember this project on")
+
+        let request = try XCTUnwrap(projects.requestID)
+        projects.pickerCompleted(.success([projectURL]), request: request)
+        XCTAssertTrue(projects.isShowingConsent)
+        XCTAssertTrue(projects.rememberAccess)
+
+        projects.confirmConsent()
+        await projects.waitForOpening()
+        XCTAssertEqual(projects.remembered.count, 1)
+
+        await host.refreshProjects()
+        XCTAssertEqual(host.availableProjects.map(\.name), ["Synthetic project"])
+        XCTAssertEqual(host.availableProjects.first?.isAllowed, false)
     }
 
     func testPhonePromptUsesExactProjectWithoutReadingTheFocusedDraft() async throws {
@@ -374,4 +454,33 @@ private actor LinkedPhoneWorkspaceRuntime: LegacyPreparedTestRuntime {
         pending?.finish(throwing: NativeRuntimeError.cancelled)
         pending = nil
     }
+}
+
+private struct LinkedPhonesInertAuthClient: NativeAuthClient {
+    func start(_ attempt: NativeAuthAttempt) async throws -> NativeAuthStart { throw NativeIdentityError.transportUnavailable }
+    func exchange(start: NativeAuthStart, code: String, attempt: NativeAuthAttempt) async throws -> NativeSessionGrant { throw NativeIdentityError.transportUnavailable }
+    func session(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeSession { throw NativeIdentityError.transportUnavailable }
+    func cancel(start: NativeAuthStart, attempt: NativeAuthAttempt) async throws {}
+    func revoke(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws {}
+    func capabilities(issuer: NativeIssuer) async throws -> NativeCapabilityDescriptor { throw NativeIdentityError.transportUnavailable }
+}
+
+private struct LinkedPhonesInertVault: NativeCredentialVault {
+    func save(_ token: NativeAccessToken, for key: NativeCredentialKey) async throws {}
+    func load(for key: NativeCredentialKey) async throws -> NativeAccessToken? { nil }
+    func remove(for key: NativeCredentialKey) async throws {}
+}
+
+private struct LinkedPhonesInertMetadata: NativeAccountMetadataStorage {
+    func load() async throws -> [NativeStoredAccount] { [] }
+    func upsert(_ account: NativeStoredAccount) async throws {}
+    func replace(_ account: NativeStoredAccount, expecting prior: NativeStoredAccount?) async throws -> Bool { true }
+    func remove(key: NativeAccountKey, matchingSessionId: UUID) async throws {}
+    func restore(_ prior: NativeStoredAccount?, replacing: NativeStoredAccount) async throws {}
+}
+
+@MainActor
+private final class LinkedPhonesInertBrowser: NativeBrowserAuthenticating {
+    func authenticate(at url: URL, callbackScheme: String) async throws -> URL { throw NativeIdentityError.invalidCallback }
+    func cancel() {}
 }

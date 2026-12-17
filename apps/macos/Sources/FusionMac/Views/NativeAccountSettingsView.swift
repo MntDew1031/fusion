@@ -8,6 +8,7 @@ struct NativeAccountSettingsView: View {
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
     @State private var serverDraft: String?
     @State private var showsServerSwitch = false
     @State private var removal = NativeAccountRemovalState()
@@ -91,7 +92,11 @@ struct NativeAccountSettingsView: View {
             }
 
             if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true {
-                NativeLinkedPhonesSettingsView(host: linkedPhones)
+                NativeLinkedPhonesSettingsView(
+                    host: linkedPhones,
+                    canOpenFolder: workspaceRouter?.canManageFolderAccess == true,
+                    onOpenFolder: { _ = workspaceRouter?.openProject() }
+                )
             }
 
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {

@@ -420,6 +420,122 @@ final class NativeConnectionStoreTests: XCTestCase {
         XCTAssertEqual(writes, 0)
     }
 
+    func testRateLimitOnStartExchangeAndRefreshShowsMessageAndKeepsDiagnostic() async throws {
+        let tooMany = "Too many devices are signed in to this account. Sign out of one you don't use, then try again."
+        let fallback = "Your Fusion server is busy. Try again in a minute."
+        let forbidden = "Check that this server supports Fusion native sign-in"
+        let jsonBody = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1,
+            "error": ["code": "too_many_sessions", "message": tooMany, "retryable": false],
+        ])
+        let now = Date()
+
+        final class LoopbackState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var issuer = ""
+            private var blockedPath = "/api/native/v1/auth/start"
+            func setIssuer(_ value: String) { lock.lock(); issuer = value; lock.unlock() }
+            func setBlockedPath(_ value: String) { lock.lock(); blockedPath = value; lock.unlock() }
+            func snapshot() -> (issuer: String, blockedPath: String) {
+                lock.lock(); defer { lock.unlock() }
+                return (issuer, blockedPath)
+            }
+        }
+
+        final class InertBrowser: NativeBrowserAuthenticating {
+            func authenticate(at url: URL, callbackScheme: String) async throws -> URL {
+                throw NativeIdentityError.invalidCallback
+            }
+            func cancel() {}
+        }
+
+        for (withBody, expected) in [(true, tooMany), (false, fallback)] {
+            let rateContentType = withBody ? "application/json" : nil
+            let rateBody = withBody ? jsonBody : Data()
+            let state = LoopbackState()
+            let server = try await NativeAuthLoopbackServer { path in
+                let current = state.snapshot()
+                if path == current.blockedPath {
+                    return (429, rateContentType, rateBody)
+                }
+                if path == "/api/native/v1/capabilities" {
+                    let payload: [String: Any] = [
+                        "protocolVersion": 1,
+                        "issuer": current.issuer,
+                        "supportedProtocolVersions": [1],
+                        "authentication": ["method": "browser-pkce-broker", "refreshSupported": true],
+                        "capabilities": NativeCapability.allCases.map(\.rawValue),
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+                    return (200, "application/json", data)
+                }
+                if path == "/api/native/v1/auth/cancel" {
+                    return (204, nil, Data())
+                }
+                return (500, nil, Data())
+            }
+            defer { server.stop() }
+            let issuer = try NativeIssuer("http://127.0.0.1:\(server.port)")
+            state.setIssuer(issuer.rawValue)
+
+            let client = URLSessionNativeAuthClient(transport: CookieFreeNativeHTTPTransport(reportsHTTPStatus: true), now: { now })
+            let vault = KeychainNativeCredentialVault(backend: SignOutMemoryKeychain())
+            let metadata = ConnectionMetadata()
+            let browser = InertBrowser()
+            let store = NativeConnectionStore(client: client, handshakeClient: ScopedFeaturesHandshake(),
+                                              vault: vault, metadata: metadata, browser: browser, now: { now })
+
+            // 1. /auth/start returns 429 over loopback
+            store.connect(to: issuer.rawValue)
+            await store.waitForCurrentOperation()
+            XCTAssertTrue(store.hasError)
+            XCTAssertEqual(store.notice, expected)
+            XCTAssertFalse(store.notice?.contains(forbidden) == true)
+            XCTAssertNil(store.connected)
+
+            // 2. /auth/refresh returns 429 during reconnect over loopback
+            state.setBlockedPath("/api/native/v1/auth/refresh")
+            let session = try NativeSession(
+                issuer: issuer,
+                sessionId: UUID(),
+                account: NativeAccount(ownerId: "owner-429", displayName: "Fixture", email: "fixture@example.com"),
+                expiresAt: now.addingTimeInterval(-30),
+                capabilities: NativeCapability.allCases
+            )
+            let refreshCred = try NativeRefreshCredential("fnr1_" + String(repeating: "r", count: 43), expiresAt: now.addingTimeInterval(1800))
+            let creds = try NativeSessionCredentials(
+                accessToken: NativeAccessToken("fna1_" + String(repeating: "a", count: 43)),
+                refreshCredential: refreshCred
+            )
+            try await vault.saveCredentials(creds, for: session.credentialKey)
+            let stored = NativeStoredAccount(session: session)
+            try await metadata.upsert(stored)
+            store.reconnect(stored)
+            await store.waitForCurrentOperation()
+            XCTAssertTrue(store.hasError)
+            XCTAssertEqual(store.notice, expected)
+            XCTAssertFalse(store.notice?.contains(forbidden) == true)
+            XCTAssertNil(store.connected)
+        }
+
+        // 3. /auth/exchange returns 429 (with body, without body, and raw NativeAuthStatus.http(429)) — keeps bracketed diagnostic
+        for (error, expectedPrefix) in [
+            (NativeAuthRateLimitError(serverMessage: tooMany) as any Error, tooMany),
+            (NativeAuthRateLimitError(serverMessage: nil) as any Error, fallback),
+            (NativeAuthStatus.http(429) as any Error, fallback),
+        ] {
+            let fixture = try ConnectionFixture()
+            await fixture.client.failExchange(error)
+            fixture.store.connect(to: fixture.issuer.rawValue)
+            await fixture.store.waitForCurrentOperation()
+            XCTAssertTrue(fixture.store.hasError)
+            XCTAssertEqual(fixture.store.diagnostics, [NativeAuthDiagnostic(stage: .exchange, status: .http(429))])
+            XCTAssertEqual(fixture.store.notice, "\(expectedPrefix) Diagnostic: [exchange HTTP 429].")
+            XCTAssertFalse(fixture.store.notice?.contains(forbidden) == true)
+            XCTAssertNil(fixture.store.connected)
+        }
+    }
+
     func testBrowserPresentationFailuresHaveSpecificNoticesAndCancelWithoutCredentials() async throws {
         for (error, message) in [
             (NativeBrowserAuthentication.PresentationError.noWindow, "Could not open browser sign-in because no Fusion window is available. Open Settings and try again."),

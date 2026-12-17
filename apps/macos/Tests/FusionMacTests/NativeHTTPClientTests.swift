@@ -1,5 +1,6 @@
 import Foundation
 import FusionCore
+import Network
 import XCTest
 @testable import FusionMac
 
@@ -483,6 +484,82 @@ final class NativeHTTPClientTests: XCTestCase {
         }
     }
 
+    func testAuthRateLimitUsesServerMessageOrFallbackOverLoopback() async throws {
+        let tooMany = "Too many devices are signed in to this account. Sign out of one you don't use, then try again."
+        let jsonBody = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1,
+            "error": ["code": "too_many_sessions", "message": tooMany, "retryable": false],
+        ])
+        let blankBody = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1,
+            "error": ["code": "rate_limited", "message": "   \n  ", "retryable": true],
+        ])
+        let controlBody = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1,
+            "error": ["code": "rate_limited", "message": "bad\u{0000}message", "retryable": true],
+        ])
+        let cases: [(name: String, contentType: String?, body: Data, expected: String?)] = [
+            ("with-message", "application/json", jsonBody, tooMany),
+            ("empty-body", nil, Data(), nil),
+            ("empty-json", "application/json", Data(), nil),
+            ("blank-message", "application/json", blankBody, nil),
+            ("control-char", "application/json", controlBody, nil),
+            ("plain-text", "text/plain", Data("Too Many Requests".utf8), nil),
+        ]
+
+        for item in cases {
+            let server = try await NativeAuthLoopbackServer { _ in
+                (429, item.contentType, item.body)
+            }
+            defer { server.stop() }
+            let issuer = try NativeIssuer("http://127.0.0.1:\(server.port)")
+            let client = URLSessionNativeAuthClient(
+                transport: CookieFreeNativeHTTPTransport(reportsHTTPStatus: true),
+                now: { self.now }
+            )
+            let id = UUID()
+            let attempt = try NativePKCE.makeAttempt(issuer: issuer)
+            let start = try NativeAuthStart(
+                issuer: issuer,
+                transactionId: id,
+                authorizationURL: issuer.endpoint("/native/auth/authorize?transactionId=" + id.uuidString),
+                expiresAt: now.addingTimeInterval(300)
+            )
+            let session = try NativeSession(
+                issuer: issuer,
+                sessionId: id,
+                account: NativeAccount(ownerId: "alice", displayName: "Alice", email: "alice@example.com"),
+                expiresAt: now.addingTimeInterval(120),
+                capabilities: NativeCapability.allCases
+            )
+            let refresh = try NativeRefreshCredential("fnr1_" + String(repeating: "r", count: 43), expiresAt: now.addingTimeInterval(1800))
+            let expectedError = NativeAuthRateLimitError(serverMessage: item.expected)
+            let expectedText = item.expected ?? "Your Fusion server is busy. Try again in a minute."
+
+            do { _ = try await client.start(attempt); XCTFail("Expected 429 on start (\(item.name))") }
+            catch {
+                XCTAssertEqual(error as? NativeAuthRateLimitError, expectedError, "start \(item.name)")
+                XCTAssertEqual(error.localizedDescription, expectedText, "start \(item.name)")
+            }
+            do { _ = try await client.exchange(start: start, code: String(repeating: "c", count: 43), attempt: attempt); XCTFail("Expected 429 on exchange (\(item.name))") }
+            catch {
+                XCTAssertEqual(error as? NativeAuthRateLimitError, expectedError, "exchange \(item.name)")
+                XCTAssertEqual(error.localizedDescription, expectedText, "exchange \(item.name)")
+            }
+            do { _ = try await client.refresh(session: session, credential: refresh); XCTFail("Expected 429 on refresh (\(item.name))") }
+            catch {
+                XCTAssertEqual(error as? NativeAuthRateLimitError, expectedError, "refresh \(item.name)")
+                XCTAssertEqual(error.localizedDescription, expectedText, "refresh \(item.name)")
+            }
+            // Non-auth-grant endpoints retain closed numeric status reporting.
+            do { try await client.cancel(start: start, attempt: attempt); XCTFail("Expected 429 on cancel (\(item.name))") }
+            catch { XCTAssertEqual(error as? NativeAuthStatus, .http(429), "cancel \(item.name)") }
+            let token = try NativeAccessToken("fna1_" + String(repeating: "a", count: 43))
+            do { try await client.revoke(issuer: issuer, accessToken: token); XCTFail("Expected 429 on revoke (\(item.name))") }
+            catch { XCTAssertEqual(error as? NativeAuthStatus, .http(429), "revoke \(item.name)") }
+        }
+    }
+
     private func sessionObject(issuer: NativeIssuer) -> [String: Any] {
         ["protocolVersion": 1, "issuer": issuer.rawValue, "sessionId": UUID().uuidString,
          "account": ["ownerId": "alice", "displayName": "Alice", "email": "alice@example.com", "organizationId": NSNull()],
@@ -529,4 +606,85 @@ private final class OversizedHeaderNativeURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() { }
+}
+
+final class NativeAuthLoopbackServer: @unchecked Sendable {
+    typealias Handler = @Sendable (String) -> (status: Int, contentType: String?, body: Data)
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "fusion.tests.native-auth-loopback")
+    let port: UInt16
+
+    init(handler: @escaping Handler) async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: parameters)
+        self.listener = listener
+        let queue = self.queue
+        listener.newConnectionHandler = { connection in
+            Self.handle(connection, queue: queue, buffer: Data(), handler: handler)
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            listener.stateUpdateHandler = { state in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed else { return }
+                switch state {
+                case .ready:
+                    if let assigned = listener.port?.rawValue {
+                        resumed = true
+                        continuation.resume(returning: assigned)
+                    }
+                case .failed(let error):
+                    resumed = true
+                    continuation.resume(throwing: error)
+                case .cancelled:
+                    resumed = true
+                    continuation.resume(throwing: CancellationError())
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        self.port = port
+    }
+
+    func stop() { listener.cancel() }
+    deinit { listener.cancel() }
+
+    private static func handle(_ connection: NWConnection, queue: DispatchQueue, buffer: Data, handler: @escaping Handler) {
+        if buffer.isEmpty { connection.start(queue: queue) }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, _ in
+            var accumulated = buffer
+            if let data { accumulated.append(data) }
+            if let range = accumulated.range(of: Data("\r\n\r\n".utf8)) {
+                let headerText = String(decoding: accumulated[..<range.lowerBound], as: UTF8.self)
+                let firstLine = headerText.split(separator: "\r\n", maxSplits: 1).first ?? ""
+                let parts = firstLine.split(separator: " ")
+                let path = parts.count >= 2 ? String(parts[1]) : "/"
+                let response = handler(path)
+                let reason = switch response.status {
+                case 200: "OK"
+                case 204: "No Content"
+                case 429: "Too Many Requests"
+                default: "Error"
+                }
+                var head = "HTTP/1.1 \(response.status) \(reason)\r\n"
+                if let contentType = response.contentType {
+                    head += "Content-Type: \(contentType)\r\n"
+                }
+                head += "Content-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
+                var wire = Data(head.utf8)
+                wire.append(response.body)
+                connection.send(content: wire, completion: .contentProcessed { _ in connection.cancel() })
+            } else if isComplete || accumulated.count >= 65_536 {
+                connection.cancel()
+            } else {
+                handle(connection, queue: queue, buffer: accumulated, handler: handler)
+            }
+        }
+    }
 }

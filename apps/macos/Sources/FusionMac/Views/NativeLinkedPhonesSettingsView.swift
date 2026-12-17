@@ -6,6 +6,8 @@ struct NativeLinkedPhonesSettingsView: View {
     private static let fullAccessDescription = "Full computer access (elevated risk). Phones can use it only when you choose it here."
 
     let host: NativeDeviceLinkHost
+    var canOpenFolder = false
+    var onOpenFolder: (() -> Void)? = nil
     @State private var showsPairing = false
     @State private var pairingCompleted = false
     @State private var showsFullAccessConfirmation = false
@@ -66,6 +68,11 @@ struct NativeLinkedPhonesSettingsView: View {
                 if host.availableProjects.isEmpty {
                     Text("Remember a project with agent access to add it here.")
                         .foregroundStyle(Spectrum.secondary)
+                    Button("Open folder…", systemImage: "folder.badge.plus") {
+                        onOpenFolder?()
+                    }
+                    .disabled(!canOpenFolder || onOpenFolder == nil)
+                    .accessibilityIdentifier("settings.linkedPhones.openFolder")
                 }
                 ForEach(host.availableProjects, id: \.id) { project in
                     Toggle(project.name, isOn: Binding(get: {
