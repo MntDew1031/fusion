@@ -18,9 +18,7 @@ import XCTest
     func testVaultGalaxyRoundTripKeepsOpenNoteAndEditorScroll() async throws {
         // Workspace roots are opened without following symlinks. Use the same
         // physical synthetic volume as the recovery fixtures when available.
-        let fixtureBase = URL(fileURLWithPath:
-            ProcessInfo.processInfo.environment["FUSION_AGENT_RECOVERY_VOLUME"] ?? "/private/tmp",
-            isDirectory: true).resolvingSymlinksInPath()
+        let fixtureBase = FusionTestHomeVolume.baseDirectory
         let fixture = fixtureBase.appendingPathComponent("FusionMemoryRoundTrip-\(UUID().uuidString)", isDirectory: true)
         let folder = fixture.appendingPathComponent("Vault", isDirectory: true)
         let witness = fixture.appendingPathComponent("Witness", isDirectory: true)

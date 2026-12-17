@@ -1999,7 +1999,7 @@ final class NativeLocalWorkerTaskStoreTests: XCTestCase {
         let validationCommandID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
         init() throws {
-            root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            root = FusionTestHomeVolume.baseDirectory
                 .appendingPathComponent("FusionLocalWorkerTaskStore-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             guard chmod(root.path, 0o700) == 0 else { throw POSIXError(.EPERM) }

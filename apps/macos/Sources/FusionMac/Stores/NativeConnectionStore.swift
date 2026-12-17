@@ -129,11 +129,52 @@ final class NativeConnectionStore {
         self.now = now; self.sleep = sleep
     }
 
+#if FUSION_QA_DEVICE_LINK
+    @ObservationIgnored private var deviceLinkQASignInStarted = false
+
+    func startDeviceLinkQASignIn() {
+        guard !isBusy, connected == nil else { return }
+        requestDeviceLinkQASession(replacing: nil)
+    }
+
+    private func requestDeviceLinkQASession(replacing previous: NativeSessionGrant?) {
+        let id = begin(previous == nil ? .signingIn : .refreshing, clearConnection: previous == nil)
+        operationTask = Task {
+            do {
+                let grant = try await NativeDeviceLinkQA.signIn()
+                try check(id)
+                if let previous {
+                    guard grant.session.credentialKey == previous.session.credentialKey,
+                          grant.session.expiresAt > previous.session.expiresAt else {
+                        throw ConnectionError.invalidSession
+                    }
+                }
+                install(grant)
+                finish(id)
+            } catch {
+                if let previous, previous.session.expiresAt > now() {
+                    schedule(previous, retryAfter: 10)
+                    finish(id, notice: "Waiting for the loopback device-link fixture to renew the session.")
+                } else {
+                    clearConnection()
+                    finish(id, error: "The loopback device-link fixture could not sign in.")
+                }
+            }
+        }
+    }
+#endif
+
     func startSessionRenewal() {
+#if FUSION_QA_DEVICE_LINK
+        guard !deviceLinkQASignInStarted else { return }
+        deviceLinkQASignInStarted = true
+        startDeviceLinkQASignIn()
+#else
         guard renewalLifecycle == nil else { return }
         renewalLifecycle = NativeSessionRenewalLifecycle(connection: self)
         loadAccounts()
         refreshIfNeeded()
+#endif
     }
 
     func loadAccounts() {
@@ -221,6 +262,29 @@ final class NativeConnectionStore {
         authorize(.chatSync, chatSyncCompletion: completion)
     }
 
+    func authorizeDeviceLink(completion: @escaping (Result<Void, NativeDeviceLinkAuthorizationError>) -> Void) {
+        guard !isBusy, let session = connected, session.expiresAt > now(),
+              let hostedSession, hostedSession.credentialKey == session.credentialKey,
+              !hostedSession.isBlocked else {
+            completion(.failure(.sessionUnavailable))
+            return
+        }
+        guard hostedSession.advertisesDeviceLink else {
+            completion(.failure(.unavailable))
+            return
+        }
+        if hostedSession.hasCurrentDeviceLinkConsent {
+            guard hostedSession.deviceLinkRelay() != nil else {
+                completion(.failure(.unavailable))
+                return
+            }
+            completion(.success(()))
+            return
+        }
+        connect(to: session.issuer, consentScopes: session.consentScopes.union([.deviceLink]),
+                for: session.credentialKey, deviceLinkCompletion: completion)
+    }
+
     private func authorize(_ scope: NativeHostedConsentScope,
                            chatSyncCompletion: ((ChatSyncApproval) -> Void)? = nil) {
         guard !isBusy, let session = connected, let hostedSession,
@@ -233,6 +297,7 @@ final class NativeConnectionStore {
         case .share: offered = hostedSession.canRequestShareConsent
         case .vaultSync: offered = hostedSession.canRequestVaultSyncConsent
         case .chatSync: offered = hostedSession.canRequestChatSyncConsent
+        case .deviceLink: offered = false  // Uses the versioned capability and current-session checks above.
         }
         guard offered else {
             chatSyncCompletion?(.refused("The current session cannot request chat sync permission. Check the connection and try again."))
@@ -245,9 +310,11 @@ final class NativeConnectionStore {
 
     private func connect(to issuer: NativeIssuer, consentScopes: Set<NativeHostedConsentScope>, for account: NativeCredentialKey?,
                          switchFrom: NativeCredentialKey? = nil,
-                         chatSyncCompletion: ((ChatSyncApproval) -> Void)? = nil) {
+                         chatSyncCompletion: ((ChatSyncApproval) -> Void)? = nil,
+                         deviceLinkCompletion: ((Result<Void, NativeDeviceLinkAuthorizationError>) -> Void)? = nil) {
         guard !isBusy else {
             chatSyncCompletion?(.refused("An account operation is in progress. Try again when it finishes."))
+            deviceLinkCompletion?(.failure(.sessionUnavailable))
             return
         }
         let id = begin(.signingIn, clearConnection: account == nil && switchFrom == nil)
@@ -264,6 +331,9 @@ final class NativeConnectionStore {
             do {
                 let capabilities = try await validatedServer(issuer)
                 try check(id)
+                if deviceLinkCompletion != nil && !capabilities.advertisesDeviceLink {
+                    throw NativeDeviceLinkAuthorizationError.unavailable
+                }
                 if let switchFrom {
                     try await signOutForSwitch(from: switchFrom, to: issuer)
                     phase = .signingIn
@@ -345,6 +415,18 @@ final class NativeConnectionStore {
                     finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until its WorkOS session ends; a saved old credential may remain in Keychain.")
                 }
                 chatSyncCompletion?(.approved)
+                if let deviceLinkCompletion {
+                    let linkedSession = hostedSession
+#if !FUSION_QA_DEVICE_LINK
+                    linkedSession?.checkConnection(checkEvents: false)
+                    await linkedSession?.waitForCurrentOperation()
+#endif
+                    if linkedSession === hostedSession, linkedSession?.canUseDeviceLinkRelay == true {
+                        deviceLinkCompletion(.success(()))
+                    } else {
+                        deviceLinkCompletion(.failure(.unavailable))
+                    }
+                }
             } catch {
                 let wasCancelled = Task.isCancelled || error is CancellationError
                 if let failureStage, !(error is CancellationError) { record(failureStage, error: error) }
@@ -413,6 +495,13 @@ final class NativeConnectionStore {
                         message = notice ?? "Chat sync approval could not finish. Try again."
                     }
                     chatSyncCompletion(.refused(message))
+                }
+                if let deviceLinkCompletion {
+                    let reason: NativeDeviceLinkAuthorizationError
+                    if !cleanupSucceeded { reason = .sessionUnavailable }
+                    else if wasCancelled { reason = .cancelled }
+                    else { reason = error as? NativeDeviceLinkAuthorizationError ?? .consentNotGranted }
+                    deviceLinkCompletion(.failure(reason))
                 }
             }
         }
@@ -642,8 +731,12 @@ final class NativeConnectionStore {
 
     private func schedule(_ grant: NativeSessionGrant, retryAfter: TimeInterval? = nil) {
         expiryTask?.cancel()
+#if FUSION_QA_DEVICE_LINK
+        let delay = retryAfter ?? max(0, grant.session.expiresAt.timeIntervalSince(now()) - 25)
+#else
         let canExtend = grant.refreshCredential.map { $0.expiresAt > grant.session.expiresAt } ?? false
         let delay = retryAfter ?? max(0, grant.session.expiresAt.timeIntervalSince(now()) - (canExtend ? 60 : 0))
+#endif
         let sleep = self.sleep
         expiryTask = Task { [weak self] in
             do { try await sleep(delay) } catch { return }
@@ -663,6 +756,10 @@ final class NativeConnectionStore {
     /// Every trigger rechecks wall time; an expired access token is never sent for account access.
     func refreshIfNeeded() {
         guard !isBusy, let session = connected, let token = activeToken else { return }
+#if FUSION_QA_DEVICE_LINK
+        guard session.expiresAt.timeIntervalSince(now()) <= 25 else { return }
+        requestDeviceLinkQASession(replacing: NativeSessionGrant(session: session, accessToken: token))
+#else
         let canExtend = renewsAutomatically && (sessionEndsAt ?? session.expiresAt) > session.expiresAt
         guard session.expiresAt.timeIntervalSince(now()) <= (canExtend ? 60 : 0) else { return }
         let id = begin(.refreshing, clearConnection: false)
@@ -690,6 +787,7 @@ final class NativeConnectionStore {
                 }
             }
         }
+#endif
     }
 
     private func retryRenewal(_ error: Error, session: NativeSession, credentials: NativeSessionCredentials) -> Bool {

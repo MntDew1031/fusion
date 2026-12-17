@@ -104,7 +104,8 @@ final class WorkspaceReadOnlyModeUpgradeTests: XCTestCase {
     }
 
     private func fixture() async throws -> Fixture {
-        let root = URL(fileURLWithPath: "/private/tmp/Fusion75MMode-" + UUID().uuidString, isDirectory: true)
+        let root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("Fusion75MMode-" + UUID().uuidString, isDirectory: true)
         let folder = root.appendingPathComponent("project", isDirectory: true)
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("tests"), withIntermediateDirectories: true)
         let owner = LocalProfileID()

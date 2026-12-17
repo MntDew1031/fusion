@@ -104,8 +104,8 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
     }
 
     func testRecoverablePrimaryJournalIsNotShadowedByAFreshTasksV2Journal() async throws {
-        let root = URL(fileURLWithPath: "/private/tmp/FusionLocalWorkerRecoverableJournal-\(UUID().uuidString)",
-                       isDirectory: true)
+        let root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("FusionLocalWorkerRecoverableJournal-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let localRoot = root.appendingPathComponent("local-worker", isDirectory: true)
         let primary = localRoot.appendingPathComponent("tasks", isDirectory: true)

@@ -35,6 +35,9 @@ final class WorkspaceStore {
         let id = UUID()
     }
 
+    private let isLinkedPhoneWorkspace: Bool
+    var linkedPhoneHost: NativeDeviceLinkHost?
+
     private(set) var layout = WorkspaceLayout() {
         didSet { if layout != oldValue {
             projectToolsFocusRevision = UUID()
@@ -483,6 +486,34 @@ final class WorkspaceStore {
         return chatApprovalPreferences.rememberProjectGrant(project, for: key, mode: mode, capabilities: capabilities)
     }
 
+    var hasScheduledAgentReview: Bool { chatAccess.reviewOwner != nil || browserTransferReviews.pending != nil }
+
+    func configureAgentLeases(projectServices: NativeProjectServices) {
+        let acquireMutationLease: @MainActor (ProjectSelectionContext, NativeAgentMutationReview) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection, review in
+            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+            return try projectServices.acquireAgentMutation(selection: selection, review: review)
+        }
+        let acquireCommandLease: @MainActor (ProjectSelectionContext) throws -> NativeAgentEditorMutationLease = { [weak projectServices] selection in
+            guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+            return try projectServices.acquireAgentCommand(selection: selection)
+        }
+        let commandEditors = NativeAgentCommandEditorControls(
+            blockers: { [weak projectServices] selection, scope in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                return try projectServices.agentCommandTabBlockers(selection: selection, scope: scope)
+            },
+            closeTabs: { [weak projectServices] selection, scope, tabs, isCurrent in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                try await projectServices.closeAgentCommandTabs(selection: selection, scope: scope,
+                    expected: tabs, isCurrent: isCurrent)
+            },
+            acquire: { [weak projectServices] selection, scope in
+                guard let projectServices else { throw NativeAgentEditorMutationError.busy }
+                return try projectServices.acquireChatAgentCommand(selection: selection, scope: scope)
+            })
+        configureAgentLeases(mutation: acquireMutationLease, command: acquireCommandLease, commandEditors: commandEditors)
+    }
+
     func configureAgentLeases(
         mutation: @escaping @MainActor (ProjectSelectionContext, NativeAgentMutationReview) throws -> NativeAgentEditorMutationLease,
         command: @escaping @MainActor (ProjectSelectionContext) throws -> NativeAgentEditorMutationLease,
@@ -494,7 +525,8 @@ final class WorkspaceStore {
             store.acquireCommandLease = command
             store.commandEditorControls = commandEditors
             store.openGitCommitReview = { [weak self] reviewID, selection, message in
-                self?.offerAgentGitCommit(reviewID: reviewID, selection: selection, message: message) == true
+                guard let self, !self.isLinkedPhoneWorkspace else { return false }
+                return self.offerAgentGitCommit(reviewID: reviewID, selection: selection, message: message)
             }
             store.outsideEditWindow = { [weak self] in self?.sourceSaveWindow }
             store.checkpointStore = self?.projectCheckpoints
@@ -1763,7 +1795,9 @@ final class WorkspaceStore {
 
     init(
         makeChatRuntime: @escaping @MainActor @Sendable () -> any NativeChatRuntime = {
-#if FUSION_CUSTOM_CATALOG_QA_PROFILE
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+            NativeDeviceLinkQAEngine()
+#elseif FUSION_CUSTOM_CATALOG_QA_PROFILE
             NativeCustomCatalogQA.DeniedRuntime()
 #elseif FUSION_CHATSTORE_69E_QA_PROFILE
             NativeChatStore69EQA(endpoint: NativeQAProfile.configuration.endpoint,
@@ -1782,8 +1816,10 @@ final class WorkspaceStore {
         chatApprovalPreferences: NativeChatApprovalPreferences? = nil,
         terminals: WorkspaceTerminalStore? = nil,
         presentationSession: WorkspacePresentationSession? = nil,
-        composerMemoryVaultAccess: NativeMemoryVaultAccess? = nil
+        composerMemoryVaultAccess: NativeMemoryVaultAccess? = nil,
+        isLinkedPhoneWorkspace: Bool = false
     ) {
+        self.isLinkedPhoneWorkspace = isLinkedPhoneWorkspace
         self.presentationSession = presentationSession
         self.composerMemoryVaultAccess = composerMemoryVaultAccess
         browsers = WorkspaceBrowserStore(profileID: presentationSession?.ownerID.rawValue.uuidString.lowercased() ?? "default")
@@ -2037,7 +2073,9 @@ final class WorkspaceStore {
     private func currentChatConfiguration(for chat: NativeChatPaneStore?,
                                           checkProjectCatalog: Bool = true) throws -> NativeModelConfiguration {
         _ = chatConfigurationRevision
-#if FUSION_CHATSTORE_69E_QA_PROFILE
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+        return linkedPhoneQAConfiguration ?? NativeDeviceLinkQAEngine.localConfiguration
+#elseif FUSION_CHATSTORE_69E_QA_PROFILE
         guard let threadID = chat?.selectedThreadID,
               let title = chatLibrary?.thread(id: threadID)?.title else {
             throw NativeRuntimeError.invalidRequest("Select a named QA69E chat before sending.")
@@ -2369,7 +2407,7 @@ final class WorkspaceStore {
     /// that owns the prompt. Existing chats retain their exact send contract.
     func canSubmitChat(from paneID: UUID) -> Bool {
         _ = nativeWindowSheetRevision
-        guard let chat = chatStoreStorage[paneID] else { return false }
+        guard let chat = chatStoreStorage[paneID], chat.linkedPhoneRunIsCurrent == nil else { return false }
         let waitingForSubscription = chatSubscriptionReadiness?(chat.selectedThreadID)?.isPending == true
         guard !isStoppingAgentRuns, !quickOpen.isPresented, canUseChatLibrary, !hasPendingConfirmation,
               chatModelChooserRequest == nil, nativeWindowCloseAttachment?.currentWindow()?.attachedSheet == nil,
@@ -2441,6 +2479,7 @@ final class WorkspaceStore {
     var canRetryFocusedChat: Bool {
         !isStoppingAgentRuns && canUseChatLibrary && !hasPendingConfirmation && compositionIsClear() &&
         isPaneVisible(layout.focusedPaneID) && !isPreparingChatProjectAccess(paneID: layout.focusedPaneID) &&
+        chatStoreStorage[layout.focusedPaneID]?.linkedPhoneRunIsCurrent == nil &&
         chatStoreStorage[layout.focusedPaneID]?.canRetryLastResponse == true
     }
 
@@ -2518,6 +2557,198 @@ final class WorkspaceStore {
     }
 
     func sendFocusedChat() { sendChat(from: layout.focusedPaneID) }
+
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+    @ObservationIgnored private var linkedPhoneQAConfiguration: NativeModelConfiguration?
+#endif
+
+    /// A dedicated background workspace owns this producer. The library
+    /// publishes its progress to the ordinary chat panes without moving focus.
+    func startLinkedPhoneRun(_ request: NativePhoneRunRequest,
+                            isCurrent: @escaping @MainActor () -> Bool,
+                            decideLocally: @escaping @MainActor (UUID, UUID, Bool) -> Bool,
+                            onApproval: @escaping @MainActor (UUID, UUID) -> Void = { _, _ in },
+                            onFinish: @escaping @MainActor () -> Void = {})
+        async throws -> NativePhoneRunHandle {
+        let unavailable = NativePhoneRunAdmissionError(.projectUnavailable)
+        let busy = NativePhoneRunAdmissionError(.runBusy)
+        guard isLinkedPhoneWorkspace, isCurrent(), let library = chatLibrary, let projects,
+              let selection = projects.selection, selection.profileID == library.ownerID,
+              selection.grantID.rawValue.uuidString.lowercased() == request.projectID,
+              let reference = selectedChatProject, let root = projects.workingFolderURL(for: selection),
+              projects.phase == .idle else { throw unavailable }
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+        guard NativeDeviceLinkQAEngine.isFixtureProject(selection, under: NativeQAProfile.configuration.root) else { throw unavailable }
+#endif
+        guard !isClosed, !isInputFrozen, canUseChatLibrary, library.canMutate,
+              let pane = layout.panes.first(where: { $0.kind == .chat })?.id,
+              let chat = chatStoreStorage[pane] else { throw NativePhoneRunAdmissionError(.deviceOff) }
+
+        var newThreadID: UUID?
+        var prepared = false
+        defer {
+            if !prepared, let newThreadID {
+                if chat.selectedThreadID == newThreadID { chat.select(threadID: nil) }
+                Task { try? await library.cleanupAbandonedEmptyChat(threadID: newThreadID) }
+            }
+        }
+        let threadID: UUID
+        if let existing = request.threadID {
+            guard library.thread(id: existing)?.project?.key == reference.key else { throw unavailable }
+            threadID = existing
+        } else if let legacy = request.legacyThreadID, library.thread(id: legacy)?.project?.key == reference.key {
+            threadID = legacy
+        } else {
+            guard canCreateChat else { throw NativePhoneRunAdmissionError(.deviceOff) }
+            threadID = try await library.createThread(project: reference,
+                initializeSelection: newChatSelection(library)).id
+            newThreadID = threadID
+        }
+        guard isCurrent(), chatLibrary === library, self.projects === projects,
+              projects.selection == selection, chatStoreStorage[pane] === chat else { throw unavailable }
+        guard !library.hasRunningResponse(threadID: threadID),
+              library.runtimeCleanupState(threadID: threadID) == nil else { throw busy }
+        guard library.canStartRun(threadID: threadID) else {
+            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: library.archivedChatIDs.contains(threadID)
+                ? "Restore this chat to send new messages." : "Fusion can’t send from this chat right now.")
+        }
+
+        let mode = NativeAgentApprovalMode(rawValue: request.mode.rawValue) ?? .askForApproval
+        let key = NativeChatModelSelectionKey(ownerID: library.ownerID, threadID: threadID)
+        let localMode = chatApprovalMode(for: key)
+        guard !chatApprovalPreferences.isProjectDisconnected(for: key),
+              let access = chatAccess.restorationSession(for: key) else { throw unavailable }
+        chat.select(threadID: threadID)
+        let generation = chat.selectionGeneration
+        let current: @MainActor () -> Bool = { [weak self, weak chat, weak projects, weak library] in
+            guard isCurrent(), let self, let chat, let projects, let library else { return false }
+            return !self.isClosed && !self.isInputFrozen && self.projects === projects && self.chatLibrary === library &&
+                projects.phase == .idle && projects.selection == selection && selection.agentAccessIsCurrent &&
+                self.chatStoreStorage[pane] === chat && chat.selectedThreadID == threadID &&
+                chat.selectionGeneration == generation && self.chatApprovalMode(for: key) == localMode &&
+                !self.chatApprovalPreferences.isProjectDisconnected(for: key)
+        }
+        // The confirmed Mac ceiling authorizes this run's mode. Keep it on this
+        // producer's lease and leave both the saved chat mode and consent alone.
+        access.adoptSelectedFolder(url: root, selection: selection, chatMode: mode,
+            capabilities: .readWriteCommands, isCurrent: current)
+        for _ in 0..<100 {
+            guard current() else { throw unavailable }
+            if chat.folderThreadIsHydrated && !access.isPreparingReadAccess(for: selection) { break }
+            try await Task.sleep(for: .milliseconds(70))
+        }
+        guard current(), chat.folderThreadIsHydrated, agentAccess(for: chat) === access,
+              access.isEnabled(for: selection), access.linkedPhoneReview == nil else { throw unavailable }
+        if access.requiresApprovalForSession && mode != .askForApproval {
+            throw NativePhoneRunAdmissionError(.approvalModeForbidden)
+        }
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+        linkedPhoneQAConfiguration = NativeDeviceLinkQAEngine.subscriptionConfiguration(prompt: request.prompt)
+#endif
+        let configuration = try linkedPhoneConfiguration(for: chat)
+        let (events, continuation) = AsyncStream.makeStream(of: NativePhoneRunEvent.self)
+        let previousAnswer = chat.messages.last(where: { $0.role == .assistant })?.id
+        let stop: @MainActor () -> Void = { [weak chat, weak access] in
+            guard let chat, access?.linkedPhoneReview?.id == request.id else { return }
+            chat.cancel()
+        }
+        prepared = true
+        return NativePhoneRunHandle(threadID: threadID, events: events, decide: { [weak access] id, allow in
+            guard access?.linkedPhoneReview?.id == request.id else { return }
+            access?.resolveReview(id: id, approved: allow, linkedPhoneAuthorized: true)
+        }, stop: stop, begin: { [weak self, weak access, weak chat] in
+            guard let self, let access, let chat, current() else { throw unavailable }
+            guard !chat.isRunning, !library.hasRunningResponse(threadID: threadID),
+                  library.runtimeCleanupState(threadID: threadID) == nil else { throw busy }
+            guard library.canStartRun(threadID: threadID) else { throw NativePhoneRunAdmissionError(.deviceOff) }
+            guard try self.linkedPhoneConfiguration(for: chat) == configuration else {
+                throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "The model connection is unavailable. Check Models in Settings.")
+            }
+            access.linkedPhoneReview = .init(id: request.id, mode: mode, isCurrent: current,
+                decideLocally: { decideLocally(threadID, $0, $1) }, event: { event in
+                    if case .approval(let id, _) = event { onApproval(threadID, id) }
+                    continuation.yield(event)
+                })
+            chat.linkedPhoneRunIsCurrent = current
+            chat.linkedPhoneStopRequested = { continuation.yield(.finished(.stopped)) }
+            guard chat.sendLinkedPhoneInput(request.prompt) else {
+                access.linkedPhoneReview = nil
+                chat.linkedPhoneRunIsCurrent = nil
+                chat.linkedPhoneStopRequested = nil
+                continuation.finish()
+                if library.hasRunningResponse(threadID: threadID) { throw busy }
+                throw NativePhoneRunAdmissionError(.deviceOff)
+            }
+            Task { @MainActor [weak chat, weak access] in
+                defer {
+                    if access?.linkedPhoneReview?.id == request.id {
+                        access?.linkedPhoneReview = nil
+                        chat?.linkedPhoneRunIsCurrent = nil
+                        chat?.linkedPhoneStopRequested = nil
+                        chat?.clearLinkedPhoneInput()
+                    }
+                    continuation.finish()
+                    onFinish()
+                }
+                var streamed = ""
+                var stopped = false
+                while let chat {
+                    if !current(), !stopped { stop(); stopped = true }
+                    if case .cancelling = chat.presentationState { stopped = true }
+                    let running = chat.isRunning || chat.isPreparingChatSend
+                    let answer = chat.messages.last(where: { $0.role == .assistant })
+                    let completed = running || answer?.id == previousAnswer ? nil : answer?.content
+                    let text = completed ?? chat.streamingResponse
+                    if !stopped, text.utf8.starts(with: streamed.utf8), text.utf8.count > streamed.utf8.count,
+                       let suffix = String(bytes: text.utf8.dropFirst(streamed.utf8.count), encoding: .utf8) {
+                        streamed = text
+                        continuation.yield(.reply(suffix))
+                    }
+                    if !running {
+                        continuation.yield(.finished(stopped ? .stopped : completed == nil ? .failed : .complete))
+                        return
+                    }
+                    try? await Task.sleep(for: .milliseconds(75))
+                }
+            }
+        })
+    }
+
+    func canRetainLinkedPhoneProject(threadID: UUID) -> Bool {
+        guard isLinkedPhoneWorkspace, !isClosed, let library = chatLibrary,
+              projects?.selection?.agentAccessIsCurrent == true else { return false }
+        let key = NativeChatModelSelectionKey(ownerID: library.ownerID, threadID: threadID)
+        return !chatApprovalPreferences.isProjectDisconnected(for: key)
+    }
+
+    func releaseLinkedPhoneRunAccess() {
+        guard isLinkedPhoneWorkspace else { return }
+        chatAccess.disconnectAll()
+    }
+
+    private func linkedPhoneConfiguration(for chat: NativeChatPaneStore) throws -> NativeModelConfiguration {
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+        return try currentChatConfiguration(for: chat)
+#else
+        let threadID = chat.selectedThreadID
+        if chatSubscriptionReadiness?(threadID)?.isPending == true || chatDiscoveryIsLoading?(threadID) == true {
+            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "Fusion is still opening this chat.")
+        }
+        do { return try currentChatConfiguration(for: chat) }
+        catch is ClaudeConnectionUnavailable {
+            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: ClaudeConnectionUnavailable().errorDescription)
+        } catch {
+            let provider = chatModelChoices?.provider(for: chatAccessKey(for: chat))
+            let notice = provider == .codex && selectedCodexAccount?(chatAccessKey(for: chat))?.isConnected != true
+                ? "Connect Codex in Settings." : "The model connection is unavailable. Check Models in Settings."
+            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: notice)
+        }
+#endif
+    }
+
+    var linkedPhoneReviewOwner: NativeAgentWorkspaceAccessStore? {
+        isLinkedPhoneWorkspace ? chatAccess.reviewOwner : nil
+    }
 
     /// Sends from an existing conversation or creates exactly one fresh durable
     /// conversation for this prompt. This keeps the ordinary Chat path direct:
@@ -4700,7 +4931,12 @@ final class WorkspaceStore {
             }
         }
         for id in retainedIDs where chatStoreStorage[id] == nil {
-#if FUSION_CHATSTORE_69E_QA_PROFILE
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+            let runtime: any NativeChatRuntime = NativeProviderRoutingRuntime(local: makeChatRuntime(),
+                preparedSubscriptions: [.codex, .claude], resolve: { kind, ticket in
+                    NativeDeviceLinkQAEngine.subscriptionRuntime(kind: kind, ticket: ticket)
+                })
+#elseif FUSION_CHATSTORE_69E_QA_PROFILE
             let runtime: any NativeChatRuntime = makeChatRuntime()
 #else
             let runtime: any NativeChatRuntime = NativeProviderRoutingRuntime(local: makeChatRuntime(),
@@ -4762,7 +4998,9 @@ final class WorkspaceStore {
                     }
                     guard let projects = self.chatAgentProject(for: chat) else { return nil }
                     let selection = projects.selection
-#if FUSION_CHATSTORE_69E_QA_PROFILE
+#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
+                    guard NativeDeviceLinkQAEngine.isFixtureProject(selection, under: NativeQAProfile.configuration.root) else { return nil }
+#elseif FUSION_CHATSTORE_69E_QA_PROFILE
                     guard NativeQAProfile.isChatstoreFixtureProject(selection) else { return nil }
 #endif
                     guard let key = self.chatAccessKey(for: chat),
@@ -4814,7 +5052,8 @@ final class WorkspaceStore {
                 commitComposerSubmission: { [weak self] submission in
                     self?.commitComposerSubmission(submission, paneID: id)
                 },
-                initialSelection: initialChatSelections.removeValue(forKey: id) ?? .freshDefault,
+                initialSelection: initialChatSelections.removeValue(forKey: id) ??
+                    (isLinkedPhoneWorkspace ? .restored(nil) : .freshDefault),
                 selectionDidChange: { [weak self] in self?.chatSelectionDidChange(paneID: id) },
                 composerMemoryVaultAccess: composerMemoryVaultAccess
             )

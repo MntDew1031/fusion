@@ -16,6 +16,8 @@ final class NativeHostedSession {
     private(set) var vaultGrantID = UUID()
     private(set) var vaultServiceDisabled = false
     private(set) var chatSyncGrantID = UUID()
+    private(set) var deviceLinkGrantID = UUID()
+    @ObservationIgnored private var deviceLinkLease = NativeMemoryVault.Lease()
     @ObservationIgnored private var chatSyncLease = NativeMemoryVault.Lease()
     private(set) var shareGrantID = UUID()
     private(set) var shareServiceDisabled = false
@@ -43,6 +45,7 @@ final class NativeHostedSession {
         cancel()
         revokeVaultAccess()
         revokeChatSyncAccess()
+        revokeDeviceLinkAccess()
         self.grant = grant
     }
 
@@ -50,6 +53,7 @@ final class NativeHostedSession {
         cancel()
         revokeVaultAccess()
         revokeChatSyncAccess()
+        revokeDeviceLinkAccess()
         revokeShareAccess()
         grant = nil
     }
@@ -87,6 +91,43 @@ final class NativeHostedSession {
         chatSyncLease.revoke()
         chatSyncLease = NativeMemoryVault.Lease()
         chatSyncGrantID = UUID()
+    }
+
+    var hasCurrentDeviceLinkConsent: Bool {
+        _ = deviceLinkGrantID
+        return grant?.session.hasDeviceLinkConsent == true && (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    var advertisesDeviceLink: Bool {
+#if FUSION_QA_DEVICE_LINK
+        _ = deviceLinkGrantID
+        !isBlocked && grant?.session.issuer == NativeDeviceLinkQA.issuer &&
+            grant?.session.consentScopes == [.deviceLink]
+#else
+        !isBlocked && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains(NativeSession.deviceLinkCapability) == true
+#endif
+    }
+
+    var canUseDeviceLinkRelay: Bool { advertisesDeviceLink && hasCurrentDeviceLinkConsent }
+
+    func deviceLinkRelay() -> NativeDeviceLinkRelay? {
+        guard canUseDeviceLinkRelay, let grant else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(
+            lease: deviceLinkLease, deadline: grant.session.expiresAt, now: now)
+#if FUSION_QA_DEVICE_LINK
+        let transport = CookieFreeNativeHTTPTransport(configuration: NativeDeviceLinkQA.sessionConfiguration())
+        return NativeDeviceLinkRelay(grant: grant, transport: transport,
+                                     authorize: { try publication.active {} }, now: now)
+#else
+        return NativeDeviceLinkRelay(grant: grant, authorize: { try publication.active {} }, now: now)
+#endif
+    }
+
+    private func revokeDeviceLinkAccess() {
+        deviceLinkLease.revoke()
+        deviceLinkLease = NativeMemoryVault.Lease()
+        deviceLinkGrantID = UUID()
     }
 
     var hasCurrentVaultConsent: Bool {
@@ -223,6 +264,9 @@ final class NativeHostedSession {
                     let value = try await client.handshake(issuer: grant.session.issuer, accessToken: grant.accessToken)
                     try check(id)
                     handshake = value
+                    if !value.isCompatible || !value.capabilities.contains(NativeSession.deviceLinkCapability) {
+                        revokeDeviceLinkAccess()
+                    }
                     if let error = value.incompatibility { throw error }
                 }
                 guard let handshake, handshake.isCompatible else { throw NativeHostedError.updateRequired }
@@ -239,7 +283,10 @@ final class NativeHostedSession {
                 notice = "Hosted protocol verified. Account access only."
             } catch {
                 guard operationID == id else { return }
-                if (error as? NativeHostedError)?.requiresUpdate == true { isBlocked = true }
+                if (error as? NativeHostedError)?.requiresUpdate == true {
+                    isBlocked = true
+                    revokeDeviceLinkAccess()
+                }
                 hasError = !(error is CancellationError)
                 notice = error is CancellationError ? "Hosted check cancelled." :
                     (error as? NativeHostedStreamError)?.localizedDescription ??

@@ -3,7 +3,7 @@ import FusionCore
 import CoreFoundation
 
 /// Bounds each SSE record before decoding; a response may contain many records.
-private struct NativeHostedSSEByteFramer {
+struct NativeHostedSSEByteFramer {
     private let maximumRecordBytes: Int
     private var line = Data()
     private var recordBytes = 0

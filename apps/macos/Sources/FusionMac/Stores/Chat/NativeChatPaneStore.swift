@@ -156,11 +156,13 @@ final class NativeChatPaneStore {
     let composerMemoryVaultAccess: NativeMemoryVaultAccess
     private(set) var composerAttachments: [NativeComposerAttachment] = []
     @ObservationIgnored var composerAttachmentsDidChange: (@MainActor () -> Void)?
+    private var linkedPhoneInput: (text: String, revision: UUID)?
+    private var sendInput: String { linkedPhoneInput?.text ?? draft }
     var hasComposerInput: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerAttachments.isEmpty
+        !sendInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !composerAttachments.isEmpty
     }
     var composerPrompt: String {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = sendInput.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty && !composerAttachments.isEmpty ? "Review the attached context." : text
     }
 
@@ -541,6 +543,7 @@ final class NativeChatPaneStore {
     private func extensionBinding(for project: NativeChatProjectReference?, requestID: String,
                                   configuration: NativeModelConfiguration, owner: NativeChatRunOwner? = nil)
         throws -> NativeExtensionRunBinding? {
+        guard linkedPhoneRunIsCurrent == nil else { return nil }
         let generation = owner?.selectionGeneration ?? selectionGeneration
         let library = library
         let approvalMode = currentExtensionApprovalMode()
@@ -634,9 +637,12 @@ final class NativeChatPaneStore {
     }
 
     @ObservationIgnored var projectSendBlock: @MainActor () -> String? = { nil }
+    @ObservationIgnored var linkedPhoneRunIsCurrent: (@MainActor () -> Bool)?
+    @ObservationIgnored var linkedPhoneStopRequested: (@MainActor () -> Void)?
     @ObservationIgnored private var recoveredProjectPrompt: (threadID: UUID, promptID: UUID, revision: UUID)?
 
     func requireProjectSendAccess() throws {
+        guard linkedPhoneRunIsCurrent?() != false else { throw NativeRuntimeError.cancelled }
         if let message = projectSendBlock() { throw NativeChatProjectSendError(message: message) }
     }
 
@@ -799,6 +805,7 @@ final class NativeChatPaneStore {
     }
 
     func canRetry(replyID: UUID) -> Bool {
+        guard linkedPhoneRunIsCurrent == nil else { return false }
         guard !modelUsageLimitReached, projectSendBlock() == nil,
               (canBeginBranch || canQueueRetryAfterCleanup), archiveBranchCapture == nil, offersRetry(replyID: replyID),
               let threadID = selectedThreadID else { return false }
@@ -912,7 +919,7 @@ final class NativeChatPaneStore {
 
     private func memoryBindingForSend(workspace: NativeWorkspaceRunBinding?, browser: NativeBrowserSendTarget?,
                                       fileAssistance: NativeFileAssistanceStore.RunLease?) throws -> NativeMemoryRunBinding? {
-        guard memoryToolsEnabled else { return nil }
+        guard linkedPhoneRunIsCurrent == nil, memoryToolsEnabled else { return nil }
         guard workspace == nil, browser == nil, fileAssistance == nil, let library,
               let record = composerMemoryVaultAccess.grant(library.ownerID) else {
             throw NativeRuntimeError.invalidRequest("Memory tools need a selected vault and a chat without project, browser or file access.")
@@ -1116,11 +1123,24 @@ final class NativeChatPaneStore {
         send(timeout: timeout, replacingSidePrompt: nil)
     }
 
+    /// A background producer supplies its own input. The visible composer
+    /// and its per-chat draft journal never participate in this send.
+    func sendLinkedPhoneInput(_ prompt: String) -> Bool {
+        guard selectedThreadID != nil, linkedPhoneRunIsCurrent?() == true,
+              linkedPhoneInput == nil, !isRunning, composerAttachments.isEmpty else { return false }
+        linkedPhoneInput = (prompt, UUID())
+        if send() { return true }
+        linkedPhoneInput = nil
+        return false
+    }
+
+    func clearLinkedPhoneInput() { linkedPhoneInput = nil }
+
     private func send(timeout: Duration?, replacingSidePrompt: NativeChatPaneMessage?) -> Bool {
         // A new attempted send owns its own presentation, even if configuration
         // or admission fails before a request is prepared. Do not erase a live
         // run's information merely because send was invoked while it is busy.
-        if !isRunning, state != .closed, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if !isRunning, state != .closed, !sendInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             retainedContextAccounting = nil
             contextProgress = nil
         }
@@ -1134,7 +1154,7 @@ final class NativeChatPaneStore {
         guard canSend else {
             // UI readiness prevents new admission, but direct callers still
             // receive the reason that the previous reservation path provided.
-            if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            if !sendInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                (!isRunning || rejoinedRun != nil), state != .closed, let library, library.canMutate,
                let selectedThreadID, !library.canStartRun(threadID: selectedThreadID) {
                 if library.archivedChatIDs.contains(selectedThreadID) {
@@ -1198,7 +1218,7 @@ final class NativeChatPaneStore {
         beginSubscriptionDispatchGroup(provider: configuration.provider.kind)
         if let library {
             return sendDurably(timeout: timeout, configuration: configuration,
-                               retrySource: recoveredProjectRetry(in: library))
+                               retrySource: linkedPhoneInput == nil ? recoveredProjectRetry(in: library) : nil)
         }
         // This path never plans, so it has nothing to account for. Whatever the
         // durable path published describes an earlier request.
@@ -1592,7 +1612,7 @@ final class NativeChatPaneStore {
 
     private func captureBrowserTarget(_ configuration: NativeModelConfiguration,
                                       usingFileAssistance: Bool = false) -> NativeBrowserSendTarget? {
-        guard configuration.admitsModelTools else { return nil }
+        guard linkedPhoneRunIsCurrent == nil, configuration.admitsModelTools else { return nil }
         guard !usingFileAssistance else {
             if browserPanePresent() {
                 providerCapabilityNotice = "Browser tools cannot be used with file assistance in the same turn."
@@ -1803,7 +1823,7 @@ final class NativeChatPaneStore {
         let target = !manual && fileAssistance?.contextPresentation == nil && configuration.admitsWorkspaceBinding
             ? try workspaceBinding?() : nil
         let attempt = ArchiveSendPreparation(library: library, threadID: threadID,
-            generation: selectionGeneration, rawDraft: draft, prompt: prompt, configuration: configuration,
+            generation: selectionGeneration, rawDraft: sendInput, prompt: prompt, configuration: configuration,
             browserTarget: browserTarget, pending: nil, workspaceIntent: target,
             fileIntentOwner: manual ? nil : fileAssistance, fileIntent: fileIntent)
         attempt.validatesTargetIntent = !manual
@@ -2057,7 +2077,7 @@ final class NativeChatPaneStore {
               library === attempt.library, selectedThreadID == attempt.threadID,
               selectionGeneration == attempt.generation,
               state == .preparing(requestID: attempt.id),
-              draft.utf8.elementsEqual(attempt.rawDraft.utf8),
+              sendInput.utf8.elementsEqual(attempt.rawDraft.utf8),
               sameMemoryConfiguration(try configuration?() ?? NativeModelConfiguration(provider: provider),
                                       attempt.configuration) else {
             throw MemoryPreparationFailure.changed
@@ -2412,7 +2432,7 @@ final class NativeChatPaneStore {
                                          manual: Bool = false) throws
         -> MemoryPreparation {
         let attempt = MemoryPreparation(source: try library.captureSummarySource(threadID: threadID),
-            generation: selectionGeneration, configuration: configuration, rawDraft: draft,
+            generation: selectionGeneration, configuration: configuration, rawDraft: sendInput,
             prompt: prompt, excludedPromptID: excludingPromptMessageID, manual: manual)
         memoryPreparation = attempt
         state = .preparing(requestID: attempt.id)
@@ -2559,7 +2579,7 @@ final class NativeChatPaneStore {
         try requireProjectSendAccess()
         guard memoryPreparation === attempt, !attempt.cancelled, self.library === library,
               selectedThreadID == attempt.source.thread.id, selectionGeneration == attempt.generation,
-              state == .preparing(requestID: attempt.id), draft.utf8.elementsEqual(attempt.rawDraft.utf8),
+              state == .preparing(requestID: attempt.id), sendInput.utf8.elementsEqual(attempt.rawDraft.utf8),
               library.isCurrentSummarySource(attempt.source),
               sameMemoryConfiguration(try configuration?() ?? NativeModelConfiguration(provider: provider),
                                       attempt.configuration) else { throw MemoryPreparationFailure.changed }
@@ -2838,8 +2858,9 @@ final class NativeChatPaneStore {
             return false
         }
 
+        let isLinkedPhoneInput = linkedPhoneInput != nil
         let composerSubmission = ComposerSubmission(ownerID: library.ownerID, threadID: owner.threadID,
-            revision: draftRevision, rawText: draft, userMessageID: pendingBegin.userMessage.id)
+            revision: linkedPhoneInput?.revision ?? draftRevision, rawText: sendInput, userMessageID: pendingBegin.userMessage.id)
         var acknowledgedComposerRevision: UUID?
         errorMessage = nil
         streamingResponse = ""
@@ -2851,8 +2872,10 @@ final class NativeChatPaneStore {
         workspaceCancellation = workspaceRun.map { (requestID, $0.cancellationIntent) }
         let userMessageID = pendingBegin.userMessage.id
         let assistantMessageID = pendingBegin.context.assistantMessageID
-        unsentPrompt = (owner: owner, prompt: composerSubmission.rawText, revision: composerSubmission.revision,
-                        userMessageID: userMessageID, stopped: false)
+        if !isLinkedPhoneInput {
+            unsentPrompt = (owner: owner, prompt: composerSubmission.rawText, revision: composerSubmission.revision,
+                            userMessageID: userMessageID, stopped: false)
+        }
         do {
             let started = try library.startOwnedRun(owner) { [weak self, weak library] in
                 guard let self, let library else { return }
@@ -2864,7 +2887,7 @@ final class NativeChatPaneStore {
                     finishPreparedPresentation(owner: owner, library: library, prepared: invocation.prepared)
                 }
                 do {
-                    try await prepareComposerSubmission(composerSubmission)
+                    if !isLinkedPhoneInput { try await prepareComposerSubmission(composerSubmission) }
                     try Task.checkCancellation()
                     try requireProjectSendAccess()
                     guard isPreparing(owner, library: library) else { throw NativeRuntimeError.cancelled }
@@ -2875,20 +2898,20 @@ final class NativeChatPaneStore {
                     // Canonical acknowledgement is independent of current pane
                     // selection and of Quit's user-input freeze. Only this exact
                     // revision is consumed; later typing remains untouched.
-                    if self.library === library, selectedThreadID == composerSubmission.threadID,
+                    if !isLinkedPhoneInput, self.library === library, selectedThreadID == composerSubmission.threadID,
                        draftRevision == composerSubmission.revision,
                        draftValue.utf8.elementsEqual(composerSubmission.rawText.utf8) {
                         restoreComposerDraft("", revision: UUID())
                         acknowledgedComposerRevision = draftRevision
                     }
-                    commitComposerSubmission(composerSubmission)
-                    guard isPreparing(owner, library: library) else {
+                    if !isLinkedPhoneInput { commitComposerSubmission(composerSubmission) }
+                    guard isPreparing(owner, library: library), linkedPhoneRunIsCurrent?() != false else {
                         cancelPrepared(invocation.prepared, owner: owner, library: library)
                         _ = await persistTerminalCancellation(owner: owner, library: library)
                         return
                     }
                     present(committedUser)
-                    guard isPreparing(owner, library: library) else {
+                    guard isPreparing(owner, library: library), linkedPhoneRunIsCurrent?() != false else {
                         cancelPrepared(invocation.prepared, owner: owner, library: library)
                         _ = await persistTerminalCancellation(owner: owner, library: library)
                         return
@@ -2991,7 +3014,7 @@ final class NativeChatPaneStore {
                         completeCancellation(requestID)
                     } else {
                         fileAssistance?.finish(lease: lease, restoreContext: true)
-                        if lease != nil || error is NativeChatProjectSendError,
+                        if !isLinkedPhoneInput, lease != nil || error is NativeChatProjectSendError,
                            !presentationIsDetached, draftValue.isEmpty, draftRevision == acknowledgedComposerRevision,
                            selectedThreadID == owner.threadID {
                             draft = composerSubmission.rawText
@@ -3068,6 +3091,7 @@ final class NativeChatPaneStore {
 
     func cancel(userInitiated: Bool = true) {
         if let rejoinedRun { rejoinedRun.cancel(userInitiated: userInitiated); return }
+        if isRunning || isPreparingChatSend { linkedPhoneStopRequested?() }
         if let stopConnectionWait { stopConnectionWait(); return }
         if memoryPreparation != nil { fileAssistance?.invalidate(); cancelMemoryPreparation(); return }
         if archiveSendPreparation != nil { fileAssistance?.invalidate(); cancelArchiveSendPreparation(); return }
@@ -4816,7 +4840,7 @@ final class NativeChatPaneStore {
 
     private func events(for invocation: RuntimeInvocation) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
         let request = invocation.request
-        guard !Task.isCancelled, state == .running(requestID: request.requestID),
+        guard !Task.isCancelled, linkedPhoneRunIsCurrent?() != false, state == .running(requestID: request.requestID),
               selectionGeneration == invocation.generation, selectedThreadID == invocation.threadID else {
             return AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.cancelled) }
         }
@@ -4851,13 +4875,13 @@ final class NativeChatPaneStore {
             guard let owner = self else { return .init(success: false, output: "The task is no longer active.") }
             let permitted = await MainActor.run {
                 owner.selectionGeneration == generation && owner.selectedThreadID == threadID &&
-                    owner.state == .running(requestID: request.requestID)
+                    owner.state == .running(requestID: request.requestID) && owner.linkedPhoneRunIsCurrent?() != false
             }
             guard permitted, !Task.isCancelled else { return .init(success: false, output: "The task is no longer active.") }
             let result = await binding.handler(call, context)
             let stillPermitted = await MainActor.run {
                 owner.selectionGeneration == generation && owner.selectedThreadID == threadID &&
-                    owner.state == .running(requestID: request.requestID)
+                    owner.state == .running(requestID: request.requestID) && owner.linkedPhoneRunIsCurrent?() != false
             }
             guard stillPermitted, !Task.isCancelled else { return .init(success: false, output: "The task changed before this result could be shared.") }
             return result
@@ -4877,7 +4901,7 @@ final class NativeChatPaneStore {
                     guard let self else { return false }
                     return await MainActor.run {
                         self.selectionGeneration == generation && self.selectedThreadID == threadID &&
-                            self.state == .running(requestID: request.requestID)
+                            self.state == .running(requestID: request.requestID) && self.linkedPhoneRunIsCurrent?() != false
                     }
                 }
             )

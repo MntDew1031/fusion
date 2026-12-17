@@ -515,8 +515,8 @@ private final class Fixture {
     private let store: NativeLocalWorkerTaskStore
 
     init() throws {
-        root = URL(fileURLWithPath: "/private/tmp/FusionLocalWorkerCheckoutLease-" + UUID().uuidString,
-                   isDirectory: true)
+        root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("FusionLocalWorkerCheckoutLease-" + UUID().uuidString, isDirectory: true)
         source = root.appendingPathComponent("source", isDirectory: true)
         let privateRoot = root.appendingPathComponent("private", isDirectory: true)
         let storeRoot = root.appendingPathComponent("store", isDirectory: true)

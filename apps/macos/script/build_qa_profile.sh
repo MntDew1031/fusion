@@ -15,7 +15,7 @@ Usage: build_qa_profile.sh --endpoint <canonical-private-http(s)-base/v1> [--ad-
                            [--bundled-node]
                            [--chat-sync-loopback-manifest PATH]
                            [--render328] [--chatstore-69e] [--ssh-reconnect-port PORT]
-                           [--visual-preview | --offline-workflow | --chatgpt-catalog | --fake-model | --custom-catalog]
+                           [--visual-preview | --offline-workflow | --chatgpt-catalog | --fake-model | --custom-catalog | --device-link]
 
 Builds a separately identified Fusion Chat QA bundle and retained private data
 root. The script does not install or launch the bundle. Stable configured
@@ -50,6 +50,14 @@ Add --ssh-reconnect-port with --chatstore-69e to allow key-file SSH to the signe
 With --custom-catalog, the private QA bundle uses the production Custom model
 chooser with one synthetic connection pinned to an explicit 127.0.0.1 HTTP
 fixture port. Its signed sandbox limits network access to that port.
+
+With --device-link, the hardened QA bundle uses the native Linked phones
+interface with the 3411 loopback sign-in fixture and its isolated Keychain
+service. The deterministic engine runs in process. The bundled JavaScript
+helper exits immediately if launched. The model endpoint must be http://127.0.0.1:1/v1.
+Use launch_device_link_qa.sh with the printed QA app path and shared fixture UUID.
+It keeps the private QA home and lets macOS create app-scoped project bookmarks.
+Open the printed synthetic project and allow it in Account → Linked phones.
 EOF
 }
 
@@ -65,6 +73,7 @@ render328="false"
 chatstore_69e="false"
 ssh_reconnect_port=""
 custom_catalog="false"
+device_link="false"
 chat_sync_manifest=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -134,6 +143,11 @@ while [[ $# -gt 0 ]]; do
       custom_catalog="true"
       shift
       ;;
+    --device-link)
+      [[ "$device_link" == "false" ]] || packaging_fail "--device-link may appear only once"
+      device_link="true"
+      shift
+      ;;
     --help|-h)
       usage
       exit 0
@@ -169,6 +183,12 @@ done
    "$offline_workflow" == "false" && "$chatgpt_catalog" == "false" && "$fake_model" == "false" && \
    "$endpoint" =~ ^http://127\.0\.0\.1:[1-9][0-9]*/v1$ ) ]] || \
   packaging_fail "Custom catalog QA requires an explicit 127.0.0.1 HTTP fixture port and no other QA mode"
+
+[[ "$device_link" == "false" || ( "$hardened_runtime" == "true" && \
+   "$endpoint" == "http://127.0.0.1:1/v1" && "$visual_preview" == "false" && \
+   "$offline_workflow" == "false" && "$chatgpt_catalog" == "false" && "$fake_model" == "false" && \
+   "$custom_catalog" == "false" && -z "$chat_sync_manifest" ) ]] || \
+  packaging_fail "Device-link QA requires hardened Developer ID signing, the inert model endpoint, and its own QA mode"
 
 if [[ -n "$chat_sync_manifest" ]]; then
   [[ "$fake_model" == "true" && "$endpoint" == "http://127.0.0.1:1/v1" && "$render328" == "false" && "$chatstore_69e" == "false" ]] || packaging_fail "Chat sync fixture requires ordinary fake-model QA with its inert endpoint"
@@ -310,6 +330,12 @@ data_root="$(cd "$data_root" && pwd -P)"
 
 printf 'Minted QA candidate root: %s\n' "$candidate_root"
 printf 'Retained QA data root: %s\n' "$data_root"
+if [[ "$device_link" == "true" ]]; then
+  device_link_project="$candidate_root/XD1R Synthetic Project"
+  /bin/mkdir -m 700 "$device_link_project"
+  printf '# Device-link synthetic project\n' > "$device_link_project/README.md"
+  printf 'Device-link synthetic project: %s\n' "$device_link_project"
+fi
 if [[ "$chatstore_69e" == "true" ]]; then
   /bin/mkdir -m 700 "$data_root/qa69e-project"
   printf 'QA69E synthetic native project read\n' > "$data_root/qa69e-project/qa69e-tool.txt"
@@ -321,7 +347,9 @@ run_offline() {
 }
 
 runtime_source="$app_root/Runtime/dist/fusion-native-runtime.cjs"
-if [[ "$offline_workflow" == "true" ]]; then
+if [[ "$device_link" == "true" ]]; then
+  runtime_source="$candidate_root/device-link-disabled-runtime.cjs"
+elif [[ "$offline_workflow" == "true" ]]; then
   runtime_source="$candidate_root/offline-runtime.cjs"
 fi
 swiftterm_source="$app_root/TerminalSpike/renderer/.build-deps/SwiftTerm"
@@ -336,7 +364,11 @@ fi
 [[ -d "$swiftterm_source/.git" && ! -L "$swiftterm_source" && ! -L "$swiftterm_source/.git" ]] || \
   packaging_fail "the reviewed SwiftTerm source must already exist; QA packaging never downloads it"
 run_offline /usr/bin/python3 "$app_root/TerminalSpike/renderer/prepare.py" --verify-existing
-if [[ "$offline_workflow" == "true" ]]; then
+if [[ "$device_link" == "true" ]]; then
+  # The native fixture owns all run execution; an accidental JS launch must fail.
+  assert_new_path "$runtime_source"
+  (set -o noclobber; printf '%s\n' 'process.exit(78);' > "$runtime_source")
+elif [[ "$offline_workflow" == "true" ]]; then
   assert_new_path "$runtime_source"
   run_offline /usr/bin/env npm --prefix "$repository_root" run build:native-runtime -- --qa-offline-output "$runtime_source"
 else
@@ -350,6 +382,9 @@ fi
 # SwiftPM's inner sandbox; the explicit outer deny-network profile remains in
 # force for swift and every descendant it launches.
 archive_swift_flags=(-Xswiftc -DFUSION_QA_PROFILE)
+if [[ "$device_link" == "true" ]]; then
+  archive_swift_flags+=(-Xswiftc -DFUSION_QA_DEVICE_LINK)
+fi
 if [[ "$bundled_node" == "true" ]]; then
   archive_swift_flags+=(-Xswiftc -DFUSION_BUNDLED_NODE_QA)
 fi
@@ -644,6 +679,9 @@ printf 'QA ChatGPT catalog-only composition: %s\n' "$chatgpt_catalog"
 printf 'QA Render328 in-process composition: %s\n' "$render328"
 printf 'QA Chatstore69E in-process composition: %s\n' "$chatstore_69e"
 printf 'QA Custom catalog composition: %s\n' "$custom_catalog"
+if [[ "$device_link" == "true" ]]; then
+  printf 'QA device-link fixture composition uses the in-process engine.\n'
+fi
 printf 'This script did not install, launch, or contact the endpoint.\n'
 /usr/bin/shasum -a 256 "$bundle/Contents/MacOS/$FUSION_EXECUTABLE_NAME" \
   "$bundle/Contents/Resources/fusion-native-runtime.cjs" "$info_plist" "$qa_plist"

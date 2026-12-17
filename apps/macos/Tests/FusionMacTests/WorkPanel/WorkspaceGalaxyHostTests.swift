@@ -73,7 +73,8 @@ import XCTest
         let witness = fixture.appendingPathComponent("ImportWitness", isDirectory: true)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("shared", isDirectory: true),
                                                 withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: witness, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: witness, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.trashItem(at: fixture, resultingItemURL: nil) }
         try Data("Synthetic host geometry note".utf8)
             .write(to: root.appendingPathComponent("shared/Synthetic.md"))
@@ -244,7 +245,8 @@ import XCTest
         try FileManager.default.createDirectory(at: root.appendingPathComponent("Notes", isDirectory: true),
                                                 withIntermediateDirectories: true)
         defer { try? FileManager.default.trashItem(at: fixture, resultingItemURL: nil) }
-        try FileManager.default.createDirectory(at: witness, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: witness, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
         try Data("# First\n[[Second]]\n".utf8).write(to: root.appendingPathComponent("First.md"))
         try Data("# Second\n".utf8).write(to: root.appendingPathComponent("Notes/Second.md"))
         try Data("Ignored fixture".utf8).write(to: root.appendingPathComponent("Notes/Ignored.txt"))

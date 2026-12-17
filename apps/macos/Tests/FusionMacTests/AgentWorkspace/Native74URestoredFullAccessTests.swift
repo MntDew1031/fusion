@@ -928,7 +928,8 @@ private final class Restored74UFixture {
     }
 
     static func make() async throws -> Restored74UFixture {
-        let root = URL(fileURLWithPath: "/private/tmp/Fusion74U-" + UUID().uuidString, isDirectory: true)
+        let root = FusionTestHomeVolume.baseDirectory
+            .appendingPathComponent("Fusion74U-" + UUID().uuidString, isDirectory: true)
         let project = root.appendingPathComponent("project")
         try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
         let suite = "FusionMacTests.Restored74U." + UUID().uuidString
