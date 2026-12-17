@@ -4,6 +4,7 @@ import SwiftUI
 struct ChatCopyMessageButton: View {
     let content: String
     var isIconOnly = false
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var copiedContent: String?
     @State private var failedContent: String?
 
@@ -28,8 +29,14 @@ struct ChatCopyMessageButton: View {
                 failedContent = content
             }
         } label: {
-            Label(didCopyCurrentText ? "Copied" : didFailCurrentText ? "Try Copy Again" : "Copy",
-                  systemImage: didCopyCurrentText ? "checkmark" : "doc.on.doc")
+            Label {
+                Text(didCopyCurrentText ? "Copied" : didFailCurrentText ? "Try Copy Again" : "Copy")
+            } icon: {
+                Image(systemName: didCopyCurrentText ? "checkmark" : "doc.on.doc")
+                    .contentTransition(FusionMotion.symbolTransition(reduceMotion: reduceMotion))
+                    .animation(FusionMotion.animation(entering: didCopyCurrentText, reduceMotion: reduceMotion),
+                               value: didCopyCurrentText)
+            }
         }
         .accessibilityLabel(didCopyCurrentText ? "Message copied" : didFailCurrentText ? "Copy failed. Try copying message again" : "Copy message")
         .help("Copy the complete message, including Markdown formatting")

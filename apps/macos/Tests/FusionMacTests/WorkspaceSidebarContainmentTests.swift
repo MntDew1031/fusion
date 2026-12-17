@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import FusionCore
 import SwiftUI
 import XCTest
@@ -6,6 +7,60 @@ import XCTest
 
 /// The full split view, not a sidebar-only or Galaxy-only approximation.
 @MainActor final class WorkspaceSidebarContainmentTests: XCTestCase {
+    func testSidebarReloadDuringAXChildrenReadPublishesLatestRowsOnNextTurn() async throws {
+        let original = try NativeChatThreadRecord(title: "Original chat")
+        let discarded = try NativeChatThreadRecord(title: "Intermediate chat")
+        let latest = try NativeChatThreadRecord(title: "Latest chat")
+        let updates = SidebarRowUpdates()
+        updates.schedule(SidebarRows(threads: [original]))
+        await nextMainQueueTurn()
+
+        let reader = SidebarReloadAXView()
+        reader.readChildren = {
+            updates.schedule(SidebarRows(threads: [discarded]))
+            updates.schedule(SidebarRows(threads: [latest]))
+            return updates.displayed.threads.map { thread in
+                let child = NSAccessibilityElement()
+                child.setAccessibilityLabel(thread.title)
+                return child
+            }
+        }
+        let children = try XCTUnwrap(reader.accessibilityChildren() as? [NSAccessibilityElement])
+        XCTAssertEqual(children.map { $0.accessibilityLabel() }, ["Original chat"])
+        XCTAssertEqual(updates.displayed.threads.map(\.id), [original.id])
+        await nextMainQueueTurn()
+        XCTAssertEqual(updates.displayed.threads.map(\.id), [latest.id])
+    }
+
+    func testHostedSidebarPublishesRenameDuringAXTraversal() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        try await exercise(size: .init(width: 1000, height: 600), banner: false,
+                           destinations: [.chat], projectCount: 1, reloadDuringAX: true)
+    }
+
+    func testOffscreenChatRevealsThroughAccessibilityAction() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        try await exercise(size: .init(width: 1000, height: 600), banner: false,
+                           destinations: [.chat], projectCount: 50, testOffscreenAX: true)
+    }
+
+    func testSidebarToggleWithReduceMotionForcedOn() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        XCTAssertNil(FusionMotion.animation(entering: true, reduceMotion: true))
+        XCTAssertNil(FusionMotion.animation(entering: false, reduceMotion: true))
+        try await exercise(size: .init(width: 1000, height: 600), banner: false,
+                           destinations: [.chat], projectCount: 1, forceReduceMotion: true)
+    }
+
+    private func nextMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     func testWholeRootAt1000By600KeepsSidebarHeaderFooterAndFirstProjectReachable() async throws {
         for banner in [false, true] { try await exercise(size: .init(width: 1000, height: 600), banner: banner, destinations: [.chat]) }
     }
@@ -52,7 +107,10 @@ import XCTest
                           projectCount: Int = 12,
                           titlebarAppearance: NSAppearance.Name? = nil,
                           titlebarPanelOpen: Bool = false,
-                          titlebarFullScreen: Bool = false) async throws {
+                          titlebarFullScreen: Bool = false,
+                          reloadDuringAX: Bool = false,
+                          testOffscreenAX: Bool = false,
+                          forceReduceMotion: Bool = false) async throws {
         let owner = LocalProfileID(), suite = "FusionSidebar261-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -91,6 +149,7 @@ import XCTest
             .environment(projects).environment(library).environment(models).environment(selection)
             .environment(codex).environment(claude).environment(NativeConnectionStore())
             .environment(NativeDeviceServices(rootURL: root)).environment(quit).defaultAppStorage(defaults)
+            .environment(\.fusionMotionDisabled, forceReduceMotion)
             .overlayPreferenceValue(SidebarLayoutBounds.self) { anchors in
                 GeometryReader { proxy in
                     let measured = anchors.mapValues { proxy[$0] }
@@ -215,7 +274,47 @@ import XCTest
             let scroll = try XCTUnwrap(descendants(host).compactMap { $0 as? NSScrollView }.first { view in
                 view.convert(view.bounds, to: host).midX < 300
             })
+            if testOffscreenAX {
+                let navigation = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                    label: "Workspace navigation", role: kAXScrollAreaRole))
+                var rawChildren: CFTypeRef?
+                XCTAssertEqual(AXUIElementCopyAttributeValue(navigation, kAXChildrenAttribute as CFString,
+                                                            &rawChildren), .success)
+                let children = try XCTUnwrap(rawChildren as? [AXUIElement])
+                let farChat = try XCTUnwrap(children.first { element in
+                    var label: CFTypeRef?
+                    return AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &label) == .success &&
+                        label as? String == "Chat: Synthetic 0-0"
+                })
+                let initialY = try sidebarCleanupAXPosition(farChat).y
+                let viewportY = try sidebarCleanupAXPosition(navigation).y
+                XCTAssertGreaterThan(initialY, viewportY + scroll.bounds.height)
+                XCTAssertEqual(AXUIElementPerformAction(farChat, "AXScrollToVisible" as CFString), .success)
+                await nextMainQueueTurn()
+                host.layoutSubtreeIfNeeded()
+                let revealedY = try sidebarCleanupAXPosition(farChat).y
+                XCTAssertGreaterThanOrEqual(revealedY, viewportY - 1)
+                XCTAssertLessThan(revealedY, viewportY + scroll.bounds.height)
+                return
+            }
+            if forceReduceMotion {
+                let button = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                    label: "Hide Sidebar", role: kAXButtonRole))
+                XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
+                await nextMainQueueTurn()
+                host.layoutSubtreeIfNeeded()
+                let show = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                    label: "Show Sidebar", role: kAXButtonRole))
+                XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Workspace navigation"))
+                XCTAssertEqual(AXUIElementPerformAction(show, kAXPressAction as CFString), .success)
+                await nextMainQueueTurn()
+                host.layoutSubtreeIfNeeded()
+                XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Workspace navigation"))
+                return
+            }
             let document = try XCTUnwrap(scroll.documentView)
+            XCTAssertFalse(descendants(document).contains { $0 is NSTableView },
+                           "The sidebar must not run a table row-height delegate during AX reads")
             // Exercise both ends, then prove the first item occupies the visible clip.
             let maximum = max(0, document.bounds.height - scroll.contentView.bounds.height)
             scroll.contentView.scroll(to: .init(x: 0, y: document.isFlipped ? maximum : 0))
@@ -232,11 +331,41 @@ import XCTest
             let clip = clipInHost.offsetBy(dx: list.minX - scrollInHost.minX, dy: list.minY - scrollInHost.minY)
             XCTAssertTrue(clip.insetBy(dx: -1, dy: -1).contains(first), "First project must be fully inside the visible sidebar scroll clip after scrolling to the beginning")
 
+            if reloadDuringAX {
+                let thread = try XCTUnwrap(workspace.recentChats.first)
+                let initialLabel = "Chat: \(thread.title)"
+                let renamedTitle = "Renamed during the sidebar AX walk"
+                _ = window.accessibilityChildren()
+                XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: initialLabel, role: kAXButtonRole))
+
+                async let renamed = library.rename(threadID: thread.id, expectedRevision: thread.revision,
+                                                   title: renamedTitle)
+                let deadline = ContinuousClock.now + .seconds(3)
+                var updatedRow: AXUIElement?
+                repeat {
+                    updatedRow = try sidebarCleanupFindAX(windowTitle: window.title,
+                        label: "Chat: \(renamedTitle)", role: kAXButtonRole)
+                    if updatedRow != nil { break }
+                    try await Task.sleep(for: .milliseconds(25))
+                } while ContinuousClock.now < deadline
+                _ = try await renamed
+                XCTAssertNotNil(updatedRow)
+                XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: initialLabel, role: kAXButtonRole))
+            }
+
         }
     }
 
     private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
 
+}
+
+private final class SidebarReloadAXView: NSView {
+    var readChildren: () -> [NSAccessibilityElement] = { [] }
+
+    override func accessibilityChildren() -> [Any]? {
+        readChildren()
+    }
 }
 
 private actor Sidebar261Profile: NativeDeviceProfileProviding {

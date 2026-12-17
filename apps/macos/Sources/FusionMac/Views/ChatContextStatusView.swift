@@ -203,6 +203,7 @@ struct ChatContextStatusView: View {
     let presentation: ChatContextStatusPresentation?
     let memoryUnavailable: Bool
     var verifyContextCapacity: (() -> Void)? = nil
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var showsDetails = false
 
     var body: some View {
@@ -215,6 +216,9 @@ struct ChatContextStatusView: View {
                         Image(systemName: "gauge")
                             .accessibilityHidden(true)
                         Text(presentation.displayText)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: presentation.displayText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Image(systemName: "chevron.down")
@@ -266,6 +270,9 @@ struct ChatContextStatusView: View {
                                 Text(detail.label)
                                     .foregroundStyle(Spectrum.secondary)
                                 Text(detail.value)
+                                    .monospacedDigit()
+                                    .contentTransition(reduceMotion ? .identity : .numericText())
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: detail.value)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                                     .textSelection(.enabled)
                             }

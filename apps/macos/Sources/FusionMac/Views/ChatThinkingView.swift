@@ -9,6 +9,7 @@ struct ChatThinkingView: View {
     var startedAt: Date? = nil
     var defaultExpansion: Bool? = nil
     @AppStorage(Self.defaultExpansionKey) private var expandsByDefault = false
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var localExpansion: Bool?
     @State private var hovered = false
 
@@ -27,10 +28,10 @@ struct ChatThinkingView: View {
                             let elapsed = ChatExecutionElapsedPresentation(
                                 startedAtMilliseconds: Int64(startedAt.timeIntervalSince1970 * 1_000),
                                 completedAtMilliseconds: Int64(context.date.timeIntervalSince1970 * 1_000))
-                            Text("\(title) · \(elapsed.displayText)")
+                            thinkingTitle(Text("\(title) · \(elapsed.displayText)"))
                         }
                     } else {
-                        Text(title)
+                        thinkingTitle(Text(title))
                     }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9))
@@ -60,5 +61,28 @@ struct ChatThinkingView: View {
             }
         }
         .font(.system(size: Spectrum.TypeSize.control))
+    }
+
+    @ViewBuilder private func thinkingTitle(_ text: Text) -> some View {
+        if isStreaming && !reduceMotion {
+            text
+                .opacity(0.72)
+                .overlay {
+                    GeometryReader { geometry in
+                        LinearGradient(colors: [.clear, Spectrum.text.opacity(0.48), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .phaseAnimator([false, true]) { highlight, forward in
+                                highlight.offset(x: geometry.size.width * (forward ? 1 : -1))
+                            } animation: { _ in
+                                .easeInOut(duration: 0.7)
+                            }
+                    }
+                    .mask { text }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+        } else {
+            text
+        }
     }
 }

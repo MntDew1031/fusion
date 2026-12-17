@@ -1974,6 +1974,8 @@ extension View {
 struct ChatComposerPrimaryAction: View {
     enum Mode: Equatable { case stop, continueResponse, send }
 
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+
     let isRunning: Bool
     let canContinue: Bool
     let draftIsEmpty: Bool
@@ -2052,6 +2054,8 @@ struct ChatComposerPrimaryAction: View {
     var body: some View {
         Button(action: activate) {
             Image(systemName: systemImage)
+                .contentTransition(FusionMotion.symbolTransition(reduceMotion: reduceMotion))
+                .animation(FusionMotion.animation(entering: mode != .send, reduceMotion: reduceMotion), value: mode)
                 .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                 .contentShape(Circle())
         }

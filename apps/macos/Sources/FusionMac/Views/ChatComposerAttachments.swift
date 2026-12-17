@@ -180,8 +180,12 @@ struct NativeComposerAttachmentPicker: View {
 
 struct NativeComposerAttachmentList: View {
     let chat: NativeChatPaneStore
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @State private var previousCount = 0
+
     var body: some View {
-        if !chat.composerAttachments.isEmpty {
+        let ids = chat.composerAttachments.map(\.id)
+        FusionMotionPresence(isPresented: !ids.isEmpty) {
             DisclosureGroup {
                 ForEach(chat.composerAttachments) { attachment in
                     HStack {
@@ -200,16 +204,26 @@ struct NativeComposerAttachmentList: View {
                         .buttonStyle(.borderless)
                         .disabled(chat.isRunning)
                     }
+                    .transition(reduceMotion ? .identity : FusionMotion.reveal)
                 }
                 if chat.draft.isEmpty {
                     Text("An empty prompt sends “Review the attached context.”")
                         .foregroundStyle(.secondary)
                 }
             } label: {
-                Label("Attachments · \(chat.composerAttachments.count)", systemImage: "doc.on.doc")
+                Label {
+                    Text("Attachments · \(ids.count)")
+                        .monospacedDigit()
+                        .contentTransition(reduceMotion ? .identity : .numericText())
+                } icon: {
+                    Image(systemName: "doc.on.doc")
+                }
             }
             .font(.caption)
+            .animation(FusionMotion.animation(entering: ids.count >= previousCount, reduceMotion: reduceMotion),
+                       value: ids)
         }
+        .onChange(of: ids.count, initial: true) { _, count in previousCount = count }
     }
 }
 
@@ -262,6 +276,7 @@ struct NativeComposerContextPreviewRow: View {
     let preview: NativeComposerContextPreview
     let compact: (() -> Void)?
     var compactTitle = "Compact"
+    @Environment(\.fusionReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: Spectrum.Space.xs) {
@@ -275,9 +290,9 @@ struct NativeComposerContextPreviewRow: View {
                 }
             } else if let input = preview.estimatedInput {
                 if let capacity = preview.capacity {
-                    Text("Estimated context · \(input.formatted()) / \(capacity.formatted()) tokens")
+                    estimateText("Estimated context · \(input.formatted()) / \(capacity.formatted()) tokens", input: input)
                 } else {
-                    Text("Estimated input · \(input.formatted()) tokens · Provider-managed window")
+                    estimateText("Estimated input · \(input.formatted()) tokens · Provider-managed window", input: input)
                 }
             } else {
                 Text("Context estimate unavailable")
@@ -286,5 +301,12 @@ struct NativeComposerContextPreviewRow: View {
         .font(.caption)
         .foregroundStyle(Spectrum.secondary)
         .accessibilityIdentifier("chat.composer.contextPreview")
+    }
+
+    private func estimateText(_ label: String, input: Int) -> some View {
+        Text(label)
+            .monospacedDigit()
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .animation(FusionMotion.animation(entering: true, reduceMotion: reduceMotion), value: input)
     }
 }

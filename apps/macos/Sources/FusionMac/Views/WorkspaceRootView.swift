@@ -5,6 +5,7 @@ import SwiftUI
 struct WorkspaceRootView: View {
     @State private var workspace: WorkspaceStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @Environment(NativeProjectServices.self) private var projectServices
     @Environment(NativeChatLibraryService.self) private var chatServices
     @Environment(NativeModelConnectionStore.self) private var modelConnections
@@ -25,6 +26,10 @@ struct WorkspaceRootView: View {
     @State private var quitRegistration: QuitRegistration?
     @State private var stopRegistration: QuitRegistration?
     @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
+    @State private var sidebarContentVisible = true
+    @State private var sidebarMotionDisabled = false
+    @State private var sidebarRequestedVisibility: NavigationSplitViewVisibility = .all
+    @State private var sidebarPresentationTask: Task<Void, Never>?
     @State private var sidebarVisibilityBeforeFocus: NavigationSplitViewVisibility?
     @SceneStorage("nativeWorkspaceFocusField") private var savedFocusField = false
     @State private var contentTopInset: CGFloat = 0
@@ -48,6 +53,38 @@ struct WorkspaceRootView: View {
         return projectServices.cleanupWarning ?? workspace.projects?.errorMessage ?? workspace.errorMessage
     }
 
+    private func presentSidebar(_ visibility: NavigationSplitViewVisibility) {
+        sidebarPresentationTask?.cancel()
+        sidebarPresentationTask = nil
+        let isVisible = visibility != .detailOnly
+        guard sidebarVisibility != visibility || sidebarContentVisible != isVisible else { return }
+        let animation = FusionMotion.animation(entering: isVisible, reduceMotion: sidebarMotionDisabled)
+        guard animation != nil else {
+            sidebarVisibility = visibility
+            sidebarContentVisible = isVisible
+            return
+        }
+
+        // Only fade the sidebar content. The split commits its existing layout
+        // before the entrance and after the exit.
+        if isVisible {
+            sidebarVisibility = visibility
+        } else {
+            withAnimation(animation) { sidebarContentVisible = false }
+        }
+        sidebarPresentationTask = Task { @MainActor in
+            // Give a newly inserted sidebar one layout pass before revealing it.
+            let delay: Duration = isVisible ? .milliseconds(17) : .seconds(FusionMotion.exitDuration)
+            do { try await Task.sleep(for: delay) } catch { return }
+            if isVisible {
+                withAnimation(animation) { sidebarContentVisible = true }
+            } else {
+                sidebarVisibility = visibility
+            }
+            sidebarPresentationTask = nil
+        }
+    }
+
     var body: some View {
         let reviewAccess = workspace.agentAccess
         let reviewID = reviewAccess.pendingReview?.id
@@ -55,70 +92,81 @@ struct WorkspaceRootView: View {
             ?? reviewAccess.pendingExternalActionReview?.id
         NavigationSplitView(columnVisibility: $sidebarVisibility) {
             SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) })
+                .opacity(sidebarContentVisible ? 1 : 0)
+                .allowsHitTesting(sidebarContentVisible)
+                .accessibilityHidden(!sidebarContentVisible)
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: Spectrum.Metric.sidebarMinimum + Spectrum.Metric.iconRailWidth,
                                                 ideal: Spectrum.Metric.sidebarWidth + Spectrum.Metric.iconRailWidth,
                                                 max: Spectrum.Metric.sidebarMaximum + Spectrum.Metric.iconRailWidth)
         } detail: {
             WorkspaceDestinationStack {
-                if let installedUpdateNotice {
-                    HStack {
-                        Label {
-                            Text(verbatim: installedUpdateNotice)
-                        } icon: {
-                            Image(systemName: "checkmark.circle")
+                FusionMotionPresence(isPresented: installedUpdateNotice != nil) {
+                    if let installedUpdateNotice {
+                        HStack {
+                            Label {
+                                Text(verbatim: installedUpdateNotice)
+                            } icon: {
+                                Image(systemName: "checkmark.circle")
+                            }
+                            .accessibilityIdentifier("fusion.update.installed")
+                            Spacer()
+                            Button("Dismiss update notice", systemImage: "xmark") { self.installedUpdateNotice = nil }
+                                .labelStyle(.iconOnly)
+                                .frame(width: 24, height: 24)
+                                .accessibilityLabel("Dismiss")
                         }
-                        .accessibilityIdentifier("fusion.update.installed")
-                        Spacer()
-                        Button("Dismiss update notice", systemImage: "xmark") { self.installedUpdateNotice = nil }
-                            .labelStyle(.iconOnly)
-                            .frame(width: 24, height: 24)
-                            .accessibilityLabel("Dismiss")
+                        .font(.callout)
+                        .padding(10)
                     }
-                    .font(.callout)
-                    .padding(10)
                 }
-                if let updates, let problem = updates.updateProblem {
-                    HStack(alignment: .top) {
-                        NativeUpdateProblemLabel(problem: problem)
-                        Spacer()
-                        Button("Dismiss update notice", systemImage: "xmark") { updates.dismissUpdateProblem() }
-                            .labelStyle(.iconOnly)
-                            .frame(width: 24, height: 24)
+                FusionMotionPresence(isPresented: updates?.updateProblem != nil) {
+                    if let updates, let problem = updates.updateProblem {
+                        HStack(alignment: .top) {
+                            NativeUpdateProblemLabel(problem: problem)
+                            Spacer()
+                            Button("Dismiss update notice", systemImage: "xmark") { updates.dismissUpdateProblem() }
+                                .labelStyle(.iconOnly)
+                                .frame(width: 24, height: 24)
+                        }
+                        .padding(10)
                     }
-                    .padding(10)
                 }
                 presentationNoticeBanner
-                if chatStorageIsLow, workspace.destination == .chat {
-                    NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
-                    Label("Disk space is low. Free up space to keep saving chats.", systemImage: "externaldrive.badge.exclamationmark")
-                        .font(.callout).foregroundStyle(Spectrum.warning)
-                        .padding(10)
-                        .accessibilityIdentifier("fusion.chat.storage.lowDiskSpace")
+                FusionMotionPresence(isPresented: chatStorageIsLow && workspace.destination == .chat) {
+                    if chatStorageIsLow, workspace.destination == .chat {
+                        NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
+                        Label("Disk space is low. Free up space to keep saving chats.", systemImage: "externaldrive.badge.exclamationmark")
+                            .font(.callout).foregroundStyle(Spectrum.warning)
+                            .padding(10)
+                            .accessibilityIdentifier("fusion.chat.storage.lowDiskSpace")
+                        }
                     }
                 }
-                if let offer = workspace.savedDraftWindowOffer {
-                    HStack {
-                        Button("Open Saved Draft Window") {
-                            guard workspace.savedDraftWindowOffer == offer else { return }
-                            openWindow(id: "workspace", value: offer.sceneID)
+                FusionMotionPresence(isPresented: workspace.savedDraftWindowOffer != nil) {
+                    if let offer = workspace.savedDraftWindowOffer {
+                        HStack {
+                            Button("Open Saved Draft Window") {
+                                guard workspace.savedDraftWindowOffer == offer else { return }
+                                openWindow(id: "workspace", value: offer.sceneID)
+                            }
+                                .accessibilityIdentifier("workspace.savedDraft.open")
+                            Spacer()
+                            Button("Discard draft…") {
+                                savedDraftDiscardConfirmation = workspace.makeSavedDraftDiscardConfirmation(offer)
+                            }
+                            .disabled(!workspace.canDiscardSavedDraftWindow)
+                            .accessibilityIdentifier("workspace.savedDraft.discard")
+                            Button("Dismiss saved draft notice", systemImage: "xmark") { workspace.dismissSavedDraftWindow(offer) }
+                                .labelStyle(.iconOnly)
+                                .frame(width: 24, height: 24)
+                                .accessibilityLabel("Dismiss")
+                                .accessibilityIdentifier("workspace.savedDraft.dismiss")
                         }
-                            .accessibilityIdentifier("workspace.savedDraft.open")
-                        Spacer()
-                        Button("Discard draft…") {
-                            savedDraftDiscardConfirmation = workspace.makeSavedDraftDiscardConfirmation(offer)
-                        }
-                        .disabled(!workspace.canDiscardSavedDraftWindow)
-                        .accessibilityIdentifier("workspace.savedDraft.discard")
-                        Button("Dismiss saved draft notice", systemImage: "xmark") { workspace.dismissSavedDraftWindow(offer) }
-                            .labelStyle(.iconOnly)
-                            .frame(width: 24, height: 24)
-                            .accessibilityLabel("Dismiss")
-                            .accessibilityIdentifier("workspace.savedDraft.dismiss")
+                        .font(.callout)
+                        .padding(10)
+                        .disabled(quitCoordinator.isQuitting || workspace.isDiscardingSavedDraft)
                     }
-                    .font(.callout)
-                    .padding(10)
-                    .disabled(quitCoordinator.isQuitting || workspace.isDiscardingSavedDraft)
                 }
                 if workspace.hasKeptEditorDrafts {
                     HStack {
@@ -153,7 +201,8 @@ struct WorkspaceRootView: View {
             if let notice = updates?.takeInstalledUpdateNotice() { installedUpdateNotice = notice }
         }
         .onAppear {
-            workspace.applyFocusFieldVisibility = { [visibility = $sidebarVisibility,
+            sidebarMotionDisabled = reduceMotion
+            workspace.applyFocusFieldVisibility = { [visibility = $sidebarRequestedVisibility,
                 beforeFocus = $sidebarVisibilityBeforeFocus, saved = $savedFocusField] active in
                 if active {
                     beforeFocus.wrappedValue = visibility.wrappedValue
@@ -166,9 +215,24 @@ struct WorkspaceRootView: View {
             }
             workspace.setFocusFieldActive(savedFocusField)
         }
-        .onDisappear { workspace.applyFocusFieldVisibility = nil }
+        .onDisappear {
+            workspace.applyFocusFieldVisibility = nil
+            sidebarPresentationTask?.cancel()
+            sidebarPresentationTask = nil
+            sidebarVisibility = sidebarRequestedVisibility
+            sidebarContentVisible = sidebarVisibility != .detailOnly
+        }
+        .onChange(of: reduceMotion) { _, disabled in
+            sidebarMotionDisabled = disabled
+            if disabled { presentSidebar(sidebarRequestedVisibility) }
+        }
         .onChange(of: savedFocusField) { _, active in workspace.setFocusFieldActive(active) }
         .onChange(of: sidebarVisibility) { _, visibility in
+            guard sidebarPresentationTask == nil, sidebarRequestedVisibility != visibility else { return }
+            sidebarRequestedVisibility = visibility
+        }
+        .onChange(of: sidebarRequestedVisibility) { _, visibility in
+            presentSidebar(visibility)
             guard workspace.isFocusFieldActive, sidebarVisibilityBeforeFocus != nil,
                   visibility != .detailOnly else { return }
             sidebarVisibilityBeforeFocus = nil
@@ -266,7 +330,7 @@ struct WorkspaceRootView: View {
         .frame(minWidth: 760, minHeight: 540)
         .modifier(NativeChatNotificationObserver(workspace: workspace))
         .focusedSceneValue(\.workspaceStore, workspace)
-        .focusedSceneValue(\.workspaceSidebarVisibility, $sidebarVisibility)
+        .focusedSceneValue(\.workspaceSidebarVisibility, $sidebarRequestedVisibility)
         .background {
             if let projects = workspace.projects {
                 ProjectPickerPresenter(projects: projects)
@@ -299,7 +363,7 @@ struct WorkspaceRootView: View {
                     openWorkspace: { [openWindow] in openWindow(id: "workspace", value: UUID()) })
                 workspace.attachSourceSaveWindow(window)
                 Self.configureWindowChrome(window)
-                WorkspaceSidebarAccessory.install(in: window, visibility: $sidebarVisibility,
+                WorkspaceSidebarAccessory.install(in: window, visibility: $sidebarRequestedVisibility,
                     contentTopInset: $contentTopInset, minimumTitlebarHeight: Spectrum.Metric.titlebar)
             }, onAttach: { attachment in
                 workspace.bindNativeWindowCloseAttachment(attachment)
@@ -580,42 +644,46 @@ struct WorkspaceRootView: View {
 
     @ViewBuilder
     private var presentationNoticeBanner: some View {
-        if let notice = workspace.presentationNotice {
-            HStack(alignment: .top) {
-                NativeDismissibleNoticeStrip(identity: "presentationSave:\(notice)") {
-                Label(notice, systemImage: "rectangle.3.group.bubble")
-                    .foregroundStyle(Spectrum.warning)
-                }
-                Spacer()
-                Button("Retry") { workspace.retryPresentationSave() }
-                    .disabled(!workspace.canRetryPresentationSave)
-                    .help(notice)
-                    .accessibilityHint(notice)
-                if workspace.canRetryPresentationSave {
-                    if !workspace.presentationSavingDisabled {
-                        Button("Continue Without Saving Layouts") { workspace.continueWithoutSavingPresentation() }
-                            .disabled(!workspace.canContinueWithoutSavingPresentation)
-                            .help(notice)
+        FusionMotionPresence(isPresented: workspace.presentationNotice != nil) {
+            if let notice = workspace.presentationNotice {
+                HStack(alignment: .top) {
+                    NativeDismissibleNoticeStrip(identity: "presentationSave:\(notice)") {
+                    Label(notice, systemImage: "rectangle.3.group.bubble")
+                        .foregroundStyle(Spectrum.warning)
+                    }
+                    Spacer()
+                    Button("Retry") { workspace.retryPresentationSave() }
+                        .disabled(!workspace.canRetryPresentationSave)
+                        .help(notice)
+                        .accessibilityHint(notice)
+                    if workspace.canRetryPresentationSave {
+                        if !workspace.presentationSavingDisabled {
+                            Button("Continue Without Saving Layouts") { workspace.continueWithoutSavingPresentation() }
+                                .disabled(!workspace.canContinueWithoutSavingPresentation)
+                                .help(notice)
+                        }
                     }
                 }
+                .font(.callout)
+                .padding(10)
             }
-            .font(.callout)
-            .padding(10)
         }
     }
 
     @ViewBuilder
     private var workspaceErrorBanner: some View {
-        if let error = presentedError {
-            NativeDismissibleNoticeStrip(identity: "workspaceError:\(error)", onDismiss: dismissWorkspaceError) {
-            HStack(alignment: .top) {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(Spectrum.warning)
-                    .textSelection(.enabled)
-                Spacer()
-            }
-            .padding(12)
-            .background(Spectrum.raised)
+        FusionMotionPresence(isPresented: presentedError != nil) {
+            if let error = presentedError {
+                NativeDismissibleNoticeStrip(identity: "workspaceError:\(error)", onDismiss: dismissWorkspaceError) {
+                HStack(alignment: .top) {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Spectrum.warning)
+                        .textSelection(.enabled)
+                    Spacer()
+                }
+                .padding(12)
+                .background(Spectrum.raised)
+                }
             }
         }
     }

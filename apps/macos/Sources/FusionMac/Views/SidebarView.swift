@@ -10,6 +10,41 @@ enum SidebarChatDeletionCopy {
     }
 }
 
+struct SidebarRows: Equatable {
+    var threads: [NativeChatThreadRecord] = []
+    var pinnedIDs: Set<UUID> = []
+    var collapsedProjects: Set<String> = []
+    var selectedProject: NativeChatProjectReference?
+    var showsArchivedChats = false
+    var isSearching = false
+    var searchIssue: String?
+    var showsNoMatches = false
+    var hasSearchQuery = false
+
+    var pinned: [NativeChatThreadRecord] {
+        showsArchivedChats ? [] : threads.filter { pinnedIDs.contains($0.id) }
+    }
+    var unpinned: [NativeChatThreadRecord] { threads.filter { !pinnedIDs.contains($0.id) } }
+}
+
+@Observable @MainActor final class SidebarRowUpdates {
+    private(set) var displayed = SidebarRows()
+    @ObservationIgnored private var pending: SidebarRows?
+
+    func schedule(_ rows: SidebarRows) {
+        let alreadyScheduled = pending != nil
+        pending = rows
+        guard !alreadyScheduled else { return }
+
+        // Keep the displayed rows stable for this main-queue turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let latest = pending else { return }
+            pending = nil
+            if latest != displayed { displayed = latest }
+        }
+    }
+}
+
 struct SidebarView: View {
     @Environment(NativeConnectionStore.self) private var connection
     @Environment(NativeCodexSubscriptionStore.self) private var codex
@@ -25,6 +60,7 @@ struct SidebarView: View {
     @State private var topPadding: CGFloat = 0
 
     @State private var collapsedProjects: Set<String> = []
+    @State private var rowUpdates = SidebarRowUpdates()
     @State private var hoveredChat: UUID?
     @State private var isSearching = false
     @State private var portability: ChatPortabilityView.Request?
@@ -32,17 +68,19 @@ struct SidebarView: View {
     @FocusState private var focusedChatAction: UUID?
     @FocusState private var searchFocused: Bool
 
-    private var pinnedChats: [NativeChatThreadRecord] {
-        guard !workspace.showsArchivedChats else { return [] }
-        return workspace.recentChats.filter { chats.pinnedChatIDs.contains($0.id) }
+    private var requestedRows: SidebarRows {
+        let threads = workspace.recentChats
+        let query = workspace.chatSearchQuery
+        let isSearching = workspace.isSearchingArchivedChats
+        let issue = workspace.archivedChatSearchIssue
+        return SidebarRows(
+            threads: threads, pinnedIDs: chats.pinnedChatIDs, collapsedProjects: collapsedProjects,
+            selectedProject: workspace.selectedChatProject, showsArchivedChats: workspace.showsArchivedChats,
+            isSearching: isSearching, searchIssue: issue,
+            showsNoMatches: workspace.canUseChatLibrary && threads.isEmpty && !isSearching && issue == nil &&
+                !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            hasSearchQuery: !query.isEmpty)
     }
-    private var unpinnedChats: [NativeChatThreadRecord] {
-        workspace.recentChats.filter { !chats.pinnedChatIDs.contains($0.id) }
-    }
-    private var projectGroups: [NativeChatProjectGroup] {
-        NativeChatProjectGroup.groups(threads: unpinnedChats, selected: workspace.selectedChatProject)
-    }
-    private var unassignedChats: [NativeChatThreadRecord] { unpinnedChats.filter { $0.project == nil } }
     private var currentChatID: UUID? {
         workspace.focusedChatThreadID ??
             workspace.chatStore(for: workspace.layout.workPanel.primaryPaneID)?.selectedThreadID
@@ -114,8 +152,14 @@ struct SidebarView: View {
                         chatRowLabel(thread, isCurrent: isCurrent)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)")
-                    .accessibilityValue(isCurrent ? "Current chat" : "")
+                    .accessibilityHidden(true)
+                    .overlay {
+                        SidebarChatAccessibility(
+                            label: lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)",
+                            value: isCurrent ? "Current chat" : "",
+                            help: lineage?.text ?? thread.title,
+                            select: { workspace.selectChat(threadID: thread.id) })
+                    }
                     .contextMenu {
                         chatListActions(thread)
                         Button("Export chat…") { portability = .export(thread.id) }
@@ -153,7 +197,7 @@ struct SidebarView: View {
                     ? Spectrum.selection : Color.clear)
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
         }
-        .sidebarListRow()
+        .sidebarRowLayout()
         .help(lineage?.text ?? thread.title)
     }
 
@@ -268,12 +312,14 @@ struct SidebarView: View {
         .padding(.bottom, 1)
     }
 
-    private func projectRow(_ group: NativeChatProjectGroup) -> some View {
-        let expanded = !collapsedProjects.contains(group.id)
-        let isCurrent = workspace.selectedChatProject?.key == group.id
+    private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool) -> some View {
         return HStack(spacing: Spectrum.Space.xs) {
             Button {
-                if expanded { collapsedProjects.insert(group.id) } else { collapsedProjects.remove(group.id) }
+                if collapsedProjects.contains(group.id) {
+                    collapsedProjects.remove(group.id)
+                } else {
+                    collapsedProjects.insert(group.id)
+                }
             } label: {
                 HStack(spacing: Spectrum.Space.sm) {
                     HStack(spacing: Spectrum.Space.sm) {
@@ -333,7 +379,7 @@ struct SidebarView: View {
             }
             .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
         }
-        .sidebarListRow()
+        .sidebarRowLayout()
     }
 
     private func sectionLabel(_ title: String, showsChatActions: Bool = false) -> some View {
@@ -348,7 +394,7 @@ struct SidebarView: View {
         .padding(.horizontal, Spectrum.Space.sm)
         .padding(.top, Spectrum.Space.sm)
         .frame(height: Spectrum.Metric.sidebarSectionHeight)
-        .sidebarListRow()
+        .sidebarRowLayout()
     }
 
     private var chatSectionActions: some View {
@@ -393,7 +439,7 @@ struct SidebarView: View {
         }
         .buttonStyle(SidebarOpenFolderButtonStyle())
         .disabled(!canChooseFolder)
-        .sidebarListRow()
+        .sidebarRowLayout()
     }
 
     private var selectionControls: some View {
@@ -485,6 +531,71 @@ struct SidebarView: View {
         .help(title)
     }
 
+    private func chatList(_ rows: SidebarRows) -> some View {
+        let pinned = rows.pinned
+        let unpinned = rows.unpinned
+        // On macOS the SwiftUI List uses an outline view. Its row-height delegate
+        // can reenter AppKit's own update while the sidebar is being read via AX.
+        return ScrollView {
+            // Keep offscreen chats in the accessibility tree so a reader can bring them into view.
+            VStack(alignment: .leading, spacing: 0) {
+                if !pinned.isEmpty {
+                    sectionLabel("Pinned")
+                    ForEach(pinned) { thread in chatRow(thread) }
+                }
+                if !rows.showsArchivedChats {
+                    sectionLabel("Projects")
+                    openFolderRow
+                    ForEach(NativeChatProjectGroup.groups(threads: unpinned, selected: rows.selectedProject)) { group in
+                        let expanded = !rows.collapsedProjects.contains(group.id)
+                        projectRow(group, expanded: expanded, isCurrent: rows.selectedProject?.key == group.id)
+                        if expanded {
+                            ForEach(group.threads) { thread in
+                                chatRow(thread)
+                                    .padding(.leading, 22)
+                            }
+                        }
+                    }
+                }
+                sectionLabel(rows.showsArchivedChats ? "Archived" : "Chats",
+                             showsChatActions: !rows.showsArchivedChats || chats.usesFolderStorage)
+                if rows.isSearching {
+                    Label("Searching archived messages…", systemImage: "magnifyingglass")
+                        .font(.caption).foregroundStyle(Spectrum.secondary)
+                        .sidebarRowLayout()
+                }
+                if let issue = rows.searchIssue {
+                    Text("Archived message search is unavailable. \(issue)")
+                        .font(.caption).foregroundStyle(Spectrum.secondary)
+                        .sidebarRowLayout()
+                }
+                if rows.showsNoMatches {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("No matching chats").font(.callout.weight(.medium))
+                        Text("Try another search or clear the filter.")
+                            .font(.caption).foregroundStyle(Spectrum.secondary)
+                        Button("Clear search") { workspace.chatSearchQuery = "" }
+                            .buttonStyle(.borderless)
+                    }
+                    .padding(.vertical, Spectrum.Space.sm)
+                    .sidebarRowLayout()
+                }
+                if rows.showsArchivedChats {
+                    ForEach(rows.threads) { thread in chatRow(thread) }
+                    if rows.threads.isEmpty && !rows.hasSearchQuery {
+                        Text("No archived chats").font(.caption).foregroundStyle(Spectrum.secondary)
+                            .sidebarRowLayout()
+                    }
+                } else {
+                    ForEach(unpinned.filter { $0.project == nil }) { thread in chatRow(thread) }
+                }
+            }
+            .padding(.horizontal, Spectrum.Space.sm)
+        }
+        .background(Spectrum.sidebar)
+        .accessibilityLabel("Workspace navigation")
+    }
+
     var body: some View {
         let _ = chats.generation
         let archivedSearchKey = workspace.archivedChatSearchKey
@@ -495,64 +606,11 @@ struct SidebarView: View {
                     .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
                         values, anchor in values["header"] = anchor
                     }
-                List {
-                    if !pinnedChats.isEmpty {
-                        sectionLabel("Pinned")
-                        ForEach(pinnedChats) { thread in chatRow(thread) }
+                chatList(rowUpdates.displayed)
+                    .onChange(of: requestedRows, initial: true) { _, rows in rowUpdates.schedule(rows) }
+                    .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { values, anchor in
+                        values["list"] = anchor
                     }
-                    if !workspace.showsArchivedChats {
-                        sectionLabel("Projects")
-                        openFolderRow
-                        ForEach(projectGroups) { group in
-                            projectRow(group)
-                            if !collapsedProjects.contains(group.id) {
-                                ForEach(group.threads) { thread in
-                                    chatRow(thread)
-                                        .padding(.leading, 22)
-                                }
-                            }
-                        }
-                    }
-                    sectionLabel(workspace.showsArchivedChats ? "Archived" : "Chats",
-                                 showsChatActions: !workspace.showsArchivedChats || chats.usesFolderStorage)
-                    if workspace.isSearchingArchivedChats {
-                        Label("Searching archived messages…", systemImage: "magnifyingglass")
-                            .font(.caption).foregroundStyle(Spectrum.secondary)
-                            .sidebarListRow()
-                    }
-                    if let issue = workspace.archivedChatSearchIssue {
-                        Text("Archived message search is unavailable. \(issue)")
-                            .font(.caption).foregroundStyle(Spectrum.secondary)
-                            .sidebarListRow()
-                    }
-                    if workspace.canUseChatLibrary && !workspace.chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.recentChats.isEmpty && !workspace.isSearchingArchivedChats && workspace.archivedChatSearchIssue == nil {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("No matching chats").font(.callout.weight(.medium))
-                            Text("Try another search or clear the filter.")
-                                .font(.caption).foregroundStyle(Spectrum.secondary)
-                            Button("Clear search") { workspace.chatSearchQuery = "" }
-                                .buttonStyle(.borderless)
-                        }
-                        .padding(.vertical, Spectrum.Space.sm)
-                        .sidebarListRow()
-                    }
-                    if workspace.showsArchivedChats {
-                        ForEach(workspace.recentChats) { thread in chatRow(thread) }
-                        if workspace.recentChats.isEmpty && workspace.chatSearchQuery.isEmpty {
-                            Text("No archived chats").font(.caption).foregroundStyle(Spectrum.secondary)
-                                .sidebarListRow()
-                        }
-                    } else {
-                        ForEach(unassignedChats) { thread in chatRow(thread) }
-                    }
-                }
-                .listStyle(.plain)
-                .contentMargins(0, for: .scrollContent)
-                .scrollContentBackground(.hidden)
-                .background(Spectrum.sidebar)
-                .environment(\.defaultMinListRowHeight, Spectrum.Metric.sidebarRow)
-                .accessibilityLabel("Workspace navigation")
-                .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { values, anchor in values["list"] = anchor }
                 if workspace.isSelectingChats { selectionControls }
             }
             .background {
@@ -617,6 +675,53 @@ struct SidebarView: View {
     }
 }
 
+private struct SidebarChatAccessibility: NSViewRepresentable {
+    let label: String
+    let value: String
+    let help: String
+    let select: () -> Void
+
+    func makeNSView(context: Context) -> ChatButton { ChatButton() }
+
+    func updateNSView(_ view: ChatButton, context: Context) {
+        view.setAccessibilityLabel(label)
+        view.setAccessibilityValue(value)
+        view.setAccessibilityHelp(help)
+        view.select = select
+    }
+
+    final class ChatButton: NSView {
+        private static let scrollAction = NSAccessibility.Action("AXScrollToVisible")
+        var select: () -> Void = {}
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func isAccessibilityElement() -> Bool { true }
+        override func accessibilityRole() -> NSAccessibility.Role? { .button }
+        override func accessibilityPerformPress() -> Bool {
+            select()
+            return true
+        }
+
+        override func accessibilityActionNames() -> [NSAccessibility.Action] {
+            [.press, Self.scrollAction]
+        }
+
+        override func accessibilityPerformAction(_ action: NSAccessibility.Action) {
+            switch action {
+            case .press:
+                _ = accessibilityPerformPress()
+            case Self.scrollAction:
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    _ = scrollToVisible(bounds)
+                }
+            default:
+                break
+            }
+        }
+    }
+}
+
 struct SidebarOpenFolderButtonStyle: ButtonStyle {
     static let titleColor = Spectrum.text
 
@@ -628,10 +733,9 @@ struct SidebarOpenFolderButtonStyle: ButtonStyle {
 }
 
 private extension View {
-    func sidebarListRow() -> some View {
-        // The plain List already reserves the sidebar's horizontal gutter.
-        listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
-            .listRowSeparator(.hidden)
+    func sidebarRowLayout() -> some View {
+        frame(maxWidth: .infinity, minHeight: Spectrum.Metric.sidebarRow, alignment: .leading)
+            .padding(.vertical, 1)
     }
 }
 

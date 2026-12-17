@@ -1,6 +1,7 @@
 import AppKit
 import FusionCore
 import Observation
+import QuartzCore
 import SwiftUI
 
 /// Stable native ownership crosses the SwiftUI tab-visibility boundary. Pane
@@ -11,6 +12,7 @@ struct NativePaneScrollView: NSViewRepresentable {
     @Binding var preferredPanelWidth: Double
     let galaxy: WorkspaceGalaxyContent?
     @Environment(\.workspaceUsesChatToolbar) private var usesChatToolbar
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @Environment(NativeChatLibraryService.self) private var chats: NativeChatLibraryService?
     @Environment(NativeModelConnectionStore.self) private var models: NativeModelConnectionStore?
     @Environment(NativeChatModelSelectionStore.self) private var chatModels: NativeChatModelSelectionStore?
@@ -23,14 +25,14 @@ struct NativePaneScrollView: NSViewRepresentable {
         self.galaxy = galaxy
     }
     func makeNSView(context: Context) -> PaneScrollContainer {
-        let view = PaneScrollContainer(workspace: workspace, chats: chats, models: models, chatModels: chatModels, codex: codex, claude: claude, localWorker: localWorker, usesChatToolbar: usesChatToolbar)
+        let view = PaneScrollContainer(workspace: workspace, chats: chats, models: models, chatModels: chatModels, codex: codex, claude: claude, localWorker: localWorker, usesChatToolbar: usesChatToolbar, reduceMotion: reduceMotion)
         view.setGalaxyContent(galaxy)
         return view
     }
     func updateNSView(_ view: PaneScrollContainer, context: Context) {
         view.setGalaxyContent(galaxy)
         view.configure(workspace: workspace, chats: chats, models: models, chatModels: chatModels, codex: codex, claude: claude, localWorker: localWorker,
-                       preferredWidth: preferredPanelWidth) { preferredPanelWidth = $0 }
+                       preferredWidth: preferredPanelWidth, reduceMotion: reduceMotion) { preferredPanelWidth = $0 }
     }
 
     @MainActor final class PaneScrollContainer: NSView, NSSplitViewDelegate {
@@ -48,6 +50,18 @@ struct NativePaneScrollView: NSViewRepresentable {
                 super.viewDidChangeEffectiveAppearance()
                 needsDisplay = true
             }
+        }
+        /// A closing chat is represented by pixels only; the live host leaves
+        /// the responder and accessibility trees before the fade begins.
+        private final class SideChatExitSnapshot: NSView {
+            let image: NSImage
+            init(image: NSImage) { self.image = image; super.init(frame: .zero); wantsLayer = true }
+            required init?(coder: NSCoder) { nil }
+            override var isFlipped: Bool { true }
+            override func draw(_ dirtyRect: NSRect) { image.draw(in: bounds) }
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            override func isAccessibilityElement() -> Bool { false }
+            override func accessibilityChildren() -> [Any]? { [] }
         }
         private struct PaneViewportLayout: Layout {
             func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -113,6 +127,9 @@ struct NativePaneScrollView: NSViewRepresentable {
         private var tabBar: NativeWorkPanelTabBar
         private var newTabPage: PaneHostingView<WorkspaceNewTabPage>
         private var sideChatHost: PaneHostingView<NativeSideChatView>?
+        private var sideChatExitSnapshot: SideChatExitSnapshot?
+        private var sideChatExitToken = UUID()
+        private var reduceMotion: Bool
         private var summaryCard: PaneHostingView<ConversationSummaryCard>
         private let galaxyPresentation = WorkspaceGalaxyPresentation()
         private lazy var galaxyHost = PaneHostingView(content: WorkspaceGalaxyHost(presentation: galaxyPresentation))
@@ -240,10 +257,11 @@ struct NativePaneScrollView: NSViewRepresentable {
         init(workspace: WorkspaceStore, chats: NativeChatLibraryService? = nil, models: NativeModelConnectionStore? = nil,
              chatModels: NativeChatModelSelectionStore? = nil, codex: NativeCodexSubscriptionStore? = nil,
              claude: NativeClaudeSubscriptionStore? = nil, localWorker: NativeLocalWorkerTaskCoordinator? = nil,
-             usesChatToolbar: Bool = false,
+             usesChatToolbar: Bool = false, reduceMotion: Bool = false,
              visibleScreenFrames: @escaping @MainActor () -> [NSRect] = { NSScreen.screens.map(\.visibleFrame) }) {
             self.visibleScreenFrames = visibleScreenFrames
             self.usesChatToolbar = usesChatToolbar
+            self.reduceMotion = reduceMotion
             self.workspace = workspace; self.chats = chats; self.models = models
             self.chatModels = chatModels; self.codex = codex; self.claude = claude; self.localWorker = localWorker
             tabBar = NativeWorkPanelTabBar(workspace: workspace)
@@ -321,8 +339,14 @@ struct NativePaneScrollView: NSViewRepresentable {
                        codex: NativeCodexSubscriptionStore? = nil, claude: NativeClaudeSubscriptionStore? = nil,
                        localWorker: NativeLocalWorkerTaskCoordinator? = nil,
                        preferredWidth: Double? = nil,
+                       reduceMotion: Bool? = nil,
                        widthChanged: ((Double) -> Void)? = nil) {
+            if let reduceMotion, reduceMotion != self.reduceMotion {
+                self.reduceMotion = reduceMotion
+                if reduceMotion { cancelSideChatExit(); sideChatHost?.layer?.removeAnimation(forKey: "sideChatEnter") }
+            }
             if self.workspace !== workspace {
+                cancelSideChatExit()
                 resignOwnedResponder()
                 for id in Array(paneWindows.keys) { removePaneWindow(id, redock: false) }
                 lastPopupFocusRequest = nil
@@ -371,10 +395,15 @@ struct NativePaneScrollView: NSViewRepresentable {
                 tabBar.setSideChatSelected(true)
             }
             if renderedSideChatID != sideChatID {
-                if let sideChatHost { resignResponder(in: sideChatHost); sideChatHost.removeFromSuperview() }
+                if let sideChatHost {
+                    if sideChatID == nil { beginSideChatExit(from: sideChatHost) }
+                    resignResponder(in: sideChatHost)
+                    sideChatHost.removeFromSuperview()
+                }
                 sideChatHost = nil
                 renderedSideChatID = sideChatID
                 if let side = workspace.sideChat {
+                    cancelSideChatExit()
                     let host = PaneHostingView(content: NativeSideChatView(workspace: workspace, chat: side.pane,
                         modelKey: side.modelKey, models: models, chatModels: chatModels, codex: codex, claude: claude))
                     host.isHidden = true
@@ -427,6 +456,53 @@ struct NativePaneScrollView: NSViewRepresentable {
             observeWorkspace()
         }
 
+        private func cancelSideChatExit() {
+            sideChatExitToken = UUID()
+            sideChatExitSnapshot?.layer?.removeAnimation(forKey: "sideChatExit")
+            sideChatExitSnapshot?.removeFromSuperview()
+            sideChatExitSnapshot = nil
+        }
+
+        private func beginSideChatExit(from host: PaneHostingView<NativeSideChatView>) {
+            cancelSideChatExit()
+            guard !reduceMotion, !host.isHidden, window != nil,
+                  host.bounds.width > 0, host.bounds.height > 0,
+                  let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let image = NSImage(size: host.bounds.size)
+            image.addRepresentation(bitmap)
+            let snapshot = SideChatExitSnapshot(image: image)
+            snapshot.frame = host.frame
+            addSubview(snapshot)
+            sideChatExitSnapshot = snapshot
+            let token = sideChatExitToken
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = host.layer?.presentation()?.opacity ?? 1
+            fade.toValue = 0
+            fade.duration = FusionMotion.exitDuration
+            snapshot.layer?.opacity = 0
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self, weak snapshot] in
+                DispatchQueue.main.async { [weak self, weak snapshot] in
+                    guard let self, let snapshot, self.sideChatExitToken == token,
+                          self.sideChatExitSnapshot === snapshot else { return }
+                    self.cancelSideChatExit()
+                }
+            }
+            snapshot.layer?.add(fade, forKey: "sideChatExit")
+            CATransaction.commit()
+        }
+
+        private func beginSideChatEnter(on host: PaneHostingView<NativeSideChatView>) {
+            host.layer?.removeAnimation(forKey: "sideChatEnter")
+            guard !reduceMotion, window != nil else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = FusionMotion.enterDuration
+            host.layer?.add(fade, forKey: "sideChatEnter")
+        }
+
         private func observeWorkspace() {
             guard !observationArmed else { return }
             observationArmed = true
@@ -455,10 +531,12 @@ struct NativePaneScrollView: NSViewRepresentable {
 
         override func setFrameSize(_ newSize: NSSize) {
             guard newSize != frame.size else { return }
+            if sideChatExitSnapshot != nil { cancelSideChatExit() }
             super.setFrameSize(newSize); needsLayout = true
         }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            if window == nil { cancelSideChatExit(); sideChatHost?.layer?.removeAnimation(forKey: "sideChatEnter") }
             if window == nil, workspace.isClosed {
                 for id in Array(paneWindows.keys) { removePaneWindow(id, redock: false) }
             }
@@ -583,8 +661,11 @@ struct NativePaneScrollView: NSViewRepresentable {
             let showSideChat = showPanel && tabBar.showsSideChatTab
             if let sideChatHost {
                 if !showSideChat && !sideChatHost.isHidden { resignResponder(in: sideChatHost) }
+                let becameVisible = showSideChat && sideChatHost.isHidden
                 sideChatHost.isHidden = !showSideChat
                 assign(sideChatHost, contentRect)
+                if becameVisible { beginSideChatEnter(on: sideChatHost) }
+                if !showSideChat { sideChatHost.layer?.removeAnimation(forKey: "sideChatEnter") }
             }
             let fullGalaxy = workspace.destination == .memory && !workspace.isClosed
             let showGalaxy = fullGalaxy || (showPanel && tabBar.showsGalaxyTab)
