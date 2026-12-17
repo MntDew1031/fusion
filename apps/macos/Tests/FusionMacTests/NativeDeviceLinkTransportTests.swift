@@ -210,23 +210,6 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testHostRefusesToEnableWhenStorageIsUnavailable() throws {
-        struct UnavailableStorage: NativeDeviceLinkSecretStorage {
-            func load() throws -> Data? { throw NativeDeviceLinkStorageError.unavailable }
-            func save(_ data: Data) throws { throw NativeDeviceLinkStorageError.unavailable }
-            func delete() throws { throw NativeDeviceLinkStorageError.unavailable }
-        }
-        let host = NativeDeviceLinkHost(storage: UnavailableStorage())
-        let connection = NativeConnectionStore()
-        host.bind(connection: connection, profileID: LocalProfileID(UUID()),
-                  projects: { [] }, start: { _, _ in throw NativePhoneRunAdmissionError(.deviceOff) })
-        host.setEnabled(true)
-        XCTAssertFalse(host.isEnabled)
-        XCTAssertFalse(host.isEnabling)
-        XCTAssertEqual(host.statusMessage, "Unlock secure storage to allow linked phones.")
-    }
-
     private func readyDecoder() throws -> NativeDeviceLinkSSEDecoder {
         var decoder = NativeDeviceLinkSSEDecoder()
         _ = try decoder.receive("event: ready")

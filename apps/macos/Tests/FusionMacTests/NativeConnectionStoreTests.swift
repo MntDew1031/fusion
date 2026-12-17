@@ -8,6 +8,40 @@ import XCTest
 
 @MainActor
 final class NativeConnectionStoreTests: XCTestCase {
+    func testHostRefusesToEnableWhenStorageIsUnavailable() async throws {
+        struct AdvertisedDeviceLinkHandshake: NativeHostedHandshaking {
+            func handshake(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeHostedHandshake {
+                NativeHostedHandshake(serverVersion: "1.0.0", protocolVersion: 1,
+                    minClientProtocol: 1, maxClientProtocol: 1, capabilities: [NativeSession.deviceLinkCapability])
+            }
+        }
+        struct UnavailableStorage: NativeDeviceLinkSecretStorage {
+            func load() throws -> Data? { throw NativeDeviceLinkStorageError.unavailable }
+            func save(_ data: Data) throws { throw NativeDeviceLinkStorageError.unavailable }
+            func delete() throws { throw NativeDeviceLinkStorageError.unavailable }
+        }
+        // Reuse this suite's entirely in-memory auth client, browser, vault and
+        // metadata. No installed account or real Keychain is consulted.
+        let fixture = try ConnectionFixture(handshake: AdvertisedDeviceLinkHandshake())
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        let hosted = try XCTUnwrap(fixture.store.hostedSession)
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        XCTAssertTrue(hosted.advertisesDeviceLink)
+        XCTAssertFalse(hosted.hasCurrentDeviceLinkConsent)
+
+        let host = NativeDeviceLinkHost(storage: UnavailableStorage())
+        defer { host.disconnectFixture() }
+        host.bind(connection: fixture.store, profileID: LocalProfileID(UUID()),
+                  projects: { [] }, start: { _, _ in throw NativePhoneRunAdmissionError(.deviceOff) })
+        host.setEnabled(true)
+        XCTAssertFalse(host.isEnabled)
+        XCTAssertFalse(host.isEnabling)
+        XCTAssertEqual(host.statusMessage, "Unlock secure storage to allow linked phones.")
+        XCTAssertTrue(fixture.store.connected?.credentialKey == fixture.grant.session.credentialKey)
+    }
+
     func testChatSyncSwitchNamesUnexpectedLocalItemWithoutChangingIt() async throws {
         let fixture = try await chatSwitchFixture()
         defer { fixture.dispose() }
