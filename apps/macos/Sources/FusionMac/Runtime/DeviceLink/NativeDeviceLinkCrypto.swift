@@ -144,6 +144,7 @@ enum NativeDeviceLinkCrypto {
 enum NativeDeviceLinkEnvelope {
     enum Opened: Equatable, Sendable {
         case message(NativeDeviceLinkBody)
+        case startExpired(runId: String)
         case stale
     }
 
@@ -158,8 +159,8 @@ enum NativeDeviceLinkEnvelope {
         return NativeDeviceLinkCrypto.base64url(sealed.ciphertext + sealed.tag)
     }
 
-    /// A stale authenticated frame occupies its counter but yields no message.
-    /// The caller persists that counter before ACK or permitting a side effect.
+    /// Authenticated frames occupy their counters even when discarded for age.
+    /// An expired Start exposes only the run ID for an encrypted rejection.
     static func open(_ frame: String, expectedCounter: UInt64, now: Int64,
                      material: NativeDeviceLinkMaterial) throws -> Opened {
         do {
@@ -180,6 +181,9 @@ enum NativeDeviceLinkEnvelope {
             let timestamp = try NativeDeviceLinkWire.timestamp(object["timestamp"])
             let body = try NativeDeviceLinkBody.parse(object["body"])
             let age = now - timestamp
+            if case .start(let runID, _, _, _, _, _) = body, age > 30_000 || age < -5_000 {
+                return .startExpired(runId: runID)
+            }
             return age > 120_000 || age < -30_000 ? .stale : .message(body)
         } catch {
             throw NativeDeviceLinkWireError.invalidEnvelope

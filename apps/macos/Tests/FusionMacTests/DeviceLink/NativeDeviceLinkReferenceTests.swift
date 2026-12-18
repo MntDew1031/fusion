@@ -179,6 +179,152 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         XCTAssertEqual(host.visibleRuns.first?.modelName, local.name)
     }
 
+    func testUnavailableDefaultModelRejectsStartWithNegotiatedErrorCode() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.modelUnavailable)
+        })
+        let link = relay.firstLink
+        try relay.start("Fixture", runID: "legacy-default", linkID: link)
+        try await waitUntil("legacy phone receives its supported error") {
+            relay.sent[link]?.contains(.error(runId: "legacy-default", code: .deviceOff)) == true
+        }
+
+        let discovery = "models-v1_00000000-0000-4000-8000-000000000078"
+        try relay.sendPhone(.listProjects(requestId: discovery), linkID: link)
+        await relay.waitForDelivery()
+        try relay.start("Fixture", runID: "unavailable-default", linkID: link)
+        try await waitUntil("negotiated phone receives model_unavailable") {
+            relay.sent[link]?.contains(.error(runId: "unavailable-default", code: .modelUnavailable)) == true
+        }
+        XCTAssertFalse(relay.sent[link]?.contains(.started(runId: "unavailable-default")) == true)
+        XCTAssertFalse(relay.sent[link]?.contains(.finished(runId: "unavailable-default", reason: .failed)) == true)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+    }
+
+    func testStartReceiptWindowAcceptsFreshAndInclusiveThirtySecondAndFiveSecondBounds() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let clock = ReferenceClock()
+        clock.fixedNow = Int64(Date().timeIntervalSince1970 * 1_000)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        let engine = ReferenceRunEngine()
+        var attempts: [String] = []
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { request, isCurrent in
+            attempts.append(request.id)
+            return try engine.begin(request, isCurrent: isCurrent)
+        })
+        let link = relay.firstLink
+        for (runID, age) in [("fresh", Int64(0)), ("old-boundary", 30_000), ("future-boundary", -5_000)] {
+            try relay.sendPhone(.start(runId: runID, chatId: runID, projectId: "primary",
+                                       mode: .askForApproval, prompt: "fixture"),
+                                linkID: link, timestamp: try XCTUnwrap(clock.fixedNow) - age)
+            try await waitUntil("\(runID) is admitted") {
+                relay.sent[link]?.contains(.started(runId: runID)) == true
+            }
+            XCTAssertEqual(attempts.last, runID)
+            try relay.sendPhone(.stop(runId: runID), linkID: link)
+            try await waitUntil("\(runID) stops") { host.visibleRuns.isEmpty }
+        }
+        XCTAssertEqual(attempts, ["fresh", "old-boundary", "future-boundary"])
+    }
+
+    func testExpiredNegotiatedStartConsumesCounterAndSameFrameReplayIsSilent() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let clock = ReferenceClock()
+        clock.fixedNow = Int64(Date().timeIntervalSince1970 * 1_000)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        var attempts = 0
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { _, _ in
+            attempts += 1
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        let link = relay.firstLink
+        let discovery = "models-v1_00000000-0000-4000-8000-000000000078"
+        try relay.sendPhone(.listProjects(requestId: discovery), linkID: link)
+        try await waitUntil("model feature is negotiated") {
+            relay.sent[link]?.contains(.projects(requestId: discovery,
+                projects: [.init(id: "primary", name: "Fixture")], supportsModels: true)) == true
+        }
+        let frame = try relay.sendPhone(.start(runId: "expired", chatId: "expired", projectId: "primary",
+                                               mode: .askForApproval, prompt: "fixture"),
+                                        linkID: link, timestamp: try XCTUnwrap(clock.fixedNow) - 30_001)
+        try await waitUntil("expired start has a negotiated error") {
+            relay.sent[link]?.contains(.error(runId: "expired", code: .startExpired)) == true
+        }
+        XCTAssertEqual(attempts, 0)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertFalse(try persistedThreadKeys(vault, linkID: link).contains("primary:expired"))
+        let replies = relay.sent[link]
+        relay.deliverPhoneFrame(frame, linkID: link)
+        await relay.waitForDelivery()
+        XCTAssertEqual(relay.sent[link], replies)
+        try relay.sendPhone(.listProjects(requestId: "after-expired"), linkID: link)
+        try await waitUntil("next counter works after expired start") {
+            relay.sent[link]?.last == .projects(requestId: "after-expired",
+                projects: [.init(id: "primary", name: "Fixture")])
+        }
+        XCTAssertEqual(attempts, 0)
+    }
+
+    func testFutureExpiredLegacyStartUsesDeviceOffAndAdmittedRunIDStaysSilent() async throws {
+        let relay = try ReferenceRunRelay()
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let clock = ReferenceClock()
+        clock.fixedNow = Int64(Date().timeIntervalSince1970 * 1_000)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        let engine = ReferenceRunEngine()
+        var attempts: [String] = []
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { request, isCurrent in
+            attempts.append(request.id)
+            return try engine.begin(request, isCurrent: isCurrent)
+        })
+        let link = relay.firstLink
+        try relay.sendPhone(.start(runId: "too-far-future", chatId: "future", projectId: "primary",
+                                   mode: .askForApproval, prompt: "fixture"),
+                            linkID: link, timestamp: try XCTUnwrap(clock.fixedNow) + 5_001)
+        try await waitUntil("legacy future start has supported error") {
+            relay.sent[link]?.contains(.error(runId: "too-far-future", code: .deviceOff)) == true
+        }
+        XCTAssertTrue(attempts.isEmpty)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertFalse(try persistedThreadKeys(vault, linkID: link).contains("primary:future"))
+
+        try relay.sendPhone(.start(runId: "admitted", chatId: "admitted", projectId: "primary",
+                                   mode: .askForApproval, prompt: "fixture"), linkID: link)
+        try await waitUntil("fresh run is admitted") {
+            relay.sent[link]?.contains(.started(runId: "admitted")) == true
+        }
+        let replies = relay.sent[link]
+        try relay.sendPhone(.start(runId: "admitted", chatId: "admitted", projectId: "primary",
+                                   mode: .askForApproval, prompt: "fixture"),
+                            linkID: link, timestamp: try XCTUnwrap(clock.fixedNow) - 30_001)
+        await relay.waitForDelivery()
+        XCTAssertEqual(relay.sent[link], replies)
+        XCTAssertEqual(attempts, ["admitted"])
+        try relay.sendPhone(.stop(runId: "admitted"), linkID: link)
+        try await waitUntil("admitted run stops") { host.visibleRuns.isEmpty }
+    }
+
     func testRemovedModelRefusesAdmissionBeforeAndDuringPreparation() async throws {
         let relay = try ReferenceRunRelay()
         let vault = ReferenceKeyStore()
@@ -346,7 +492,12 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
 
         let projects = try await phone.send(.init(action: "list"))
         XCTAssertEqual(projects.projectIds, ["fixture-project"])
-        _ = try await phone.send(.init(action: "staleStart"))
+        let stale = try await phone.send(.init(action: "staleStart"))
+        XCTAssertEqual(stale.event, "staleRejected")
+        XCTAssertEqual(stale.code, "device_off")
+        let negotiatedStale = try await phone.send(.init(action: "staleStartNegotiated"))
+        XCTAssertEqual(negotiatedStale.event, "staleRejected")
+        XCTAssertEqual(negotiatedStale.code, "start_expired")
         let afterStale = try await phone.send(.init(action: "list"))
         XCTAssertEqual(afterStale.projectIds, ["fixture-project"])
         let aboveCeiling = try await phone.send(.init(action: "start", projectId: "fixture-project", mode: "fullAccessV2"))
@@ -434,17 +585,26 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         defer { host.disconnectFixture() }
         try await attach(host, relay: relay, engine: ReferenceRunEngine())
         host.beginPairing()
-        try await waitUntil("typed offer") { host.pairing?.code != nil }
+        try await waitUntil("typed offer") {
+            if case .offer = host.pairingState { return true }
+            return false
+        }
         let offer = try XCTUnwrap(host.pairing)
         let code = try XCTUnwrap(offer.code)
         let comparison = try await phone.send(.init(action: "typedBegin", offerId: offer.id, code: code))
-        try await waitUntil("typed comparison words") { host.pairing?.words.count == 4 }
+        try await waitUntil("typed comparison words") {
+            if case .comparing(let offer) = host.pairingState { return offer.words.count == 4 }
+            return false
+        }
         // Do not put issued words in XCTest failure output.
         XCTAssertTrue(comparison.words == host.pairing?.words)
         host.confirmWords(true)
+        XCTAssertTrue(host.pairingState == .waitingForPhone)
         let paired = try await phone.send(.init(action: "typedConfirm", match: true))
         XCTAssertEqual(paired.event, "paired")
-        try await waitUntil("typed link is confirmed") { host.phones.count == 1 }
+        try await waitUntil("typed link is confirmed") {
+            host.pairingState == .linked && host.phones.count == 1
+        }
         _ = try await phone.send(.init(action: "shutdown"))
     }
 
@@ -472,7 +632,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
             XCTAssertEqual(rejected.event, "typedRejected")
             previous = offer.id
         }
-        try await waitUntil("fifth failure locks pairing") { host.pairing?.isLockedOut == true }
+        try await waitUntil("fifth failure locks pairing") { host.pairingState == .failed(.locked) }
         XCTAssertTrue(host.phones.isEmpty)
         XCTAssertNil(host.pairing?.qrPayload)
         try await pair(host, phone: phone)
@@ -602,6 +762,15 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         NativeDeviceLinkHost(storage: vault, now: { clock.now }, sleep: { try await clock.sleep($0) })
     }
 
+    private func persistedThreadKeys(_ vault: ReferenceKeyStore, linkID: String) throws -> Set<String> {
+        let data = try XCTUnwrap(vault.load())
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let links = try XCTUnwrap(state["links"] as? [String: Any])
+        let link = try XCTUnwrap(links[linkID] as? [String: Any])
+        let threads = try XCTUnwrap(link["threads"] as? [String: String])
+        return Set(threads.keys)
+    }
+
     private func attach(_ host: NativeDeviceLinkHost, relay: NativeDeviceLinkRelay, engine: ReferenceRunEngine) async throws {
         try host.useFixture(relay: relay, projects: {
             [.init(id: "fixture-project", name: "Trail Distance", isAllowed: false),
@@ -672,7 +841,8 @@ private final class ReferenceClock {
     private var generation = 0
     private var waitingCount = 0
     var holdReplyFlushes = false
-    var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+    var fixedNow: Int64?
+    var now: Int64 { fixedNow ?? Int64(Date().timeIntervalSince1970 * 1_000) }
     var waiting: Bool { waitingCount > 0 }
 
     func sleep(_ duration: Duration) async throws {
@@ -835,11 +1005,17 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
                              mode: .askForApproval, prompt: prompt), linkID: linkID)
     }
 
-    func sendPhone(_ body: NativeDeviceLinkBody, linkID: String) throws {
+    @discardableResult
+    func sendPhone(_ body: NativeDeviceLinkBody, linkID: String, timestamp: Int64? = nil) throws -> String {
         let sequence = phoneCounter[linkID, default: 1]
-        let frame = try NativeDeviceLinkEnvelope.seal(body, counter: sequence, timestamp: now,
+        let frame = try NativeDeviceLinkEnvelope.seal(body, counter: sequence, timestamp: timestamp ?? now,
                                                     material: peerMaterial(linkID))
         phoneCounter[linkID] = sequence + 1
+        deliverPhoneFrame(frame, linkID: linkID)
+        return frame
+    }
+
+    func deliverPhoneFrame(_ frame: String, linkID: String) {
         let id = UUID().uuidString
         lastDelivery = id
         input.continuation.yield(.frame(id: id, linkID: linkID, frame: frame))

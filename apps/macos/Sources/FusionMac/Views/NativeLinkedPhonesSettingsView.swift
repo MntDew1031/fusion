@@ -10,7 +10,6 @@ struct NativeLinkedPhonesSettingsView: View {
     var canOpenFolder = false
     var onOpenFolder: (() -> Void)? = nil
     @State private var showsPairing = false
-    @State private var pairingCompleted = false
     @State private var showsFullAccessConfirmation = false
 
     var body: some View {
@@ -33,7 +32,6 @@ struct NativeLinkedPhonesSettingsView: View {
                         .accessibilityIdentifier("settings.linkedPhones.status")
                 }
                 Button("Link a phone…", systemImage: "iphone") {
-                    pairingCompleted = false
                     host.beginPairing()
                     showsPairing = true
                 }
@@ -41,18 +39,13 @@ struct NativeLinkedPhonesSettingsView: View {
                 .accessibilityIdentifier("settings.linkedPhones.pair")
             }
             .sheet(isPresented: $showsPairing, onDismiss: {
-                if !pairingCompleted { host.cancelPairing() }
+                if case .linked = host.pairingState { return }
+                host.cancelPairing()
             }) {
                 NativeLinkedPhonePairingSheet(host: host)
             }
             .onChange(of: host.isEnabled) { _, enabled in
                 if !enabled { showsPairing = false }
-            }
-            .onChange(of: host.phones.map(\.id)) { prior, current in
-                if showsPairing && current.contains(where: { !prior.contains($0) }) {
-                    pairingCompleted = true
-                    showsPairing = false
-                }
             }
 
             Section("Highest mode a phone may choose") {
@@ -253,40 +246,73 @@ struct NativeLinkedPhonePairingSheet: View {
             Text("Link a phone")
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
-            if let offer = host.pairing {
-                if offer.isLockedOut {
-                    Label("Too many failed attempts.", systemImage: "lock.shield")
-                        .foregroundStyle(Spectrum.warning)
-                    Button("Restart pairing") { host.beginPairing() }
-                        .accessibilityIdentifier("settings.linkedPhones.restart")
-                } else if offer.words.count == 4 {
-                    NativeLinkedPhoneCheckWordsView(words: offer.words, isConfirmed: confirmedOffer == offer.id,
-                        onMatch: {
-                            confirmedOffer = offer.id
-                            host.confirmWords(true)
-                        },
-                        onMismatch: { host.confirmWords(false) }, expiresAt: offer.expiresAt)
-                } else {
-                    NativeLinkedPhonePairingOfferView(qrImage: Self.renderQR(offer.qrPayload),
-                        code: offer.code, offerSuffix: String(offer.id.suffix(6)), expiresAt: offer.expiresAt)
-                }
-            } else {
-                ProgressView("Preparing an offer…")
-            }
-            if let message = host.statusMessage {
-                Text(message)
-                    .foregroundStyle(Spectrum.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            pairingContent
             HStack {
                 Spacer()
-                Button("Close") { dismiss() }
+                Button(isLinked ? "Done" : "Close") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(isLinked ? "settings.linkedPhones.done" : "settings.linkedPhones.close")
             }
         }
         .padding(Spectrum.Space.xl)
         .frame(width: 440)
         .accessibilityIdentifier("settings.linkedPhones.pairingSheet")
+    }
+
+    private var isLinked: Bool {
+        if case .linked = host.pairingState { return true }
+        return false
+    }
+
+    @ViewBuilder private var pairingContent: some View {
+        switch host.pairingState {
+        case .idle, .preparing:
+            ProgressView("Preparing an offer…")
+                .controlSize(.small)
+                .accessibilityIdentifier("settings.linkedPhones.pairing.preparing")
+        case .offer(let offer):
+            NativeLinkedPhonePairingOfferView(qrImage: Self.renderQR(offer.qrPayload),
+                code: offer.code, offerSuffix: String(offer.id.suffix(6)), expiresAt: offer.expiresAt)
+                .accessibilityIdentifier("settings.linkedPhones.pairing.offer")
+        case .comparing(let offer):
+            NativeLinkedPhoneCheckWordsView(words: offer.words,
+                isConfirmed: confirmedOffer == offer.id || offer.wordsConfirmed,
+                onMatch: {
+                    confirmedOffer = offer.id
+                    host.confirmWords(true)
+                },
+                onMismatch: { host.confirmWords(false) }, expiresAt: offer.expiresAt)
+                .accessibilityIdentifier("settings.linkedPhones.pairing.comparing")
+        case .waitingForPhone:
+            VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+                ProgressView("Waiting for your phone to finish…")
+                    .controlSize(.small)
+                Text("Finish linking on your phone. Keep this window open until it completes.")
+                    .foregroundStyle(Spectrum.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityIdentifier("settings.linkedPhones.pairing.waiting")
+        case .linked:
+            Label("Phone linked", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(Spectrum.accent)
+                .accessibilityIdentifier("settings.linkedPhones.pairing.linked")
+        case .failed(let failure):
+            VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+                Label(failure.message, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(Spectrum.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .limit = failure {
+                    Button("Cancel others") { host.cancelOtherPairingAttempts() }
+                        .accessibilityIdentifier("settings.linkedPhones.cancelOtherPairingAttempts")
+                }
+                Button("Try again") {
+                    confirmedOffer = nil
+                    host.beginPairing()
+                }
+                .accessibilityIdentifier("settings.linkedPhones.restart")
+            }
+            .accessibilityIdentifier("settings.linkedPhones.pairing.failed")
+        }
     }
 
     @MainActor private static func renderQR(_ payload: String?) -> Image? {
@@ -315,7 +341,7 @@ struct NativeLinkedPhonePairingOfferView: View {
                         NativeLinkedPhoneCountdown(remaining: expiresAt.timeIntervalSince(timeline.date))
                     }
                 } else {
-                    Text("This offer expired. Waiting for a new one…")
+                    Text("That code expired. Start again.")
                         .foregroundStyle(Spectrum.secondary)
                 }
             }
@@ -389,7 +415,7 @@ struct NativeLinkedPhoneCheckWordsView: View {
                         NativeLinkedPhoneCountdown(remaining: expiresAt.timeIntervalSince(timeline.date))
                     }
                 } else {
-                    Text("These words expired. Waiting for a new offer…")
+                    Text("That code expired. Start again.")
                         .foregroundStyle(Spectrum.secondary)
                 }
             }

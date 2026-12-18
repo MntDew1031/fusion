@@ -51,6 +51,7 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         case approvalModeForbidden = "approval_mode_forbidden"
         case runBusy = "run_busy"
         case modelUnavailable = "model_unavailable"
+        case startExpired = "start_expired"
     }
 
     case listProjects(requestId: String)

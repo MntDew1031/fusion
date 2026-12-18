@@ -65,7 +65,7 @@ final class NativeDeviceLinkHost {
         let linkedAt: Date
         let status: String?
     }
-    struct PairingPresentation: Identifiable {
+    struct PairingPresentation: Identifiable, Equatable {
         let id: String
         var qrPayload: String?
         var code: String?
@@ -74,6 +74,30 @@ final class NativeDeviceLinkHost {
         var isLockedOut = false
         var wordsConfirmed = false
     }
+    enum PairingFailure: Equatable {
+        case limit, locked, expired, unreachable, phoneDidNotFinish, couldNotStart, verification
+
+        var message: String {
+            switch self {
+            case .limit: "Too many pairing attempts in progress. Wait a few minutes or cancel the others."
+            case .locked: "Too many failed attempts."
+            case .expired: "That code expired. Start again."
+            case .unreachable: "Couldn't reach Fusion. Try again."
+            case .phoneDidNotFinish: "Your phone didn't finish linking. Start again."
+            case .couldNotStart: "Couldn't start pairing. Try again."
+            case .verification: "Pairing could not be verified."
+            }
+        }
+    }
+
+    enum PairingState: Equatable {
+        case idle, preparing
+        case offer(PairingPresentation)
+        case comparing(PairingPresentation)
+        case waitingForPhone, linked
+        case failed(PairingFailure)
+    }
+
     struct VisibleRun {
         let id: String
         let phoneName: String
@@ -131,11 +155,19 @@ final class NativeDeviceLinkHost {
         var admittedRuns: Set<String> = []
         var threads: [String: UUID] = [:]
     }
+    private struct IssuedOffer: Codable {
+        let account: String
+        let origin: String
+        let session: UUID
+        let expiresAt: Int64
+    }
     private struct Revocation: Codable {
         let account: String
         let origin: String
         let id: String
         var attachForUnlink: Bool?
+        var pairingSession: UUID?
+        var notBefore: Int64?
     }
     private struct Approval: Codable, Equatable {
         let id: UUID
@@ -155,6 +187,7 @@ final class NativeDeviceLinkHost {
         var links: [String: Link] = [:]
         var revocations: [Revocation] = []
         var approvals: [Approval] = []
+        var issuedOffers: [String: IssuedOffer]?
     }
     private struct RunKey: Hashable {
         let linkID: String
@@ -193,7 +226,14 @@ final class NativeDeviceLinkHost {
     private(set) var ceiling = NativeDeviceLinkMode.askForApproval
     private(set) var availableProjects: [ProjectChoice] = []
     private(set) var phones: [Phone] = []
-    private(set) var pairing: PairingPresentation?
+    private(set) var pairingState = PairingState.idle
+    var pairing: PairingPresentation? {
+        switch pairingState {
+        case .offer(let presentation), .comparing(let presentation): presentation
+        case .failed(.locked): PairingPresentation(id: "locked", isLockedOut: true)
+        default: nil
+        }
+    }
     private(set) var statusMessage: String?
     private(set) var runAdmissionNotice: String?
     private(set) var visibleRuns: [VisibleRun] = []
@@ -220,6 +260,10 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var offering: Task<Void, Never>?
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
     @ObservationIgnored private var ceremonyRequested = false
+    @ObservationIgnored private var pairingRequest = UUID()
+    @ObservationIgnored private var activePairingOffer: (id: String, expiresAt: Int64)?
+    @ObservationIgnored private var retriedOfferAfterReconnect = false
+    @ObservationIgnored private var timedOutPairingID: String?
     @ObservationIgnored private var pairingDigests: [Data] = []
     @ObservationIgnored private var projectNames: [String: String] = [:]
     @ObservationIgnored private var projectsRequest = UUID()
@@ -422,41 +466,70 @@ final class NativeDeviceLinkHost {
         guard isEnabled, ceremony != nil else { return }
         cancelPairing()
         ceremony?.resetFailures()
+        retriedOfferAfterReconnect = false
+        beginOfferPreparation()
+    }
+
+    private func beginOfferPreparation() {
         ceremonyRequested = true
+        pairingState = .preparing
+        let request = pairingRequest
+        expiryTask?.cancel()
+        expiryTask = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.sleep(.seconds(15)) } catch { return }
+            guard !Task.isCancelled, self.pairingRequest == request, self.pairingState == .preparing else { return }
+            self.endPairing(as: .failed(.unreachable))
+        }
         if connected { offer() }
     }
 
-    func cancelPairing() {
+    func cancelPairing() { endPairing(as: .idle) }
+
+    func cancelOtherPairingAttempts() {
+        guard pairingState == .failed(.limit), let relay else { return }
+        let owned = (state?.issuedOffers ?? [:]).filter { _, offer in
+            offer.session == relay.binding.sessionID && offer.account == relay.binding.accountBinding
+                && offer.origin == relay.binding.issuer.rawValue
+        }.map(\.key)
+        let provisional = (state?.links ?? [:]).filter { _, link in
+            !link.confirmed && link.session == relay.binding.sessionID && hasScope(link, over: relay)
+        }.map(\.key)
+        for id in Set(owned + provisional) { retirePairingOffer(id) }
+        if !owned.isEmpty || !provisional.isEmpty { beginPairing() }
+    }
+
+    private func endPairing(as next: PairingState) {
+        pairingRequest = UUID()
         ceremonyRequested = false
         offering?.cancel()
         offering = nil
         expiryTask?.cancel()
         expiryTask = nil
-        let id = ceremony?.activeOfferID
+        let id = activePairingOffer?.id ?? ceremony?.activeOfferID
+        timedOutPairingID = next == .failed(.phoneDidNotFinish) ? id : nil
+        activePairingOffer = nil
         ceremony?.cancel()
         pairingDigests.removeAll()
-        pairing = nil
-        if let id { queueRevocation(id); retryRevocations() }
-        let pending = relay.map { relay in
-            state?.links.filter { !$0.value.confirmed && hasScope($0.value, over: relay) }.keys.map { $0 } ?? []
-        } ?? []
-        for id in pending { removeLink(id, notifyRelay: true) }
+        pairingState = next
+        if let id { retirePairingOffer(id) }
     }
 
     func confirmWords(_ match: Bool) {
-        guard let relay, let id = ceremony?.activeOfferID else { return }
+        guard case .comparing = pairingState, let relay, let id = ceremony?.activeOfferID else { return }
+        if match { waitForPhone(id) }
         Task { [weak self] in
             guard let self, self.ceremony?.activeOfferID == id else { return }
             do {
                 if match {
-                    let step = try self.ceremony?.approveWords(now: self.now())
-                    self.pairing?.wordsConfirmed = true
-                    if let step { try await self.apply(step, id: id, relay: relay) }
+                    if let step = try self.ceremony?.approveWords(now: self.now()) {
+                        try await self.apply(step, id: id, relay: relay)
+                    }
                 } else {
                     try self.ceremony?.rejectWords(now: self.now())
-                    self.failedPairing(id)
+                    self.endPairing(as: .failed(.verification))
                 }
-            } catch { self.failedPairing(id) }
+            } catch { self.failPairing(id) }
         }
     }
 
@@ -692,7 +765,10 @@ final class NativeDeviceLinkHost {
         projectsRequest = UUID()
         projectRefresh?.cancel()
         projectRefresh = nil
-        cancelPairing()
+        switch pairingState {
+        case .preparing, .offer, .comparing, .waitingForPhone: endPairing(as: .failed(.unreachable))
+        case .failed, .idle, .linked: cancelPairing()
+        }
         listener?.cancel()
         listener = nil
 
@@ -740,16 +816,17 @@ final class NativeDeviceLinkHost {
                   hasScope(link, over: relay), link.quarantined != true,
                   link.proofSent || link.confirmed else { return }
             if !link.confirmed {
-                try change { $0.links[linkID]?.confirmed = true; $0.links[linkID]?.proof = nil }
-                verifiedLinks.insert(linkID)
-                refreshPresentation()
+                try markPairingLinked(linkID)
             }
             try await relay.acknowledge(id: delivery)
             guard ownsTransport(relay, listener: listenerID, stream: stream) else { return }
             try await reconcileLink(linkID, listed: verifiedLinks.contains(linkID), relay: relay,
                                     listener: listenerID, stream: stream)
         case .revoked(let delivery, let linkID):
-            if ceremony?.activeOfferID == linkID { failedPairing(linkID) }
+            if activePairingOffer?.id == linkID {
+                let failure: PairingFailure = pairingState == .waitingForPhone ? .phoneDidNotFinish : .expired
+                endPairing(as: .failed(failure))
+            }
             if let link = state?.links[linkID], hasScope(link, over: relay) {
                 removeLink(linkID, notifyRelay: false)
             }
@@ -764,7 +841,7 @@ final class NativeDeviceLinkHost {
                         try await apply(step, id: linkID, relay: relay)
                     }
                 } catch {
-                    failedPairing(linkID)
+                    failPairing(linkID)
                     return
                 }
                 try await relay.acknowledge(id: delivery)
@@ -867,12 +944,12 @@ final class NativeDeviceLinkHost {
 
     private func offer() {
         guard ceremonyRequested, isEnabled, connected, offering == nil,
-              ceremony?.activeOfferID == nil, let relay else { return }
+              activePairingOffer == nil, let relay else { return }
         if ceremony?.isLocked == true {
-            pairing = PairingPresentation(id: "locked", isLockedOut: true)
+            endPairing(as: .failed(.locked))
             return
         }
-        if pendingRevocations(over: relay).contains(where: { $0.attachForUnlink != true }) {
+        if pendingRevocations(over: relay).contains(where: { blocksOffer($0) }) {
             retryRevocations()
         } else {
             requestOffer(over: relay)
@@ -881,82 +958,138 @@ final class NativeDeviceLinkHost {
 
     private func requestOffer(over relay: any NativeDeviceLinkRelaying) {
         let generation = listenerID
+        let request = pairingRequest
         offering = Task { [weak self] in
             guard let self else { return }
+            defer { if self.pairingRequest == request { self.offering = nil } }
             do {
                 let offer = try await relay.offer()
-                guard self.isEnabled, self.connected, self.listenerID == generation,
-                      self.ceremonyRequested, !Task.isCancelled else {
+                guard offer.accountBinding == relay.binding.accountBinding else { throw HostError.wrongScope }
+                guard self.relay?.binding == relay.binding, self.authorizationIsCurrent() else { return }
+                let expiresAt = Int64(offer.expiresAt.timeIntervalSince1970 * 1_000)
+                let recordedAt = self.now()
+                do {
+                    try self.change { state in
+                        var owned = (state.issuedOffers ?? [:]).filter { id, record in
+                            record.expiresAt > recordedAt || state.links[id]?.confirmed == false
+                        }
+                        owned[offer.linkID] = .init(account: offer.accountBinding,
+                            origin: relay.binding.issuer.rawValue, session: relay.binding.sessionID, expiresAt: expiresAt)
+                        state.issuedOffers = owned
+                    }
+                } catch {
                     try? await relay.revoke(linkID: offer.linkID)
+                    throw error
+                }
+                guard self.connected, self.listenerID == generation, self.pairingRequest == request,
+                      self.ceremonyRequested, !Task.isCancelled else {
+                    self.retirePairingOffer(offer.linkID)
                     return
                 }
-                guard offer.accountBinding == relay.binding.accountBinding else {
-                    try? await relay.revoke(linkID: offer.linkID)
-                    throw HostError.wrongScope
-                }
-                let display = try self.ceremony?.begin(origin: relay.binding.issuer.description,
-                    accountBinding: offer.accountBinding, offerId: offer.linkID,
-                    expiresAt: Int64(offer.expiresAt.timeIntervalSince1970 * 1_000), now: self.now())
-                guard let display else { throw HostError.unavailable }
-                self.pairingDigests.removeAll()
-                self.pairing = PairingPresentation(id: display.offerId, qrPayload: display.qrPayload,
-                    code: display.code, expiresAt: Date(timeIntervalSince1970: Double(display.expiresAt) / 1_000))
-                self.expiryTask?.cancel()
-                self.expiryTask = Task { [weak self] in
-                    guard let self else { return }
-                    do { try await self.sleep(.milliseconds(max(0, display.expiresAt - self.now()))) }
-                    catch { return }
-                    if self.ceremony?.activeOfferID == display.offerId,
-                       self.ceremony?.expire(now: self.now()) == true { self.failedPairing(display.offerId) }
-                }
+                self.activePairingOffer = (offer.linkID, expiresAt)
+                guard expiresAt > self.now() else { self.endPairing(as: .failed(.expired)); return }
+                guard let display = try self.ceremony?.begin(origin: relay.binding.issuer.description,
+                    accountBinding: offer.accountBinding, offerId: offer.linkID, expiresAt: expiresAt,
+                    now: self.now()) else { throw HostError.unavailable }
+                self.activePairingOffer = (display.offerId, display.expiresAt)
+                self.pairingState = .offer(PairingPresentation(id: display.offerId, qrPayload: display.qrPayload,
+                    code: display.code, expiresAt: Date(timeIntervalSince1970: Double(display.expiresAt) / 1_000)))
+                self.schedulePairingDeadline(id: display.offerId, waitingForPhone: false)
             } catch {
-                if !Task.isCancelled { self.statusMessage = "Couldn’t start pairing. Try again." }
+                guard !Task.isCancelled, self.pairingRequest == request else { return }
+                if case .http(409, .streamRequired)? = error as? NativeDeviceLinkRelayError,
+                   !self.retriedOfferAfterReconnect {
+                    self.retriedOfferAfterReconnect = true
+                    self.connect(relay, refresh: true)
+                } else {
+                    let failure: PairingFailure
+                    switch error as? NativeDeviceLinkRelayError {
+                    case .http(429, .limit): failure = .limit
+                    case .http(409, .streamRequired): failure = .unreachable
+                    default: failure = self.retriedOfferAfterReconnect ? .unreachable : .couldNotStart
+                    }
+                    self.endPairing(as: .failed(failure))
+                }
             }
-            if !Task.isCancelled { self.offering = nil }
+        }
+    }
+
+    private func waitForPhone(_ id: String) {
+        guard activePairingOffer?.id == id else { return }
+        pairingState = .waitingForPhone
+        schedulePairingDeadline(id: id, waitingForPhone: true)
+    }
+
+    private func schedulePairingDeadline(id: String, waitingForPhone: Bool) {
+        guard let offer = activePairingOffer, offer.id == id else { return }
+        expiryTask?.cancel()
+        let deadline = offer.expiresAt + (waitingForPhone ? 10_000 : 0)
+        expiryTask = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.sleep(.milliseconds(max(0, deadline - self.now()))) } catch { return }
+            guard !Task.isCancelled, self.activePairingOffer?.id == id else { return }
+            self.endPairing(as: .failed(waitingForPhone ? .phoneDidNotFinish : .expired))
         }
     }
 
     private func apply(_ step: NativeDeviceLinkPairing.Step, id: String,
                        relay: any NativeDeviceLinkRelaying) async throws {
+        guard let offer = activePairingOffer, offer.id == id else { return }
         switch step {
         case .waiting: break
         case .words(let words):
-            pairing?.qrPayload = nil
-            pairing?.code = nil
-            pairing?.words = words
+            pairingState = .comparing(PairingPresentation(id: id,
+                expiresAt: Date(timeIntervalSince1970: Double(offer.expiresAt) / 1_000), words: words))
+            schedulePairingDeadline(id: id, waitingForPhone: false)
         case .send(let frame):
-            pairing?.qrPayload = nil
-            pairing?.code = nil
+            waitForPhone(id)
             try await relay.send(linkID: id, frame: frame)
         case .completed(let proof, let material):
             try change { $0.links[id] = Link(material: material, session: relay.binding.sessionID,
                                                 date: Date(), localOwner: profileID, proof: proof, receivedDigests: pairingDigests) }
             pairingDigests.removeAll()
-            pairing = nil
             ceremonyRequested = false
-            expiryTask?.cancel()
-            expiryTask = nil
+            waitForPhone(id)
             resumePairProof(id: id, over: relay)
         }
     }
 
-    private func failedPairing(_ id: String) {
-        expiryTask?.cancel()
-        expiryTask = nil
-        pairing = nil
-        pairingDigests.removeAll()
-        if ceremony?.activeOfferID == id { ceremony?.cancel() }
-        statusMessage = "Pairing could not be verified."
-        queueRevocation(id)
-        // The relay retires this ID before a replacement can be issued.
-        retryRevocations()
+    private func failPairing(_ id: String) {
+        guard let offer = activePairingOffer, offer.id == id else { return }
+        if now() >= offer.expiresAt {
+            // A finished-proof exchange may still be awaiting its linked event.
+            if pairingState != .waitingForPhone { endPairing(as: .failed(.expired)) }
+            return
+        }
+        // Preserve the existing wrong-code rotation and lockout.
+        endPairing(as: .idle)
+        beginOfferPreparation()
+    }
+
+    private func markPairingLinked(_ id: String) throws {
+        try change {
+            $0.links[id]?.confirmed = true
+            $0.links[id]?.proof = nil
+            $0.issuedOffers?.removeValue(forKey: id)
+            $0.revocations.removeAll { $0.id == id && $0.pairingSession != nil }
+        }
+        verifiedLinks.insert(id)
+        if activePairingOffer?.id == id || timedOutPairingID == id {
+            expiryTask?.cancel()
+            expiryTask = nil
+            activePairingOffer = nil
+            timedOutPairingID = nil
+            pairingState = .linked
+        }
+        refreshPresentation()
     }
 
     private func resumePairProof(id: String, over relay: any NativeDeviceLinkRelaying) {
         let generation = listenerID
         let stream = streamID
         guard sendTasks[id] == nil, let link = state?.links[id], !link.confirmed,
-              link.session == relay.binding.sessionID, hasScope(link, over: relay), let proof = link.proof else { return }
+              link.session == relay.binding.sessionID, hasScope(link, over: relay), let proof = link.proof,
+              state?.revocations.contains(where: { $0.id == id && $0.pairingSession != nil }) != true else { return }
         sendTasks[id] = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -981,16 +1114,23 @@ final class NativeDeviceLinkHost {
                     guard self.ownsTransport(relay, listener: generation, stream: stream),
                           self.state?.links[id]?.proof == proof else { return }
                     if linked {
-                        try self.change { $0.links[id]?.confirmed = true; $0.links[id]?.proof = nil }
-                        self.verifiedLinks.insert(id)
-                        self.refreshPresentation()
+                        try self.markPairingLinked(id)
                         try await self.reconcileLink(id, listed: true, relay: relay, listener: generation, stream: stream)
                     }
                     return
                 } catch {
                     guard self.ownsTransport(relay, listener: generation, stream: stream),
                           self.state?.links[id]?.proof == proof else { return }
-                    guard Self.isTransient(error) else { self.removeLink(id, notifyRelay: true); return }
+                    guard Self.isTransient(error) else {
+                        if self.activePairingOffer?.id != id {
+                            self.retirePairingOffer(id)
+                        } else if case .http(404, .unavailable)? = error as? NativeDeviceLinkRelayError {
+                            // The deadline and inventory check decide whether the phone finished.
+                        } else {
+                            self.endPairing(as: .failed(.verification))
+                        }
+                        return
+                    }
                     do { try await self.sleep(.seconds(delay)) } catch { return }
                     delay = min(delay * 2, 16)
                 }
@@ -1019,7 +1159,17 @@ final class NativeDeviceLinkHost {
             current.receivedDigests = Array(current.receivedDigests.suffix(64))
             state.links[linkID] = current
         }
-        if case .message(let body) = opened { await dispatch(body, linkID: linkID) }
+        switch opened {
+        case .message(let body):
+            await dispatch(body, linkID: linkID)
+        case .startExpired(let runID):
+            // A duplicate of an admitted run must not send a conflicting terminal error.
+            if link.admittedRuns.contains(runID) == false {
+                enqueueRunError(runID: runID, code: .startExpired, linkID: linkID)
+            }
+        case .stale:
+            break
+        }
         return true
     }
 
@@ -1169,17 +1319,52 @@ final class NativeDeviceLinkHost {
         retryRevocations()
     }
 
-    private func queueRevocation(_ id: String) {
-        guard let binding = relay?.binding else { return }
+    private func retirePairingOffer(_ id: String) {
+        guard let relay else { return }
+        let binding = relay.binding
+        let offer = state?.issuedOffers?[id]
+        let link = state?.links[id]
+        if let link {
+            guard !link.confirmed, link.session == binding.sessionID, hasScope(link, over: relay) else { return }
+        } else {
+            guard let offer, offer.session == binding.sessionID, offer.account == binding.accountBinding,
+                  offer.origin == binding.issuer.rawValue else { return }
+        }
+        sendTasks[id]?.cancel()
+        sendTasks[id] = nil
+        // Once this Mac has prepared a proof, the phone might have already
+        // confirmed. Wait out the server offer and check linked inventory.
+        let cutoff = link.map { link in
+            (offer?.expiresAt ?? Int64(link.date.timeIntervalSince1970 * 1_000) + 300_000) + 10_000
+        }
         try? change {
             if !$0.revocations.contains(where: { $0.id == id }) {
-                $0.revocations.append(.init(account: binding.accountBinding, origin: binding.issuer.description, id: id))
+                $0.revocations.append(.init(account: binding.accountBinding, origin: binding.issuer.rawValue,
+                                            id: id, pairingSession: binding.sessionID, notBefore: cutoff))
             }
         }
+        retryRevocations()
+    }
+
+    private func blocksOffer(_ revocation: Revocation) -> Bool {
+        revocation.attachForUnlink != true && (revocation.notBefore ?? 0) <= now()
     }
 
     private func submitRevocation(_ revocation: Revocation, over relay: any NativeDeviceLinkRelaying) async -> Bool {
-        guard self.relay?.binding == relay.binding, authorizationIsCurrent() else { return false }
+        guard self.relay?.binding == relay.binding, authorizationIsCurrent(),
+              (revocation.notBefore ?? 0) <= now() else { return false }
+        if let session = revocation.pairingSession {
+            guard session == relay.binding.sessionID else { return false }
+            if state?.links[revocation.id]?.confirmed == true { return true }
+            if state?.links[revocation.id] != nil {
+                guard let inventory = try? await relay.links(),
+                      !Task.isCancelled, self.relay?.binding == relay.binding, authorizationIsCurrent() else { return false }
+                if inventory.contains(where: { $0.linkID == revocation.id }) {
+                    do { try markPairingLinked(revocation.id); return true } catch { return false }
+                }
+                guard state?.links[revocation.id]?.confirmed != true else { return true }
+            }
+        }
         do {
             try await relay.revoke(linkID: revocation.id)
         } catch {
@@ -1198,12 +1383,19 @@ final class NativeDeviceLinkHost {
             }
         }
         guard !Task.isCancelled, self.relay?.binding == relay.binding, authorizationIsCurrent() else { return false }
-        return (try? change { $0.revocations.removeAll { $0.id == revocation.id } }) != nil
+        return (try? change {
+            $0.revocations.removeAll { $0.id == revocation.id }
+            if revocation.pairingSession != nil {
+                $0.issuedOffers?.removeValue(forKey: revocation.id)
+                if $0.links[revocation.id]?.confirmed == false { $0.links.removeValue(forKey: revocation.id) }
+            }
+        }) != nil
     }
 
     private func pendingRevocations(over relay: any NativeDeviceLinkRelaying) -> [Revocation] {
         (state?.revocations ?? []).filter {
             $0.account == relay.binding.accountBinding && $0.origin == relay.binding.issuer.rawValue
+                && ($0.pairingSession == nil || $0.pairingSession == relay.binding.sessionID)
         }
     }
 
@@ -1222,7 +1414,7 @@ final class NativeDeviceLinkHost {
                     _ = await self.submitRevocation(revocation, over: relay)
                 }
                 if self.ceremonyRequested,
-                   !self.pendingRevocations(over: relay).contains(where: { $0.attachForUnlink != true }) {
+                   !self.pendingRevocations(over: relay).contains(where: { self.blocksOffer($0) }) {
                     self.offer()
                 }
                 if self.pendingRevocations(over: relay).isEmpty {
@@ -1373,7 +1565,14 @@ private extension NativeDeviceLinkHost {
         runs[current.key] = nil
         current.task = nil
         if let notice = failure.localNotice { runAdmissionNotice = notice }
-        enqueue(.error(runId: current.id, code: failure.reason), linkID: current.linkID)
+        enqueueRunError(runID: current.id, code: failure.reason, linkID: current.linkID)
+    }
+
+    private func enqueueRunError(runID: String, code: NativeDeviceLinkBody.ErrorCode, linkID: String) {
+        // Phones without model negotiation only understand the original error codes.
+        let requiresNegotiation = code == .modelUnavailable || code == .startExpired
+        let compatibleCode = requiresNegotiation && state?.links[linkID]?.supportsModels != true ? .deviceOff : code
+        enqueue(.error(runId: runID, code: compatibleCode), linkID: linkID)
     }
 
     private func receiveRunEvent(_ event: NativePhoneRunEvent, from current: Run) {
