@@ -30,6 +30,7 @@ struct FusionMacApp: App {
     @State private var settingsRouter = NativeSettingsWorkspaceRouter()
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
     @State private var linkedPhones = NativeDeviceLinkHost(localSuppression: .standard)
+    @State private var ravenController = NativeRavenController()
     @State private var linkedPhonesBinding = NativeDeviceLinkAppBinding()
 
     private var linkedPhoneModels: NativeDeviceLinkModelCatalogSource {
@@ -106,7 +107,8 @@ struct FusionMacApp: App {
             .environment(\.chatNotifications, chatNotifications)
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
             .environment(linkedPhones)
-            .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
+            .environment(ravenController)
+            .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                 deviceServices: deviceServices, connection: connection, router: settingsRouter,
                 quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
                 notifications: chatNotifications, models: linkedPhoneModels, makeWorkspace: makeLinkedPhoneWorkspace))
@@ -213,7 +215,8 @@ struct FusionMacApp: App {
                 .environment(settingsRouter)
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
                 .environment(linkedPhones)
-                .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, binding: linkedPhonesBinding,
+                .environment(ravenController)
+                .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                     deviceServices: deviceServices, connection: connection, router: settingsRouter,
                     quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
                     notifications: chatNotifications, models: linkedPhoneModels, makeWorkspace: makeLinkedPhoneWorkspace))

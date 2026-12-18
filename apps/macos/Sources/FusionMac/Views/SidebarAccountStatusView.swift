@@ -39,14 +39,14 @@ struct SidebarAccountStatusView: View {
             .frame(minWidth: 28, minHeight: 28)
             .accessibilityLabel("Account status")
             .accessibilityValue("\(presentation.accountAccessibilityLabel); \(presentation.subscriptionAccessibilityLabel)" +
-                (presentation.fusionNeedsAttention ? "; Fusion account needs attention" : ""))
+                (presentation.fusionNeedsAttention ? "; Cloud account needs attention" : ""))
             .help("Account and subscription status. Model connection status is shown in chat.")
             .popover(isPresented: $showsDetails, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Account status").font(.headline)
                     Label(presentation.accountText, systemImage: presentation.accountSymbol)
                     if presentation.fusionNeedsAttention {
-                        Label("Fusion account needs attention", systemImage: "exclamationmark.circle")
+                        Label("Cloud account needs attention", systemImage: "exclamationmark.circle")
                             .foregroundStyle(Spectrum.warning)
                     }
                     Text(presentation.subscriptionText)

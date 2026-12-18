@@ -196,6 +196,11 @@ final class NativeLocalWorkerCheckoutLeaseTests: XCTestCase {
         let decoded = try JSONSerialization.jsonObject(with: Data(original.output.utf8)) as? [String: Any]
         let digest = try XCTUnwrap(decoded?["sha256"] as? String)
 
+        let checkoutFile = prepared.checkout.root.appendingPathComponent("README.md")
+        var originalMetadata = stat()
+        XCTAssertEqual(lstat(checkoutFile.path, &originalMetadata), 0)
+        XCTAssertEqual(originalMetadata.st_gid, getegid())
+
         let replace = NativeWorkspaceToolCall(
             callID: UUID().uuidString.lowercased(),
             grantID: binding.configuration.grantId,
@@ -204,8 +209,11 @@ final class NativeLocalWorkerCheckoutLeaseTests: XCTestCase {
         )
         let changed = await binding.handler(replace, .unmanaged)
         XCTAssertTrue(changed.success, changed.output)
-        XCTAssertEqual(try String(contentsOf: prepared.checkout.root.appendingPathComponent("README.md")),
-                       "changed by Local Worker\n")
+        XCTAssertEqual(try String(contentsOf: checkoutFile), "changed by Local Worker\n")
+        var changedMetadata = stat()
+        XCTAssertEqual(lstat(checkoutFile.path, &changedMetadata), 0)
+        XCTAssertEqual(changedMetadata.st_gid, originalMetadata.st_gid,
+                       "The real writer must preserve the checkout file's group.")
 
         await lease.cancel()
         let afterCancel = await binding.handler(read, .unmanaged)
@@ -530,6 +538,13 @@ private final class Fixture {
             withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700]
         )
+        // /private/tmp inherits wheel, which an ordinary user cannot apply to
+        // a replacement staged in Application Support. Model the production
+        // app-private checkout parent with the user's group before snapshotting;
+        // keep the real writer's requirement to preserve destination metadata.
+        guard chown(privateRoot.path, uid_t.max, getegid()) == 0 else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         try Data("ref: refs/heads/main\n".utf8).write(to: source.appendingPathComponent(".git/HEAD"))
         try Data("private checkout fixture\n".utf8).write(to: source.appendingPathComponent("README.md"))
         parent = try NativeLocalWorkerPrivateCheckoutParent.open(root: privateRoot)

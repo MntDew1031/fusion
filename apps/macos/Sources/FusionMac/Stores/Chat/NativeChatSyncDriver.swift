@@ -172,7 +172,7 @@ final class NativeChatSyncDriver {
                                         freshOptIn: captured.needsFreshOptIn)
             pendingEnable = request
             if readiness == .needsHostedCheck, let hosted = connection.hostedSession {
-                enableNotice = "Checking the hosted connection for chat sync…"
+                enableNotice = "Checking the Cloud connection for chat sync…"
                 hosted.checkConnection(checkEvents: false)
                 Task { [weak self, weak connection, weak library] in
                     await hosted.waitForCurrentOperation()
@@ -221,11 +221,11 @@ final class NativeChatSyncDriver {
             enableNotice = "Your sign-in has expired. Sign in again to turn on chat sync."
             signInAgainIssuer = issuer
         case .disconnected:
-            enableNotice = "Sign in to a Fusion account to turn on chat sync."
+            enableNotice = "Sign in to a Cloud account to turn on chat sync."
         case .sessionChanged:
             enableNotice = "The account connection changed. Check the connection and try again."
         case .needsHostedCheck:
-            enableNotice = "The hosted connection could not be verified for chat sync. Check the connection and try again."
+            enableNotice = "The Cloud connection could not be verified for chat sync. Check the connection and try again."
         case .unavailable:
             enableNotice = "Chat sync is unavailable on this server."
         }
@@ -286,7 +286,7 @@ final class NativeChatSyncDriver {
                         finishEnable("Your sign-in has expired. Sign in again to turn on chat sync.")
                         signInAgainIssuer = issuer
                     } else if hosted.handshake == nil {
-                        finishEnable("Chat sync permission was granted, but the hosted connection could not be verified. Check the connection and try again.")
+                        finishEnable("Chat sync permission was granted, but the Cloud connection could not be verified. Check the connection and try again.")
                     } else if !hosted.advertisesChatSync {
                         finishEnable("Chat sync is unavailable on this server.")
                     } else {
@@ -393,7 +393,7 @@ final class NativeChatSyncDriver {
             nextCheck = .now + retryAfter
             syncNotice = "The server is preparing the chat snapshot. Sync will retry shortly."
         case NativeChatSyncError.wrongAccount:
-            syncNotice = "This local library is already linked to another Fusion account."
+            syncNotice = "This local library is already linked to another Cloud account."
         case NativeChatSyncError.unauthorized, NativeChatSyncError.forbidden:
             syncNotice = "Chat sync needs current account consent and write access."
         case NativeChatSyncError.disabled:

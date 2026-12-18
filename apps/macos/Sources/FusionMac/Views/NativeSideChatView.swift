@@ -10,6 +10,7 @@ struct NativeSideChatView: View {
     var claude: NativeClaudeSubscriptionStore?
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
     @ScaledMetric(relativeTo: .body) private var proseSize = Spectrum.TypeSize.body
+    @FocusState private var composerFocused: Bool
 #if DEBUG
     @MainActor static var messageFrameDidChange: ((UUID, CGRect) -> Void)?
 #endif
@@ -142,6 +143,7 @@ struct NativeSideChatView: View {
                 placeholderFont: .system(size: proseSize)) { editor in
                 editor
                     .disabled(inputDisabled)
+                    .focused($composerFocused)
                     .accessibilityLabel("Ask in Side Chat")
                     .accessibilityIdentifier("chat.sideChatComposer")
                     .background {
@@ -165,7 +167,7 @@ struct NativeSideChatView: View {
                     continueResponse: {}, send: send)
             }
         }
-        .chatComposerSurface()
+        .chatComposerSurface(isFocused: composerFocused)
         .frame(maxWidth: Spectrum.Metric.threadWidth)
         .padding(.horizontal, Spectrum.Space.md)
         .padding(.bottom, Spectrum.Space.lg)

@@ -236,7 +236,8 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
             throw NativeIdentityError.invalidProtocol
         }
         return NativeCapabilityDescriptor(issuer: issuer, capabilities: identity, refreshSupported: refresh.boolValue,
-                                          advertisesDeviceLink: raw.contains(NativeSession.deviceLinkCapability))
+                                          advertisesDeviceLink: raw.contains(NativeSession.deviceLinkCapability),
+                                          advertisesDeviceLinkRaven: raw.contains(NativeSession.deviceLinkRavenCapability))
     }
 
     private func request(issuer: NativeIssuer, path: String, method: String, body: [String: Any]? = nil,

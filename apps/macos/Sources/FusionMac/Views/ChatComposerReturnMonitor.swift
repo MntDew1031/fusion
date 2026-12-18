@@ -78,6 +78,8 @@ struct ChatComposerReturnMonitor: NSViewRepresentable {
                 let scrollFrame = scroll.convert(scroll.bounds, to: content)
                 guard frame.contains(NSPoint(x: scrollFrame.midX, y: scrollFrame.midY)) else { continue }
                 if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
+                if scroll.focusRingType != .none { scroll.focusRingType = .none }
+                if editor.focusRingType != .none { editor.focusRingType = .none }
                 return
             }
         }

@@ -71,6 +71,7 @@ struct ChatPaneView: View {
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
     @AppStorage(NativeSettingsTab.storageKey) private var settingsTab = NativeSettingsTab.models
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     private let vendorPrograms = NativeVendorProgramSettings.shared
     @ScaledMetric(relativeTo: .body) private var proseSize: CGFloat = 14
     @State private var transcriptScroll = ChatTranscriptScrollState()
@@ -93,6 +94,10 @@ struct ChatPaneView: View {
     @State private var thinkingExpansionByExecution: [String: Bool] = [:]
     @State private var hoveredMessage: UUID?
     @State private var reviewedCode: NativeReviewedCodeRequest?
+    @State private var chatErrorShakeCount = 0
+    @State private var baselineThreadID: UUID?
+    @State private var baselineMessageIDs: Set<UUID> = []
+    @State private var hasRecordedBaseline = false
     @FocusState private var focusedMessageCopy: UUID?
     @FocusState private var focusedMessageActions: UUID?
 #if FUSION_VISUAL_QA_PROFILE
@@ -243,6 +248,8 @@ struct ChatPaneView: View {
                     .buttonStyle(.plain)
                     .focusable()
                     .focused(keyboardFocus, equals: .header(paneID))
+                    .focusEffectDisabled()
+                    .fusionKeyboardFocusRing(isFocused: keyboardFocus.wrappedValue == .header(paneID), cornerRadius: Spectrum.Radius.md)
                     .accessibilityLabel("Focus chat: \(selectedThread?.title ?? "New chat")")
                     .help(selectedThread?.title ?? "New chat")
                     Spacer()
@@ -580,17 +587,22 @@ struct ChatPaneView: View {
                 }
                 if let error = chat.errorMessage {
                     NativeDismissibleNoticeStrip(identity: "chatError:\(error)", onDismiss: { chat.dismissError() }) {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .top, spacing: Spectrum.Space.sm) {
                         Label(error, systemImage: "exclamationmark.triangle")
                             .font(.caption)
                             .foregroundStyle(Spectrum.warning)
                             .textSelection(.enabled)
-                        Spacer(minLength: 8)
+                        Spacer(minLength: Spectrum.Space.sm)
                     }
-                    .padding(10)
-                    .background(Spectrum.raised)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .padding(Spectrum.Space.md)
+                    .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                            .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                            .allowsHitTesting(false)
                     }
+                    }
+                    .fusionErrorShake(trigger: chatErrorShakeCount)
                 }
 
                 if let problem = workspace.codexProjectModelProblem(paneID: paneID) {
@@ -760,7 +772,7 @@ struct ChatPaneView: View {
                 }
 
               }
-              .chatComposerSurface()
+              .chatComposerSurface(isFocused: keyboardFocus.wrappedValue == .composer(paneID))
 
             }
             .frame(maxWidth: Spectrum.Metric.threadWidth)
@@ -804,8 +816,14 @@ struct ChatPaneView: View {
             )
             .onDisappear { editPresentationDidDisappear(sessionID: session.id, chat: chat) }
         }
-        .onChange(of: chat.selectedThreadID) { _, threadID in
+        .onChange(of: chat.selectedThreadID, initial: true) { _, threadID in
             invalidateEditIfNotOwned(chat, threadID: threadID)
+            baselineThreadID = threadID
+            baselineMessageIDs = Set(chat.messages.map(\.id))
+            hasRecordedBaseline = true
+        }
+        .onChange(of: chat.errorMessage) { _, next in
+            if next != nil { chatErrorShakeCount += 1 }
         }
         .onChange(of: selectedThread?.revision) { _, revision in
             guard let session = branchPresentation.editSession,
@@ -1054,7 +1072,8 @@ struct ChatPaneView: View {
                             Label("Branch from This Message", systemImage: "arrow.triangle.branch")
                                 .labelStyle(.iconOnly)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ChatAnswerActionStyle())
+                        .focusEffectDisabled()
                         .help("Branch from this message without sending")
                         .disabled(!workspace.canBranchFromMessage(paneID: paneID))
                     }
@@ -1067,7 +1086,8 @@ struct ChatPaneView: View {
                             Label("Retry", systemImage: "arrow.clockwise")
                                 .labelStyle(.iconOnly)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ChatAnswerActionStyle())
+                        .focusEffectDisabled()
                         .help("Retry in this chat")
                         .disabled(workspace.isInputFrozen || !chat.canRetry(replyID: message.id))
                     }
@@ -1097,9 +1117,11 @@ struct ChatPaneView: View {
                 .font(.system(size: Spectrum.TypeSize.control))
                 .foregroundStyle(Spectrum.tertiary)
                 .opacity(showsActions ? 1 : 0.01)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsActions)
                 .allowsHitTesting(showsActions)
             }
         }
+        .fusionMessageArrival(shouldAnimate: hasRecordedBaseline && baselineThreadID == chat.selectedThreadID && !baselineMessageIDs.contains(message.id))
         .onHover { isHovered in
             guard message.role == .user else { return }
             if isHovered { hoveredMessage = message.id }
@@ -1947,6 +1969,7 @@ struct ChatComposerEditor<ConfiguredEditor: View>: View {
                 configure(TextEditor(text: text))
                     .font(font)
                     .scrollContentBackground(.hidden)
+                    .focusEffectDisabled()
                     .overlay(alignment: .topLeading) {
                         if text.wrappedValue.isEmpty {
                             Text(placeholder)
@@ -1963,17 +1986,18 @@ struct ChatComposerEditor<ConfiguredEditor: View>: View {
 }
 
 extension View {
-    func chatComposerSurface() -> some View {
+    func chatComposerSurface(isFocused: Bool = false) -> some View {
         padding(.horizontal, 15)
             .padding(.top, 15)
             .padding(.bottom, Spectrum.Space.sm)
             .frame(maxWidth: .infinity)
-            .background(Spectrum.composer, in: RoundedRectangle(cornerRadius: Spectrum.Radius.composer))
+            .background(Spectrum.composer, in: RoundedRectangle(cornerRadius: Spectrum.Radius.composer, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: Spectrum.Radius.composer)
+                RoundedRectangle(cornerRadius: Spectrum.Radius.composer, style: .continuous)
                     .strokeBorder(Spectrum.composerBorder, lineWidth: 1)
                     .allowsHitTesting(false)
             }
+            .fusionKeyboardFocusRing(isFocused: isFocused, cornerRadius: Spectrum.Radius.composer)
             .shadow(color: Spectrum.composerShadow, radius: Spectrum.Metric.composerShadowBlur, y: Spectrum.Metric.composerShadowOffset)
             .shadow(color: Spectrum.composerAmbientShadow, radius: Spectrum.Metric.composerAmbientBlur, y: Spectrum.Space.xs)
     }
@@ -1984,6 +2008,7 @@ struct ChatComposerPrimaryAction: View {
     enum Mode: Equatable { case stop, continueResponse, send }
 
     @Environment(\.fusionReduceMotion) private var reduceMotion
+    @FocusState private var isFocused: Bool
 
     let isRunning: Bool
     let canContinue: Bool
@@ -2062,21 +2087,39 @@ struct ChatComposerPrimaryAction: View {
 
     var body: some View {
         Button(action: activate) {
-            Image(systemName: systemImage)
-                .contentTransition(FusionMotion.symbolTransition(reduceMotion: reduceMotion))
-                .animation(FusionMotion.animation(entering: mode != .send, reduceMotion: reduceMotion), value: mode)
-                .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
-                .contentShape(Circle())
+            FusionIconSwapView(
+                systemName: systemImage,
+                font: .system(size: 13, weight: .semibold),
+                reduceMotion: reduceMotion
+            )
+            .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+            .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.black)
-        .background(Color.white, in: Circle())
+        .buttonStyle(PrimaryActionButtonStyle(isEnabled: isEnabled))
         .disabled(!isEnabled)
         .focusable()
+        .focused($isFocused)
+        .focusEffectDisabled()
+        .fusionKeyboardFocusRing(isFocused: isFocused, isCircular: true)
         .accessibilityLabel(accessibilityTitle)
         .accessibilityIdentifier(accessibilityID)
         .help(mode == .send && !isEnabled ? unavailableReason ?? helpText : helpText)
         .accessibilityHint(mode == .send && !isEnabled ? unavailableReason ?? helpText : helpText)
+    }
+
+    private struct PrimaryActionButtonStyle: ButtonStyle {
+        let isEnabled: Bool
+        @Environment(\.fusionReduceMotion) private var reduceMotion
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .foregroundStyle(Spectrum.primaryButtonText)
+                .background(Spectrum.primaryButton, in: Circle())
+                .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1) : 0.42)
+                .scaleEffect(isEnabled && configuration.isPressed && !reduceMotion ? 0.94 : 1)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isEnabled)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: configuration.isPressed)
+        }
     }
 }
 
@@ -2184,6 +2227,7 @@ struct ChatAssistantExecutionMetadataView: View {
     static let isKeyboardReachable = true
     let presentation: ChatAssistantExecutionPresentation
     @Binding var isPresented: Bool
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         Button { isPresented.toggle() } label: {
@@ -2193,6 +2237,9 @@ struct ChatAssistantExecutionMetadataView: View {
         .buttonStyle(ChatAnswerActionStyle())
         .fixedSize()
         .focusable(Self.isKeyboardReachable)
+        .focused($isFocused)
+        .focusEffectDisabled()
+        .fusionKeyboardFocusRing(isFocused: isFocused, cornerRadius: Spectrum.Radius.md)
         .accessibilityLabel("Answer details")
         .accessibilityIdentifier("chat.answerDetails")
         .help(presentation.accessibilityLabel)
@@ -2212,6 +2259,7 @@ struct ChatTerminalExecutionStatusView: View {
     let retry: () -> Void
     let retryIsEnabled: Bool
     @State private var showingFailureDetails = false
+    @FocusState private var focusedElement: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -2235,6 +2283,9 @@ struct ChatTerminalExecutionStatusView: View {
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .focusable()
+                    .focused($focusedElement, equals: "details")
+                    .focusEffectDisabled()
+                    .fusionKeyboardFocusRing(isFocused: focusedElement == "details", cornerRadius: Spectrum.Radius.sm)
                     .accessibilityLabel("Answer details")
                     .accessibilityIdentifier("chat.terminal.answerDetails")
                     .popover(isPresented: $showingFailureDetails, arrowEdge: .bottom) {
@@ -2265,6 +2316,9 @@ struct ChatTerminalExecutionStatusView: View {
         }
         .padding(.horizontal, 12)
         .focusable(Self.isKeyboardReachable)
+        .focused($focusedElement, equals: "container")
+        .focusEffectDisabled()
+        .fusionKeyboardFocusRing(isFocused: focusedElement == "container", cornerRadius: Spectrum.Radius.sm)
         .accessibilityElement(children: .contain)
         .onChange(of: presentation.failureDetails) { _, _ in showingFailureDetails = false }
     }

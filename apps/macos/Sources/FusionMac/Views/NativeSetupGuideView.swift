@@ -128,13 +128,13 @@ struct NativeSetupGuideView: View {
     @ViewBuilder private var detail: some View {
         switch step {
         case .welcome:
-            Text("Fusion is a local-first agent app for your own models. Chat, work on files and use your memory vault on this Mac without a Fusion server or account.")
+            Text("Fusion is a local-first agent app for your own models. Chat, work on files and use your memory vault on this Mac without a Cloud server or account.")
         case .models:
             Text("Enter your model server address, load its models, then choose one. Fusion will not send a chat until you ask it to.")
         case .project:
             Text("Open a project folder to browse and edit files, use Git and run a terminal. You can do this later from the sidebar.")
         case .sync:
-            Text("Connect to your own Fusion server if you want to sync chats and memory with the web app and your other devices. You can set it up later in Account settings.")
+            Text("Connect to your own Cloud server if you want to sync chats and memory with the web app and your other devices. You can set it up later in Account settings.")
         }
     }
 

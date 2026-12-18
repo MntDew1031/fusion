@@ -124,6 +124,7 @@ public struct NativeSession: Codable, Equatable, Sendable {
     public static let shareCapability = NativeHostedConsentScope.share.rawValue
     public static let chatSyncCapability = NativeHostedConsentScope.chatSync.rawValue
     public static let deviceLinkCapability = NativeHostedConsentScope.deviceLink.rawValue
+    public static let deviceLinkRavenCapability = "device-link-raven-v1"
     public fileprivate(set) var consentScopes: Set<NativeHostedConsentScope> = []
     public var consentScope: NativeHostedConsentScope? { consentScopes.count == 1 ? consentScopes.first : nil }
     public var hasVaultSyncConsent: Bool { consentScopes.contains(.vaultSync) }
@@ -204,10 +205,12 @@ public struct NativeCapabilityDescriptor: Equatable, Sendable {
     public let capabilities: [NativeCapability]
     public let refreshSupported: Bool
     public let advertisesDeviceLink: Bool
+    public let advertisesDeviceLinkRaven: Bool
     public init(issuer: NativeIssuer, capabilities: [NativeCapability], refreshSupported: Bool = false,
-                advertisesDeviceLink: Bool = false) {
+                advertisesDeviceLink: Bool = false, advertisesDeviceLinkRaven: Bool = false) {
         self.issuer = issuer; self.capabilities = capabilities; self.refreshSupported = refreshSupported
         self.advertisesDeviceLink = advertisesDeviceLink
+        self.advertisesDeviceLinkRaven = advertisesDeviceLinkRaven
     }
 }
 

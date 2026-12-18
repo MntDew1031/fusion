@@ -9,8 +9,23 @@ final class NativeDeviceLinkAppBinding {
     private var started = false
     private var observedProfile: LocalProfileID?
     private weak var checkedHostedSession: NativeHostedSession?
+    private var sharedMultiplexer: (binding: NativeDeviceLinkBinding, grantID: UUID, multiplexer: NativeDeviceLinkStreamMultiplexer)?
 
-    func start(host: NativeDeviceLinkHost, deviceServices: NativeDeviceServices,
+    private func sharedRelay(for hosted: NativeHostedSession) -> (any NativeDeviceLinkRelaying)? {
+        guard let upstream = hosted.deviceLinkRelay() else {
+            sharedMultiplexer = nil
+            return nil
+        }
+        let grantID = hosted.deviceLinkGrantID
+        if let existing = sharedMultiplexer, existing.binding == upstream.binding, existing.grantID == grantID {
+            return existing.multiplexer.makeClient()
+        }
+        let multiplexer = NativeDeviceLinkStreamMultiplexer(upstream: upstream)
+        sharedMultiplexer = (upstream.binding, grantID, multiplexer)
+        return multiplexer.makeClient()
+    }
+
+    func start(host: NativeDeviceLinkHost, raven: NativeRavenController? = nil, deviceServices: NativeDeviceServices,
                connection: NativeConnectionStore, router: NativeSettingsWorkspaceRouter,
                quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
                notifications: NativeChatNotificationCoordinator, models: NativeDeviceLinkModelCatalogSource,
@@ -18,11 +33,13 @@ final class NativeDeviceLinkAppBinding {
         guard !started else { return }
         started = true
         host.endChatAccess = { [weak router] end in router?.endPhoneChatAccess(end) }
-        observe(host: host, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
+        host.relayFactory = { [weak self] hosted in self?.sharedRelay(for: hosted) }
+        raven?.relayFactory = { [weak self] hosted in self?.sharedRelay(for: hosted) }
+        observe(host: host, raven: raven, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
             agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
     }
 
-    private func observe(host: NativeDeviceLinkHost, deviceServices: NativeDeviceServices,
+    private func observe(host: NativeDeviceLinkHost, raven: NativeRavenController?, deviceServices: NativeDeviceServices,
                          connection: NativeConnectionStore, router: NativeSettingsWorkspaceRouter,
                          quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
                          notifications: NativeChatNotificationCoordinator, models: NativeDeviceLinkModelCatalogSource,
@@ -31,14 +48,15 @@ final class NativeDeviceLinkAppBinding {
             _ = connection.connected?.credentialKey
             _ = connection.hostedSession?.deviceLinkGrantID
             _ = connection.hostedSession?.advertisesDeviceLink
+            _ = connection.hostedSession?.advertisesDeviceLinkRaven
             _ = connection.hostedSession?.canUseDeviceLinkRelay
             return deviceServices.state == .ready ? deviceServices.profileID : nil
-        } onChange: { [weak self, weak host, weak deviceServices, weak connection, weak router, weak quit, weak agentStop, weak notifications] in
+        } onChange: { [weak self, weak host, weak raven, weak deviceServices, weak connection, weak router, weak quit, weak agentStop, weak notifications] in
             // Observation fires before the mutation, so read the whole settled
             // authorization on the next main-actor turn.
             Task { @MainActor in
                 guard let self, let host, let deviceServices, let connection, let router, let quit, let agentStop, let notifications else { return }
-                self.observe(host: host, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
+                self.observe(host: host, raven: raven, deviceServices: deviceServices, connection: connection, router: router, quit: quit,
                     agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
             }
         }
@@ -75,6 +93,7 @@ final class NativeDeviceLinkAppBinding {
                     deviceServices.profileID == profileID && deviceServices.projects === projects && deviceServices.chats === library
             }
         })
+        raven?.bind(connection: connection)
         if observedProfile != profileID {
             observedProfile = profileID
             if profileID != nil {
@@ -86,6 +105,7 @@ final class NativeDeviceLinkAppBinding {
 
 struct NativeDeviceLinkAppHookup: ViewModifier {
     let host: NativeDeviceLinkHost
+    var raven: NativeRavenController? = nil
     let binding: NativeDeviceLinkAppBinding
     let deviceServices: NativeDeviceServices
     let connection: NativeConnectionStore
@@ -98,7 +118,7 @@ struct NativeDeviceLinkAppHookup: ViewModifier {
 
     func body(content: Content) -> some View {
         content.task {
-            binding.start(host: host, deviceServices: deviceServices, connection: connection, router: router,
+            binding.start(host: host, raven: raven, deviceServices: deviceServices, connection: connection, router: router,
                 quit: quit, agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
         }
     }

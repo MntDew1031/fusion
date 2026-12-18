@@ -10,7 +10,9 @@ struct ChatCodeBlockView: View {
     var run: ((PreparedShellSnippet) -> Void)? = nil
     var apply: (() -> Void)? = nil
 
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var copySucceeded: Bool?
+    @State private var copyFailShakeCount = 0
     @State private var runReview: PreparedShellSnippet?
     @State private var preparingRun = false
 
@@ -52,14 +54,21 @@ struct ChatCodeBlockView: View {
             }
             Spacer(minLength: 8)
             Button {
-                copySucceeded = Self.copy(content, to: pasteboard)
+                let ok = Self.copy(content, to: pasteboard)
+                copySucceeded = ok
+                if !ok { copyFailShakeCount += 1 }
             } label: {
-                Label(copyButtonTitle, systemImage: copyButtonSystemImage)
-                    .font(.system(size: Spectrum.TypeSize.caption, weight: .medium))
+                Label {
+                    Text(copyButtonTitle)
+                } icon: {
+                    FusionIconSwapView(systemName: copyButtonSystemImage, reduceMotion: reduceMotion)
+                }
+                .font(.system(size: Spectrum.TypeSize.caption, weight: .medium))
             }
             .buttonStyle(.borderless)
             .controlSize(.small)
             .foregroundStyle(copyButtonForegroundStyle)
+            .fusionErrorShake(trigger: copyFailShakeCount)
             .accessibilityLabel(copyButtonAccessibilityLabel)
             .help(copyButtonHelpText)
             if let prepareRun, let run, let snippet = ShellSnippet(code: content, language: language) {

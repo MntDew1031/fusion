@@ -196,9 +196,13 @@ private actor NativeExtensionsDisk {
             throw NativeMCPError.invalidCredential
         }
         try NativeMCPValidation.validate(next)
-        guard next.authType == .none || next.hasCredential else { throw NativeExtensionsError.invalid }
-        guard catalog.servers.allSatisfy({ $0.id == next.id || $0.name != next.name }),
-              original != nil || catalog.servers.count < 8 else { throw NativeExtensionsError.capacity }
+        guard next.authType == .none || next.hasCredential else { throw NativeMCPError.invalidCredential }
+        guard catalog.servers.allSatisfy({ $0.id == next.id || $0.name != next.name }) else {
+            throw NativeMCPError.duplicateName
+        }
+        guard original != nil || catalog.servers.count < NativeMCPValidation.serverLimit else {
+            throw NativeMCPError.serverLimit
+        }
 
         isSaving = true
         defer { isSaving = false }

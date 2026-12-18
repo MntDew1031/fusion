@@ -9,7 +9,7 @@ final class NativeAgentGitInitStaging {
     enum PublicationFailure: Error { case afterPublication }
     let root: AgentWorkspaceRoot
     let name: String
-    let archive: AgentWorkspaceDescriptor
+    private let recovery: NativeAgentRecoverySession
     let directory: AgentWorkspaceDescriptor
     let path: String
     private let identity: ProjectDescriptorIdentity
@@ -22,29 +22,38 @@ final class NativeAgentGitInitStaging {
         guard errno == ENOENT else { throw NativeAgentCommandFailure.unavailable }
     }
 
-    init(root: AgentWorkspaceRoot) throws {
+    init(root: AgentWorkspaceRoot, authorization: NativeWorkspacePublicationFence, grantID: String) throws {
         try Self.requireAbsent(root: root)
         self.root = root
-        archive = try root.recoveryArchive(create: true)
-        name = "git-init-" + UUID().uuidString.lowercased()
-        guard mkdirat(archive.value, name, 0o700) == 0 else {
+        let session = try root.beginRecovery(authorization: authorization, grantID: grantID)
+        recovery = session
+        let store = session.root
+        let stageName = "git-init-" + UUID().uuidString.lowercased()
+        name = stageName
+        let created = try authorization.performAuthorized(grantID: grantID) {
+            try session.revalidate()
+            return mkdirat(store.descriptor.value, stageName, 0o700)
+        }
+        guard created == 0 else {
             throw NativeAgentCommandFailure.unavailable
         }
-        directory = try AgentWorkspaceDescriptor(Darwin.openat(archive.value, name,
+        directory = try AgentWorkspaceDescriptor(Darwin.openat(store.descriptor.value, name,
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
         identity = try ProjectDescriptorIdentity.read(directory.value)
-        path = root.url.appendingPathComponent(AgentWorkspaceRoot.recoveryArchiveName, isDirectory: true)
-            .appendingPathComponent(name, isDirectory: true).path
+        path = store.url.appendingPathComponent(name, isDirectory: true).path
+        try validate()
+        guard fsync(directory.value) == 0, fsync(store.descriptor.value) == 0 else {
+            throw NativeAgentCommandFailure.unavailable
+        }
     }
 
     func validate() throws {
-        try root.validate()
-        _ = try root.authenticateRecoveryArchive(archive)
+        try recovery.revalidate()
         guard try ProjectDescriptorIdentity.read(directory.value) == identity else {
             throw AgentWorkspaceFailure.changed
         }
         var named = stat()
-        guard fstatat(archive.value, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+        guard fstatat(recovery.root.descriptor.value, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
               try ProjectDescriptorIdentity(metadata: named) == identity else {
             throw AgentWorkspaceFailure.changed
         }
@@ -86,7 +95,7 @@ final class NativeAgentGitInitStaging {
         // Remove only our now-empty stage, and only if its public name still
         // identifies the descriptor we created. A changed path is left alone.
         if (try? validate()) != nil {
-            _ = unlinkat(archive.value, name, AT_REMOVEDIR)
+            _ = unlinkat(recovery.root.descriptor.value, name, AT_REMOVEDIR)
         }
     }
 }

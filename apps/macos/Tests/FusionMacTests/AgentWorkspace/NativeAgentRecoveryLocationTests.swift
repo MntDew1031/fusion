@@ -116,6 +116,142 @@ final class NativeAgentRecoveryLocationTests: XCTestCase {
         try assertNoProjectRecovery()
     }
 
+    func testNextOpenTrashesLegacyGitInitAndPreservesMutationArchive() async throws {
+        let legacy = try NativeAgentWorkspaceHost(rootURL: project, allowsEditing: true,
+            recoveryLocation: .project, protectedPaths: .init(protectedRoots: []))
+        let written = try await write(legacy)
+        XCTAssertTrue(written.success, written.output)
+        let stage = try legacyGitStage()
+        let lockURL = project.appendingPathComponent(".fusion-agent-recovery-lock")
+        let originalLock = try AgentWorkspaceDescriptor(open(lockURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC))
+        let root = try AgentWorkspaceRoot(url: project, recoveryLocation: .custom(support))
+        let fence = try NativeWorkspacePublicationFence(grantID: UUID().uuidString.lowercased())
+        var trashed: [URL] = []
+        try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { item in
+            var result: NSURL?
+            try FileManager.default.trashItem(at: item, resultingItemURL: &result)
+            trashed.append(try XCTUnwrap(result as URL?))
+        }
+        try assertNoProjectRecovery()
+        XCTAssertEqual(trashed.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+        let gitStage = try XCTUnwrap(trashed.first { FileManager.default.fileExists(atPath: $0.appendingPathComponent(".git/HEAD").path) })
+        XCTAssertEqual(try String(contentsOf: gitStage.appendingPathComponent(".git/HEAD"), encoding: .utf8), "fixture head")
+        let batch = try recoveryStore().appendingPathComponent(AgentWorkspaceRoot.legacyRecoveryBatchName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: batch.appendingPathComponent("migration.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: batch.appendingPathComponent(AgentWorkspaceRoot.recoveryArchiveName).path))
+        let movedLock = try AgentWorkspaceDescriptor(open(batch.appendingPathComponent(lockURL.lastPathComponent).path,
+                                                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC))
+        XCTAssertTrue(try movedLock.metadata().sameIdentity(as: originalLock.metadata()))
+        _ = try journal(try await write(host(), path: "after-open.txt"))
+    }
+
+    func testNextOpenRetainsPendingJournalAndRetriesUnavailableTrash() async throws {
+        let legacy = try NativeAgentWorkspaceHost(rootURL: project, allowsEditing: true,
+            recoveryLocation: .project, protectedPaths: .init(protectedRoots: [])) {
+                if case .beforeCommit = $0 { throw CancellationError() }
+            }
+        let pending = try await write(legacy)
+        XCTAssertFalse(pending.success)
+        let legacyNames = try FileManager.default.contentsOfDirectory(atPath: project.path)
+        let pendingName = try XCTUnwrap(legacyNames.first { AgentWorkspaceRoot.legacyJournalName($0) })
+        _ = try legacyGitStage()
+        let root = try AgentWorkspaceRoot(url: project, recoveryLocation: .custom(support))
+        let fence = try NativeWorkspacePublicationFence(grantID: UUID().uuidString.lowercased())
+        var quarantined: URL?
+        XCTAssertThrowsError(try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { item in
+            quarantined = item
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        try assertNoProjectRecovery()
+        let quarantine = try XCTUnwrap(quarantined)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.appendingPathComponent(".git/HEAD").path))
+        let store = try recoveryStore()
+        let journal = store.appendingPathComponent(AgentWorkspaceRoot.legacyRecoveryBatchName)
+            .appendingPathComponent(pendingName)
+        XCTAssertEqual(try String(contentsOf: journal.appendingPathComponent("proposed"), encoding: .utf8), "after")
+
+        let original = fixture.appendingPathComponent("original-stage")
+        try FileManager.default.moveItem(at: quarantine, to: original)
+        try FileManager.default.createDirectory(at: quarantine, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertThrowsError(try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { _ in
+            XCTFail("A replaced quarantine path must not be moved to Trash")
+        })
+        try FileManager.default.moveItem(at: quarantine, to: fixture.appendingPathComponent("replaced-stage"))
+        try FileManager.default.moveItem(at: original, to: quarantine)
+
+        var retryCount = 0
+        try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { item in
+            retryCount += 1
+            XCTAssertEqual(item, quarantine)
+            try FileManager.default.trashItem(at: item, resultingItemURL: nil)
+        }
+        XCTAssertEqual(retryCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: quarantine.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+    }
+
+    func testNextOpenDefersHeldWritersAndRejectsForgedGitStageLinks() throws {
+        let stage = try legacyGitStage()
+        let root = try AgentWorkspaceRoot(url: project, recoveryLocation: .custom(support))
+        let fence = try NativeWorkspacePublicationFence(grantID: UUID().uuidString.lowercased())
+        do {
+            let writer = try AgentWorkspaceRoot(url: project)
+            let lock = try writer.acquireRecoveryLock(authorization: fence, grantID: fence.grantID)
+            XCTAssertThrowsError(try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { _ in
+                XCTFail("A held legacy lock must prevent cleanup")
+            })
+            XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+            withExtendedLifetime(lock) {}
+        }
+        let link = stage.deletingLastPathComponent().appendingPathComponent("git-init-" + UUID().uuidString.lowercased())
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture)
+        XCTAssertThrowsError(try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { _ in
+            XCTFail("A forged stage must prevent Trash")
+        })
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), fixture.path)
+    }
+
+    func testCrossVolumeGitStageUsesExternalStoreAndTrashesOldStageOnOpen() throws {
+        guard let path = ProcessInfo.processInfo.environment["FUSION_AGENT_RECOVERY_VOLUME"] else {
+            throw XCTSkip("Requires the dedicated synthetic APFS volume fixture")
+        }
+        let mount = URL(fileURLWithPath: path, isDirectory: true)
+        project = mount.appendingPathComponent("project-" + UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        _ = try legacyGitStage()
+        let root = try AgentWorkspaceRoot(url: project, recoveryLocation: .custom(support))
+        let fence = try NativeWorkspacePublicationFence(grantID: UUID().uuidString.lowercased())
+        var trashed: [URL] = []
+        try root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { item in
+            var result: NSURL?
+            try FileManager.default.trashItem(at: item, resultingItemURL: &result)
+            trashed.append(try XCTUnwrap(result as URL?))
+        }
+        try assertNoProjectRecovery()
+        XCTAssertTrue(trashed.contains { FileManager.default.fileExists(atPath: $0.appendingPathComponent(".git/HEAD").path) })
+        let stage = try NativeAgentGitInitStaging(root: root, authorization: fence, grantID: fence.grantID)
+        let stageInfo = try stage.directory.metadata()
+        XCTAssertEqual(stageInfo.device, root.identity.device)
+        XCTAssertFalse(stage.path.hasPrefix(project.path + "/"))
+        try stage.validate()
+        try assertNoProjectRecovery()
+    }
+
+    private func legacyGitStage() throws -> URL {
+        let root = try AgentWorkspaceRoot(url: project)
+        _ = try root.recoveryArchive(create: true)
+        let stage = project.appendingPathComponent(AgentWorkspaceRoot.recoveryArchiveName)
+            .appendingPathComponent("git-init-" + UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let git = stage.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: git, withIntermediateDirectories: false)
+        try Data("fixture head".utf8).write(to: git.appendingPathComponent("HEAD"))
+        return stage
+    }
+
     func testBindingPreservesPermittedProvenanceAndRejectsUnrelatedXattrs() throws {
         let root = try AgentWorkspaceRoot(url: project, recoveryLocation: .custom(support))
         let grant = UUID().uuidString.lowercased()

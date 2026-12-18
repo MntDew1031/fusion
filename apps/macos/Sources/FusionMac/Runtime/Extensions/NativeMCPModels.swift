@@ -28,13 +28,20 @@ struct NativeMCPServer: Codable, Equatable, Sendable, Identifiable {
 }
 
 enum NativeMCPError: Error, LocalizedError, Equatable {
-    case invalidServer, invalidEndpoint, invalidCredential, invalidHeader, unavailable, invalidResponse, toolUnavailable, keychainUnavailable
+    case invalidName, duplicateName, serverLimit, invalidDescription, invalidToolSelections, invalidDiscoveredTools, invalidWorkspaceSelections
+    case invalidEndpoint, invalidCredential, invalidHeader, unavailable, invalidResponse, toolUnavailable, keychainUnavailable
     var errorDescription: String? {
         switch self {
-        case .invalidServer: return "Check the MCP server name, description and tool selections."
-        case .invalidEndpoint: return "Use HTTPS, or HTTP on localhost, 127.0.0.1 or ::1, without URL credentials, queries or fragments."
-        case .invalidCredential: return "Enter a valid MCP credential."
-        case .invalidHeader: return "Enter a safe API-key header name."
+        case .invalidName: return "Server name must be 1–48 characters. Use lowercase letters, numbers, and single dashes between words."
+        case .duplicateName: return "Server name is already in use. Choose a different name."
+        case .serverLimit: return "MCP servers are limited to eight. Remove a server before adding another."
+        case .invalidDescription: return "Description must be at most 400 characters."
+        case .invalidToolSelections: return "Tool selections must contain at most 32 unique, valid tool names."
+        case .invalidDiscoveredTools: return "Discovered tools must have unique valid names, descriptions of at most 400 characters, and safe schemas."
+        case .invalidWorkspaceSelections: return "Workspace selections must contain at most 32 keys of 1–120 bytes using lowercase letters, numbers, and dashes."
+        case .invalidEndpoint: return "Server URL must use HTTPS, or HTTP on localhost, 127.0.0.1 or ::1. Omit credentials, queries and fragments."
+        case .invalidCredential: return "Enter a credential without spaces and keep it out of the server name, description, URL and header name."
+        case .invalidHeader: return "Header name must use 1–80 letters, numbers or dashes. Use a custom API-key header such as X-API-Key."
         case .unavailable: return "MCP connection failed. Check the endpoint and credential, then try again."
         case .invalidResponse: return "The MCP server returned an unsupported or unsafe response."
         case .toolUnavailable: return "This MCP tool is not currently allowed and available."
@@ -50,9 +57,12 @@ enum NativeMCPValidation {
     static let responseByteLimit = 262_144
     static let resultByteLimit = 16_384
 
+    static func editingServerName(_ value: String) -> String {
+        value.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+    }
+
     static func normalizedServerName(_ value: String) -> String {
-        value.lowercased()
-            .replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+        editingServerName(value)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
 
@@ -88,21 +98,25 @@ enum NativeMCPValidation {
 
     static func validate(_ server: NativeMCPServer) throws {
         guard (1...48).contains(server.name.utf8.count),
-              server.name.range(of: "^[a-z0-9]+(?:-[a-z0-9]+)*$", options: .regularExpression) != nil,
-              server.description.utf16.count <= 400, server.allowedToolNames.count <= toolLimit,
+              server.name.range(of: "^[a-z0-9]+(?:-[a-z0-9]+)*$", options: .regularExpression) != nil
+        else { throw NativeMCPError.invalidName }
+        guard server.description.utf16.count <= 400 else { throw NativeMCPError.invalidDescription }
+        guard server.allowedToolNames.count <= toolLimit,
               Set(server.allowedToolNames).count == server.allowedToolNames.count,
-              server.allowedToolNames.allSatisfy(toolName), server.discoveredTools.count <= toolLimit * 2,
+              server.allowedToolNames.allSatisfy(toolName) else { throw NativeMCPError.invalidToolSelections }
+        guard server.discoveredTools.count <= toolLimit * 2,
               server.discoveredTools.filter(\.available).count <= toolLimit,
-              Set(server.discoveredTools.map(\.name)).count == server.discoveredTools.count,
-              server.enabledWorkspaceKeys.count <= 32,
+              Set(server.discoveredTools.map(\.name)).count == server.discoveredTools.count
+        else { throw NativeMCPError.invalidDiscoveredTools }
+        guard server.enabledWorkspaceKeys.count <= 32,
               server.enabledWorkspaceKeys.allSatisfy({ (1...120).contains($0.utf8.count) && $0.range(of: "^[a-z0-9-]+$", options: .regularExpression) != nil })
-        else { throw NativeMCPError.invalidServer }
+        else { throw NativeMCPError.invalidWorkspaceSelections }
         _ = try endpoint(server.url)
         if server.authType == .header { _ = try header(server.headerName) }
         for tool in server.discoveredTools {
             guard toolName(tool.name), tool.description.utf16.count <= 400, tool.inputSchema.count <= schemaByteLimit,
                   let schema = try? JSONSerialization.jsonObject(with: tool.inputSchema) as? [String: Any],
-                  (try? inputSchema(schema)) != nil else { throw NativeMCPError.invalidServer }
+                  (try? inputSchema(schema)) != nil else { throw NativeMCPError.invalidDiscoveredTools }
         }
     }
 

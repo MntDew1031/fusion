@@ -22,7 +22,10 @@ final class NativeAgentGitMetadataApprovalTests: XCTestCase {
             isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         let host = try NativeAgentWorkspaceHost(rootURL: root, allowsEditing: true)
-        let commands = try NativeAgentCommandHost(rootURL: root, grantID: host.grantID)
+        let support = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-recovery")
+        addTeardownBlock { try? FileManager.default.trashItem(at: support, resultingItemURL: nil) }
+        let commands = try NativeAgentCommandHost(rootURL: root, grantID: host.grantID,
+                                                  recoveryLocation: .custom(support))
         let selection = ProjectSelectionContext(requestID: UUID(), windowID: UUID(), profileID: LocalProfileID(),
             grantID: ProjectGrantID(), grantRevision: 1, rootIdentity: host.rootIdentity,
             displayName: host.displayName, persistence: .sessionOnly)
@@ -67,6 +70,9 @@ final class NativeAgentGitMetadataApprovalTests: XCTestCase {
         XCTAssertTrue(result.success, result.output)
         XCTAssertTrue(try JSONDecoder().decode(Receipt.self, from: Data(result.output.utf8)).launched)
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.appendingPathComponent(".git/HEAD").path))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: f.root.path).contains {
+            $0.hasPrefix(".fusion-agent-recovery-")
+        })
     }
 
     func testDeclinedGitInitDoesNotCreateRepository() async throws {

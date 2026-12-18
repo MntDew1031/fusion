@@ -96,11 +96,24 @@ final class ProjectWindowStore {
     }
 
     private func recoverReviewedFiles(_ selection: ProjectSelectionContext) async {
-        guard let reviewedFileCheckpoints, self.selection == selection,
+        guard self.selection == selection,
               let service = access as? ProjectAccessService else { return }
         do {
             let url = try await service.reviewedFileWriteURL(for: selection)
-            guard self.selection == selection, phase == .acknowledging else { return }
+            guard self.selection == selection, phase == .acknowledging, !agentMutationHold,
+                  !Task.isCancelled else { return }
+            if let root = try? AgentWorkspaceRoot(url: url, recoveryLocation: .applicationSupport),
+               (try? ProjectDescriptorIdentity.read(root.descriptor.value).fileIdentity) == selection.rootIdentity,
+               (try? NativeAgentProtectedPaths.fusionPrivateStorage.validateGrantRoot(url,
+                   openedRootDescriptor: root.descriptor.value)) != nil,
+               let fence = try? NativeWorkspacePublicationFence(grantID: selection.requestID.uuidString.lowercased(),
+                   projectLiveness: selection.agentLiveness) {
+                defer { fence.revoke() }
+                try? root.cleanLegacyRecovery(authorization: fence, grantID: fence.grantID) { item in
+                    try FileManager.default.trashItem(at: item, resultingItemURL: nil)
+                }
+            }
+            guard let reviewedFileCheckpoints else { return }
             let transaction = try NativeReviewedFileTransactionSession(url: url, selection: selection,
                 store: reviewedFileCheckpoints)
             defer { transaction.fence.revoke() }

@@ -3,6 +3,22 @@ import FusionCore
 @testable import FusionMac
 
 final class NativeRuntimeDiagnosticTests: XCTestCase {
+    func test78XReplyDiagnosticsSurvivePersistenceAndReachChatPresentation() throws {
+        for (category, message) in [
+            (NativeChatFailureDiagnostic.Category.emptyReply, "stopped without an answer or tool call"),
+            (.reasoningOnly, "sent reasoning but no answer"),
+            (.errorEnvelope, "returned an error instead of a response stream"),
+        ] {
+            let error = NativeRuntimeError.runtimeFailure(code: category.rawValue, message: "fixture provider body")
+            let saved = try XCTUnwrap(NativeRuntimeFailurePresentation.savedDiagnostic(for: error))
+            let restored = try JSONDecoder().decode(NativeChatFailureDiagnostic.self, from: JSONEncoder().encode(saved))
+            XCTAssertEqual(restored.category, category)
+            let detail = try XCTUnwrap(ChatSavedFailurePresentation.detail(for: .providerFailedWithoutOutput, diagnostic: restored))
+            XCTAssertTrue(detail.contains(message), detail)
+            XCTAssertFalse(detail.contains("fixture provider body"))
+        }
+    }
+
     func test77A2RuntimeReportsOversizedNewestInputPlainly() {
         let code = "provider-newest-input-too-large"
         XCTAssertEqual(NativeRuntimeFailurePresentation.message(code: code),

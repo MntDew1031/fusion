@@ -8,8 +8,11 @@ struct ChatUnfinishedResponseView: View {
     let retryIsEnabled: Bool
     let continueResponse: () -> Void
     let continueIsEnabled: Bool
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var copySucceeded: Bool?
+    @State private var copyFailShakeCount = 0
     @State private var showsFailureDetails = false
+    @FocusState private var focusedAction: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -30,7 +33,11 @@ struct ChatUnfinishedResponseView: View {
                     Button { showsFailureDetails.toggle() } label: {
                         Label("Answer details", systemImage: "ellipsis").labelStyle(.iconOnly)
                     }
-                    .buttonStyle(ChatAnswerActionStyle()).focusable()
+                    .buttonStyle(ChatAnswerActionStyle())
+                    .focusable()
+                    .focused($focusedAction, equals: "details")
+                    .focusEffectDisabled()
+                    .fusionKeyboardFocusRing(isFocused: focusedAction == "details", cornerRadius: Spectrum.Radius.md)
                     .accessibilityLabel("Answer details")
                     .accessibilityIdentifier("chat.answerDetails")
                     .popover(isPresented: $showsFailureDetails) {
@@ -40,14 +47,26 @@ struct ChatUnfinishedResponseView: View {
                 }
                 if !presentation.content.isEmpty {
                     Button {
-                        copySucceeded = Self.copy(presentation.content)
+                        let ok = Self.copy(presentation.content)
+                        copySucceeded = ok
+                        if !ok { copyFailShakeCount += 1 }
                     } label: {
-                        Label(copySucceeded == true ? "Copied" : "Copy",
-                              systemImage: copySucceeded == true ? "checkmark" : "doc.on.doc")
+                        Label {
+                            Text(copySucceeded == true ? "Copied" : "Copy")
+                        } icon: {
+                            FusionIconSwapView(
+                                systemName: copySucceeded == true ? "checkmark" : "doc.on.doc",
+                                reduceMotion: reduceMotion
+                            )
+                        }
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(ChatAnswerActionStyle())
                     .focusable()
+                    .focused($focusedAction, equals: "copy")
+                    .focusEffectDisabled()
+                    .fusionKeyboardFocusRing(isFocused: focusedAction == "copy", cornerRadius: Spectrum.Radius.md)
+                    .fusionErrorShake(trigger: copyFailShakeCount)
                     .accessibilityLabel(copySucceeded == true ? "Unfinished response copied" : "Copy unfinished response")
                     .help("Copy the answer text")
                 }
@@ -63,6 +82,9 @@ struct ChatUnfinishedResponseView: View {
                         .buttonStyle(.borderless)
                         .font(.caption)
                         .focusable()
+                        .focused($focusedAction, equals: "retry")
+                        .focusEffectDisabled()
+                        .fusionKeyboardFocusRing(isFocused: focusedAction == "retry", cornerRadius: Spectrum.Radius.sm)
                         .disabled(!retryIsEnabled)
                         .accessibilityHint("Retries the same message in this chat. Previous attempts remain available above the response.")
                 }
@@ -88,9 +110,12 @@ struct ChatUnfinishedResponseView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
-        .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(.separator.opacity(0.6)) }
+        .padding(Spectrum.Space.md)
+        .background(Spectrum.raised.opacity(0.65), in: RoundedRectangle(cornerRadius: Spectrum.Radius.panel, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Spectrum.Radius.panel, style: .continuous)
+                .strokeBorder(Spectrum.subtleSeparator)
+        }
         .accessibilityElement(children: .contain)
         .onChange(of: presentation) { _, _ in copySucceeded = nil }
     }

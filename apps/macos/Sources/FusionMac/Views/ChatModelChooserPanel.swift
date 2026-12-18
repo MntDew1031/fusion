@@ -32,9 +32,12 @@ struct ChatModelChooserPanel: View {
     var unavailableSelection = false
     var manualState: ((String) -> NativeChatModelSelectionStore.CustomModelState?)? = nil
     var chooseManual: ((String) -> Void)? = nil
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var manualID = ""
     @State private var highlighted: Data?
+    @State private var hoveredModel: Data?
+    @State private var hoveredConnection: String?
     @State var showsDetails = false
     @State private var showsConnections = false
     @FocusState private var searchFocused: Bool
@@ -53,16 +56,24 @@ struct ChatModelChooserPanel: View {
             #if FUSION_CUSTOM_CATALOG_QA_PROFILE
             Label(connectionTitle, systemImage: "server.rack")
             #else
-            Button { showsConnections.toggle() } label: {
+            Button {
+                withAnimation(FusionMotion.animation(entering: !showsConnections, reduceMotion: reduceMotion)) {
+                    showsConnections.toggle()
+                }
+            } label: {
                 HStack(spacing: Spectrum.Space.sm) {
                     Label(connectionTitle, systemImage: provider.isSubscription ? "person.crop.circle" : "server.rack")
                     Spacer()
-                    Image(systemName: showsConnections ? "chevron.up" : "chevron.down")
-                        .font(.caption).accessibilityHidden(true)
+                    Image(systemName: "chevron.down")
+                        .font(.caption)
+                        .rotationEffect(.degrees(showsConnections ? 180 : 0))
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsConnections)
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).fontWeight(.medium)
+            .focusEffectDisabled()
             .accessibilityLabel("Connection for the next message")
             .accessibilityValue("\(connectionTitle), \(presentation.destination)")
             .accessibilityIdentifier("chat.connectionSelector")
@@ -93,7 +104,13 @@ struct ChatModelChooserPanel: View {
                     }.padding(Spectrum.Space.xs)
                 }
                 .frame(maxHeight: 164)
-                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem))
+                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous)
+                        .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .transition(FusionMotion.menuGrow(anchor: .top, reduceMotion: reduceMotion))
                 .accessibilityIdentifier("chat.connectionChoices")
             }
             #endif
@@ -104,16 +121,23 @@ struct ChatModelChooserPanel: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(Spectrum.secondary)
                 TextField("Find a model…", text: $query).textFieldStyle(.plain)
                     .focused($searchFocused)
+                    .focusEffectDisabled()
                     .accessibilityLabel(provider == .claude ? "Find a model by name, exact ID, or reported resolved ID" : "Find a model by name or exact ID")
                     .onKeyPress(.downArrow) { move(1); return .handled }
                     .onKeyPress(.upArrow) { move(-1); return .handled }
                     .onSubmit { if canChoose, let highlighted, let model = filtered.first(where: { $0.wireID == highlighted }) { choose(model.id) } }
                 if !query.isEmpty {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).accessibilityLabel("Clear model search")
+                        .buttonStyle(.plain).focusEffectDisabled().accessibilityLabel("Clear model search")
                 }
-            }.padding(.horizontal, 12).frame(minHeight: 32)
-                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem))
+            }.padding(.horizontal, Spectrum.Space.md).frame(minHeight: 32)
+                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                        .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .fusionKeyboardFocusRing(isFocused: searchFocused, cornerRadius: Spectrum.Radius.md)
             HStack(spacing: Spectrum.Space.sm) {
                 Text(presentation.status).font(.caption)
                     .foregroundStyle(presentation.needsAttention ? Spectrum.warning : Spectrum.secondary)
@@ -267,9 +291,19 @@ struct ChatModelChooserPanel: View {
             }
             .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.menuRow, alignment: .leading)
             .padding(.horizontal, Spectrum.Space.sm)
+            .background(
+                selected ? Spectrum.selection : (hoveredConnection == identifier ? Spectrum.interactive : Color.clear),
+                in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+            )
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredConnection == identifier)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if hovering { hoveredConnection = identifier }
+            else if hoveredConnection == identifier { hoveredConnection = nil }
+        }
         .accessibilityLabel(title)
         .accessibilityIdentifier(identifier)
     }
@@ -308,11 +342,17 @@ struct ChatModelChooserPanel: View {
             .padding(.horizontal, Spectrum.Space.md).padding(.vertical, Spectrum.Space.sm)
             .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.menuRow, alignment: .leading)
             .background(model.id.utf8.elementsEqual(chosen.utf8) ? Spectrum.selection :
-                        highlighted == model.wireID ? Spectrum.interactive : .clear,
-                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem))
+                        (highlighted == model.wireID || hoveredModel == model.wireID) ? Spectrum.interactive : .clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredModel == model.wireID)
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: highlighted == model.wireID)
             .contentShape(Rectangle())
         }
-        .id(model.wireID).buttonStyle(.plain).disabled(!canChoose || unavailable)
+        .id(model.wireID).buttonStyle(.plain).focusEffectDisabled().disabled(!canChoose || unavailable)
+        .onHover { hovering in
+            if hovering { hoveredModel = model.wireID }
+            else if hoveredModel == model.wireID { hoveredModel = nil }
+        }
         .help("\(model.id) · \(connectionTitle) · \(presentation.destination)\(resolvedLabel.map { " · " + $0 } ?? "")")
         .accessibilityLabel("\(title)\(unavailable ? ", " + model.id : ""), \(connectionTitle), \(presentation.destination)\(resolvedLabel.map { ", " + $0 } ?? "")\(selected && manualSelection ? ", Manual" : "")\(selected ? ", selected" : "")")
     }

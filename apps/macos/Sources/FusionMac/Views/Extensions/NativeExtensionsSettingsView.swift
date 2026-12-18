@@ -180,7 +180,7 @@ struct NativeExtensionsSettingsView: View {
     }
 }
 
-private struct NativeMCPServerEditor: View {
+struct NativeMCPServerEditor: View {
     @State private var draft: NativeMCPServer
     @State private var secret = ""
     @State private var header: String
@@ -197,13 +197,18 @@ private struct NativeMCPServerEditor: View {
     }
 
     var body: some View {
+        let savedName = NativeMCPValidation.normalizedServerName(draft.name)
         VStack(alignment: .leading, spacing: 12) {
             Text("MCP server").font(.title2.bold())
             Form {
-                TextField("Server name", text: $draft.name)
-                Text("Lowercase letters, numbers, and dashes. Spaces become dashes on save.")
+                TextField("Server name", text: Binding(get: { draft.name }, set: { value in
+                    draft.name = NativeMCPValidation.editingServerName(value)
+                }))
+                .accessibilityIdentifier("mcp.serverNameInput")
+                Text(savedName.isEmpty ? "Use lowercase letters, numbers, and dashes." : "Saved name: \(savedName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("mcp.serverNamePreview")
                 TextField("Description", text: $draft.description)
                 TextField("Server URL", text: $draft.url)
                 Text("Use HTTPS, or HTTP for a loopback server.").foregroundStyle(.secondary)
@@ -218,7 +223,7 @@ private struct NativeMCPServerEditor: View {
                         .accessibilityIdentifier("mcp.credentialInput")
                 }
             }
-            if let error { Text(error).foregroundStyle(.secondary) }
+            if let error { Text(error).foregroundStyle(Spectrum.danger).accessibilityIdentifier("mcp.saveError") }
             HStack {
                 Button("Cancel", action: onCancel)
                 Spacer()

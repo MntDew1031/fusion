@@ -133,11 +133,12 @@ actor NativeAgentCommandHost {
         grantID: String,
         protectedPaths: NativeAgentProtectedPaths = .fusionPrivateStorage,
         timeoutPolicy: NativeAgentCommandTimeoutPolicy = .reviewedProjectCommand,
-        expectedRootIdentity: ProjectFileIdentity? = nil
+        expectedRootIdentity: ProjectFileIdentity? = nil,
+        recoveryLocation: NativeAgentRecoveryLocation = .applicationSupport
     ) throws {
         guard NativeWorkspaceToolLimits.validID(grantID) else { throw NativeAgentCommandFailure.invalidRequest }
         try protectedPaths.validateGrantRoot(rootURL)
-        let root = try AgentWorkspaceRoot(url: rootURL)
+        let root = try AgentWorkspaceRoot(url: rootURL, recoveryLocation: recoveryLocation)
         try protectedPaths.validateGrantRoot(rootURL, openedRootDescriptor: root.descriptor.value)
         var metadata = stat()
         guard fstat(root.descriptor.value, &metadata) == 0 else { throw NativeAgentCommandFailure.unavailable }
@@ -416,6 +417,7 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
     private let lock = NSLock()
     private var cancelled = false
     private var settlement: Bool?
+    private var unsettledGitStage: NativeAgentGitInitStaging?
     private var waiters: [CheckedContinuation<Bool, Never>] = []
 #if DEBUG
     fileprivate var settlementTestControl: NativeAgentCommandSettlementTestControl?
@@ -430,6 +432,10 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
     var state: NativeAgentCommandSettlementState {
         lock.withLock { settlement.map { $0 ? .confirmed : .lost } ?? .pending }
     }
+    func retainUnsettledGitStage(_ stage: NativeAgentGitInitStaging) {
+        lock.withLock { unsettledGitStage = stage }
+    }
+
     func markSettled(_ confirmed: Bool) {
 #if DEBUG
         if let settlementTestControl {
@@ -443,6 +449,7 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
         let pending: [CheckedContinuation<Bool, Never>] = lock.withLock {
             guard settlement == nil else { return [] }
             settlement = confirmed
+            if confirmed { unsettledGitStage = nil }
             let result = waiters; waiters = []; return result
         }
         pending.forEach { $0.resume(returning: confirmed) }

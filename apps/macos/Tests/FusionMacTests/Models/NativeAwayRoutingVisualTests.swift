@@ -32,7 +32,15 @@ import XCTest
             Text("Home").font(.caption)
             Image(systemName: "chevron.down").font(.system(size: 9))
         }.font(.system(size: 13)))
-        let shortWidth = label.fittingSize.width
+        let textOnly = NSHostingView(rootView: HStack(spacing: 4) {
+            Text("Fixture")
+            Text("Home").font(.caption)
+        }.font(.system(size: 13)))
+        let chevron = NSHostingView(rootView: Image(systemName: "chevron.down").font(.system(size: 9)))
+        // The button deliberately adds an 8 pt hit-area inset on each side.
+        let horizontalInsets: CGFloat = 16
+        let shortWidth = label.fittingSize.width + horizontalInsets
+        XCTAssertGreaterThan(chevron.fittingSize.width, 0)
         let sentinel = NSColor(srgbRed: 0.22, green: 0.42, blue: 0.62, alpha: 1)
         for (title, expectedWidth) in [("Fixture", shortWidth), (String(repeating: "Very long model ", count: 10).trimmingCharacters(in: .whitespaces), 200)] {
             try selection.updateCatalog([.init(id: "fixture", displayName: title)], for: .ollama,
@@ -43,6 +51,11 @@ import XCTest
             let size = host.fittingSize
             print("HOME_PICKER_WIDTH_PT=\(size.width) EXPECTED=\(expectedWidth)")
             XCTAssertEqual(size.width, expectedWidth, accuracy: 2, "Picker width should match content up to 200 pt")
+            if title == "Fixture" {
+                XCTAssertEqual(size.width - horizontalInsets - textOnly.fittingSize.width,
+                               4 + chevron.fittingSize.width, accuracy: 2,
+                               "The trailing chevron and its spacing must fit beside the labels")
+            }
             XCTAssertLessThanOrEqual(size.width, 200)
             XCTAssertEqual(size.height, 28, accuracy: 1)
             host.frame = CGRect(origin: .zero, size: size)

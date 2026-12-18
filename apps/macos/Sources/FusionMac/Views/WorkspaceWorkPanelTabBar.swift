@@ -5,6 +5,8 @@ struct WorkspaceWorkPanelTabBar: View {
     static let addableKinds: [PaneKind] = [.code, .terminal, .chat, .browser]
 
     let workspace: WorkspaceStore
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @State private var hoveredTabID: UUID?
 
     var body: some View {
         HStack(spacing: Spectrum.Space.xs) {
@@ -22,8 +24,8 @@ struct WorkspaceWorkPanelTabBar: View {
             } label: {
                 Label("New", systemImage: "plus")
                     .font(.system(size: Spectrum.TypeSize.control, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .frame(minHeight: 28)
+                    .padding(.horizontal, Spectrum.Space.sm)
+                    .frame(minHeight: Spectrum.Metric.control)
             }
                 .menuStyle(.borderlessButton)
                 .disabled(!workspace.canAddPane)
@@ -64,8 +66,14 @@ struct WorkspaceWorkPanelTabBar: View {
             close(pane)
                 .frame(minWidth: 28, minHeight: 30)
         }
-        .background(isSelected ? Spectrum.selection : .clear,
-                    in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
+        .background(isSelected ? Spectrum.selection : (hoveredTabID == pane.id ? Spectrum.interactive : .clear),
+                    in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isSelected)
+        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredTabID == pane.id)
+        .onHover { hovering in
+            if hovering { hoveredTabID = pane.id }
+            else if hoveredTabID == pane.id { hoveredTabID = nil }
+        }
         .contextMenu {
             Button("Use as Main Pane") { workspace.usePaneAsPrimary(pane.id) }
             Button("Move Left") { workspace.move(pane.id, by: -1) }

@@ -912,6 +912,10 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     throw new NativeDiagnosticError("provider-output-incomplete",
       tokens > 0 && tokens <= 65_536 ? { tokens, estimated: reported === 0 } : undefined);
   }
+  if (text.length === 0 && !collector && (!grantedToolCollector || grantedToolCollector.completedCalls === 0)
+      && normalizedFinishReason === "stop") {
+    throw new NativeDiagnosticError(reasoningBytes > 0 ? "provider-reasoning-only" : "provider-empty-reply");
+  }
   // A tool-free text or summary reply needs a provider stop and some text.
   if (!collector && !grantedToolCollector && (normalizedFinishReason !== "stop" || text.length === 0)) {
     throw new NativeDiagnosticError("provider-response-invalid");

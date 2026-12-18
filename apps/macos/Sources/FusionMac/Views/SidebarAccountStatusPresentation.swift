@@ -43,7 +43,7 @@ struct SidebarAccountStatusPresentation: Equatable, Sendable {
 
     var accountText: String {
         guard let fusionAccountName, !fusionAccountName.isEmpty else { return "Local workspace" }
-        return "Fusion account · \(fusionAccountName)"
+        return "Cloud account · \(fusionAccountName)"
     }
 
     var accountSymbol: String {
@@ -52,7 +52,7 @@ struct SidebarAccountStatusPresentation: Equatable, Sendable {
 
     var accountAccessibilityLabel: String {
         guard let fusionAccountName, !fusionAccountName.isEmpty else { return "Local workspace" }
-        return "Fusion account: \(fusionAccountName)"
+        return "Cloud account: \(fusionAccountName)"
     }
 
     var subscriptionText: String {

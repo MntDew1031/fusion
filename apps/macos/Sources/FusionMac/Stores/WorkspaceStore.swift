@@ -545,6 +545,7 @@ final class WorkspaceStore {
     let git = WorkspaceGitStore()
     let browsers: WorkspaceBrowserStore
     let browserTransferReviews = NativeBrowserTransferReviewStore()
+    var isRavenSelected = false
     var destination: NavigationDestination = .chat {
         didSet { if destination != oldValue {
             chatModelChooserRequest = nil
@@ -3107,6 +3108,7 @@ final class WorkspaceStore {
     }
 
     func createChat(in requestedPaneID: UUID? = nil) {
+        isRavenSelected = false
         guard canCreateChat, let library = chatLibrary else { return }
         let target: NativeChatPaneStore
         if let requestedPaneID {
@@ -3161,6 +3163,7 @@ final class WorkspaceStore {
     /// A project row supplies the chat's association; selecting the new thread
     /// then uses the ordinary remembered-project restoration/reconnect path.
     func createChat(in project: NativeChatProjectReference) {
+        isRavenSelected = false
         guard canCreateChat, let library = chatLibrary, let target = chatTarget() else { return }
         let paneID = target.paneID
         let previousThreadID = target.selectedThreadID
@@ -3217,6 +3220,7 @@ final class WorkspaceStore {
     }
 
     func selectChat(threadID: UUID, preservingFocus expectedFocus: UUID? = nil) {
+        isRavenSelected = false
         guard canUseChatLibrary, !hasPendingConfirmation,
               let library = chatLibrary, !library.isDeletingThread(threadID),
               let thread = library.thread(id: threadID) else { return }
@@ -4247,7 +4251,12 @@ final class WorkspaceStore {
         }
     }
 
+    func selectRaven() {
+        isRavenSelected = true
+    }
+
     func select(_ destination: NavigationDestination) {
+        isRavenSelected = false
         guard destination == self.destination || admitWorkPanelChange(reportingFailure: true) else { return }
         self.destination = destination
         guard let kind = destination.paneKind else { return }

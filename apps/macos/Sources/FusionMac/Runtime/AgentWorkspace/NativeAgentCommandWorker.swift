@@ -48,7 +48,7 @@ enum NativeAgentCommandWorker {
             scratch = temporary
             if prepared.review.initializesGitRepository {
                 try NativeAgentGitInitStaging.requireAbsent(root: prepared.root)
-                gitStage = try NativeAgentGitInitStaging(root: prepared.root)
+                gitStage = try NativeAgentGitInitStaging(root: prepared.root, authorization: authorization, grantID: grantID)
                 try FileManager.default.createDirectory(at: temporary.appendingPathComponent("empty-git-template"),
                     withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             }
@@ -63,9 +63,10 @@ enum NativeAgentCommandWorker {
                     ?? prepared.verificationProtectedRoots.map { NativeAgentCommandSandbox.verificationProfile(protectedRootCount: $0.count) }
                     ?? (hasShellNetwork ? NativeAgentCommandSandbox.networkProjectProfile :
                         prepared.protectGitControls ? NativeAgentCommandSandbox.projectProfile : NativeAgentCommandSandbox.profile)
-                let protectedPolicy = policy + NativeAgentCommandSandbox.restrictedWriteDenials(count: prepared.restrictedWriteRoots?.count ?? 0)
-                    + (gitStage == nil ? NativeAgentCommandSandbox.recoveryDenials(rootCount: prepared.recoveryDeniedPaths.count,
-                        ancestorCount: prepared.recoveryAncestorPaths.count) : "")
+                let protectedPolicy = gitStage == nil ? policy
+                    + NativeAgentCommandSandbox.restrictedWriteDenials(count: prepared.restrictedWriteRoots?.count ?? 0)
+                    + NativeAgentCommandSandbox.recoveryDenials(rootCount: prepared.recoveryDeniedPaths.count,
+                        ancestorCount: prepared.recoveryAncestorPaths.count) : policy
                 try Data(protectedPolicy.utf8).write(to: profileURL, options: .withoutOverwriting)
                 profile = profileURL
             } else {
@@ -172,6 +173,7 @@ enum NativeAgentCommandWorker {
             }
 
             let cleanupIncomplete = leaderUnavailable || leader == nil || (try? hasLiveMembers(group: process, exitedLeader: process)) != false
+            if cleanupIncomplete, let gitStage { cancellation.retainUnsettledGitStage(gitStage) }
             if leaderUnavailable { retainedForCleanup = true; cancellation.markSettled(false) }
             if cleanupIncomplete, !leaderUnavailable {
                 // Retain root, cwd and PID ownership in a background reaper.
@@ -376,12 +378,6 @@ enum NativeAgentCommandWorker {
                          "-D", "GIT=\(git.path)", "-D", "REPO=\(gitStage.path)",
                          "-D", "SCRATCH=\(scratch.path)",
                          "-D", "GITDIR=\(gitStage.path)/.git"]
-            if let protectedRoots = prepared.restrictedWriteRoots {
-                arguments += protectedRoots.enumerated().flatMap { index, root in
-                    ["-D", "COMMAND_WRITE_DENY_\(index)=\(root.path)"]
-                }
-            }
-            arguments += recoveryParameters(prepared)
             arguments += [git.path, "init", "--quiet", "--template=\(scratch.path)/empty-git-template"]
         } else if isFullAccess {
             executable = "/usr/bin/sandbox-exec"

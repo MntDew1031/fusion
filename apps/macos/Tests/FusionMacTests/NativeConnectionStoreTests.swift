@@ -280,7 +280,7 @@ final class NativeConnectionStoreTests: XCTestCase {
 
         let read = try XCTUnwrap(consentedHosted.shareAccess())
         XCTAssertEqual(consentedHosted.presentShareError(NativeShareError.serviceDisabled, generation: read.generation),
-                       "Sharing is off on this server")
+                       "Sharing is off on this Cloud server")
         fixture.store.authorizeSharing()
         await fixture.store.waitForCurrentOperation()
         let scopesAfterDisable = await fixture.client.starts.map(\.consentScope)
@@ -1481,7 +1481,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
                     _ = try XCTUnwrap(nil as AXUIElement?, "Settings did not expose \(label)")
                 }
 
-                try await waitFor("Sync chats with this account")
+                try await waitFor("Sync chats with Cloud")
                 try await waitFor("Removed chats (2)")
                 _ = try XCTUnwrap(find(nil, role: kAXDisclosureTriangleRole))
                 if expanded {
@@ -1648,7 +1648,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         defer { checking.dispose() }
         checking.enable()
         do {
-            XCTAssertEqual(checking.driver.notice, "Checking the hosted connection for chat sync…")
+            XCTAssertEqual(checking.driver.notice, "Checking the Cloud connection for chat sync…")
             try await capture("checking-hosted", .init(checking), switchEnabled: false)
         } catch {
             await gate.resume()
@@ -1656,7 +1656,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         }
         await gate.resume()
         try await waitUntil { !checking.driver.isEnabling }
-        XCTAssertEqual(checking.driver.notice, "The hosted connection could not be verified for chat sync. Check the connection and try again.")
+        XCTAssertEqual(checking.driver.notice, "The Cloud connection could not be verified for chat sync. Check the connection and try again.")
         try await capture("hosted-check-failed", .init(checking), switchEnabled: true)
     }
 
@@ -1746,7 +1746,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         guard let evidence = environment["FUSION_72T_QA_EVIDENCE"] ?? environment["FUSION_72S_QA_EVIDENCE"] else { return }
         let root = URL(fileURLWithPath: evidence, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let contents = "Sync chats with this account · value=\(axValue ?? "unavailable") · enabled=\(enabled as? Bool ?? false)\n\(expected)\n" +
+        let contents = "Sync chats with Cloud · value=\(axValue ?? "unavailable") · enabled=\(enabled as? Bool ?? false)\n\(expected)\n" +
                        (signInAgain ? "Button · Sign in again\n" : "")
         try contents.write(to: root.appendingPathComponent(name + "-AX.txt"), atomically: true, encoding: .utf8)
 
