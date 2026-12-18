@@ -119,16 +119,23 @@ struct ProjectTreeView: View {
                 TextField("Search project…", text: $search)
                     .focused($searchHasFocus)
                     .textFieldStyle(.plain)
+                    .focusEffectDisabled()
                     .accessibilityLabel("Search project")
                     .accessibilityIdentifier("project.repositorySearch.query")
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).accessibilityLabel("Clear project search")
+                        .buttonStyle(.plain).focusEffectDisabled().accessibilityLabel("Clear project search")
                 }
             }
             .font(.system(size: 12))
-            .padding(.horizontal, 8).frame(minHeight: 28)
-            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, Spectrum.Space.sm).frame(minHeight: Spectrum.Metric.control)
+            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Spectrum.Radius.sm, style: .continuous)
+                    .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .fusionKeyboardFocusRing(isFocused: searchHasFocus, cornerRadius: Spectrum.Radius.sm)
             .padding(.horizontal, 10).padding(.bottom, 5)
             Picker("Search mode", selection: $searchMode) {
                 ForEach(ProjectRepositorySearch.Mode.allCases, id: \.self) { mode in

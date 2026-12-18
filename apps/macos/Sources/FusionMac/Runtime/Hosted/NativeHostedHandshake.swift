@@ -18,7 +18,7 @@ enum NativeHostedError: Error, LocalizedError, Equatable, Sendable {
         case .clientUpdateRequired: "This server requires a newer hosted protocol. Update Fusion Mac, then reconnect this account. Hosted access is blocked for this session."
         case .serverUpdateRequired: "This server supports an older hosted protocol. Update the Fusion server, then reconnect this account. Hosted access is blocked for this session."
         case .invalidResponse: "The server returned an invalid hosted response."
-        case .unavailable: "The hosted server could not be reached securely. Try again."
+        case .unavailable: "Could not reach the Cloud server securely. Try again."
         case .sessionUnavailable: "Reconnect this account before checking hosted access."
         }
     }

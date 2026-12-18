@@ -52,8 +52,10 @@ struct SidebarView: View {
     @Environment(\.chatGPTConnections) private var chatGPTConnections
     @Environment(\.openWindow) private var openWindow
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @Environment(NativeChatLibraryService.self) private var chats
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
     @Bindable var workspace: WorkspaceStore
     var memoryVaultName: String? = nil
@@ -62,6 +64,8 @@ struct SidebarView: View {
     @State private var collapsedProjects: Set<String> = []
     @State private var rowUpdates = SidebarRowUpdates()
     @State private var hoveredChat: UUID?
+    @State private var hoveredProject: String?
+    @State private var hoveredRail: String?
     @State private var isSearching = false
     @State private var portability: ChatPortabilityView.Request?
     @State private var showingLocalChatTrash = false
@@ -152,6 +156,7 @@ struct SidebarView: View {
                         chatRowLabel(thread, isCurrent: isCurrent)
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .accessibilityHidden(true)
                     .overlay {
                         SidebarChatAccessibility(
@@ -181,9 +186,12 @@ struct SidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .foregroundStyle(Spectrum.secondary)
                     .focused($focusedChatAction, equals: thread.id)
+                    .focusEffectDisabled()
                     .accessibilityLabel("Actions for \(thread.title)")
                     .opacity(hoveredChat == thread.id || focusedChatAction == thread.id ? 1 : 0)
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredChat == thread.id || focusedChatAction == thread.id)
                 }
                 .onHover { hovering in
                     if hovering { hoveredChat = thread.id }
@@ -192,9 +200,12 @@ struct SidebarView: View {
             }
         }
         .background {
-            RoundedRectangle(cornerRadius: Spectrum.Radius.md)
-                .fill((currentChatID == thread.id || workspace.isChatSelected(thread.id))
-                    ? Spectrum.selection : Color.clear)
+            let isSelected = currentChatID == thread.id || workspace.isChatSelected(thread.id)
+            let isHovered = hoveredChat == thread.id
+            RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                .fill(isSelected ? Spectrum.selection : (isHovered ? Spectrum.interactive : Color.clear))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isSelected)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isHovered)
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
         }
         .sidebarRowLayout()
@@ -221,13 +232,16 @@ struct SidebarView: View {
                 Spacer(minLength: 0)
                 Button("New chat", systemImage: "square.and.pencil") { workspace.createChat() }
                     .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
+                    .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
+                    .focusEffectDisabled()
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .disabled(!workspace.canCreateChat)
                     .help("New chat outside any project (Command-N)")
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["headerFirst": $0] }
                 Button("Search chats", systemImage: "magnifyingglass") { isSearching = true }
-                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
+                    .focusEffectDisabled()
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .foregroundStyle(workspace.chatSearchQuery.isEmpty ? Spectrum.secondary : Spectrum.accent)
                     .disabled(!workspace.canUseChatLibrary)
@@ -237,21 +251,33 @@ struct SidebarView: View {
                             TextField("Search chats", text: $workspace.chatSearchQuery)
                                 .textFieldStyle(.plain)
                                 .focused($searchFocused)
+                                .focusEffectDisabled()
                                 .onSubmit { workspace.openUniqueChatSearchResult() }
                             if !workspace.chatSearchQuery.isEmpty {
                                 Button("Clear search", systemImage: "xmark.circle.fill") { workspace.chatSearchQuery = "" }
-                                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                                    .labelStyle(.iconOnly).buttonStyle(.plain).focusEffectDisabled()
                             }
                         }
-                        .padding(Spectrum.Space.md)
-                        .frame(width: 260)
+                        .padding(.horizontal, Spectrum.Space.md)
+                        .frame(minHeight: 32)
+                        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                                .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .fusionKeyboardFocusRing(isFocused: searchFocused, cornerRadius: Spectrum.Radius.md)
+                        .padding(Spectrum.Space.sm)
+                        .frame(width: 268)
                         .onAppear { searchFocused = true }
                     }
                     .accessibilityLabel("Search chats")
                     .accessibilityIdentifier("sidebar.searchChats")
                     .help("Search recent chats")
                 Button("Select chats", systemImage: "checklist") { workspace.beginChatSelection() }
-                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
+                    .focusEffectDisabled()
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .disabled(!workspace.canSelectChats || workspace.isSelectingChats)
                     .accessibilityLabel("Select chats")
@@ -290,6 +316,7 @@ struct SidebarView: View {
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .foregroundStyle(Spectrum.secondary)
                 .accessibilityLabel("Workspace controls")
                 .help("Show or hide the work panel, change layout, or add a work tab")
             }
@@ -304,10 +331,40 @@ struct SidebarView: View {
                     .frame(height: Spectrum.Metric.sidebarRow)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
+            .focusEffectDisabled()
             .padding(.horizontal, Spectrum.Space.sm)
             .disabled(!workspace.canCreateChat)
             .help("New chat outside any project (Command-N)")
+
+            if let ravenController,
+               ravenController.shouldShowInSidebar(advertisesRavenCapability: connection.hostedSession?.advertisesDeviceLinkRaven == true) {
+                Button { workspace.selectRaven() } label: {
+                    HStack(spacing: Spectrum.Space.sm) {
+                        RavenMark(size: 15)
+                            .frame(width: 16, height: 16)
+                        Text("Raven")
+                            .font(.system(size: Spectrum.TypeSize.control, weight: workspace.isRavenSelected ? .medium : .regular))
+                            .foregroundStyle(Spectrum.text)
+                        Spacer(minLength: 0)
+                        RavenStatusIndicator(status: ravenController.presenceStatus)
+                    }
+                    .padding(.horizontal, Spectrum.Space.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: Spectrum.Metric.sidebarRow)
+                    .background(
+                        workspace.isRavenSelected ? Spectrum.selection : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
+                .focusEffectDisabled()
+                .padding(.horizontal, Spectrum.Space.sm)
+                .help("Open Raven (\(ravenController.presenceStatus.accessibilityLabel))")
+                .accessibilityLabel("Raven, \(ravenController.presenceStatus.accessibilityLabel)")
+                .accessibilityIdentifier("sidebar.raven")
+            }
         }
         .padding(.bottom, 1)
     }
@@ -334,14 +391,17 @@ struct SidebarView: View {
                     .foregroundStyle(Spectrum.text)
                     .font(.system(size: Spectrum.TypeSize.control))
                     Spacer(minLength: 0)
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: Spectrum.TypeSize.caption))
                         .foregroundStyle(Spectrum.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: expanded)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .accessibilityLabel("Project: \(group.project.displayName), This Mac")
             .accessibilityValue(isCurrent
                 ? (expanded ? "Current project, expanded" : "Current project, collapsed")
@@ -365,12 +425,20 @@ struct SidebarView: View {
         .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["project:" + group.id: $0] }
         .background {
             if isCurrent && currentChatID == nil {
-                RoundedRectangle(cornerRadius: Spectrum.Radius.md)
+                RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
                     .fill(Spectrum.selection)
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
                         ["projectFill:" + group.id: $0]
                     }
+            } else {
+                RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                    .fill(hoveredProject == group.id ? Spectrum.interactive : Color.clear)
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredProject == group.id)
             }
+        }
+        .onHover { hovering in
+            if hovering { hoveredProject = group.id }
+            else if hoveredProject == group.id { hoveredProject = nil }
         }
         .contentShape(Rectangle())
         .contextMenu {
@@ -416,6 +484,7 @@ struct SidebarView: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .foregroundStyle(Spectrum.subtleText)
         .accessibilityLabel("Chats")
         .accessibilityIdentifier("sidebar.chatLibraryActions")
         .help("Chats")
@@ -446,7 +515,7 @@ struct SidebarView: View {
         let selectedCount = workspace.selectedChatCount
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("\(selectedCount) selected").font(.headline)
+                Text("\(selectedCount) selected").font(.headline).monospacedDigit()
                 Spacer(minLength: 8)
                 Button("Done") { workspace.endChatSelection() }
                     .buttonStyle(.borderless)
@@ -492,8 +561,13 @@ struct SidebarView: View {
             Button { openWindow(id: FusionSettingsView.windowID) } label: {
                 Image(systemName: "gearshape")
                     .frame(width: Spectrum.Metric.railControl, height: Spectrum.Metric.railControl)
+                    .background(hoveredRail == "settings" ? Spectrum.interactive : Color.clear,
+                                in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredRail == "settings")
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .onHover { hoveredRail = $0 ? "settings" : (hoveredRail == "settings" ? nil : hoveredRail) }
             .accessibilityLabel("Settings")
             .help("Settings")
             .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railSettings": $0] }
@@ -522,10 +596,14 @@ struct SidebarView: View {
             Image(systemName: symbol)
                 .font(.system(size: 18))
                 .frame(width: Spectrum.Metric.railControl, height: Spectrum.Metric.railControl)
-                .background(selected ? Spectrum.selection : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
+                .background(selected ? Spectrum.selection : (hoveredRail == title ? Spectrum.interactive : Color.clear),
+                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: selected)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredRail == title)
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hoveredRail = $0 ? title : (hoveredRail == title ? nil : hoveredRail) }
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(title)
@@ -726,9 +804,22 @@ struct SidebarOpenFolderButtonStyle: ButtonStyle {
     static let titleColor = Spectrum.text
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(configuration.isPressed ? Spectrum.interactive : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm))
+        Target(configuration: configuration)
+    }
+
+    private struct Target: View {
+        let configuration: Configuration
+        @Environment(\.fusionReduceMotion) private var reduceMotion
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .background((isHovered || configuration.isPressed) ? Spectrum.interactive : Color.clear,
+                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isHovered)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: configuration.isPressed)
+                .onHover { isHovered = $0 }
+        }
     }
 }
 

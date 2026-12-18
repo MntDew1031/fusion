@@ -38,12 +38,14 @@ struct KeychainNativeDeviceLinkSecretStorage: NativeDeviceLinkSecretStorage {
 #else
     static let service = "com.obsidian-raven.fusion.mac.dev.device-link"
 #endif
-    private static let account = "computer"
+    private static let defaultAccount = "computer"
     private static let maximumBytes = 2 * 1_024 * 1_024
     let serviceName: String
+    let accountName: String
 
-    init(serviceName: String = Self.service) {
+    init(serviceName: String = Self.service, accountName: String = Self.defaultAccount) {
         self.serviceName = serviceName
+        self.accountName = accountName
     }
 
     func load() throws -> Data? {
@@ -119,7 +121,7 @@ struct KeychainNativeDeviceLinkSecretStorage: NativeDeviceLinkSecretStorage {
         return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: Self.account,
+            kSecAttrAccount as String: accountName,
             kSecUseDataProtectionKeychain as String: false,
             kSecAttrSynchronizable as String: false,
             kSecUseAuthenticationContext as String: context,

@@ -17,8 +17,8 @@ final class SidebarAccountStatusPresentationTests: XCTestCase {
             codexIsConnected: false, codexIsConnecting: false,
             claudeIsConnected: true, claudeIsConnecting: false)
 
-        XCTAssertEqual(presentation.accountText, "Fusion account · Taylor")
-        XCTAssertEqual(presentation.accountAccessibilityLabel, "Fusion account: Taylor")
+        XCTAssertEqual(presentation.accountText, "Cloud account · Taylor")
+        XCTAssertEqual(presentation.accountAccessibilityLabel, "Cloud account: Taylor")
         XCTAssertEqual(presentation.subscriptionText, "Claude connected")
     }
 
@@ -67,7 +67,7 @@ final class SidebarAccountStatusPresentationTests: XCTestCase {
             codexIsConnected: false, codexIsConnecting: false,
             claudeIsConnected: false, claudeIsConnecting: false, fusionNeedsAttention: true)
         XCTAssertTrue(presentation.needsAttention)
-        XCTAssertEqual(presentation.accountText, "Fusion account · Taylor")
+        XCTAssertEqual(presentation.accountText, "Cloud account · Taylor")
         XCTAssertEqual(presentation.subscriptionText, "No subscriptions connected")
     }
 

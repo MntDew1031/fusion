@@ -60,6 +60,8 @@ enum NativeRuntimeFailurePresentation {
             "The model server is busy or rate limited. Wait briefly and try again."
         case "provider-unavailable":
             "The model server returned a server error. Check the server and try again."
+        case "provider-error-envelope":
+            "The model server returned an error instead of a response stream. Check the model server and try again."
         case "provider-unreachable":
             "Fusion could not connect to the model server. Check the server address and network connection."
         case "provider-tailscale-disconnected":
@@ -68,6 +70,10 @@ enum NativeRuntimeFailurePresentation {
             "The secure connection to the model server failed. Check its certificate and HTTPS configuration."
         case "provider-response-invalid":
             "The model server sent an invalid response. Check OpenAI-compatible streaming and tool calling on the server."
+        case "provider-empty-reply":
+            "The model stopped without an answer or tool call. Retry or check that the server returns OpenAI-compatible chat content."
+        case "provider-reasoning-only":
+            "The model sent reasoning but no answer. Retry with a larger output limit or adjust the model’s thinking settings."
         case "provider-output-budget-overrun":
             "The model server sent an invalid response."
         case "response-event-buffer-overflow":

@@ -8,6 +8,7 @@ struct NativeAccountSettingsView: View {
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
     @State private var serverDraft: String?
     @State private var showsServerSwitch = false
@@ -19,12 +20,12 @@ struct NativeAccountSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Fusion account") {
+            Section("Cloud account") {
                 TextField("Server", text: serverAddress, prompt: Text("https://fusion.example.com"))
                     .textContentType(.URL)
                     .disabled(connection.isBusy)
                     .onSubmit { connection.connect(to: serverAddress.wrappedValue) }
-                    .accessibilityHint("Enter the HTTPS address of your Fusion server, not a sign-in URL.")
+                    .accessibilityHint("Enter the HTTPS address of your Cloud server, not a sign-in URL.")
                 HStack {
                     Button("Sign in using browser", systemImage: "person.crop.circle.badge.checkmark") {
                         connection.connect(to: serverAddress.wrappedValue)
@@ -34,7 +35,7 @@ struct NativeAccountSettingsView: View {
                         Button("Cancel") { connection.cancelSignIn() }
                     }
                 }
-                Text("Sync is optional. Connect to your own Fusion server to sync chats and memory. Local project files stay on this Mac. Set up models in Models.")
+                Text("Sync is optional. Connect to your own Cloud server to sync chats and memory. Local project files stay on this Mac. Set up models in Models.")
                     .font(.callout)
                     .foregroundStyle(Spectrum.secondary)
             }
@@ -59,7 +60,7 @@ struct NativeAccountSettingsView: View {
                         if let hosted = connection.hostedSession {
                             NativeHostedAccountDetails(hosted: hosted, accountIsBusy: connection.isBusy)
                             if hosted.canRequestVaultSyncConsent {
-                                Button("Authorize hosted Memory Vault…") { connection.authorizeVaultSync() }
+                                Button("Authorize Cloud Memory Vault…") { connection.authorizeVaultSync() }
                                     .disabled(connection.isBusy || hosted.isRunning)
                             }
                         }
@@ -100,10 +101,17 @@ struct NativeAccountSettingsView: View {
                 )
             }
 
+            if let ravenController, connection.hostedSession?.advertisesDeviceLinkRaven == true || ravenController.isLinked {
+                NativeLinkedAgentsSettingsView(
+                    controller: ravenController,
+                    canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true
+                )
+            }
+
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {
                 NativeHostedShareControls(hosted: hosted, generation: hosted.shareGrantID).id(hosted.shareGrantID)
             } else {
-                Section("Sharing and hosted citations") { NativeShareAvailabilityView() }
+                Section("Sharing and Cloud citations") { NativeShareAvailabilityView() }
             }
 
             Section("Local citation receipts") {
@@ -189,8 +197,8 @@ struct NativeAccountSyncSection: View {
     var body: some View {
         Section("Sync") {
             NativeChatSyncAccountControl(connection: connection, driver: chatSync, library: library)
-            LabeledContent("Chats last synced", value: syncDate(chatSync.lastSync))
-            LabeledContent("Vault last synced", value: syncDate(vaultSync?.lastSync))
+            LabeledContent("Cloud chats last synced", value: syncDate(chatSync.lastSync))
+            LabeledContent("Cloud vault last synced", value: syncDate(vaultSync?.lastSync))
             Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }
                 .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy || (!chatSync.enabled && vaultSync?.session == nil))
             if let notice = vaultSync?.notice { Text(notice).foregroundStyle(Spectrum.secondary) }
@@ -217,7 +225,7 @@ struct NativeChatSyncAccountControl: View {
     let library: NativeChatLibraryService?
 
     var body: some View {
-        Toggle("Sync chats with this account", isOn: Binding(get: { driver.enabled }, set: {
+        Toggle("Sync chats with Cloud", isOn: Binding(get: { driver.enabled }, set: {
             driver.setEnabled($0, connection: connection, library: library)
         }))
         .disabled(connection.isBusy || connection.connected == nil || driver.isEnabling || driver.isSyncing ||
@@ -291,13 +299,13 @@ private struct NativeHostedAccountDetails: View {
             ProjectFileOriginLabel(.hosted, showsDetail: true)
             if let handshake = hosted.handshake {
                 LabeledContent("Server version", value: handshake.serverVersion)
-                LabeledContent("Hosted protocol", value: String(handshake.protocolVersion))
+                LabeledContent("Cloud protocol", value: String(handshake.protocolVersion))
                 LabeledContent("Supported client protocols", value: "\(handshake.minClientProtocol)–\(handshake.maxClientProtocol)")
-                LabeledContent("Hosted capabilities", value: handshake.capabilities.joined(separator: ", "))
+                LabeledContent("Cloud capabilities", value: handshake.capabilities.joined(separator: ", "))
             } else {
                 LabeledContent("Server version", value: "Not negotiated")
             }
-            Button(hosted.isRunning ? "Checking hosted protocol…" : "Check hosted protocol") {
+            Button(hosted.isRunning ? "Checking Cloud protocol…" : "Check Cloud protocol") {
                 hosted.checkConnection(checkEvents: false)
             }
             .disabled(accountIsBusy || hosted.isRunning || hosted.isBlocked)
@@ -310,7 +318,7 @@ private struct NativeHostedAccountDetails: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Hosted connection details")
+        .accessibilityLabel("Cloud connection details")
     }
 }
 

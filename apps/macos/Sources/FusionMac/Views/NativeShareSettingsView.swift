@@ -9,18 +9,18 @@ struct NativeShareAvailabilityView: View {
     var body: some View {
         if let hosted = connection.hostedSession {
             if hosted.shareServiceDisabled || (hosted.handshake != nil && !hosted.advertisesSharing) {
-                Text("Sharing is off on this server").foregroundStyle(.secondary)
+                Text("Sharing is off on this Cloud server").foregroundStyle(.secondary)
             } else if hosted.canRequestShareConsent {
                 Button("Allow sharing…") { connection.authorizeSharing() }
                     .disabled(connection.isBusy || hosted.isRunning)
-                Text("Review conversation links and manage hosted citation evidence with separate consent.")
+                Text("Review conversation links and manage Cloud citation evidence with separate consent.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("Sharing requires a verified hosted session. Check the connection in Account settings.")
+                Text("Sharing requires a verified Cloud connection. Check the connection in Account settings.")
                     .foregroundStyle(.secondary)
             }
         } else {
-            Text("Sharing requires a verified server connection.").foregroundStyle(.secondary)
+            Text("Sharing requires a verified Cloud connection.").foregroundStyle(.secondary)
         }
     }
 }
@@ -91,7 +91,7 @@ struct NativeShareReviewSheet: View {
             }
             if let notice { Text(notice).font(.callout) }
             if !isCurrentReview {
-                Text(hosted.shareServiceDisabled ? "Sharing is off on this server" : "This share review is no longer active.")
+                Text(hosted.shareServiceDisabled ? "Sharing is off on this Cloud server" : "This share review is no longer active.")
                     .foregroundStyle(.secondary)
             }
             HStack {
@@ -177,10 +177,10 @@ struct NativeHostedShareControls: View {
     var body: some View {
         Section("Share links") {
             if supportsManagement {
-                Text("Links for this account from Mac and web. To replace a Mac snapshot, open the chat’s export review and choose Share link.")
+                Text("Links for this account from Mac and Cloud. To replace a Mac snapshot, open the chat’s export review and choose Share link.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("This server lists native share links only. Managing web links and renewing snapshots from Mac requires server support.")
+                Text("This server lists native share links only. Managing Cloud links and renewing snapshots from Mac requires server support.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Button("Refresh share links") { run({ try await $0.listAccount() }) { shares = $0 } }
@@ -190,7 +190,7 @@ struct NativeHostedShareControls: View {
                 ForEach(shares, id: \.id) { share in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: share.title)
-                        Text(share.source == .native ? "Mac · public snapshot" : "Web · approved accounts only")
+                        Text(share.source == .native ? "Mac · public snapshot" : "Cloud · approved accounts only")
                             .font(.caption).foregroundStyle(.secondary)
                         LabeledContent("Expires", value: share.expiresAt.formatted())
                         HStack {
@@ -216,7 +216,7 @@ struct NativeHostedShareControls: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in Text("People with this link will lose access.") }
 
-        Section("Hosted citation evidence") {
+        Section("Cloud citation evidence") {
             Button("Refresh citation storage") { run({ try await $0.citationStorage() }) { storage = $0 } }
                 .disabled(task != nil)
             if let storage {
@@ -237,14 +237,14 @@ struct NativeHostedShareControls: View {
             if let notice { Text(notice).font(.callout) }
         }
         .disabled(task != nil)
-        .confirmationDialog("Delete all hosted citation evidence?", isPresented: $showCleanupConfirmation) {
+        .confirmationDialog("Delete all Cloud citation evidence?", isPresented: $showCleanupConfirmation) {
             Button("Delete all citation evidence", role: .destructive) {
                 run({ try await $0.deleteAllCitations(confirmation: NativeShareClient.deleteCitationConfirmation) },
                     publish: showChange)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This permanently removes hosted citation evidence for the current account. Your chat messages stay in place.")
+            Text("This permanently removes Cloud citation evidence for the current account. Your chat messages stay in place.")
         }
         .onDisappear { task?.cancel() }
     }

@@ -5,6 +5,30 @@ import XCTest
 
 @MainActor
 final class NativeExtensionsStoreTests: XCTestCase {
+    func testSaveNamesDuplicateServerAndMissingCredential() async throws {
+        let root = try ProjectDirectoryFixture()
+        let store = NativeExtensionsStore(root: root.root, owner: LocalProfileID(), credentials: ExtensionTestCredentials())
+        await store.load()
+        let server = NativeMCPServer(name: "hindsight", url: "http://127.0.0.1:9/mcp")
+        try await store.save(server, replacing: nil, secret: nil)
+
+        let duplicate = NativeMCPServer(name: server.name, url: server.url)
+        do {
+            try await store.save(duplicate, replacing: nil, secret: nil)
+            XCTFail("Duplicate MCP server name was accepted")
+        } catch {
+            XCTAssertEqual(error as? NativeMCPError, .duplicateName)
+        }
+        let authenticated = NativeMCPServer(name: "other", url: server.url, authType: .bearer)
+        do {
+            try await store.save(authenticated, replacing: nil, secret: nil)
+            XCTFail("MCP server with a missing credential was accepted")
+        } catch {
+            XCTAssertEqual(error as? NativeMCPError, .invalidCredential)
+        }
+        XCTAssertEqual(store.catalog.servers, [server])
+    }
+
     func test74EReadOnlyMCPAutoCheckKeepsUnclassifiedAndDestructiveCallsInReview() {
         let read = NativeMCPTool(name: "lookup", description: "Synthetic read", readOnly: true)
         let destructive = NativeMCPTool(name: "erase", description: "Synthetic mutation", readOnly: true, destructive: true)

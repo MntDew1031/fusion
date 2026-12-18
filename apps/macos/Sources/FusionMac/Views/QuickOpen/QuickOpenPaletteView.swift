@@ -5,6 +5,7 @@ import SwiftUI
 struct QuickOpenPaletteView: View {
     @Bindable var store: WorkspaceQuickOpenStore
     let workspace: WorkspaceStore
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var isOpening = false
 
     var body: some View {
@@ -92,7 +93,7 @@ struct QuickOpenPaletteView: View {
                             .frame(maxHeight: 280)
                             .onChange(of: store.selectedIndex) { _, newIndex in
                                 if store.filteredItems.indices.contains(newIndex) {
-                                    withAnimation(.easeOut(duration: 0.1)) {
+                                    withAnimation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion)) {
                                         proxy.scrollTo(store.filteredItems[newIndex].id, anchor: .center)
                                     }
                                 }
@@ -117,11 +118,11 @@ struct QuickOpenPaletteView: View {
                     .background(Spectrum.raised)
                 }
                 .frame(width: 560)
-                .background(Spectrum.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Spectrum.menu)
+                .clipShape(RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Spectrum.edge.opacity(0.35), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous)
+                        .strokeBorder(Spectrum.separator, lineWidth: 1)
                 )
                 .shadow(color: Color.black.opacity(0.28), radius: 20, x: 0, y: 10)
                 .padding(.top, 40)

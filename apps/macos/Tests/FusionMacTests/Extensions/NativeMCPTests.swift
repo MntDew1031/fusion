@@ -4,6 +4,31 @@ import XCTest
 @testable import FusionMac
 
 final class NativeMCPTests: XCTestCase {
+    func testSaveValidationNamesFieldAndRule() throws {
+        XCTAssertEqual(NativeMCPValidation.editingServerName("My Server "), "my-server-")
+        XCTAssertEqual(NativeMCPValidation.normalizedServerName("My Server "), "my-server")
+        var server = NativeMCPServer(name: "", url: "http://localhost/mcp")
+        func expect(_ expected: NativeMCPError) {
+            XCTAssertThrowsError(try NativeMCPValidation.validate(server)) { error in
+                XCTAssertEqual(error as? NativeMCPError, expected)
+                XCTAssertFalse(expected.localizedDescription.isEmpty)
+            }
+        }
+        expect(.invalidName)
+        server.name = "valid"
+        server.description = String(repeating: "x", count: 401)
+        expect(.invalidDescription)
+        server.description = ""
+        server.allowedToolNames = ["same", "same"]
+        expect(.invalidToolSelections)
+        server.allowedToolNames = []
+        server.discoveredTools = [.init(name: "invalid name", description: "")]
+        expect(.invalidDiscoveredTools)
+        server.discoveredTools = []
+        server.enabledWorkspaceKeys = ["Invalid key"]
+        expect(.invalidWorkspaceSelections)
+    }
+
     func testServerNamesNormalizeBeforeValidation() throws {
         for (input, expected) in [
             ("Hindsight", "hindsight"),

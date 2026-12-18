@@ -32,12 +32,7 @@ struct WorkspacePaneHeader: View {
                 .focusable()
                 .focused(keyboardFocus, equals: .header(pane.id))
                 .focusEffectDisabled()
-                .overlay {
-                    RoundedRectangle(cornerRadius: Spectrum.Radius.lg)
-                        .strokeBorder(hasKeyboardFocus ? Spectrum.accent : .clear, lineWidth: 2)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
+                .fusionKeyboardFocusRing(isFocused: hasKeyboardFocus, cornerRadius: Spectrum.Radius.md)
                 .accessibilityLabel(Text(verbatim: "Focus \(title) pane"))
                 .accessibilityValue(isFocused ? "Focused" : "Not focused")
                 .help("Focus this pane")

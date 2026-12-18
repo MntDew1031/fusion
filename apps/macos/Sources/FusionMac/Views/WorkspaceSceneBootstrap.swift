@@ -5,13 +5,18 @@ struct WorkspaceSceneBootstrap: View {
     @Binding var sceneID: UUID?
     let presentations: WorkspacePresentationCoordinator
     @State private var workspace: WorkspaceStore?
+#if FUSION_VISUAL_QA_PROFILE
+    @State private var visualQARavenController = NativeRavenController.preview(showRaven: false)
+#endif
 
     var body: some View {
         Group {
             if let workspace {
 #if FUSION_VISUAL_QA_PROFILE
                 WorkspaceRootView(workspace: workspace, memoryVaults: Native78AVisualEvidence.memoryBookmarks)
+                    .environment(visualQARavenController)
                     .modifier(Native78AVisualEvidence(workspace: workspace))
+                    .modifier(Native78WVisualEvidence(workspace: workspace, controller: visualQARavenController))
 #else
                 WorkspaceRootView(workspace: workspace)
 #endif

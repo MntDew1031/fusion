@@ -8,7 +8,7 @@ enum NativeShareError: Error, LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .consentRequired: "Allow sharing for this account to continue."
-        case .serviceDisabled: "Sharing is off on this server"
+        case .serviceDisabled: "Sharing is off on this Cloud server"
         case .unauthorized, .forbidden: "This sharing permission has expired or no longer allows this action."
         case .updateRequired: "Update Fusion Mac or the server to use hosted sharing."
         case .invalidRequest: "The selected messages or settings cannot be shared."

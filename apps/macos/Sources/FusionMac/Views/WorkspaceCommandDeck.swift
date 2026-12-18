@@ -120,7 +120,7 @@ struct WorkspaceCommandDeckView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(action.title)
                         .disabled(!action.isEnabled)
-                        .listRowBackground(index == selectedIndex ? Color.accentColor.opacity(0.15) : nil)
+                        .listRowBackground(index == selectedIndex ? Spectrum.selection : nil)
                     }
                 }
                 .listStyle(.plain)

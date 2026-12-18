@@ -57,6 +57,7 @@ struct StreamingChatMessage: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Fusion message")
+            .fusionMessageArrival(shouldAnimate: true)
             .onChange(of: message.revision, initial: true) { _, _ in didUpdate() }
         }
     }

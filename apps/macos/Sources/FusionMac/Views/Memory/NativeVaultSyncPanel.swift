@@ -72,14 +72,14 @@ import UniformTypeIdentifiers
                 }
                 if driver?.session != nil {
                     Button("Sync now") { driver?.checkSoon() }.disabled(driver?.syncing == true)
-                    Menu("Hosted vault") {
-                        Button("Review transfer to hosted…") {
+                    Menu("Cloud vault") {
+                        Button("Review transfer to Cloud…") {
                             outboundConfirmation = driver?.session
                             showingOutbound = outboundConfirmation != nil
                         }
-                        Button("Move hosted vault to this Mac…", action: reviewInbound)
+                        Button("Move Cloud vault to this Mac…", action: reviewInbound)
                             .disabled(!canChangeVault())
-                        Button("Undo hosted transfer…") {
+                        Button("Undo Cloud transfer…") {
                             if let session = driver?.session, let receipt = driver?.status?.migration {
                                 undoConfirmation = UndoReview(session: session, receipt: receipt)
                                 showingUndo = true
@@ -96,7 +96,7 @@ import UniformTypeIdentifiers
                 }
             }
             if let settings = driver?.status?.settings, vault != nil {
-                Text("Source of truth: " + (settings.sourceOfTruth == .mac ? "This Mac" : "Hosted"))
+                Text("Source of truth: " + (settings.sourceOfTruth == .mac ? "This Mac" : "Cloud"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let detail = note ?? driver?.notice {
@@ -108,17 +108,17 @@ import UniformTypeIdentifiers
         .onChange(of: driver?.session?.access.generation) { _, _ in clear() }
         .onChange(of: bookmarks.revisions[profile]) { _, _ in clear() }
         .onDisappear { clear() }
-        .confirmationDialog("Review transfer to hosted?", isPresented: $showingOutbound, titleVisibility: .visible,
+        .confirmationDialog("Review transfer to Cloud?", isPresented: $showingOutbound, titleVisibility: .visible,
                             presenting: outboundConfirmation) { session in
             Button("Request Preview") { beginOutbound(session) }
         } message: { _ in
-            Text("The signed-in Fusion server receives a copy of the reviewed local vault archive to calculate the preview.")
+            Text("The signed-in Cloud server receives a copy of the reviewed local vault archive to calculate the preview.")
         }
-        .confirmationDialog("Undo hosted transfer?", isPresented: $showingUndo, titleVisibility: .visible,
+        .confirmationDialog("Undo Cloud transfer?", isPresented: $showingUndo, titleVisibility: .visible,
                             presenting: undoConfirmation) { confirmed in
-            Button("Undo Hosted Transfer") { undoHosted(confirmed) }
+            Button("Undo Cloud Transfer") { undoHosted(confirmed) }
         } message: { _ in
-            Text("Restore the hosted vault from its retained checkpoint. Sync will pause to keep the restored state.")
+            Text("Restore the Cloud vault from its retained checkpoint. Sync will pause to keep the restored state.")
         }
         .confirmationDialog("Undo local vault move?", isPresented: $showingLocalUndo, titleVisibility: .visible,
                             presenting: localUndo) { confirmed in
@@ -197,7 +197,7 @@ import UniformTypeIdentifiers
     private func reviewSheet(_ value: Review) -> some View {
         let counts = value.preview.counts
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Hosted vault preview").font(.headline)
+            Text("Cloud vault preview").font(.headline)
             Text("\(counts.create) new · \(counts.update) updates · \(counts.conflict) conflicts · \(counts.unchanged) unchanged")
             Text("\(value.archive.stats.bytes.formatted()) bytes · \(value.preview.directories) folders · \(value.preview.revisions) revisions")
             if !value.preview.items.isEmpty {
@@ -261,7 +261,7 @@ import UniformTypeIdentifiers
             guard case .migrationApplied = outcome else { throw NativeVaultSyncError.migrationConflict }
             review = nil
             endReview()
-            note = "Hosted transfer committed. Sync paused to preserve Undo."
+            note = "Cloud transfer committed. Sync paused to preserve Undo."
         }
     }
 
@@ -274,7 +274,7 @@ import UniformTypeIdentifiers
             let outcome = try await session.coordinator.performMigration(request, client: session.access.client, check: session.check)
             try session.check()
             guard case .migrationUndone = outcome else { throw NativeVaultSyncError.migrationConflict }
-            note = "Hosted vault restored. Sync paused."
+            note = "Cloud vault restored. Sync paused."
         } onFailure: { endReview() }
     }
 
@@ -325,7 +325,7 @@ import UniformTypeIdentifiers
     private func inboundSheet(_ value: InboundReview) -> some View {
         let counts = value.archive.stats
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Move hosted vault to this Mac").font(.headline)
+            Text("Move Cloud vault to this Mac").font(.headline)
             Text("\(counts.documents) notes · \(counts.directories) folders · \(counts.revisions) revisions")
             Text("\(counts.bytes.formatted()) bytes · \(value.archive.workspaceKeys.count) workspaces")
             Text("Fusion will save a full backup and open a new local vault. The previous vault stays intact.")
@@ -399,14 +399,14 @@ import UniformTypeIdentifiers
     private var conflictSheet: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Vault conflicts").font(.headline)
-            Text("Your originals are kept. Verified hosted versions can be saved separately on this Mac.")
+            Text("Your originals are kept. Verified Cloud versions can be saved separately on this Mac.")
                 .foregroundStyle(.secondary)
             List(driver?.status?.conflicts ?? []) { conflict in
-                LabeledContent(conflict.path, value: conflict.hosted == nil ? "Missing on server" : "Hosted version available")
+                LabeledContent(conflict.path, value: conflict.hosted == nil ? "Missing on server" : "Cloud version available")
             }.frame(height: 160)
             if let note { Text(note).font(.caption) }
             HStack {
-                Button("Save Hosted Conflict Copies", action: saveConflictCopies)
+                Button("Save Cloud Conflict Copies", action: saveConflictCopies)
                     .disabled(task != nil || driver?.status?.conflicts.contains(where: { $0.hosted != nil }) != true)
                 Spacer()
                 Button("Done") { showingConflicts = false }.disabled(task != nil)
@@ -430,7 +430,7 @@ import UniformTypeIdentifiers
             try await vault.applyImport(preview, publication: session.access.publication)
             try session.check()
             await refreshLocal()
-            note = "Hosted conflict copies are kept in Shared › Hosted conflicts."
+            note = "Cloud conflict copies are kept in Shared › Hosted conflicts."
         }
     }
 

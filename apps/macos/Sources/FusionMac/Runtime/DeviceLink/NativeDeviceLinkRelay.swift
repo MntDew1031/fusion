@@ -83,19 +83,34 @@ protocol NativeDeviceLinkRelaying: Sendable {
     var binding: NativeDeviceLinkBinding { get }
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws
     func offer() async throws -> NativeDeviceLinkOffer
+    func offers() async throws -> [NativeDeviceLinkOffer]
+    func claim(linkID: String) async throws -> NativeDeviceLinkOffer
     func links() async throws -> [NativeDeviceLinkRelayLink]
     func accountLinks() async throws -> [NativeDeviceLinkRelayLink]
     func send(linkID: String, frame: String) async throws
     func confirm(linkID: String) async throws -> Bool
     func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws
     func acknowledge(id: String) async throws
     func revoke(linkID: String) async throws
 }
 
 extension NativeDeviceLinkRelaying {
+    func offers() async throws -> [NativeDeviceLinkOffer] {
+        throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
+    func claim(linkID: String) async throws -> NativeDeviceLinkOffer {
+        throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
     func accountLinks() async throws -> [NativeDeviceLinkRelayLink] { try await links() }
     func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
         throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws {
+        guard role == "desktop" else {
+            throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+        }
+        try await attach(linkID: linkID, identity: identity)
     }
 }
 
@@ -198,7 +213,22 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     }
 
     func offer() async throws -> NativeDeviceLinkOffer {
-        let fields = try await requestJSON(post: ["action": "offer"], status: 201)
+        try decodeOffer(await requestJSON(post: ["action": "offer"], status: 201))
+    }
+
+    func offers() async throws -> [NativeDeviceLinkOffer] {
+        let fields = try await requestJSON(action: "offers", status: 200)
+        guard Set(fields.keys) == ["offers"], let values = fields["offers"] as? [[String: Any]],
+              values.count <= 3 else { throw NativeDeviceLinkRelayError.invalidResponse }
+        return try values.map(decodeOffer)
+    }
+
+    func claim(linkID: String) async throws -> NativeDeviceLinkOffer {
+        guard DeviceLinkRelayWire.validLink(linkID) else { throw NativeDeviceLinkRelayError.invalidResponse }
+        return try decodeOffer(await requestJSON(post: ["action": "claim", "linkId": linkID], status: 200))
+    }
+
+    private func decodeOffer(_ fields: [String: Any]) throws -> NativeDeviceLinkOffer {
         guard Set(fields.keys) == ["linkId", "accountBinding", "expiresAt"],
               let linkID = fields["linkId"] as? String, DeviceLinkRelayWire.validLink(linkID),
               let relayBinding = fields["accountBinding"] as? String, relayBinding == binding.accountBinding,
@@ -215,7 +245,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     private func readLinks(action: String) async throws -> [NativeDeviceLinkRelayLink] {
         let fields = try await requestJSON(action: action, status: 200)
         guard Set(fields.keys) == ["links"], let links = fields["links"] as? [[String: Any]],
-              links.count <= 16 else { throw NativeDeviceLinkRelayError.invalidResponse }
+              links.count <= 32 else { throw NativeDeviceLinkRelayError.invalidResponse }
         let decoded = try links.map { row -> NativeDeviceLinkRelayLink in
             guard Set(row.keys) == ["linkId", "createdAt"], let linkID = row["linkId"] as? String,
                   DeviceLinkRelayWire.validLink(linkID), let createdAt = DeviceLinkRelayWire.date(row["createdAt"])
@@ -242,14 +272,20 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     }
 
     func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
-        guard DeviceLinkRelayWire.validLink(linkID) else { throw NativeDeviceLinkRelayError.invalidResponse }
+        try await attach(linkID: linkID, identity: identity, role: "desktop")
+    }
+
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws {
+        guard DeviceLinkRelayWire.validLink(linkID), role == "desktop" || role == "phone" else {
+            throw NativeDeviceLinkRelayError.invalidResponse
+        }
         let publicKey = DeviceLinkRelayWire.base64URL(identity.publicKey.rawRepresentation)
         let challenge = try await requestJSON(post: ["action": "attachment-challenge", "linkId": linkID,
                                                       "publicKey": publicKey], status: 200)
         if DeviceLinkRelayWire.attached(challenge) { return }
         guard Set(challenge.keys) == ["challengeId", "role", "expiresAt", "generation"],
               let challengeID = challenge["challengeId"] as? String, DeviceLinkRelayWire.validLink(challengeID),
-              challenge["role"] as? String == "desktop",
+              challenge["role"] as? String == role,
               let expiresAt = DeviceLinkRelayWire.safeInteger(challenge["expiresAt"]),
               let generation = DeviceLinkRelayWire.safeInteger(challenge["generation"]),
               Date(timeIntervalSince1970: Double(expiresAt) / 1_000) > now() else {
@@ -258,7 +294,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         // Exact signed domain and field order; no trailing newline. The relay
         // cannot transplant this proof to another account, session, role or link.
         let transcript = (["fusion-device-link-attachment-v1", binding.issuer.rawValue,
-                           binding.accountBinding, linkID, "desktop", binding.sessionID.uuidString.lowercased(),
+                           binding.accountBinding, linkID, role, binding.sessionID.uuidString.lowercased(),
                            publicKey, challengeID, String(expiresAt), String(generation)]).joined(separator: "\n")
         try checkAuthorization()
         let signature = try identity.signature(for: Data(transcript.utf8))

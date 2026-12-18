@@ -12,7 +12,7 @@ enum ProjectFileOrigin: Equatable {
         switch self {
         case .thisMac: "This Mac"
         case .browserImport: "Browser import"
-        case .hosted: "Hosted"
+        case .hosted: "Cloud"
         case .ssh(let name): "SSH · \(name)"
         case .container(let target): "Container · \(target)"
         }
@@ -35,7 +35,7 @@ enum ProjectFileOrigin: Equatable {
         case .browserImport:
             "Editable page-text snapshot. Save creates a separate file on this Mac. Edits never write back to the page."
         case .hosted:
-            "Hosted project data is stored on your Fusion server."
+            "Cloud project data is stored on your Cloud server."
         case .ssh:
             "Saved files and checkpoints stay on the SSH host. Unsaved drafts may be kept privately on this Mac."
         case .container:

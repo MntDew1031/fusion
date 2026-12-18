@@ -369,6 +369,8 @@ private struct SettingsNavigation: View {
     let selection: NativeSettingsTab
     @Binding var filter: String
     let select: (NativeSettingsTab) -> Void
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @State private var hoveredTab: NativeSettingsTab?
 
     private struct Group {
         let title: String
@@ -451,6 +453,7 @@ private struct SettingsNavigation: View {
 
     private func categoryRow(_ tab: NativeSettingsTab) -> some View {
         let isSelected = tab == selection
+        let isHovered = hoveredTab == tab
         return Button { select(tab) } label: {
             HStack(spacing: Spectrum.Space.sm) {
                 Image(systemName: tab.symbol)
@@ -463,13 +466,19 @@ private struct SettingsNavigation: View {
             .padding(.horizontal, Spectrum.Space.sm)
             .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.control, alignment: .leading)
             .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: Spectrum.Radius.sm).fill(Spectrum.selection)
-                }
+                RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                    .fill(isSelected ? Spectrum.selection : (isHovered ? Spectrum.interactive : Color.clear))
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isSelected)
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isHovered)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if hovering { hoveredTab = tab }
+            else if hoveredTab == tab { hoveredTab = nil }
+        }
         .accessibilityLabel(tab.title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("settings.navigation.\(tab.rawValue)")

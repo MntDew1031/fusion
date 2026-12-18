@@ -178,7 +178,7 @@ extension AgentWorkspaceRoot {
         return false
     }
 
-    private func lockExistingLegacyRecovery() throws -> AgentWorkspaceDescriptor {
+    func lockExistingLegacyRecovery() throws -> AgentWorkspaceDescriptor {
         let lock = try AgentWorkspaceDescriptor(openat(descriptor.value, ".fusion-agent-recovery-lock",
             O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
         let info = try lock.metadata()
@@ -231,7 +231,7 @@ extension AgentWorkspaceRoot {
         guard count < 32 else { throw NativeAgentMutationFailure.recoveryFull }
     }
 
-    fileprivate static func legacyJournalName(_ name: String) -> Bool {
+    static func legacyJournalName(_ name: String) -> Bool {
         let prefix = ".fusion-agent-recovery-"
         return name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
     }

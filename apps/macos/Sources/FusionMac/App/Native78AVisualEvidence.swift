@@ -22,6 +22,8 @@ struct Native78AVisualEvidence: ViewModifier {
         case sideChatDeck = "side-chat-deck"
         case memoryVault = "memory-vault"
         case memoryGalaxy = "memory-galaxy"
+        case pickerStrip = "picker-strip"
+        case messageStrip = "message-strip"
     }
 
     func body(content: Content) -> some View {
@@ -112,6 +114,16 @@ struct Native78AVisualEvidence: ViewModifier {
             await opening.value
             guard workspace.sideChat != nil else { throw FixtureError.unavailable("side chat presentation") }
         }
+        if screen == .pickerStrip {
+            try await capturePickerStrip(in: window)
+            return
+        }
+
+        if screen == .messageStrip {
+            try await captureMessageStrip(in: window, thread: global)
+            return
+        }
+
         try await capture(window, screen: screen)
     }
 
@@ -303,6 +315,99 @@ struct Native78AVisualEvidence: ViewModifier {
         let target = NativeQAProfile.configuration.root.appendingPathComponent("settings-close-\(width)-\(appearance).png")
         try data.write(to: target, options: .withoutOverwriting)
         FileHandle.standardError.write(Data("SETTINGS_CLOSE_QA screenshot=\(target.lastPathComponent) frameHeight=\(bounds.height) contentHeight=\(content.bounds.height)\n".utf8))
+    }
+
+    private func capturePickerStrip(in window: NSWindow) async throws {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(450))
+        let appearance = appearanceName(for: window)
+        try writeWindowFrame(window, name: "picker-frame-0-\(appearance).png", includeSheet: true)
+        workspace.requestFocusedChatModelChooser()
+        let delaysMs: [UInt64] = [30, 45, 50, 55, 70, 120]
+        for (index, delay) in delaysMs.enumerated() {
+            try await Task.sleep(for: .milliseconds(delay))
+            try writeWindowFrame(window, name: "picker-frame-\(index + 1)-\(appearance).png", includeSheet: true)
+        }
+        try Data("ok\n".utf8).write(
+            to: NativeQAProfile.configuration.root.appendingPathComponent("picker-strip-\(appearance).done"),
+            options: .withoutOverwriting
+        )
+    }
+
+    private func captureMessageStrip(in window: NSWindow, thread: NativeChatThreadRecord) async throws {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(450))
+        let appearance = appearanceName(for: window)
+        try writeWindowFrame(window, name: "message-frame-0-\(appearance).png", includeSheet: false)
+        let provider = NativeLocalModelProvider(kind: .custom, providerId: "qa-local", modelId: NativeQAProfile.modelID,
+                                                baseUrl: "http://127.0.0.1:1/v1")
+        let owner = NativeChatRunOwner(paneID: UUID(), threadID: thread.id, selectionGeneration: 1,
+                                      requestID: UUID().uuidString)
+        try library.reserveRun(owner)
+        defer { library.releaseRun(owner) }
+        _ = try await library.beginExecution(
+            prompt: "Add a helper for elevation gain in metres.",
+            userMessageID: UUID(), assistantMessageID: UUID(), provider: provider, owner: owner)
+        try await Task.sleep(for: .milliseconds(25))
+        try writeWindowFrame(window, name: "message-frame-1-\(appearance).png", includeSheet: false)
+        try await Task.sleep(for: .milliseconds(45))
+        try writeWindowFrame(window, name: "message-frame-2-\(appearance).png", includeSheet: false)
+        try await Task.sleep(for: .milliseconds(55))
+        try writeWindowFrame(window, name: "message-frame-3-\(appearance).png", includeSheet: false)
+        _ = try await library.completeExecution(
+            text: "Use `\"+\\(Int(metres.rounded())) m\"` so climbs display with a leading sign.",
+            finishReason: "synthetic", usage: nil, owner: owner)
+        try await Task.sleep(for: .milliseconds(35))
+        try writeWindowFrame(window, name: "message-frame-4-\(appearance).png", includeSheet: false)
+        try await Task.sleep(for: .milliseconds(70))
+        try writeWindowFrame(window, name: "message-frame-5-\(appearance).png", includeSheet: false)
+        try await Task.sleep(for: .milliseconds(140))
+        try writeWindowFrame(window, name: "message-frame-6-\(appearance).png", includeSheet: false)
+        try Data("ok\n".utf8).write(
+            to: NativeQAProfile.configuration.root.appendingPathComponent("message-strip-\(appearance).done"),
+            options: .withoutOverwriting
+        )
+    }
+
+    private func appearanceName(for window: NSWindow) -> String {
+        window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+    }
+
+    private func writeWindowFrame(_ window: NSWindow, name: String, includeSheet: Bool) throws {
+        guard let content = window.contentView else { throw FixtureError.unavailable("window pixels") }
+        let surface = content.superview ?? content
+        surface.layoutSubtreeIfNeeded()
+        surface.displayIfNeeded()
+        let bounds = surface.bounds
+        guard let bitmap = surface.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw FixtureError.unavailable("window pixels")
+        }
+        surface.cacheDisplay(in: bounds, to: bitmap)
+        if includeSheet, let sheet = window.attachedSheet, let sheetContent = sheet.contentView {
+            let sheetSurface = sheetContent.superview ?? sheetContent
+            sheetSurface.layoutSubtreeIfNeeded()
+            sheetSurface.displayIfNeeded()
+            if let sheetBitmap = sheetSurface.bitmapImageRepForCachingDisplay(in: sheetSurface.bounds),
+               let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
+                sheetSurface.cacheDisplay(in: sheetSurface.bounds, to: sheetBitmap)
+                let sheetOriginX = sheet.frame.origin.x - window.frame.origin.x
+                let sheetOriginY = sheet.frame.origin.y - window.frame.origin.y
+                let dest = NSRect(x: sheetOriginX, y: sheetOriginY,
+                                  width: sheet.frame.width, height: sheet.frame.height)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ctx
+                ctx.cgContext.setAlpha(sheet.alphaValue)
+                sheetBitmap.draw(in: dest)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw FixtureError.unavailable("window pixels")
+        }
+        let target = NativeQAProfile.configuration.root.appendingPathComponent(name)
+        try data.write(to: target, options: .withoutOverwriting)
     }
 
     private func capture(_ window: NSWindow, screen: Screen) async throws {

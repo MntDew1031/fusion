@@ -60,11 +60,23 @@ final class NativeAgentRecoverySession {
             try source.requireAbsent(source.descriptor.value, ".fusion-agent-recovery-lock")
         }
     }
+
 }
 
 extension AgentWorkspaceRoot {
+    func cleanLegacyRecovery(authorization: NativeWorkspacePublicationFence, grantID: String,
+                             recycle: (URL) throws -> Void) throws {
+        guard recoveryLocation.supportRoot != nil else { throw NativeAgentMutationFailure.unavailable }
+        let session = try beginRecovery(authorization: authorization, grantID: grantID, projectOpening: true)
+        try session.revalidate()
+        try withExtendedLifetime(session) {
+            try session.root.recycleStagedLegacyTrash(authorization: authorization, grantID: grantID, recycle: recycle)
+        }
+    }
+
     func beginRecovery(authorization: NativeWorkspacePublicationFence, grantID: String,
-                       migrationCheckpoint: (String) throws -> Void = { _ in }) throws -> NativeAgentRecoverySession {
+                       migrationCheckpoint: (String) throws -> Void = { _ in },
+                       projectOpening: Bool = false) throws -> NativeAgentRecoverySession {
         try validate()
         guard authorization.authorize(grantID: grantID) else { throw CancellationError() }
         guard let requestedSupportURL = recoveryLocation.supportRoot else {
@@ -85,10 +97,15 @@ extension AgentWorkspaceRoot {
             try openBoundRecovery(in: supportRoot, binding: binding,
                 authorization: authorization, grantID: grantID, checkpoint: migrationCheckpoint)
         }
+        if projectOpening, try !recovery.recoveryEntryExists(Self.legacyRecoveryBatchName) {
+            try stageLegacyGitInitTrash(to: recovery, authorization: authorization, grantID: grantID) {
+                try binding.validateVolume(project: self, support: supportRoot)
+            }
+        }
         let migratedLock = try migrateLegacyRecovery(to: recovery, authorization: authorization, grantID: grantID, checkpoint: migrationCheckpoint,
             volumeID: binding.volumeID, legacyDevice: legacyDevice,
             validateStore: { try binding.validateVolume(project: self, support: supportRoot) })
-        try recovery.requireMigratedRecoveryCapacity()
+        if !projectOpening { try recovery.requireMigratedRecoveryCapacity() }
         let session = NativeAgentRecoverySession(root: recovery, source: self, locks: [(recovery, lock)] + (migratedLock.map { [$0] } ?? []),
             requiresAbsentLegacyLock: true, privateRoots: [supportRoot, recovery] + (migratedLock.map { [$0.0] } ?? []),
             validateNamespace: {

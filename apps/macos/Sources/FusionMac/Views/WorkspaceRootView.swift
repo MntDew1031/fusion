@@ -20,6 +20,7 @@ struct WorkspaceRootView: View {
     @Environment(\.agentRunStopCoordinator) private var agentRunStop
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     private struct QuitRegistration {
         let windowID: UUID
         let id: UUID
@@ -39,6 +40,7 @@ struct WorkspaceRootView: View {
     @State private var pendingMemoryDestination: NavigationDestination?
     @State private var showingMemoryLeaveConfirmation = false
     @State private var chatStorageIsLow = false
+    @State private var workspaceErrorShakeCount = 0
     @State private var savedDraftDiscardConfirmation: WorkspaceSavedDraftDiscardConfirmation?
 
     init(workspace: WorkspaceStore? = nil, memoryVaults: NativeMemoryGalaxyBookmarks? = nil) {
@@ -104,7 +106,7 @@ struct WorkspaceRootView: View {
                                                 max: Spectrum.Metric.sidebarMaximum + Spectrum.Metric.iconRailWidth)
         } detail: {
             WorkspaceDestinationStack {
-                FusionMotionPresence(isPresented: installedUpdateNotice != nil) {
+                FusionMotionPresence(isPresented: installedUpdateNotice != nil, style: .toast) {
                     if let installedUpdateNotice {
                         HStack {
                             Label {
@@ -123,7 +125,7 @@ struct WorkspaceRootView: View {
                         .padding(10)
                     }
                 }
-                FusionMotionPresence(isPresented: updates?.updateProblem != nil) {
+                FusionMotionPresence(isPresented: updates?.updateProblem != nil, style: .toast) {
                     if let updates, let problem = updates.updateProblem {
                         HStack(alignment: .top) {
                             NativeUpdateProblemLabel(problem: problem)
@@ -153,7 +155,7 @@ struct WorkspaceRootView: View {
                         .padding(10)
                     }
                 }
-                FusionMotionPresence(isPresented: chatStorageIsLow && workspace.destination == .chat) {
+                FusionMotionPresence(isPresented: chatStorageIsLow && workspace.destination == .chat, style: .toast) {
                     if chatStorageIsLow, workspace.destination == .chat {
                         NativeDismissibleNoticeStrip(identity: "chatLowDiskSpace") {
                         Label("Disk space is low. Free up space to keep saving chats.", systemImage: "externaldrive.badge.exclamationmark")
@@ -163,7 +165,7 @@ struct WorkspaceRootView: View {
                         }
                     }
                 }
-                FusionMotionPresence(isPresented: workspace.savedDraftWindowOffer != nil) {
+                FusionMotionPresence(isPresented: workspace.savedDraftWindowOffer != nil, style: .toast) {
                     if let offer = workspace.savedDraftWindowOffer {
                         HStack {
                             Button("Open Saved Draft Window") {
@@ -646,7 +648,7 @@ struct WorkspaceRootView: View {
 
     @ViewBuilder
     private var presentationNoticeBanner: some View {
-        FusionMotionPresence(isPresented: workspace.presentationNotice != nil) {
+        FusionMotionPresence(isPresented: workspace.presentationNotice != nil, style: .toast) {
             if let notice = workspace.presentationNotice {
                 HStack(alignment: .top) {
                     NativeDismissibleNoticeStrip(identity: "presentationSave:\(notice)") {
@@ -674,7 +676,7 @@ struct WorkspaceRootView: View {
 
     @ViewBuilder
     private var workspaceErrorBanner: some View {
-        FusionMotionPresence(isPresented: presentedError != nil) {
+        FusionMotionPresence(isPresented: presentedError != nil, style: .toast) {
             if let error = presentedError {
                 NativeDismissibleNoticeStrip(identity: "workspaceError:\(error)", onDismiss: dismissWorkspaceError) {
                 HStack(alignment: .top) {
@@ -683,10 +685,14 @@ struct WorkspaceRootView: View {
                         .textSelection(.enabled)
                     Spacer()
                 }
-                .padding(12)
+                .padding(Spectrum.Space.md)
                 .background(Spectrum.raised)
                 }
+                .fusionErrorShake(trigger: workspaceErrorShakeCount)
             }
+        }
+        .onChange(of: presentedError) { _, next in
+            if next != nil { workspaceErrorShakeCount += 1 }
         }
     }
 
@@ -749,8 +755,16 @@ struct WorkspaceRootView: View {
     }
 
     private var destinationContent: some View {
-        WorkspaceCanvasView(workspace: workspace, localWorker: deviceServices.localWorker, galaxy: galaxyContent)
-            .environment(\.workspaceUsesChatToolbar, true)
+        Group {
+            if workspace.isRavenSelected, let ravenController {
+                NativeRavenChatView(controller: ravenController, onOpenSettings: {
+                    openWindow(id: FusionSettingsView.windowID)
+                })
+            } else {
+                WorkspaceCanvasView(workspace: workspace, localWorker: deviceServices.localWorker, galaxy: galaxyContent)
+                    .environment(\.workspaceUsesChatToolbar, true)
+            }
+        }
     }
 }
 

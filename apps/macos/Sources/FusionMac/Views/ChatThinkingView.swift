@@ -20,6 +20,7 @@ struct ChatThinkingView: View {
             set: { override.wrappedValue = $0 }
         )
         let title = isStreaming ? "Thinking…" : "Thought"
+        let expanded = isExpanded.wrappedValue
         VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
             Button { isExpanded.wrappedValue.toggle() } label: {
                 HStack(spacing: Spectrum.Space.xs) {
@@ -28,25 +29,28 @@ struct ChatThinkingView: View {
                             let elapsed = ChatExecutionElapsedPresentation(
                                 startedAtMilliseconds: Int64(startedAt.timeIntervalSince1970 * 1_000),
                                 completedAtMilliseconds: Int64(context.date.timeIntervalSince1970 * 1_000))
-                            thinkingTitle(Text("\(title) · \(elapsed.displayText)"))
+                            thinkingTitle(Text("\(title) · \(elapsed.displayText)").monospacedDigit())
                         }
                     } else {
                         thinkingTitle(Text(title))
                     }
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9))
-                        .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: expanded)
                         .accessibilityHidden(true)
                 }
                 .foregroundStyle(hovered ? Spectrum.secondary : Spectrum.subtleText)
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hovered)
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .onHover { hovered = $0 }
             .accessibilityLabel(title)
-            .accessibilityValue(isExpanded.wrappedValue ? "Expanded" : "Collapsed")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("chat.thinking")
 
-            if isExpanded.wrappedValue {
+            if expanded {
                 Text(reasoning)
                     .foregroundStyle(Spectrum.secondary)
                     .textSelection(.enabled)
@@ -58,31 +62,14 @@ struct ChatThinkingView: View {
                             .frame(width: 1)
                             .accessibilityHidden(true)
                     }
+                    .transition(reduceMotion ? .identity : FusionMotion.reveal)
             }
         }
+        .animation(FusionMotion.animation(entering: expanded, reduceMotion: reduceMotion), value: expanded)
         .font(.system(size: Spectrum.TypeSize.control))
     }
 
-    @ViewBuilder private func thinkingTitle(_ text: Text) -> some View {
-        if isStreaming && !reduceMotion {
-            text
-                .opacity(0.72)
-                .overlay {
-                    GeometryReader { geometry in
-                        LinearGradient(colors: [.clear, Spectrum.text.opacity(0.48), .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .phaseAnimator([false, true]) { highlight, forward in
-                                highlight.offset(x: geometry.size.width * (forward ? 1 : -1))
-                            } animation: { _ in
-                                .easeInOut(duration: 0.7)
-                            }
-                    }
-                    .mask { text }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-        } else {
-            text
-        }
+    @ViewBuilder private func thinkingTitle<V: View>(_ text: V) -> some View {
+        text.fusionShimmerText(isActive: isStreaming)
     }
 }

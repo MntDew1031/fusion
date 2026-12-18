@@ -4,6 +4,7 @@ import SwiftUI
 struct NativeAccountSettingsView: View {
     @Environment(NativeConnectionStore.self) private var connection
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
 
     var body: some View {
@@ -25,6 +26,12 @@ struct NativeAccountSettingsView: View {
                     host: linkedPhones,
                     canOpenFolder: workspaceRouter?.canManageFolderAccess == true,
                     onOpenFolder: { _ = workspaceRouter?.openProject() }
+                )
+            }
+            if let ravenController {
+                NativeLinkedAgentsSettingsView(
+                    controller: ravenController,
+                    canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true
                 )
             }
         }

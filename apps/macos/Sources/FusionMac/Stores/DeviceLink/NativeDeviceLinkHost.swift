@@ -273,6 +273,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var startRun: StartRun?
     @ObservationIgnored private var stoppedDeliveryTimeout: Task<Void, Never>?
     @ObservationIgnored var endChatAccess: (@MainActor (NativePhoneChatAccessEnd) -> Void)?
+    @ObservationIgnored var relayFactory: (@MainActor (NativeHostedSession) -> (any NativeDeviceLinkRelaying)?)?
     @ObservationIgnored private var runs: [RunKey: Run] = [:]
     @ObservationIgnored private var sendTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var revocationTask: Task<Void, Never>?
@@ -363,7 +364,8 @@ final class NativeDeviceLinkHost {
     }
 
     func refreshAuthorization() {
-        guard isEnabled, let hosted = connection?.hostedSession, let next = hosted.deviceLinkRelay() else {
+        guard isEnabled, let hosted = connection?.hostedSession,
+              let next = relayFactory?(hosted) ?? hosted.deviceLinkRelay() else {
             if relay != nil { suspendConnection() }
             grantID = nil
             return

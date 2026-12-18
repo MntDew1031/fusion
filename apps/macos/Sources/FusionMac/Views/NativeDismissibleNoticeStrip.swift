@@ -32,26 +32,25 @@ struct NativeDismissibleNoticeStrip<Content: View>: View {
     }
 
     var body: some View {
-        Group {
-            if state.isVisible(for: identity) {
-                HStack(alignment: .top, spacing: 8) {
-                    content
-                    Spacer(minLength: 4)
-                    Button {
-                        state.dismiss(identity)
-                        onDismiss?()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Spectrum.secondary)
-                    .accessibilityLabel("Dismiss")
-                    .help("Dismiss")
+        FusionMotionPresence(isPresented: state.isVisible(for: identity), style: .toast) {
+            HStack(alignment: .top, spacing: 8) {
+                content
+                Spacer(minLength: 4)
+                Button {
+                    state.dismiss(identity)
+                    onDismiss?()
+                } label: {
+                    Image(systemName: "xmark")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityElement(children: .contain)
+                .buttonStyle(FusionInteractiveSurfaceButtonStyle(cornerRadius: Spectrum.Radius.sm, pressedScale: 0.94))
+                .focusEffectDisabled()
+                .foregroundStyle(Spectrum.secondary)
+                .accessibilityLabel("Dismiss")
+                .help("Dismiss")
             }
+            .accessibilityElement(children: .contain)
         }
         .onChange(of: identity) { _, next in state.conditionChanged(to: next) }
     }

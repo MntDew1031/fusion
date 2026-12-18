@@ -27,8 +27,12 @@ struct ChatModelPicker: View {
         let generation: UUID
     }
     @State private var hovered = false
+    @State private var chooserAppeared = false
+    @State private var errorShakeCount = 0
+    @FocusState private var triggerFocused: Bool
     @AppStorage(NativeSettingsTab.storageKey) private var settingsTab = NativeSettingsTab.models
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.fusionReduceMotion) private var reduceMotion
 
     private var provider: NativeLocalProviderKind { selection.provider(for: chatKey) }
     private var persistCatalogObservations: Bool { chatKey?.isVolatile != true }
@@ -219,17 +223,24 @@ struct ChatModelPicker: View {
                     }
                     Image(systemName: "chevron.down").font(.system(size: 9))
                         .foregroundStyle(Spectrum.secondary)
+                        .rotationEffect(.degrees(showsChooser ? 180 : 0))
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsChooser)
                         .accessibilityHidden(true)
                 }
                 .font(.system(size: Spectrum.TypeSize.control))
+                .padding(.horizontal, Spectrum.Space.sm)
                 .frame(maxWidth: 200)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(height: Spectrum.Metric.control)
                 .background(hovered && !disabled && selection.isLoaded ? Spectrum.composerControlHover : .clear,
-                            in: RoundedRectangle(cornerRadius: 8))
+                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hovered)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focused($triggerFocused)
+            .focusEffectDisabled()
+            .fusionKeyboardFocusRing(isFocused: triggerFocused, cornerRadius: Spectrum.Radius.md)
             .onHover { hovered = $0 }
             .disabled(disabled || !selection.isLoaded)
             .accessibilityLabel("Model and connection for the next message")
@@ -307,7 +318,9 @@ struct ChatModelPicker: View {
                         }
                     }
                     if let error = choiceError ?? selection.errorMessage {
-                        Text(error).font(.caption).foregroundStyle(Spectrum.warning).padding(.horizontal, Spectrum.Space.lg)
+                        Text(error).font(.caption).foregroundStyle(Spectrum.warning)
+                            .padding(.horizontal, Spectrum.Space.lg)
+                            .fusionErrorShake(trigger: errorShakeCount)
                     }
                     HStack {
                         Spacer()
@@ -322,6 +335,22 @@ struct ChatModelPicker: View {
             RoundedRectangle(cornerRadius: Spectrum.Radius.panel)
                 .strokeBorder(Spectrum.separator, lineWidth: 0.5)
                 .allowsHitTesting(false)
+        }
+        .scaleEffect(chooserAppeared || reduceMotion ? 1 : 0.94, anchor: .bottom)
+        .opacity(chooserAppeared || reduceMotion ? 1 : 0)
+        .onAppear {
+            if reduceMotion {
+                chooserAppeared = true
+            } else {
+                chooserAppeared = false
+                withAnimation(FusionMotion.spring(reduceMotion: false)) {
+                    chooserAppeared = true
+                }
+            }
+        }
+        .onDisappear { chooserAppeared = false }
+        .onChange(of: choiceError) { _, next in
+            if next != nil { errorShakeCount += 1 }
         }
         .confirmationDialog("Switch model and reset its manual context limit?", isPresented: Binding(
             get: { pendingChoice != nil }, set: { if !$0 { pendingChoice = nil } }), titleVisibility: .visible) {

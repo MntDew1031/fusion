@@ -1,0 +1,743 @@
+import AppKit
+import CryptoKit
+import Foundation
+import FusionCore
+import SwiftUI
+import XCTest
+@testable import FusionMac
+
+@MainActor
+final class NativeRavenControllerTests: XCTestCase {
+    private static let testOrigin = "https://fusion-raven-test.example.test"
+
+    private func makeBinding(sessionID: UUID = UUID()) throws -> NativeDeviceLinkBinding {
+        let issuer = try NativeIssuer(Self.testOrigin)
+        let digest = Data(SHA256.hash(data: Data("raven-test-owner".utf8)))
+        let accountBinding = "fdla1_" + NativeDeviceLinkCrypto.base64url(digest)
+        return NativeDeviceLinkBinding(issuer: issuer, sessionID: sessionID, accountBinding: accountBinding)
+    }
+
+    private func makeOfferID() -> String {
+        NativeDeviceLinkCrypto.base64url(Data((0..<24).map { _ in UInt8.random(in: 0...255) }))
+    }
+
+    private func makeDefaults() -> UserDefaults {
+        let suite = "fusion.test.raven.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private func waitUntil(
+        _ description: String,
+        timeout: TimeInterval = 2.0,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: @escaping @MainActor () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !(await condition()) {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for: \(description)", file: file, line: line)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    // MARK: - 1. Pairing: QR happy path
+
+    func testQRPairingHappyPath() async throws {
+        let binding = try makeBinding()
+        let offerID = makeOfferID()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let expiresAt = now.addingTimeInterval(180)
+        let ravenIdentity = Curve25519.KeyAgreement.PrivateKey()
+        let ravenPairing = try NativeDeviceLinkPairing(identity: ravenIdentity.rawRepresentation)
+        let display = try ravenPairing.begin(
+            origin: Self.testOrigin, accountBinding: binding.accountBinding,
+            offerId: offerID, expiresAt: Int64(expiresAt.timeIntervalSince1970 * 1_000),
+            now: Int64(now.timeIntervalSince1970 * 1_000)
+        )
+
+        let relay = MockRavenRelay(binding: binding)
+        relay.confirmReturnsLinked = true
+        relay.offerToClaim = NativeDeviceLinkOffer(linkID: offerID, accountBinding: binding.accountBinding, expiresAt: expiresAt)
+
+        let storage = InMemoryStorage()
+        let defaults = makeDefaults()
+        let controller = NativeRavenController(storage: storage, defaults: defaults, now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.attachRelayForTesting(relay)
+        relay.emit(.ready)
+        try await waitUntil("connected") { controller.isConnected }
+
+        controller.submitQRText(display.qrPayload)
+        try await waitUntil("qr-phone-proof sent") { relay.sentFrames.count == 1 }
+        let step = try ravenPairing.receive(relay.sentFrames[0].frame, offerId: offerID, now: Int64(now.timeIntervalSince1970 * 1_000))
+        guard case .completed(let deviceProof, let ravenMaterial) = step else {
+            return XCTFail("Expected completed QR step, got \(step)")
+        }
+
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: offerID, frame: deviceProof))
+        try await waitUntil("controller linked") { controller.pairingState == .linked && controller.isLinked }
+        try await waitUntil("attached as phone role") { relay.attached.contains { $0.linkID == offerID && $0.role == "phone" } }
+
+        // Default showRaven is true once linked.
+        XCTAssertTrue(controller.showRaven)
+        XCTAssertTrue(controller.shouldShowInSidebar(advertisesRavenCapability: true))
+        XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: false))
+
+        // Verify keys match symmetrically by opening the initial listProjects probe on Raven.
+        try await waitUntil("listProjects sent") { relay.sentFrames.count == 2 }
+        let opened = try NativeDeviceLinkEnvelope.open(
+            relay.sentFrames[1].frame, expectedCounter: 1,
+            now: Int64(now.timeIntervalSince1970 * 1_000), material: ravenMaterial
+        )
+        if case .message(.listProjects(let reqID)) = opened {
+            XCTAssertTrue(NativeDeviceLinkWire.isModelDiscoveryRequest(reqID))
+        } else {
+            XCTFail("Expected listProjects, got \(opened)")
+        }
+    }
+
+    // MARK: - 2. Pairing: Typed both approval orders
+
+    func testTypedPairingMacApprovesFirstThenLinkedEvent() async throws {
+        try await runTypedPairing(macApprovesFirst: true)
+    }
+
+    func testTypedPairingRavenApprovesFirst() async throws {
+        try await runTypedPairing(macApprovesFirst: false)
+    }
+
+    private func runTypedPairing(macApprovesFirst: Bool) async throws {
+        let binding = try makeBinding()
+        let offerID = makeOfferID()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        let expiresAt = now.addingTimeInterval(180)
+        let ravenPairing = try NativeDeviceLinkPairing(identity: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+        let display = try ravenPairing.begin(
+            origin: Self.testOrigin, accountBinding: binding.accountBinding,
+            offerId: offerID, expiresAt: Int64(expiresAt.timeIntervalSince1970 * 1_000), now: nowMS
+        )
+
+        let relay = MockRavenRelay(binding: binding)
+        relay.confirmReturnsLinked = !macApprovesFirst
+        let offer = NativeDeviceLinkOffer(linkID: offerID, accountBinding: binding.accountBinding, expiresAt: expiresAt)
+        relay.availableOffers = [offer]
+        relay.offerToClaim = offer
+
+        let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults(), now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.attachRelayForTesting(relay)
+        relay.emit(.ready)
+        try await waitUntil("connected") { controller.isConnected }
+
+        controller.submitCode(display.code)
+        try await waitUntil("typed-commit sent") { relay.sentFrames.count == 1 }
+        guard case .send(let frozenKey) = try ravenPairing.receive(relay.sentFrames[0].frame, offerId: offerID, now: nowMS) else {
+            return XCTFail("Expected typed-frozen-key")
+        }
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: offerID, frame: frozenKey))
+
+        try await waitUntil("typed-reveal sent") { relay.sentFrames.count == 2 }
+        guard case .words(let ravenWords) = try ravenPairing.receive(relay.sentFrames[1].frame, offerId: offerID, now: nowMS) else {
+            return XCTFail("Expected comparison words")
+        }
+        try await waitUntil("controller comparing") {
+            if case .comparing(let words, _, _) = controller.pairingState {
+                return words == ravenWords && words.count == 4
+            }
+            return false
+        }
+
+        let deviceProof: String
+        if macApprovesFirst {
+            controller.confirmWords(matches: true)
+            try await waitUntil("typed-phone-approval sent") { relay.sentFrames.count == 3 }
+            if case .waitingForRaven = controller.pairingState {} else {
+                XCTFail("Expected waitingForRaven after Mac approves first, got \(controller.pairingState)")
+            }
+            guard case .waiting = try ravenPairing.receive(relay.sentFrames[2].frame, offerId: offerID, now: nowMS) else {
+                return XCTFail("Expected waiting on Raven before local approval")
+            }
+            guard case .completed(let frame, _) = try ravenPairing.approveWords(now: nowMS) else {
+                return XCTFail("Expected completed after Raven approves")
+            }
+            deviceProof = frame
+        } else {
+            guard case .waiting = try ravenPairing.approveWords(now: nowMS) else {
+                return XCTFail("Expected waiting on Raven before Mac approval")
+            }
+            controller.confirmWords(matches: true)
+            try await waitUntil("typed-phone-approval sent") { relay.sentFrames.count == 3 }
+            guard case .completed(let frame, _) = try ravenPairing.receive(relay.sentFrames[2].frame, offerId: offerID, now: nowMS) else {
+                return XCTFail("Expected completed when Mac approves second")
+            }
+            deviceProof = frame
+        }
+
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: offerID, frame: deviceProof))
+        try await waitUntil("confirm called") { relay.confirmed.contains(offerID) }
+
+        if macApprovesFirst {
+            // Confirm returned pending; verify .linked SSE event finishes linking.
+            XCTAssertFalse(controller.isLinked)
+            relay.emit(.linked(id: UUID().uuidString.lowercased(), linkID: offerID))
+        }
+        try await waitUntil("linked") { controller.pairingState == .linked && controller.isLinked }
+    }
+
+    // MARK: - 3. Words mismatch, expiry, invalid input, startAgain (78T invariant)
+
+    func testPairingExpiryAndStartAgainNeverShowsSpinnerWithError() async throws {
+        let binding = try makeBinding()
+        let offerID = makeOfferID()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let relay = MockRavenRelay(binding: binding)
+        let offer = NativeDeviceLinkOffer(linkID: offerID, accountBinding: binding.accountBinding, expiresAt: now.addingTimeInterval(1))
+        relay.availableOffers = [offer]
+        relay.offerToClaim = offer
+
+        let controller = NativeRavenController(
+            storage: InMemoryStorage(),
+            defaults: makeDefaults(),
+            now: { now },
+            sleep: { _ in try await Task.sleep(for: .milliseconds(30)) }
+        )
+        controller.attachRelayForTesting(relay)
+
+        // Invalid QR rejected without claiming.
+        controller.submitQRText("not-json")
+        XCTAssertEqual(controller.pairingState, .failed(.invalidQR))
+        XCTAssertFalse(controller.pairingState.isWorking && controller.pairingState.hasError)
+        XCTAssertTrue(relay.claimed.isEmpty)
+
+        // Wrong origin QR rejected.
+        controller.submitQRText("{\"version\":1,\"mode\":\"qr\",\"origin\":\"https://evil.example\",\"offerId\":\"\(offerID)\",\"devicePublicKey\":\"\(offerID)\",\"secret\":\"AAAAAAAAAAAAAAAAAAAAAA\"}")
+        XCTAssertEqual(controller.pairingState, .failed(.invalidQR))
+
+        // Invalid code rejected without claiming.
+        controller.submitCode("12")
+        XCTAssertEqual(controller.pairingState, .failed(.invalidCode))
+
+        // Start again resets to entering.
+        controller.startAgain()
+        try await waitUntil("entering after startAgain") {
+            if case .entering(let offers, false) = controller.pairingState { return offers.count == 1 }
+            return false
+        }
+        XCTAssertFalse(controller.pairingState.hasError)
+
+        // Valid code times out waiting for words -> failed(.expired).
+        controller.submitCode("ABC234")
+        try await waitUntil("expired") { controller.pairingState == .failed(.expired) }
+        XCTAssertFalse(controller.pairingState.isWorking && controller.pairingState.hasError)
+    }
+
+    func testTypedPairingWordsMismatchFailsAndStartsAgain() async throws {
+        let binding = try makeBinding()
+        let offerID = makeOfferID()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        let expiresAt = now.addingTimeInterval(180)
+        let ravenPairing = try NativeDeviceLinkPairing(identity: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+        let display = try ravenPairing.begin(
+            origin: Self.testOrigin, accountBinding: binding.accountBinding,
+            offerId: offerID, expiresAt: Int64(expiresAt.timeIntervalSince1970 * 1_000), now: nowMS
+        )
+        let relay = MockRavenRelay(binding: binding)
+        let offer = NativeDeviceLinkOffer(linkID: offerID, accountBinding: binding.accountBinding, expiresAt: expiresAt)
+        relay.availableOffers = [offer]
+        relay.offerToClaim = offer
+
+        let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults(), now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.attachRelayForTesting(relay)
+        relay.emit(.ready)
+        try await waitUntil("connected") { controller.isConnected }
+        controller.submitCode(display.code)
+        try await waitUntil("commit sent") { relay.sentFrames.count == 1 }
+        guard case .send(let frozen) = try ravenPairing.receive(relay.sentFrames[0].frame, offerId: offerID, now: nowMS) else {
+            return XCTFail("Expected frozen key")
+        }
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: offerID, frame: frozen))
+        try await waitUntil("reveal sent") { relay.sentFrames.count == 2 }
+        _ = try ravenPairing.receive(relay.sentFrames[1].frame, offerId: offerID, now: nowMS)
+        try await waitUntil("comparing") {
+            if case .comparing = controller.pairingState { return true }
+            return false
+        }
+        controller.confirmWords(matches: false)
+        try await waitUntil("wordsMismatch") { controller.pairingState == .failed(.wordsMismatch) }
+        XCTAssertFalse(controller.pairingState.isWorking)
+        XCTAssertTrue(controller.pairingState.hasError)
+        XCTAssertThrowsError(try ravenPairing.receive(relay.sentFrames[2].frame, offerId: offerID, now: nowMS))
+        controller.startAgain()
+        try await waitUntil("back to entering") {
+            if case .entering(_, false) = controller.pairingState { return true }
+            return false
+        }
+    }
+
+    // MARK: - 4. Chat, streaming, models-v1, approvals, start_expired, late error
+
+    func testChatModelsApprovalsStartExpiredAndLateErrorGuard() async throws {
+        let (controller, relay, ravenMaterial, now) = try await makeLinkedController()
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        var ravenSendCounter: UInt64 = 1
+        var ravenRecvCounter: UInt64 = 1
+
+        func deliverFromRaven(_ body: NativeDeviceLinkBody) throws {
+            let frame = try NativeDeviceLinkEnvelope.seal(body, counter: ravenSendCounter, timestamp: nowMS, material: ravenMaterial)
+            ravenSendCounter += 1
+            relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: ravenMaterial.linkId, frame: frame))
+        }
+
+        func nextFromMac() async throws -> NativeDeviceLinkBody {
+            let target = Int(ravenRecvCounter)
+            try await waitUntil("mac frame \(target)") { relay.sentFrames.count >= target }
+            let opened = try NativeDeviceLinkEnvelope.open(
+                relay.sentFrames[target - 1].frame, expectedCounter: ravenRecvCounter,
+                now: nowMS, material: ravenMaterial
+            )
+            ravenRecvCounter += 1
+            guard case .message(let body) = opened else { fatalError("Unexpected opened: \(opened)") }
+            return body
+        }
+
+        // Initial probe: listProjects -> projects(supportsModels: true) -> listModels -> models.
+        guard case .listProjects(let projReq) = try await nextFromMac() else { return XCTFail("Expected listProjects") }
+        try deliverFromRaven(.projects(requestId: projReq, projects: [.init(id: "p1", name: "Main")], supportsModels: true))
+        guard case .listModels(let modReq) = try await nextFromMac() else { return XCTFail("Expected listModels") }
+        try deliverFromRaven(.models(requestId: modReq, models: [
+            .init(id: "m-fast", name: "Stub Fast", provider: "stub"),
+            .init(id: "m-deep", name: "Stub Deep", provider: "stub"),
+        ], defaultModelId: "m-fast"))
+        try await waitUntil("online with models") {
+            controller.presenceStatus == .online && controller.models.count == 2 && controller.canSend
+        }
+
+        controller.selectModel("m-deep")
+        XCTAssertEqual(controller.selectedModel?.id, "m-deep")
+
+        // Run 1: start_expired restores draft and allows retry.
+        controller.draft = "Check status"
+        controller.sendDraft()
+        XCTAssertEqual(controller.draft, "")
+        XCTAssertTrue(controller.isThinking)
+        guard case .start(let expiredRunID, _, "p1", .askForApproval, "Check status", "m-deep") = try await nextFromMac() else {
+            return XCTFail("Expected start for run 1")
+        }
+        try deliverFromRaven(.error(runId: expiredRunID, code: .startExpired))
+        try await waitUntil("start_expired handled") {
+            controller.activeRun == nil && controller.draft == "Check status" && controller.lastStartExpiredPrompt == "Check status"
+        }
+
+        // Run 2: retry, stream, approval (pauses status), late error from expiredRunID ignored.
+        controller.retryExpiredPrompt()
+        guard case .start(let run2ID, _, "p1", .askForApproval, "Check status", "m-deep") = try await nextFromMac() else {
+            return XCTFail("Expected start for run 2")
+        }
+        XCTAssertNil(controller.chatError)
+        try deliverFromRaven(.started(runId: run2ID))
+        try await waitUntil("run2 admitted & thinking") { controller.isWorking && controller.isThinking }
+
+        // Late error from run 1 MUST NOT clear run 2 or set chatError.
+        try deliverFromRaven(.error(runId: expiredRunID, code: .deviceOff))
+        try deliverFromRaven(.finished(runId: expiredRunID, reason: .failed))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(controller.activeRun?.id, run2ID)
+        XCTAssertNil(controller.chatError)
+
+        // Approval request sets presenceStatus to .paused.
+        let approvalDeadline = nowMS + 60_000
+        try deliverFromRaven(.approval(runId: run2ID, approvalId: "ap-1", summary: "Run echo synthetic", deadline: approvalDeadline))
+        try await waitUntil("approval shown & paused") { controller.hasPendingApproval && controller.presenceStatus == .paused }
+
+        controller.decide(approvalID: "ap-1", allow: true)
+        guard case .decision(run2ID, "ap-1", true) = try await nextFromMac() else { return XCTFail("Expected decision") }
+        try deliverFromRaven(.approvalResult(runId: run2ID, approvalId: "ap-1", allow: true))
+        try await waitUntil("approval resolved") { !controller.hasPendingApproval && controller.presenceStatus == .online }
+
+        // Streamed reply clears isThinking; duplicate frame is deduplicated.
+        let replyFrame = try NativeDeviceLinkEnvelope.seal(.reply(runId: run2ID, text: "Hello "), counter: ravenSendCounter, timestamp: nowMS, material: ravenMaterial)
+        ravenSendCounter += 1
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: ravenMaterial.linkId, frame: replyFrame))
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: ravenMaterial.linkId, frame: replyFrame))
+        try await waitUntil("first reply chunk") {
+            !controller.isThinking && controller.messages.contains { $0.id == "reply:\(run2ID)" && $0.text == "Hello " }
+        }
+        try deliverFromRaven(.reply(runId: run2ID, text: "world"))
+        try deliverFromRaven(.finished(runId: run2ID, reason: .complete))
+        try await waitUntil("run2 finished") { controller.activeRun == nil }
+        XCTAssertEqual(controller.messages.first { $0.id == "reply:\(run2ID)" }?.text, "Hello world")
+        XCTAssertNil(controller.chatError)
+    }
+
+    // MARK: - 5. Reconnect & visibility persistence
+
+    func testReconnectReattachesAndShowRavenPersists() async throws {
+        let storage = InMemoryStorage()
+        let defaults = makeDefaults()
+        let (controller, relay, ravenMaterial, _) = try await makeLinkedController(storage: storage, defaults: defaults, fastBackoff: true)
+        try await waitUntil("initial ready") { controller.isConnected }
+
+        // Toggle showRaven off -> persisted across restart.
+        controller.showRaven = false
+        XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: true))
+        let reloaded = NativeRavenController(storage: storage, defaults: defaults)
+        XCTAssertTrue(reloaded.isLinked)
+        XCTAssertFalse(reloaded.showRaven)
+
+        // Drop stream -> offline; reconnect -> re-attaches as phone.
+        relay.finishStream(throwing: NativeDeviceLinkRelayError.streamInterrupted)
+        try await waitUntil("disconnected") { !controller.isConnected && controller.presenceStatus == .offline }
+        relay.listedLinks = []
+        relay.emit(.ready)
+        try await waitUntil("reconnected and reattached") {
+            controller.isConnected && relay.attached.contains { $0.linkID == ravenMaterial.linkId && $0.role == "phone" }
+        }
+
+        controller.unlink()
+        XCTAssertFalse(controller.isLinked)
+        XCTAssertFalse(controller.showRaven)
+        try await waitUntil("revoked") { relay.revoked.contains(ravenMaterial.linkId) }
+    }
+
+    // MARK: - 6. Stream multiplexer & relay controller actions
+
+    func testStreamMultiplexerSharesSingleStreamAndCoalescesAcks() async throws {
+        let binding = try makeBinding()
+        let upstream = MockRavenRelay(binding: binding)
+        let mux = NativeDeviceLinkStreamMultiplexer(upstream: upstream)
+        let hostClient = mux.makeClient()
+        let ravenClient = mux.makeClient()
+
+        let box = EventBox()
+        let deliveryID = UUID().uuidString.lowercased()
+        let linkID = makeOfferID()
+
+        let t1 = Task {
+            try await hostClient.receive { event in
+                await box.record("host:\(event)")
+                if case .revoked(let id, _) = event {
+                    try await hostClient.acknowledge(id: id)
+                }
+            }
+        }
+        try await waitUntil("upstream stream opened") { upstream.receiveCallCount == 1 }
+        upstream.emit(.ready)
+        try await waitUntil("host ready") { await box.count() == 1 }
+
+        let t2 = Task {
+            try await ravenClient.receive { event in
+                await box.record("raven:\(event)")
+                if case .revoked(let id, _) = event {
+                    try await ravenClient.acknowledge(id: id)
+                }
+            }
+        }
+        try await waitUntil("raven synthetic ready") { await box.count() == 2 }
+        XCTAssertEqual(upstream.receiveCallCount, 1)
+
+        upstream.emit(.revoked(id: deliveryID, linkID: linkID))
+        try await waitUntil("both received revoked") { await box.count() == 4 }
+        try await waitUntil("single coalesced ack") { upstream.acknowledged.count == 1 }
+        XCTAssertEqual(upstream.acknowledged, [deliveryID])
+        XCTAssertEqual(upstream.receiveCallCount, 1)
+
+        t1.cancel()
+        t2.cancel()
+    }
+
+    func testRelayOffersClaimAndPhoneAttachment() async throws {
+        let issuer = try NativeIssuer(Self.testOrigin)
+        let sessionID = UUID()
+        let account = try NativeAccount(ownerId: "owner-1", displayName: "QA", email: "qa@example.test")
+        let expiresAt = Date().addingTimeInterval(3600)
+        let session = try NativeSession(issuer: issuer, sessionId: sessionID, account: account,
+                                        expiresAt: expiresAt, capabilities: NativeCapability.allCases,
+                                        consentScopes: [.deviceLink])
+        let offerID = makeOfferID()
+        let challengeID = makeOfferID()
+        let accountBinding = NativeDeviceLinkRelay.accountBinding(for: session)
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let offerExpiry = formatter.string(from: Date().addingTimeInterval(180))
+        let challengeExpiry = Int64(Date().addingTimeInterval(60).timeIntervalSince1970 * 1_000)
+
+        let transport = StubHTTPTransport { request in
+            let url = request.url!
+            if request.httpMethod == "GET", url.query == "action=offers" {
+                let json = "{\"offers\":[{\"linkId\":\"\(offerID)\",\"accountBinding\":\"\(accountBinding)\",\"expiresAt\":\"\(offerExpiry)\"}]}"
+                return NativeHTTPResult(statusCode: 200, url: url, mimeType: "application/json", data: Data(json.utf8))
+            }
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: String]
+            switch body["action"] {
+            case "claim":
+                let json = "{\"linkId\":\"\(offerID)\",\"accountBinding\":\"\(accountBinding)\",\"expiresAt\":\"\(offerExpiry)\"}"
+                return NativeHTTPResult(statusCode: 200, url: url, mimeType: "application/json", data: Data(json.utf8))
+            case "attachment-challenge":
+                let json = "{\"challengeId\":\"\(challengeID)\",\"role\":\"phone\",\"expiresAt\":\(challengeExpiry),\"generation\":1}"
+                return NativeHTTPResult(statusCode: 200, url: url, mimeType: "application/json", data: Data(json.utf8))
+            case "attachment-complete":
+                let pub = NativeDeviceLinkCrypto.base64url(signingKey.publicKey.rawRepresentation)
+                let transcript = [
+                    "fusion-device-link-attachment-v1", issuer.rawValue, accountBinding, offerID,
+                    "phone", sessionID.uuidString.lowercased(), pub, challengeID, String(challengeExpiry), "1",
+                ].joined(separator: "\n")
+                let sig = try NativeDeviceLinkCrypto.decodeBase64url(body["signature"]!, expectedLength: 64)
+                XCTAssertTrue(signingKey.publicKey.isValidSignature(sig, for: Data(transcript.utf8)))
+                return NativeHTTPResult(statusCode: 200, url: url, mimeType: "application/json", data: Data("{\"attached\":true}".utf8))
+            default:
+                XCTFail("Unexpected action: \(body)")
+                return NativeHTTPResult(statusCode: 400, url: url, mimeType: "application/json", data: Data("{}".utf8))
+            }
+        }
+
+        let grant = NativeSessionGrant(session: session, accessToken: try NativeAccessToken("fna1_" + String(repeating: "A", count: 43)))
+        let relay = NativeDeviceLinkRelay(grant: grant, transport: transport, authorize: {})
+        let listed = try await relay.offers()
+        XCTAssertEqual(listed.map(\.linkID), [offerID])
+        let claimed = try await relay.claim(linkID: offerID)
+        XCTAssertEqual(claimed.linkID, offerID)
+        try await relay.attach(linkID: offerID, identity: signingKey, role: "phone")
+        XCTAssertEqual(KeychainNativeDeviceLinkSecretStorage().accountName, "computer")
+        XCTAssertEqual(KeychainNativeDeviceLinkSecretStorage(accountName: NativeRavenController.keychainAccount).accountName, "raven-controller")
+    }
+
+    // MARK: - 7. Reduced-motion UI smoke render
+
+    func testViewsRenderUnderReducedMotion() {
+        let states: [NativeRavenController.PairingState] = [
+            .entering(offers: [], isLoadingOffers: false),
+            .claiming,
+            .comparing(words: ["amberacorn", "briskbay", "calmcloud", "dawndune"], offerID: makeOfferID(), expiresAt: Date().addingTimeInterval(120)),
+            .waitingForRaven(offerID: makeOfferID(), expiresAt: Date().addingTimeInterval(120)),
+            .linked,
+            .failed(.expired),
+        ]
+        for state in states {
+            let controller = NativeRavenController.preview(pairingState: state)
+            let host = NSHostingView(rootView: NativeRavenPairingSheet(controller: controller).environment(\.fusionMotionDisabled, true))
+            host.frame = NSRect(x: 0, y: 0, width: 440, height: 420)
+            host.layoutSubtreeIfNeeded()
+        }
+        let chatController = NativeRavenController.preview(
+            status: .paused,
+            messages: [
+                .init(id: "u1", text: "Hello Raven", kind: .user),
+                .init(id: "r1", text: "Ready to run the check.", kind: .reply(isStreaming: false)),
+                .init(id: "a1", text: "Run synthetic check", kind: .approval(id: "ap1", deadline: Date().addingTimeInterval(90), result: nil)),
+            ],
+            models: [.init(id: "stub", name: "Stub Model", provider: "stub")]
+        )
+        let chatHost = NSHostingView(rootView: NativeRavenChatView(controller: chatController).environment(\.fusionMotionDisabled, true))
+        chatHost.frame = NSRect(x: 0, y: 0, width: 720, height: 600)
+        chatHost.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: - 8. Opt-in end-to-end loopback against web-d10 relay + apps/raven
+
+    func testLoopbackEndToEndAgainstWebRelayAndRaven() async throws {
+        guard let path = ProcessInfo.processInfo.environment["FUSION_78W_LOOPBACK_FILE"], !path.isEmpty else {
+            throw XCTSkip("Set FUSION_78W_LOOPBACK_FILE to run the loopback relay + Raven E2E test.")
+        }
+        let raw = try Data(contentsOf: URL(fileURLWithPath: path))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: String])
+        let issuer = try NativeIssuer(XCTUnwrap(json["issuer"]))
+        let sessionID = try XCTUnwrap(UUID(uuidString: XCTUnwrap(json["sessionId"])))
+        let ownerID = try XCTUnwrap(json["ownerId"])
+        let qrPayload = try XCTUnwrap(json["qrPayload"])
+
+        let account = try NativeAccount(ownerId: ownerID, displayName: "Synthetic QA", email: "qa-78w@example.test")
+        let session = try NativeSession(
+            issuer: issuer, sessionId: sessionID, account: account,
+            expiresAt: Date().addingTimeInterval(3600),
+            capabilities: NativeCapability.allCases, consentScopes: [.deviceLink]
+        )
+        let grant = NativeSessionGrant(session: session, accessToken: try NativeAccessToken("fna1_" + String(repeating: "B", count: 43)))
+        let relay = try NativeDeviceLinkRelay(fixtureGrant: grant)
+
+        let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults())
+        controller.attachRelayForTesting(relay, origin: issuer.rawValue)
+        try await waitUntil("SSE stream connected", timeout: 5.0) { controller.isConnected }
+
+        controller.submitQRText(qrPayload)
+        try await waitUntil("paired and linked", timeout: 8.0) { controller.pairingState == .linked && controller.isLinked }
+        try await waitUntil("Raven online with stub model", timeout: 8.0) {
+            controller.presenceStatus == .online && controller.canSend && controller.supportsModels &&
+                controller.models.contains(where: { $0.name == "Stub Fast" })
+        }
+
+        controller.send(prompt: "Hello synthetic Raven")
+        try await waitUntil("approval requested from Raven", timeout: 8.0) {
+            controller.hasPendingApproval && controller.presenceStatus == .paused
+        }
+        guard let approvalMsg = controller.messages.first(where: {
+            if case .approval = $0.kind { return true }
+            return false
+        }), case .approval(let approvalID, _, nil) = approvalMsg.kind else {
+            return XCTFail("Expected pending approval message")
+        }
+
+        controller.decide(approvalID: approvalID, allow: true)
+        try await waitUntil("run finished with synthetic reply", timeout: 8.0) {
+            controller.activeRun == nil && controller.messages.contains {
+                if case .reply(false) = $0.kind { return $0.text == "Synthetic reply from Raven." }
+                return false
+            }
+        }
+        XCTAssertNil(controller.chatError)
+        XCTAssertEqual(controller.presenceStatus, .online)
+    }
+
+    // MARK: - Helpers
+
+    private func makeLinkedController(
+        storage: InMemoryStorage = InMemoryStorage(),
+        defaults: UserDefaults? = nil,
+        fastBackoff: Bool = false
+    ) async throws -> (NativeRavenController, MockRavenRelay, NativeDeviceLinkMaterial, Date) {
+        let binding = try makeBinding()
+        let offerID = makeOfferID()
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let expiresAt = now.addingTimeInterval(180)
+        let ravenPairing = try NativeDeviceLinkPairing(identity: Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+        let display = try ravenPairing.begin(
+            origin: Self.testOrigin, accountBinding: binding.accountBinding,
+            offerId: offerID, expiresAt: Int64(expiresAt.timeIntervalSince1970 * 1_000),
+            now: Int64(now.timeIntervalSince1970 * 1_000)
+        )
+        let relay = MockRavenRelay(binding: binding)
+        relay.confirmReturnsLinked = true
+        relay.offerToClaim = NativeDeviceLinkOffer(linkID: offerID, accountBinding: binding.accountBinding, expiresAt: expiresAt)
+        relay.listedLinks = [NativeDeviceLinkRelayLink(linkID: offerID, createdAt: now)]
+
+        let controller = NativeRavenController(
+            storage: storage,
+            defaults: defaults ?? makeDefaults(),
+            now: { now },
+            sleep: { _ in try await Task.sleep(for: fastBackoff ? .milliseconds(25) : .seconds(60)) }
+        )
+        controller.attachRelayForTesting(relay)
+        relay.emit(.ready)
+        try await waitUntil("ready") { controller.isConnected }
+        controller.submitQRText(display.qrPayload)
+        try await waitUntil("proof sent") { relay.sentFrames.count == 1 }
+        guard case .completed(let proof, let ravenMaterial) = try ravenPairing.receive(
+            relay.sentFrames[0].frame, offerId: offerID, now: Int64(now.timeIntervalSince1970 * 1_000)
+        ) else { fatalError("Expected completed") }
+        relay.sentFrames.removeAll()
+        relay.emit(.frame(id: UUID().uuidString.lowercased(), linkID: offerID, frame: proof))
+        try await waitUntil("linked") { controller.isLinked }
+        return (controller, relay, ravenMaterial, now)
+    }
+}
+
+private actor EventBox {
+    private var items: [String] = []
+    func record(_ value: String) { items.append(value) }
+    func count() -> Int { items.count }
+}
+
+private final class InMemoryStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: Data?
+    func load() throws -> Data? { lock.withLock { data } }
+    func save(_ data: Data) throws { lock.withLock { self.data = data } }
+    func replace(_ data: Data, expected: Data?) throws { lock.withLock { self.data = data } }
+    func delete() throws { lock.withLock { data = nil } }
+}
+
+private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendable {
+    let binding: NativeDeviceLinkBinding
+    private let lock = NSLock()
+    private var streamContinuation: AsyncThrowingStream<NativeDeviceLinkEvent, any Error>.Continuation?
+    private var queuedEvents: [NativeDeviceLinkEvent] = []
+
+    var receiveCallCount = 0
+    var availableOffers: [NativeDeviceLinkOffer] = []
+    var offerToClaim: NativeDeviceLinkOffer?
+    var listedLinks: [NativeDeviceLinkRelayLink] = []
+    var confirmReturnsLinked = true
+    var claimed: [String] = []
+    var confirmed: [String] = []
+    var sentFrames: [(linkID: String, frame: String)] = []
+    var attached: [(linkID: String, role: String)] = []
+    var acknowledged: [String] = []
+    var revoked: [String] = []
+
+    init(binding: NativeDeviceLinkBinding) {
+        self.binding = binding
+    }
+
+    func emit(_ event: NativeDeviceLinkEvent) {
+        lock.withLock {
+            if let cont = streamContinuation {
+                cont.yield(event)
+            } else {
+                queuedEvents.append(event)
+            }
+        }
+    }
+
+    func finishStream(throwing error: (any Error)? = nil) {
+        lock.withLock {
+            if let error {
+                streamContinuation?.finish(throwing: error)
+            } else {
+                streamContinuation?.finish()
+            }
+            streamContinuation = nil
+        }
+    }
+
+    func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
+        let stream = AsyncThrowingStream<NativeDeviceLinkEvent, any Error> { continuation in
+            lock.withLock {
+                receiveCallCount += 1
+                streamContinuation = continuation
+                for pending in queuedEvents {
+                    continuation.yield(pending)
+                }
+                queuedEvents.removeAll()
+            }
+        }
+        for try await item in stream {
+            try await event(item)
+        }
+    }
+
+    func offer() async throws -> NativeDeviceLinkOffer { throw NativeDeviceLinkRelayError.invalidResponse }
+    func offers() async throws -> [NativeDeviceLinkOffer] { availableOffers }
+    func claim(linkID: String) async throws -> NativeDeviceLinkOffer {
+        claimed.append(linkID)
+        guard let offerToClaim, offerToClaim.linkID == linkID else {
+            throw NativeDeviceLinkRelayError.http(status: 404, code: .unavailable)
+        }
+        return offerToClaim
+    }
+    func links() async throws -> [NativeDeviceLinkRelayLink] { listedLinks }
+    func send(linkID: String, frame: String) async throws { sentFrames.append((linkID, frame)) }
+    func confirm(linkID: String) async throws -> Bool {
+        confirmed.append(linkID)
+        return confirmReturnsLinked
+    }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
+        try await attach(linkID: linkID, identity: identity, role: "desktop")
+    }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws {
+        attached.append((linkID, role))
+    }
+    func acknowledge(id: String) async throws { acknowledged.append(id) }
+    func revoke(linkID: String) async throws { revoked.append(linkID) }
+}
+
+private struct StubHTTPTransport: NativeHTTPTransport {
+    let handler: @Sendable (URLRequest) throws -> NativeHTTPResult
+    func send(_ request: URLRequest, maximumResponseBytes: Int) async throws -> NativeHTTPResult {
+        try handler(request)
+    }
+}

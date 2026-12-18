@@ -109,6 +109,17 @@ final class NativeHostedSession {
 #endif
     }
 
+    var advertisesDeviceLinkRaven: Bool {
+#if FUSION_QA_DEVICE_LINK
+        _ = deviceLinkGrantID
+        return !isBlocked && grant?.session.issuer == NativeDeviceLinkQA.issuer &&
+            grant?.session.consentScopes == [.deviceLink]
+#else
+        !isBlocked && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains(NativeSession.deviceLinkRavenCapability) == true
+#endif
+    }
+
     var canUseDeviceLinkRelay: Bool { advertisesDeviceLink && hasCurrentDeviceLinkConsent }
 
     func deviceLinkRelay() -> NativeDeviceLinkRelay? {

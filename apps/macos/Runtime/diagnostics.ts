@@ -22,6 +22,9 @@ export const NATIVE_FAILURE_MESSAGES = Object.freeze({
   "provider-tailscale-disconnected": "Tailscale isn't connected. Turn on Tailscale on this Mac, then try again. Nothing was sent.",
   "provider-secure-connection": "The secure connection to the model server failed. Check its certificate and HTTPS configuration.",
   "provider-response-invalid": "The model server returned an unsupported or invalid response. Check OpenAI-compatible streaming and tool calling on the server.",
+  "provider-error-envelope": "The model server returned an error instead of a response stream. Check the model server and try again.",
+  "provider-empty-reply": "The model stopped without an answer or tool call. Retry or check that the server returns OpenAI-compatible chat content.",
+  "provider-reasoning-only": "The model sent reasoning but no answer. Retry with a larger output limit or adjust the model's thinking settings.",
   "provider-output-incomplete": "The reply hit the length limit. Any answer received so far is kept.",
   "provider-stream-disconnected": "The connection to the model server dropped before the reply finished. Any answer received so far is kept.",
   "tool-call-invalid": "The model returned an invalid or incomplete tool request. Check tool-calling support for the selected model and try again.",
@@ -373,6 +376,8 @@ export function nativeFailureDiagnostic(error: unknown): { code: NativeFailureCo
     if (typeof name === "string" && ["AI_InvalidResponseDataError", "AI_TypeValidationError", "AI_JSONParseError", "AI_UnsupportedFunctionalityError"].includes(name)) {
       code = "provider-response-invalid"; break;
     }
+    if (name === "NativeProviderErrorEnvelopeError") { code = "provider-error-envelope"; break; }
+    if (name === "NativeProviderUnexpectedJSONError") { code = "provider-response-invalid"; break; }
     const syntheticStreamCode = mastraSyntheticStreamCode(current);
     if (syntheticStreamCode && field(current, "cause") === undefined && field(current, "lastError") === undefined) {
       code = syntheticStreamCode; break;
