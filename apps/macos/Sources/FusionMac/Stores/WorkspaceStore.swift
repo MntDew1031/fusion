@@ -1855,6 +1855,10 @@ final class WorkspaceStore {
                 if self.chatAccess.access(for: key).chatApprovalMode == nil { chat.cancelWorkspaceRun() }
             }
         }
+        if isLinkedPhoneWorkspace {
+            // Headless linked-phone workspaces have no NSWindow close button to guard.
+            nativeCloseIsProtected = { [weak self] in self?.isClosed == false }
+        }
         ensureChatPanes()
         ensureBrowserPanes()
     }
@@ -2729,8 +2733,10 @@ final class WorkspaceStore {
     }
 
     func canRetainLinkedPhoneProject(threadID: UUID) -> Bool {
+        // Keep the headless workspace registered while beginQuitHold detaches selection.
+        let hasProjectAccess = projects?.selection?.agentAccessIsCurrent == true || projects?.phase == .preparingQuit
         guard isLinkedPhoneWorkspace, !isClosed, let library = chatLibrary,
-              projects?.selection?.agentAccessIsCurrent == true else { return false }
+              hasProjectAccess else { return false }
         let key = NativeChatModelSelectionKey(ownerID: library.ownerID, threadID: threadID)
         return !chatApprovalPreferences.isProjectDisconnected(for: key)
     }

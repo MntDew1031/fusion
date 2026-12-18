@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import FusionCore
 import XCTest
@@ -6,6 +7,76 @@ import XCTest
 #if DEBUG
 @MainActor
 final class NativeDeviceLinkReferenceTests: XCTestCase {
+    func testSessionMoveRequiresProofThenResumesCountersAcrossRelaunch() async throws {
+        let original = try ReferenceRunRelay()
+        original.attachmentBehavior = .available
+        let vault = ReferenceKeyStore()
+        try original.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: original, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        try original.sendPhone(.listProjects(requestId: "original"), linkID: original.firstLink)
+        try await waitUntil("original session pins the signer and answers") {
+            original.sent[original.firstLink]?.count == 1 && original.lastSigningKey != nil
+        }
+
+        let replacement = ReferenceRunRelay(replacing: original)
+        let reopened = makeHost(vault, ReferenceClock())
+        host.disconnectFixture()
+        defer { reopened.disconnectFixture() }
+        try reopened.useFixture(relay: replacement, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        try await waitUntil("a legacy response does not authorize the replacement session") {
+            replacement.attachmentAttempts >= 2 && reopened.phones.allSatisfy { $0.status == "Reconnecting…" }
+        }
+        try replacement.sendPhone(.listProjects(requestId: "unverified"), linkID: replacement.firstLink)
+        try await waitUntil("the blocked frame was delivered") { replacement.deliveredFrames == 1 }
+        XCTAssertTrue(replacement.sent.isEmpty)
+        XCTAssertEqual(reopened.phones.count, 2)
+
+        // Recreate the relay connection without advancing either sequencer
+        // for the buffered, unacknowledged frame from the suspended stream.
+        reopened.disconnectFixture()
+        let attached = ReferenceRunRelay(replacing: original, sessionID: replacement.binding.sessionID)
+        attached.attachmentBehavior = .available
+        attached.failNextAttachment = true
+        try reopened.useFixture(relay: attached, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        try await waitUntil("transient failure retries before proof moves the links and restarts the stream") {
+            attached.streamOpenings >= 3 && reopened.phones.count == 2 &&
+                reopened.phones.allSatisfy { $0.status == nil }
+        }
+        XCTAssertEqual(attached.lastSigningKey, original.lastSigningKey)
+        try attached.sendPhone(.listProjects(requestId: "reattached"), linkID: attached.firstLink)
+        try await waitUntil("the reattached stream answers at the original counter") {
+            attached.sent[attached.firstLink]?.last == .projects(requestId: "reattached", projects: [])
+        }
+    }
+
+    func testAbsentInventoryPreservesLinksUntilAnAuthoritativeRevocation() async throws {
+        let relay = try ReferenceRunRelay()
+        relay.hideInventory = true
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, ReferenceClock())
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        try await waitUntil("legacy omission keeps the confirmed rows") {
+            relay.attachmentAttempts >= 2 && host.phones.count == 2 &&
+                host.phones.allSatisfy { $0.status == "Reconnecting…" }
+        }
+        relay.revokeFromStream(relay.firstLink)
+        try await waitUntil("an authoritative event removes only its exact row") {
+            host.phones.map(\.id) == [relay.secondLink]
+        }
+    }
+
     func testModelAdvertisementOnlyReachesAnOptedInPhone() async throws {
         let relay = try ReferenceRunRelay()
         let vault = ReferenceKeyStore()
@@ -263,7 +334,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
     func testQRCodeRunPolicyDecisionsTimeoutStopsRestartAndBothUnlinks() async throws {
         let phone = try ReferencePhone()
         defer { phone.close() }
-        let relay = try await makeRelay(phone)
+        var relay = try await makeRelay(phone)
         let vault = ReferenceKeyStore()
         let engine = ReferenceRunEngine()
         let clock = ReferenceClock()
@@ -316,8 +387,14 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         XCTAssertEqual(timedOut.allow, false)
         _ = try await phone.send(.init(action: "stop"))
 
-        // Keep the same synthetic native session and storage while replacing the host.
+        // The legacy peer keeps its original attachment. The XD2 peer replaces
+        // the grant while retaining the same encrypted channel and storage.
         host.disconnectFixture()
+        if ProcessInfo.processInfo.environment["FUSION_DEVICE_LINK_QA_REATTACH"] == "1" {
+            let previous = relay.binding.sessionID
+            relay = try await makeRelay(phone, command: .init(action: "reauthorizeMac"))
+            XCTAssertNotEqual(relay.binding.sessionID, previous)
+        }
         host = makeHost(vault, clock)
         try await attach(host, relay: relay, engine: engine)
         let next = try await phone.send(.init(action: "list"))
@@ -503,8 +580,8 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         XCTAssertEqual(stopped, ["first", "second", "third", "fourth", "continued"])
     }
 
-    private func makeRelay(_ phone: ReferencePhone) async throws -> NativeDeviceLinkRelay {
-        let ready = try await phone.send(nil)
+    private func makeRelay(_ phone: ReferencePhone, command: ReferencePhone.Command? = nil) async throws -> NativeDeviceLinkRelay {
+        let ready = try await phone.send(command)
         XCTAssertEqual(ready.event, "ready")
         XCTAssertEqual(ready.origin, "http://127.0.0.1:3410")
         let issuer = try NativeIssuer(try XCTUnwrap(ready.issuer))
@@ -650,7 +727,17 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
         let approvals: [String] = []
     }
 
+    enum AttachmentBehavior { case unsupported, available }
+
     nonisolated let binding: NativeDeviceLinkBinding
+    var attachmentBehavior = AttachmentBehavior.unsupported
+    var hideInventory = false
+    private var expectedSigningKey: Data?
+    private(set) var lastSigningKey: Data?
+    private(set) var attachmentAttempts = 0
+    var failNextAttachment = false
+    private(set) var streamOpenings = 0
+    private(set) var deliveredFrames = 0
     let firstLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 1, count: 24))
     let secondLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 2, count: 24))
     let legacyThreadID = UUID()
@@ -682,20 +769,53 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
         }
     }
 
+    init(replacing original: ReferenceRunRelay, sessionID: UUID = UUID()) {
+        binding = .init(issuer: original.binding.issuer, sessionID: sessionID,
+                        accountBinding: original.binding.accountBinding)
+        linksByID = original.linksByID
+        phoneCounter = original.phoneCounter
+        macCounter = original.macCounter
+        expectedSigningKey = original.lastSigningKey
+    }
+
     func seed(_ storage: ReferenceKeyStore) throws {
         try storage.save(JSONEncoder().encode(SavedState(links: linksByID)))
     }
 
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
         isReceiving = true
+        streamOpenings += 1
         defer { isReceiving = false }
         try await event(.ready)
-        for await frame in input.stream { try await event(frame) }
+        for await frame in input.stream {
+            try await event(frame)
+            deliveredFrames += 1
+        }
     }
 
     func offer() async throws -> NativeDeviceLinkOffer { throw ReferencePhone.Failure.invalidResponse }
     func links() async throws -> [NativeDeviceLinkRelayLink] {
-        linksByID.map { .init(linkID: $0.key, createdAt: $0.value.date) }
+        if hideInventory { return [] }
+        return linksByID.map { .init(linkID: $0.key, createdAt: $0.value.date) }
+    }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
+        attachmentAttempts += 1
+        if failNextAttachment {
+            failNextAttachment = false
+            throw NativeDeviceLinkRelayError.http(status: 503, code: .backendUnavailable)
+        }
+        guard attachmentBehavior == .available else {
+            throw NativeDeviceLinkRelayError.http(status: 400, code: .invalidLink)
+        }
+        let publicKey = identity.publicKey.rawRepresentation
+        guard expectedSigningKey == nil || expectedSigningKey == publicKey, linksByID[linkID] != nil else {
+            throw NativeDeviceLinkRelayError.http(status: 403, code: .accessDenied)
+        }
+        lastSigningKey = publicKey
+    }
+    func revokeFromStream(_ id: String) {
+        linksByID[id] = nil
+        input.continuation.yield(.revoked(id: UUID().uuidString.lowercased(), linkID: id))
     }
     func confirm(linkID: String) async throws -> Bool { false }
     func acknowledge(id: String) async throws { acknowledgements.insert(id) }

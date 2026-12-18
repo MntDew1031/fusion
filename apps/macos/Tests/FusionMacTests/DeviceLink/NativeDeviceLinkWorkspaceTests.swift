@@ -130,6 +130,129 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertEqual(remaining, [record], "Ending a link releases live access without forgetting user consent")
     }
 
+    func testUpdateProceedsWithRetainedFinishedApproveForMeLinkedPhoneChat() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("fusion-78q-update-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let projectURL = root.appendingPathComponent("test", isDirectory: true)
+        let libraryURL = root.appendingPathComponent("library", isDirectory: true)
+        for directory in [projectURL, libraryURL] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+
+        let owner = LocalProfileID()
+        let budget = ProjectResourceBudget()
+        let bookmarks = PhoneRouterBookmarks(project: projectURL)
+        let storage = ProjectGrantStorage(rootURL: root.appendingPathComponent("grants"), budget: budget)
+        let access = ProjectAccessService(storage: storage, bookmarks: bookmarks, budget: budget, profileID: owner)
+        _ = try await access.loadProfile()
+        let services = NativeProjectServices(profileID: owner, budget: budget, access: access,
+            readerFactory: { _ in RecoveryReaderStub(label: "78q-update", gates: RecoveryTestGates()) })
+        let library = NativeChatLibraryService(ownerID: owner, profile: LinkedPhoneWorkspaceProfile(owner: owner),
+            storage: NativeChatFolderThreadStorage(rootURL: libraryURL, owner: owner))
+        await library.load()
+        XCTAssertEqual(library.state, .ready)
+
+        // Mirror the visible foreground window: project "test", Approve for me, Code tab open and empty.
+        let approvals = NativeAgentApprovalSettings()
+        approvals.setMode(.approveForMe)
+        let foreground = WorkspaceStore(agentApprovalSettings: approvals,
+                                        chatApprovalPreferences: NativeChatApprovalPreferences())
+        foreground.nativeCloseIsProtected = { true }
+        foreground.nativeCompositionIsClear = { true }
+        foreground.configureAgentLeases(projectServices: services)
+        foreground.bindChatLibrary(library)
+        let fgProjects = services.makeWindow()
+        foreground.projects = fgProjects
+        let openReq = try XCTUnwrap(fgProjects.chooseFolder())
+        fgProjects.pickerCompleted(.success([projectURL]), request: openReq)
+        fgProjects.rememberAccess = true
+        fgProjects.confirmConsent()
+        await fgProjects.waitForOpening()
+        let fgSelection = try XCTUnwrap(fgProjects.selection, fgProjects.errorMessage ?? "Foreground project did not open")
+        XCTAssertTrue(fgSelection.persistence.isRemembered)
+        let grants = try await access.rememberedGrants()
+        let record = try XCTUnwrap(grants.first)
+        let reference = try XCTUnwrap(foreground.selectedChatProject)
+        foreground.select(.code)
+
+        let runtime = LinkedPhoneWorkspaceRuntime()
+        let provider = NativeLocalModelProvider(kind: .ollama, providerId: "ollama", modelId: "synthetic-phone",
+                                                baseUrl: "http://127.0.0.1:3410")
+        let router = NativeSettingsWorkspaceRouter(activateForNotification: {}, resolvePhoneProjectReference: { grant in
+            guard grant == record else { throw NativePhoneRunAdmissionError(.projectUnavailable) }
+            return reference
+        })
+        let host = NativeDeviceLinkHost(storage: PhoneRouterUnusedSecretStorage())
+        let quit = NativeQuitCoordinator(present: { _, _ in XCTFail("No unsaved changes expected") })
+        let stop = NativeAgentRunStopCoordinator()
+        let notifications = NativeChatNotificationCoordinator(center: NativeInertChatNotificationCenter(),
+            isActive: { true }, isEnabled: { _ in false })
+        quit.register(id: fgProjects.windowID, owner: foreground,
+            refusalReason: { [weak foreground] in foreground?.nativeQuitRefusalReason },
+            prepareForUpdate: { [weak foreground] in foreground?.prepareForNativeUpdate() },
+            prepare: { [weak foreground] in foreground?.prepareForNativeQuit() })
+
+        // Mirror FusionMacApp.makeLinkedPhoneWorkspace: headless phone workspace without manual nativeCloseIsProtected.
+        var phoneWorkspaces: [WorkspaceStore] = []
+        let makeWorkspace: @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore = { library, services in
+            let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
+                agentApprovalSettings: approvals, chatApprovalPreferences: NativeChatApprovalPreferences(),
+                isLinkedPhoneWorkspace: true)
+            workspace.configureAgentLeases(projectServices: services)
+            workspace.bindChatLibrary(library)
+            workspace.projects = services.makeWindow()
+            phoneWorkspaces.append(workspace)
+            return workspace
+        }
+        addTeardownBlock { @MainActor in
+            router.endPhoneChatAccess(.all)
+            _ = await foreground.finishNativeClose()?.value
+            for workspace in phoneWorkspaces { _ = await workspace.finishNativeClose()?.value }
+        }
+
+        let request = NativePhoneRunRequest(
+            id: "78q-run", chatID: "78q-chat",
+            projectID: record.id.rawValue.uuidString.lowercased(),
+            mode: .approveForMe, prompt: "what files are in this project?",
+            threadID: nil, linkID: "lost-phone-link"
+        )
+        let handle = try await router.startPhoneRun(request, profileID: owner, projectServices: services, library: library,
+            host: host, quit: quit, agentStop: stop, notifications: notifications,
+            makeWorkspace: makeWorkspace, isCurrent: { true })
+        try handle.begin()
+        await runtime.releaseReply()
+        let events = try await collect(handle.events)
+        XCTAssertEqual(events.compactMap { event -> NativeDeviceLinkBody.FinishReason? in
+            if case .finished(let reason) = event { return reason }; return nil
+        }, [.complete])
+        // Allow the run observer's defer block to invoke onFinish() and releaseLinkedPhoneRunAccess().
+        await Task.yield()
+
+        // The link was lost on the phone without unlinking on Mac, so the phone workspace stays retained.
+        let phoneWorkspace = try XCTUnwrap(phoneWorkspaces.first)
+        XCTAssertFalse(phoneWorkspace.isClosed)
+        XCTAssertTrue(phoneWorkspace.nativeCloseIsProtected())
+
+        let accepted = expectation(description: "update termination accepted")
+        var didAccept = false
+        let decision = quit.requestTermination(forUpdate: true, prepareToAccept: { true }, reply: { value in
+            didAccept = value
+            accepted.fulfill()
+        })
+        XCTAssertEqual(decision, .terminateLater, "Unexpected refusal: \(quit.errorMessage ?? "nil")")
+        await fulfillment(of: [accepted], timeout: 5)
+        XCTAssertTrue(didAccept, "Update termination failed: \(quit.errorMessage ?? "nil")")
+        XCTAssertNil(quit.errorMessage)
+
+        // Real windowed workspaces remain closed-protected until attached to a window.
+        let unattached = WorkspaceStore()
+        XCTAssertNil(unattached.prepareForNativeUpdate())
+    }
+
     func testLinkedPhonesOpenFolderRemembersProjectAndRefreshesAvailableList() async throws {
         let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("fusion-linked-phones-open-\(UUID())", isDirectory: true)

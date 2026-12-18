@@ -91,9 +91,10 @@ struct NativeAccountSettingsView: View {
                                          library: deviceServices?.chats)
             }
 
-            if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true {
+            if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true || !linkedPhones.phones.isEmpty {
                 NativeLinkedPhonesSettingsView(
                     host: linkedPhones,
+                    canEnableLinking: connection.hostedSession?.advertisesDeviceLink == true,
                     canOpenFolder: workspaceRouter?.canManageFolderAccess == true,
                     onOpenFolder: { _ = workspaceRouter?.openProject() }
                 )

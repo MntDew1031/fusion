@@ -132,6 +132,176 @@ final class NativeQuitCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.errorMessage, "A workspace is busy. Try the update again.")
     }
 
+    private func assertUpdateRefusal(reason: String?, expected: String, file: StaticString = #filePath, line: UInt = #line) {
+        let owner = QuitOwner()
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refused update must not enter review", file: file, line: line) }
+        coordinator.register(id: id(90), owner: owner, refusalReason: { reason }, prepareForUpdate: { nil }, prepare: { nil })
+        let result = coordinator.requestTermination(forUpdate: true, reply: { _ in
+            XCTFail("Preflight refusal must be synchronous", file: file, line: line)
+        })
+        XCTAssertEqual(result, .terminateCancel, file: file, line: line)
+        XCTAssertEqual(coordinator.errorMessage, expected, file: file, line: line)
+    }
+
+    func testUpdateRefusalFallsBackToGenericOnlyWhenNoReasonExists() {
+        assertUpdateRefusal(reason: nil, expected: "A workspace is busy. Try the update again.")
+        assertUpdateRefusal(reason: "   \n\t  ", expected: "A workspace is busy. Try the update again.")
+    }
+
+    func testUpdateRefusalNamesSideChatKeeping() {
+        assertUpdateRefusal(
+            reason: "Fusion is keeping the Side Chat. Try Quit once it finishes.",
+            expected: "Fusion is keeping the Side Chat. Try the update once it finishes."
+        )
+    }
+
+    func testUpdateRefusalNamesSSHConnectionCheck() {
+        assertUpdateRefusal(
+            reason: "Fusion is stopping an SSH connection check. Try Quit once it finishes.",
+            expected: "Fusion is stopping an SSH connection check. Try the update once it finishes."
+        )
+    }
+
+    func testUpdateRefusalNamesAgentActionPendingReview() {
+        assertUpdateRefusal(
+            reason: "An agent action is awaiting your decision. Cancel or resolve its review, then try Quit again.",
+            expected: "An agent action is awaiting your decision. Cancel or resolve its review, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesAgentCommandRunning() {
+        assertUpdateRefusal(
+            reason: "An agent command is still running. Project editing remains paused. Stop its response or wait for the command to finish, then try Quit again.",
+            expected: "An agent command is still running. Project editing remains paused. Stop its response or wait for the command to finish, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesUnverifiedCommandCleanup() {
+        let message = "Command cleanup has not been verified. Project editing remains paused. Keep Fusion open until cleanup is confirmed; report the blocked cleanup if no command is running."
+        assertUpdateRefusal(reason: message, expected: message)
+    }
+
+    func testUpdateRefusalNamesAgentActionApplying() {
+        assertUpdateRefusal(
+            reason: "An agent action is still being applied. Project editing remains paused. Wait for it to finish, then try Quit again.",
+            expected: "An agent action is still being applied. Project editing remains paused. Wait for it to finish, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesProjectNotReadyForQuit() {
+        let hold = "Project editing remains paused because an agent operation or command cleanup is unfinished. Stop any running response and wait for cleanup. If no response is running, keep Fusion open and report the blocked cleanup."
+        assertUpdateRefusal(reason: hold, expected: hold)
+        assertUpdateRefusal(
+            reason: "A project window is still closing. Wait for its cleanup, then try Quit again.",
+            expected: "A project window is still closing. Wait for its cleanup, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "A project is already preparing to close. Wait for that Quit attempt to finish or cancel it, then try again.",
+            expected: "A project is already preparing to close. Wait for that Quit attempt to finish or cancel it, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "Project recovery is awaiting a decision. Cancel or resolve its confirmation, then try Quit again.",
+            expected: "Project recovery is awaiting a decision. Cancel or resolve its confirmation, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "A file preview is awaiting consent. Cancel or resolve its consent dialog, then try Quit again.",
+            expected: "A file preview is awaiting consent. Cancel or resolve its consent dialog, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "Project selection is awaiting a decision. Cancel or finish selecting the folder, then try Quit again.",
+            expected: "Project selection is awaiting a decision. Cancel or finish selecting the folder, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "A project change or recovery operation is still in progress. Wait for it to finish, then try Quit again.",
+            expected: "A project change or recovery operation is still in progress. Wait for it to finish, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesWorkspaceChangeInProgress() {
+        assertUpdateRefusal(
+            reason: "A workspace change is still in progress. Wait for it to finish, then try Quit again.",
+            expected: "A workspace change is still in progress. Wait for it to finish, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesWorkspaceAlreadyPreparingToClose() async throws {
+        let workspace = WorkspaceStore()
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        let existing = try XCTUnwrap(workspace.prepareForNativeQuit())
+        defer { existing.cancel() }
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refused update must not enter review") }
+        coordinator.register(id: id(91), owner: workspace,
+            refusalReason: { [weak workspace] in workspace?.nativeQuitRefusalReason },
+            prepareForUpdate: { [weak workspace] in workspace?.prepareForNativeUpdate() },
+            prepare: { [weak workspace] in workspace?.prepareForNativeQuit() })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
+        XCTAssertEqual(coordinator.errorMessage, "This workspace is already preparing to close. Wait for that Quit attempt to finish or cancel it, then try the update again.")
+    }
+
+    func testUpdateRefusalNamesPendingWorkspaceDecision() {
+        assertUpdateRefusal(
+            reason: "A workspace decision is pending. Cancel or resolve its dialog, then try Quit again.",
+            expected: "A workspace decision is pending. Cancel or resolve its dialog, then try the update again."
+        )
+    }
+
+    func testUpdateRefusalNamesUnprotectedWindowClose() {
+        let workspace = WorkspaceStore()
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refused update must not enter review") }
+        coordinator.register(id: id(92), owner: workspace,
+            refusalReason: { [weak workspace] in workspace?.nativeQuitRefusalReason },
+            prepareForUpdate: { [weak workspace] in workspace?.prepareForNativeUpdate() },
+            prepare: { [weak workspace] in workspace?.prepareForNativeQuit() })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
+        XCTAssertEqual(coordinator.errorMessage, "This workspace cannot safely prepare to close. Keep it open, check the window status and report the blocked close if it persists.")
+    }
+
+    func testUpdateRefusalNamesActiveTextComposition() {
+        let workspace = WorkspaceStore()
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { false }
+        let coordinator = NativeQuitCoordinator { _, _ in XCTFail("Refused update must not enter review") }
+        coordinator.register(id: id(93), owner: workspace,
+            refusalReason: { [weak workspace] in workspace?.nativeQuitRefusalReason },
+            prepareForUpdate: { [weak workspace] in workspace?.prepareForNativeUpdate() },
+            prepare: { [weak workspace] in workspace?.prepareForNativeQuit() })
+        XCTAssertEqual(coordinator.requestTermination(forUpdate: true, reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
+        XCTAssertEqual(coordinator.errorMessage, "Text composition is active in a workspace. Finish or cancel the composition, then try the update again.")
+    }
+
+    func testUpdateRefusalNamesEditorStatePreservationFailure() {
+        let message = "A workspace could not preserve its editor state. Keep this workspace open, check the editor status and report the blocked close if it persists."
+        assertUpdateRefusal(reason: message, expected: message)
+    }
+
+    func testUpdateRefusalNamesChatHistoryAndServiceRefusals() {
+        assertUpdateRefusal(
+            reason: "Chat history is still loading. Wait for it to finish, then try Quit again.",
+            expected: "Chat history is still loading. Wait for it to finish, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "Chat history is unavailable. Keep Fusion open and use the chat history recovery notice before trying Quit again.",
+            expected: "Chat history is unavailable. Keep Fusion open and use the chat history recovery notice before trying the update again."
+        )
+        assertUpdateRefusal(
+            reason: "Fusion is still reopening local data after a cancelled Quit. Wait for that work to finish, then try Quit again.",
+            expected: "Fusion is still reopening local data after a cancelled Quit. Wait for that work to finish, then try the update again."
+        )
+        assertUpdateRefusal(
+            reason: "Finish the local Memory vault operation before quitting.",
+            expected: "Finish the local Memory vault operation before updating."
+        )
+        assertUpdateRefusal(
+            reason: "Finish the Memory Vault operation before quitting.",
+            expected: "Finish the Memory Vault operation before updating."
+        )
+        assertUpdateRefusal(
+            reason: "Galaxy is waiting for its local reader or runtime to settle.",
+            expected: "Galaxy is waiting for its local reader or runtime to settle."
+        )
+    }
+
     func testUpdateAllowsOnlyIndependentTerminalDisappearanceDuringReviewAndSaveAll() async {
         for exitDuringSave in [false, true] {
             let owner = QuitOwner(), replies = QuitReplies(), prompt = UpdatePrompt()

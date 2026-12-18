@@ -63,7 +63,7 @@ enum NativeDeviceLinkRelayError: Error, Equatable, LocalizedError, Sendable {
         switch self {
         case .http(401, _), .http(403, _), .sessionUnavailable: "Reconnect your account to use linked phones."
         case .http(404, .disabled): "This server has turned off device linking."
-        case .http(410, _): "This phone link was removed."
+        case .http(410, .revoked): "This phone link was removed."
         case .http(426, _): "Update Fusion to use this device-link relay."
         case .http(429, _): "The device-link relay is busy. Try again shortly."
         case .http(503, _), .streamInterrupted, .transportUnavailable: "The device-link relay is temporarily unavailable."
@@ -87,12 +87,16 @@ protocol NativeDeviceLinkRelaying: Sendable {
     func accountLinks() async throws -> [NativeDeviceLinkRelayLink]
     func send(linkID: String, frame: String) async throws
     func confirm(linkID: String) async throws -> Bool
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws
     func acknowledge(id: String) async throws
     func revoke(linkID: String) async throws
 }
 
 extension NativeDeviceLinkRelaying {
     func accountLinks() async throws -> [NativeDeviceLinkRelayLink] { try await links() }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
+        throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
 }
 
 /// Session-bound transport. A delivery callback completes before the next event
@@ -115,14 +119,19 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         self.now = now
         let issuer = grant.session.issuer
         wireIssuer = issuer
+        binding = NativeDeviceLinkBinding(issuer: issuer, sessionID: grant.session.sessionId,
+                                          accountBinding: Self.accountBinding(for: grant.session))
+    }
+
+    static func accountBinding(for session: NativeSession) -> String {
+        let issuer = session.issuer
 #if FUSION_QA_DEVICE_LINK
         let hashIssuer = issuer == NativeDeviceLinkQA.issuer ? NativeDeviceLinkQA.accountBindingIssuer : issuer.rawValue
-        let input = Data("fusion-device-link-account-v1\0\(hashIssuer)\0\(grant.session.account.ownerId)".utf8)
+        let input = Data("fusion-device-link-account-v1\0\(hashIssuer)\0\(session.account.ownerId)".utf8)
 #else
-        let input = Data("fusion-device-link-account-v1\0\(issuer.rawValue)\0\(grant.session.account.ownerId)".utf8)
+        let input = Data("fusion-device-link-account-v1\0\(issuer.rawValue)\0\(session.account.ownerId)".utf8)
 #endif
-        let accountBinding = "fdla1_" + DeviceLinkRelayWire.base64URL(Data(SHA256.hash(data: input)))
-        binding = NativeDeviceLinkBinding(issuer: issuer, sessionID: grant.session.sessionId, accountBinding: accountBinding)
+        return "fdla1_" + DeviceLinkRelayWire.base64URL(Data(SHA256.hash(data: input)))
     }
 
 #if DEBUG
@@ -230,6 +239,33 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     func confirm(linkID: String) async throws -> Bool {
         let fields = try await linkStatus(action: "confirm", linkID: linkID, allowed: ["pending", "linked"])
         return fields == "linked"
+    }
+
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
+        guard DeviceLinkRelayWire.validLink(linkID) else { throw NativeDeviceLinkRelayError.invalidResponse }
+        let publicKey = DeviceLinkRelayWire.base64URL(identity.publicKey.rawRepresentation)
+        let challenge = try await requestJSON(post: ["action": "attachment-challenge", "linkId": linkID,
+                                                      "publicKey": publicKey], status: 200)
+        if DeviceLinkRelayWire.attached(challenge) { return }
+        guard Set(challenge.keys) == ["challengeId", "role", "expiresAt", "generation"],
+              let challengeID = challenge["challengeId"] as? String, DeviceLinkRelayWire.validLink(challengeID),
+              challenge["role"] as? String == "desktop",
+              let expiresAt = DeviceLinkRelayWire.safeInteger(challenge["expiresAt"]),
+              let generation = DeviceLinkRelayWire.safeInteger(challenge["generation"]),
+              Date(timeIntervalSince1970: Double(expiresAt) / 1_000) > now() else {
+            throw NativeDeviceLinkRelayError.invalidResponse
+        }
+        // Exact signed domain and field order; no trailing newline. The relay
+        // cannot transplant this proof to another account, session, role or link.
+        let transcript = (["fusion-device-link-attachment-v1", binding.issuer.rawValue,
+                           binding.accountBinding, linkID, "desktop", binding.sessionID.uuidString.lowercased(),
+                           publicKey, challengeID, String(expiresAt), String(generation)]).joined(separator: "\n")
+        try checkAuthorization()
+        let signature = try identity.signature(for: Data(transcript.utf8))
+        let completed = try await requestJSON(post: ["action": "attachment-complete", "linkId": linkID,
+                                                      "challengeId": challengeID,
+                                                      "signature": DeviceLinkRelayWire.base64URL(signature)], status: 200)
+        guard DeviceLinkRelayWire.attached(completed) else { throw NativeDeviceLinkRelayError.invalidResponse }
     }
 
     func acknowledge(id: String) async throws {
@@ -360,6 +396,16 @@ struct NativeDeviceLinkSSEDecoder {
 }
 
 private enum DeviceLinkRelayWire {
+    static func attached(_ fields: [String: Any]) -> Bool {
+        guard Set(fields.keys) == ["attached"], let value = fields["attached"] as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value.boolValue
+    }
+
+    static func safeInteger(_ value: Any?) -> Int64? {
+        try? NativeDeviceLinkWire.timestamp(value)
+    }
+
     static func base64URL(_ data: Data) -> String {
         data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
