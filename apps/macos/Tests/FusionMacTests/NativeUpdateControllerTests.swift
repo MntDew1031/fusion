@@ -272,7 +272,7 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(coordinator.requestTermination(forUpdate: true,
             prepareToAccept: { XCTFail("Must not launch updater"); return false },
             reply: { _ in XCTFail("Expected synchronous refusal") }), .terminateCancel)
-        XCTAssertEqual(coordinator.errorMessage, "A workspace is busy. Try the update again.")
+        XCTAssertEqual(coordinator.errorMessage, "Ordinary Quit refusal")
     }
 
     func testUpdateQuitWithOnlyUnsentChatDraftDrainsWithoutReview() async {

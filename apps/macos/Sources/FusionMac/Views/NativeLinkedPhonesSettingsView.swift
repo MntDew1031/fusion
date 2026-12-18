@@ -6,6 +6,7 @@ struct NativeLinkedPhonesSettingsView: View {
     private static let fullAccessDescription = "Full computer access (elevated risk). Phones can use it only when you choose it here."
 
     let host: NativeDeviceLinkHost
+    var canEnableLinking = true
     var canOpenFolder = false
     var onOpenFolder: (() -> Void)? = nil
     @State private var showsPairing = false
@@ -16,11 +17,14 @@ struct NativeLinkedPhonesSettingsView: View {
         Group {
             Section("Linked phones") {
                 Toggle("Allow linked phones", isOn: Binding(get: { host.isEnabled }, set: { host.setEnabled($0) }))
-                    .disabled(host.isEnabling)
+                    .disabled(host.isEnabling || !canEnableLinking)
                     .accessibilityIdentifier("settings.linkedPhones.allow")
                 if host.isEnabling {
                     ProgressView("Requesting consent…")
                         .controlSize(.small)
+                } else if host.needsLinkConsent {
+                    Button("Reconnect linked phones") { host.setEnabled(true) }
+                        .accessibilityIdentifier("settings.linkedPhones.reconnect")
                 }
                 if let message = host.statusMessage {
                     Text(message)
@@ -33,7 +37,7 @@ struct NativeLinkedPhonesSettingsView: View {
                     host.beginPairing()
                     showsPairing = true
                 }
-                .disabled(!host.isEnabled)
+                .disabled(!host.isEnabled || !canEnableLinking)
                 .accessibilityIdentifier("settings.linkedPhones.pair")
             }
             .sheet(isPresented: $showsPairing, onDismiss: {
@@ -89,7 +93,7 @@ struct NativeLinkedPhonesSettingsView: View {
                         .foregroundStyle(Spectrum.secondary)
                 }
                 ForEach(host.phones, id: \.id) { phone in
-                    NativeLinkedPhoneRow(name: phone.name, linkedAt: phone.linkedAt,
+                    NativeLinkedPhoneRow(name: phone.name, linkedAt: phone.linkedAt, status: phone.status,
                         onRename: { host.renamePhone(phone.id, name: $0) },
                         onUnlink: { host.unlink(phone.id) })
                 }
@@ -188,6 +192,7 @@ struct NativeLinkedPhonesSettingsView: View {
 private struct NativeLinkedPhoneRow: View {
     let name: String
     let linkedAt: Date
+    let status: String?
     let onRename: (String) -> Void
     let onUnlink: () -> Void
     @State private var editingName: String?
@@ -208,6 +213,12 @@ private struct NativeLinkedPhoneRow: View {
             }
             .font(.caption)
             .foregroundStyle(Spectrum.secondary)
+
+            if let status {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+            }
 
             if let editingName {
                 HStack(spacing: Spectrum.Space.sm) {

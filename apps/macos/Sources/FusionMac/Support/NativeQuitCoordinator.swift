@@ -131,6 +131,21 @@ final class NativeQuitCoordinator {
         }
     }
 
+    static let genericUpdateRefusal = "A workspace is busy. Try the update again."
+
+    static func updateRefusalMessage(for reason: String?) -> String {
+        guard let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return genericUpdateRefusal
+        }
+        return trimmed
+            .replacingOccurrences(of: "Try Quit once it finishes.", with: "Try the update once it finishes.")
+            .replacingOccurrences(of: "then try Quit again.", with: "then try the update again.")
+            .replacingOccurrences(of: "before trying Quit again.", with: "before trying the update again.")
+            .replacingOccurrences(of: "Wait for that Quit attempt to finish or cancel it, then try again.",
+                                  with: "Wait for that Quit attempt to finish or cancel it, then try the update again.")
+            .replacingOccurrences(of: "before quitting.", with: "before updating.")
+    }
+
     func requestTermination(forUpdate: Bool = false, prepareToAccept: @escaping @MainActor () -> Bool = { true },
                             reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
         if case .accepted = state { return .terminateNow }
@@ -150,8 +165,10 @@ final class NativeQuitCoordinator {
             }
             guard let owner = registration?.owner, let preparation else {
                 // Cancellation can change another owner's state; keep the exact refusal first.
-                let reason = forUpdate ? "A workspace is busy. Try the update again."
-                    : registration?.refusalReason()
+                let rawReason = registration?.refusalReason()
+                let reason = forUpdate
+                    ? Self.updateRefusalMessage(for: rawReason)
+                    : rawReason
                         ?? "A Fusion service or workspace could not prepare to quit. Keep Fusion open and try again after its current operation finishes."
                 participants.forEach { $0.preparation.cancel() }
                 errorMessage = reason
