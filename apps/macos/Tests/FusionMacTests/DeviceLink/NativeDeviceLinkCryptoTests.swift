@@ -133,6 +133,28 @@ final class NativeDeviceLinkCryptoTests: XCTestCase {
                                                                now: Vector.now, material: material))
     }
 
+    func testAuthenticatedStartUsesInclusiveThirtySecondAndFiveSecondReceiptWindow() throws {
+        let material = try qrMaterial()
+        let peer = NativeDeviceLinkMaterial(origin: material.origin, accountBinding: material.accountBinding,
+            linkId: material.linkId, localPublicKey: material.peerPublicKey,
+            peerPublicKey: material.localPublicKey, sendKey: material.receiveKey,
+            receiveKey: material.sendKey)
+        let body = NativeDeviceLinkBody.start(runId: "window-run", chatId: "chat", projectId: "project",
+                                              mode: .askForApproval, prompt: "fixture")
+        for (age, expected) in [
+            (Int64(0), NativeDeviceLinkEnvelope.Opened.message(body)),
+            (30_000, .message(body)),
+            (-5_000, .message(body)),
+            (30_001, .startExpired(runId: "window-run")),
+            (-5_001, .startExpired(runId: "window-run"))
+        ] {
+            let frame = try NativeDeviceLinkEnvelope.seal(body, counter: 1,
+                timestamp: Vector.now - age, material: peer)
+            XCTAssertEqual(try NativeDeviceLinkEnvelope.open(frame, expectedCounter: 1,
+                now: Vector.now, material: material), expected, "age: \(age)")
+        }
+    }
+
     func testModelsBodiesMatchTheReferenceVectors() async throws {
         let marker = "models-v1_00000000-0000-4000-8000-000000000078"
         let catalog = [

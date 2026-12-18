@@ -31,6 +31,25 @@ private actor FailingDeviceChatStore: NativeChatThreadStoring {
 
 @MainActor
 final class NativeDeviceServicesTests: XCTestCase {
+    func testUsageReservesModelRequestUnderExplicitPhysicalProfileRoot() async throws {
+        let appRoot = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("fusion-physical-usage-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: appRoot, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.trashItem(at: appRoot, resultingItemURL: nil) }
+
+        let device = NativeDeviceServices(rootURL: appRoot)
+        await device.start()
+
+        XCTAssertEqual(device.state, .ready)
+        let usage = try XCTUnwrap(device.chats?.modelUsage)
+        let reservation = try usage.reserve(modelID: "synthetic", route: "custom",
+                                            estimatedInputTokens: 1, requestID: "synthetic-start", createdAt: Date())
+        await usage.flush()
+        XCTAssertNil(usage.errorMessage)
+        await usage.cancel(reservation)
+    }
+
     func testDefaultStartupRemovesEmptyFolderChatAcrossReopen() async throws {
         let fixture = try ProjectDirectoryFixture(); defer { try? fixture.remove() }
         let appRoot = fixture.root.appendingPathComponent("application", isDirectory: true)

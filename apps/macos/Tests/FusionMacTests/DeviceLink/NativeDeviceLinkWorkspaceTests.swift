@@ -56,8 +56,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         let notifications = NativeChatNotificationCoordinator(center: NativeInertChatNotificationCenter(),
             isActive: { true }, isEnabled: { _ in false })
         var assemblies: [WorkspaceStore] = []
+        var modelAvailable = true
         let makeWorkspace: @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore = { library, services in
             let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
+                chatConfiguration: {
+                    guard modelAvailable else { throw NativeModelConnectionError.notConfigured }
+                    return NativeModelConfiguration(provider: provider)
+                },
                 agentApprovalSettings: NativeAgentApprovalSettings(), chatApprovalPreferences: NativeChatApprovalPreferences(),
                 isLinkedPhoneWorkspace: true)
             workspace.nativeCloseIsProtected = { true }
@@ -119,6 +124,16 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertEqual(projects.selection, selection)
         XCTAssertEqual(bookmarks.counts().starts, 1)
         XCTAssertEqual(bookmarks.counts().stops, 0)
+
+        modelAvailable = false
+        do {
+            _ = try await start(request("no model available", threadID: first.threadID))
+            XCTFail("Expected admission to fail before a run started")
+        } catch let failure as NativePhoneRunAdmissionError {
+            XCTAssertEqual(failure.reason, .modelUnavailable)
+        }
+        let requestsAfterRejection = await runtime.requests
+        XCTAssertEqual(requestsAfterRejection.count, 2)
 
         router.endPhoneChatAccess(.link("synthetic-router-link"))
         XCTAssertTrue(workspace.isClosed)

@@ -79,7 +79,9 @@ final class NativeDeviceServices {
             for: .applicationSupportDirectory,
             in: .userDomainMask
         )[0].appendingPathComponent("com.obsidian-raven.fusion.mac.dev", isDirectory: true)
-        self.appRoot = appRoot.standardizedFileURL
+        // Keep an explicit physical root. URL standardization can replace
+        // /private/tmp with /tmp, which descriptor-relative stores reject as a symlink.
+        self.appRoot = rootURL ?? appRoot.standardizedFileURL
         if let presentationStorage { self.presentationStorage = presentationStorage }
         else if rootURL == nil, profileStore != nil || chatStorage != nil || chatServiceFactory != nil {
             self.presentationStorage = WorkspacePresentationMemoryStorage()

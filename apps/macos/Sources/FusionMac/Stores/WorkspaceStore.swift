@@ -2673,7 +2673,7 @@ final class WorkspaceStore {
             guard library.canStartRun(threadID: threadID) else { throw NativePhoneRunAdmissionError(.deviceOff) }
             let currentConfiguration = try self.linkedPhoneConfiguration(for: chat, modelID: request.modelID).configuration
             guard currentConfiguration == configuration else {
-                throw NativePhoneRunAdmissionError(request.modelID == nil ? .deviceOff : .modelUnavailable,
+                throw NativePhoneRunAdmissionError(.modelUnavailable,
                     localNotice: "The model connection changed. Check Models in Settings.")
             }
             if let modelID = request.modelID {
@@ -2761,26 +2761,23 @@ final class WorkspaceStore {
             let selected = try resolveLinkedPhoneModel(modelID, refreshNetwork: true)
             return (selected.configuration, selected.name)
         }
-#if FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK
-        let configuration = try currentChatConfiguration(for: chat)
-        return (configuration, linkedPhoneModelCatalog?.name(for: configuration))
-#else
+#if !(FUSION_QA_PROFILE && FUSION_QA_DEVICE_LINK)
         let threadID = chat.selectedThreadID
         if chatSubscriptionReadiness?(threadID)?.isPending == true || chatDiscoveryIsLoading?(threadID) == true {
             throw NativePhoneRunAdmissionError(.deviceOff, localNotice: "Fusion is still opening this chat.")
         }
+#endif
         do {
             let configuration = try currentChatConfiguration(for: chat)
             return (configuration, linkedPhoneModelCatalog?.name(for: configuration))
         } catch is ClaudeConnectionUnavailable {
-            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: ClaudeConnectionUnavailable().errorDescription)
+            throw NativePhoneRunAdmissionError(.modelUnavailable, localNotice: ClaudeConnectionUnavailable().errorDescription)
         } catch {
             let provider = chatModelChoices?.provider(for: chatAccessKey(for: chat))
             let notice = provider == .codex && selectedCodexAccount?(chatAccessKey(for: chat))?.isConnected != true
                 ? "Connect Codex in Settings." : "The model connection is unavailable. Check Models in Settings."
-            throw NativePhoneRunAdmissionError(.deviceOff, localNotice: notice)
+            throw NativePhoneRunAdmissionError(.modelUnavailable, localNotice: notice)
         }
-#endif
     }
 
     var linkedPhoneReviewOwner: NativeAgentWorkspaceAccessStore? {
