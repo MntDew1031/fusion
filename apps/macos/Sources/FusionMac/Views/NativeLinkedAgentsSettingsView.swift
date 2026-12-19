@@ -5,6 +5,8 @@ struct NativeLinkedAgentsSettingsView: View {
     let controller: NativeRavenController
     var canLinkRaven = true
     var accountRavenAvailable = false
+    var showsAccountDiagnostics = false
+    var lastRavenError: NativeAccountRavenController.FailedRun?
     @State private var showsPairing = false
     @State private var showsForgetConfirmation = false
     @FocusState private var isForgetFocused: Bool
@@ -91,6 +93,29 @@ struct NativeLinkedAgentsSettingsView: View {
                 .accessibilityIdentifier("settings.linkedAgents.linkRaven")
             }
 
+            if showsAccountDiagnostics {
+                VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+                    HStack {
+                        Text("Last Raven error")
+                        Spacer()
+                        if let details = lastRavenError?.details {
+                            Button("Copy") {
+                                Self.copyRavenError(details, to: .general)
+                            }
+                            .accessibilityLabel("Copy last Raven error")
+                            .accessibilityIdentifier("settings.linkedAgents.lastRavenError.copy")
+                        }
+                    }
+                    Text(lastRavenError?.details ?? "No failed Raven runs in this session.")
+                        .font(.callout)
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.linkedAgents.lastRavenError.details")
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings.linkedAgents.lastRavenError")
+            }
+
             if let message = controller.statusMessage {
                 Text(message)
                     .font(.callout)
@@ -105,6 +130,11 @@ struct NativeLinkedAgentsSettingsView: View {
         }) {
             NativeRavenPairingSheet(controller: controller)
         }
+    }
+
+    static func copyRavenError(_ details: String, to pasteboard: NSPasteboard) {
+        pasteboard.clearContents()
+        pasteboard.setString(details, forType: .string)
     }
 }
 

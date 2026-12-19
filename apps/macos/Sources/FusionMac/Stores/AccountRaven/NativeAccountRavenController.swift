@@ -24,6 +24,28 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
+    struct FailedRun: Equatable {
+        let time: Date
+        let runSuffix: String
+        let modelID: String?
+        let lastFrameType: String?
+        let lastSequence: Int
+        let httpStatus: Int?
+        let code: String
+
+        var details: String {
+            let frame = lastFrameType.map { "\($0) (seq \(lastSequence))" } ?? "None received"
+            let failure = httpStatus.map { "HTTP \($0), \(code)" } ?? code
+            return """
+                Time \(time.formatted(date: .abbreviated, time: .standard))
+                Run ending in \(runSuffix)
+                Model ID \(modelID ?? "Unavailable")
+                Last frame \(frame)
+                Failure \(failure)
+                """
+        }
+    }
+
     private struct Conversation {
         var chatID = UUID()
         var draft = ""
@@ -35,7 +57,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     private struct ActiveRun {
         let start: NativeAccountRavenStart
+        let agentName: String
+        let modelID: String?
         var sequence = 0
+        var lastFrameType: String?
         var admitted = false
         var attemptedStart = false
         var stopping = false
@@ -49,6 +74,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private(set) var agents: [NativeAccountRavenAgent] = []
     private(set) var selectedAgentID: String?
     private(set) var advertisesAccount = false
+    private(set) var lastFailedRun: FailedRun?
     private var conversations: [String: Conversation] = [:]
     private var activeRun: ActiveRun?
 
@@ -155,6 +181,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         bindingHasClient = client != nil
         advertisesAccount = client != nil
         if !preserve {
+            lastFailedRun = nil
             activeRun = nil
             conversations = [:]
             agents = []
@@ -210,7 +237,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             } else {
                 availability = selectedAgentID == nil ? .noAgent : .unavailable
             }
-            if !isPeerOnline, isRunActive { finish(error: availability.label + ".", restoreIfUnadmitted: true) }
+            if !isPeerOnline, isRunActive {
+                handleRunError(availability == .offline ? "agent_offline" : "agent_unavailable")
+            }
         } catch {
             guard isCurrent(generation), directoryRequest == request else { return }
             if let status = authorizationFailure(error) {
@@ -234,6 +263,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         streamTask?.cancel()
         cancelActions()
         client = nil
+        lastFailedRun = nil
         activeRun = nil
         conversations = [:]
         agents = []
@@ -271,7 +301,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     private func send(_ text: String) {
-        guard let selectedAgentID, let conversation = currentConversation,
+        guard let agent = selectedAgent, let conversation = currentConversation,
               client != nil, isPeerOnline, !isRunActive else { return }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard text.utf8.count <= 16_384 else {
@@ -282,14 +312,15 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             editConversation { $0.error = "The selected model is unavailable. Choose a model to send again." }
             return
         }
-        let start = NativeAccountRavenStart(agentID: selectedAgentID, runID: UUID(), chatID: conversation.chatID,
+        let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: conversation.chatID,
             text: text, modelID: conversation.explicitModelID, sentAt: Int64(now().timeIntervalSince1970 * 1_000))
         editConversation {
             $0.error = nil
             $0.expiredPrompt = nil
             if $0.draft == text { $0.draft = "" }
         }
-        activeRun = ActiveRun(start: start)
+        activeRun = ActiveRun(start: start, agentName: agent.name,
+                              modelID: conversation.explicitModelID ?? agent.defaultModelID)
         startStream(runID: start.runID, initial: start)
     }
 
@@ -310,10 +341,11 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                          generation: UUID, initial: NativeAccountRavenStart?) async {
         var pendingStart = initial
         var interruptions = 0
+        var serverFailure: (status: Int, code: String)?
         while let run = currentRun(runID, generation: generation) {
             let before = now()
             guard before.timeIntervalSince1970 * 1_000 - Double(run.start.sentAt) <= 13 * 60 * 1_000 else {
-                finish(error: "The Raven run expired.", restoreIfUnadmitted: true)
+                handleRunError("run_expired")
                 return
             }
             let start = pendingStart
@@ -332,23 +364,28 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                         throw NativeAccountRavenError.invalidResponse
                     }
                     activeRun?.sequence = event.seq
+                    activeRun?.lastFrameType = event.kind.frameType
                     interruptions = 0
                     apply(event.kind)
                 }
+                serverFailure = nil
             } catch {
                 guard currentRun(runID, generation: generation) != nil else { return }
                 if let status = authorizationFailure(error) {
                     revokePresentation(status)
                     return
                 }
-                if case .server(let status, let code)? = error as? NativeAccountRavenError,
-                   status < 500 || code == "agent_offline" {
-                    handleRunError(code)
+                switch error as? NativeAccountRavenError {
+                case .server(let status, let code) where status < 500 || code == "agent_offline":
+                    handleRunError(code, httpStatus: status)
                     return
-                }
-                if (error as? NativeAccountRavenError) == .invalidResponse {
-                    finish(error: "Cloud returned an invalid Raven stream.", restoreIfUnadmitted: true)
+                case .server(let status, let code):
+                    serverFailure = (status, code)
+                case .invalidResponse:
+                    failRun("Cloud returned an invalid Raven stream.", code: "invalid_response")
                     return
+                case nil:
+                    serverFailure = nil
                 }
             }
             guard currentRun(runID, generation: generation) != nil else { return }
@@ -357,7 +394,11 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             // interruptions count toward the limit, even if Raven is quiet.
             interruptions = now().timeIntervalSince(before) >= 30 ? 0 : interruptions + 1
             guard interruptions <= 5 else {
-                finish(error: "The Raven connection ended. Cloud could not resume this run.", restoreIfUnadmitted: true)
+                if let serverFailure {
+                    handleRunError(serverFailure.code, httpStatus: serverFailure.status)
+                } else {
+                    failRun("The Raven connection ended. Cloud could not resume this run.", code: "connection_ended")
+                }
                 return
             }
             do { try await sleep(.milliseconds(250 * (1 << interruptions))) } catch { return }
@@ -395,35 +436,58 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         case .approvalResult(let id, let allow):
             applyDecision(id, allow: allow, runID: run.start.runID)
         case .finished(let reason):
-            finish(error: reason == .failed ? "Raven couldn't finish the reply." : nil,
-                   stopped: reason == .stopped, restoreIfUnadmitted: reason == .failed)
+            if reason == .failed {
+                failRun("Raven's model run failed on \(run.agentName). Try again, or pick another model.",
+                        code: "run_failed")
+            } else {
+                finish(stopped: reason == .stopped)
+            }
         case .error(let code):
             handleRunError(code)
         }
     }
 
-    private func handleRunError(_ code: String) {
-        switch code {
-        case "start_expired":
-            let prompt = activeRun?.start.text
-            finish(error: "That prompt took too long to reach Raven. Send it again.", restoreIfUnadmitted: true)
-            editConversation {
-                $0.expiredPrompt = prompt
-                if $0.draft.isEmpty, let prompt { $0.draft = prompt }
-            }
-        case "model_unavailable":
-            finish(error: "The selected model is unavailable. Choose a model to send again.", restoreIfUnadmitted: true)
-            reloadDirectory()
-        case "agent_unavailable", "agent_offline":
-            availability = code == "agent_offline" ? .offline : .unavailable
-            finish(error: availability.label + ".", restoreIfUnadmitted: true)
-        case "run_not_found", "run_expired", "run_conflict":
-            finish(error: "Cloud could not resume this Raven run.", restoreIfUnadmitted: true)
-        case "run_busy", "rate_limited":
-            finish(error: "Raven is busy. Try again in a moment.", restoreIfUnadmitted: true)
-        default:
-            finish(error: "Raven couldn't finish the reply.", restoreIfUnadmitted: true)
+    private func handleRunError(_ suppliedCode: String, httpStatus: Int? = nil) {
+        let code = NativeAccountRavenError.safeCode(suppliedCode)
+        let message = switch code {
+        case "start_expired": "That prompt took too long to reach Raven. Send it again."
+        case "model_unavailable": "The selected model is unavailable. Choose a model to send again."
+        case "agent_unavailable": "This Raven node is unavailable. Check that it's linked and online."
+        case "agent_offline": "This Raven node is offline. Try again when it's back online."
+        case "run_busy": "Raven is already replying. Try again when the reply finishes."
+        case "run_failed": "Raven couldn't complete the model run. Try again, or pick another model."
+        case "run_expired": "This Raven run expired. Send your message again."
+        case "reply_too_large": "Raven's reply was too large for Cloud. Try asking for a shorter reply."
+        case "run_not_found": "Cloud no longer has this Raven run. Send your message again."
+        case "run_conflict": "This Raven run changed on Cloud. Send your message again."
+        case "rate_limited": "Raven is busy. Try again in a moment."
+        case "account_raven_disabled": "Account Raven is turned off on this Cloud server."
+        default: "Raven couldn't finish the reply (code: \(code))"
         }
+        if code == "agent_offline" { availability = .offline }
+        if code == "agent_unavailable" { availability = .unavailable }
+        let expiredPrompt = code == "start_expired" ? activeRun?.start.text : nil
+        failRun(message, code: code, httpStatus: httpStatus)
+        if let expiredPrompt { editConversation { $0.expiredPrompt = expiredPrompt } }
+        if code == "model_unavailable" { reloadDirectory() }
+    }
+
+    private func failRun(_ message: String, code: String, httpStatus: Int? = nil) {
+        guard let run = activeRun else { return }
+        lastFailedRun = FailedRun(time: now(), runSuffix: String(run.start.runID.uuidString.suffix(4)),
+            modelID: Self.diagnosticModelID(run.modelID), lastFrameType: run.lastFrameType,
+            lastSequence: run.sequence, httpStatus: httpStatus, code: NativeAccountRavenError.safeCode(code))
+        finish(error: message, restoreDraft: true)
+    }
+
+    // Only copy a catalog model identifier that fits the Cloud contract.
+    private static func diagnosticModelID(_ value: String?) -> String? {
+        guard let value, value.utf8.count <= 200,
+              value.range(of: #"^[a-z0-9][a-z0-9_.-]*(?:[/:][a-z0-9_.-]+){0,2}\z"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil,
+              value.range(of: #"^(?:https?|file|ftp|ssh|wss?|mailto|accounts?|tenants?|workspaces?|projects?|organizations?)[/:]|(?:^|[/:])(?:sk[-_]|org[-_]|acct[-_]|proj[-_]|gh[pousr]_|github_pat_|AIza)"#,
+                          options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
+        return value
     }
 
     private func reloadDirectory() {
@@ -432,7 +496,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         Task { [weak self] in await self?.refreshDirectory(client, generation: generation) }
     }
 
-    private func finish(error: String?, stopped: Bool = false, restoreIfUnadmitted: Bool = false) {
+    private func finish(error: String? = nil, stopped: Bool = false, restoreDraft: Bool = false) {
         guard let run = activeRun else { return }
         activeRun = nil
         streamTask?.cancel()
@@ -440,7 +504,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         cancelActions()
         let approvalPrefix = "approval:" + run.start.runID.uuidString + ":"
         editConversation {
-            if restoreIfUnadmitted, !run.admitted, $0.draft.isEmpty { $0.draft = run.start.text }
+            if restoreDraft, $0.draft.isEmpty { $0.draft = run.start.text }
             $0.error = error
             for index in $0.messages.indices {
                 if $0.messages[index].id == run.replyMessageID {
@@ -458,7 +522,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     func stop() {
         guard let run = activeRun, !run.stopping, let client else { return }
         if !run.attemptedStart {
-            finish(error: nil, stopped: true, restoreIfUnadmitted: true)
+            finish(stopped: true, restoreDraft: true)
             return
         }
         activeRun?.stopping = true
@@ -557,7 +621,7 @@ extension NativeAccountRavenController {
         guard mode == .approval else { return }
         let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: UUID(),
             text: "Review the project's onboarding notes.", modelID: nil, sentAt: 1)
-        activeRun = ActiveRun(start: start, admitted: true)
+        activeRun = ActiveRun(start: start, agentName: agent.name, modelID: agent.defaultModelID, admitted: true)
         editConversation {
             $0.messages = [
                 .init(id: "sample-user", text: start.text, kind: .user),

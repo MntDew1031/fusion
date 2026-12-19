@@ -19,6 +19,12 @@ struct NativeAccountSettingsView: View {
         Binding(get: { serverDraft ?? connection.serverAddress }, set: { serverDraft = $0 })
     }
 
+    private var currentAccountRaven: NativeAccountRavenController? {
+        guard let accountRavenController, connection.connected != nil, accountRavenController.shouldShowInSidebar,
+              accountRavenController.presentationMatches(connection.connected?.credentialKey) else { return nil }
+        return accountRavenController
+    }
+
     var body: some View {
         Form {
             Section("Cloud account") {
@@ -111,12 +117,14 @@ struct NativeAccountSettingsView: View {
             }
 
             if let ravenController,
-               ravenController.isLinked ||
+               ravenController.isLinked || currentAccountRaven?.advertisesAccount == true ||
                 (accountRavenController?.shouldShowInSidebar != true && connection.hostedSession?.advertisesDeviceLinkRaven == true) {
                 NativeLinkedAgentsSettingsView(
                     controller: ravenController,
                     canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true,
-                    accountRavenAvailable: accountRavenController?.shouldShowInSidebar == true
+                    accountRavenAvailable: accountRavenController?.shouldShowInSidebar == true,
+                    showsAccountDiagnostics: currentAccountRaven?.advertisesAccount == true,
+                    lastRavenError: currentAccountRaven?.lastFailedRun
                 )
             }
 
