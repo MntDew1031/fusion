@@ -210,6 +210,7 @@ import XCTest
         return try NativeRuntimeGenerateRequest(
             prompt: "hello",
             provider: provider,
+            apiKey: kind == .anthropic ? "synthetic-prepared-run-key" : nil,
             subscriptionConnectionID: kind.isSubscription ? UUID().uuidString.lowercased() : nil
         )
     }
