@@ -8,8 +8,21 @@ struct NativeDeviceLinkMaterial: Codable, Equatable, Sendable {
     let linkId: String
     let localPublicKey: String
     let peerPublicKey: String
+    let peerIdentity: String?
     let sendKey: Data
     let receiveKey: Data
+
+    init(origin: String, accountBinding: String, linkId: String, localPublicKey: String,
+         peerPublicKey: String, peerIdentity: String? = nil, sendKey: Data, receiveKey: Data) {
+        self.origin = origin
+        self.accountBinding = accountBinding
+        self.linkId = linkId
+        self.localPublicKey = localPublicKey
+        self.peerPublicKey = peerPublicKey
+        self.peerIdentity = peerIdentity
+        self.sendKey = sendKey
+        self.receiveKey = receiveKey
+    }
 }
 
 enum NativeDeviceLinkCrypto {
@@ -86,25 +99,57 @@ enum NativeDeviceLinkCrypto {
     static func hash(_ value: Data) -> Data { Data(SHA256.hash(data: value)) }
 
     static func transcript(mode: String, origin: String, accountBinding: String, offerId: String,
-                           deviceKey: Data, phoneKey: Data, typedFields: [Data] = []) -> Data {
-        framed([domain, mode, origin, accountBinding, offerId].map(utf8)
-               + [deviceKey, phoneKey] + typedFields)
+                           deviceKey: Data, phoneKey: Data, typedFields: [Data] = [],
+                           phoneIdentity: Data? = nil, computerIdentity: Data? = nil) -> Data {
+        var fields = [domain, mode, origin, accountBinding, offerId].map(utf8)
+            + [deviceKey, phoneKey] + typedFields
+        if let phoneIdentity { fields.append(phoneIdentity) }
+        if let computerIdentity { fields += [utf8("computer-identity"), computerIdentity] }
+        return framed(fields)
     }
 
     static func typedCommitment(origin: String, accountBinding: String, offerId: String,
-                                phoneKey: Data, phoneNonce: Data) -> Data {
-        hash(framed([domain, "typed-commit", origin, accountBinding, offerId].map(utf8) + [phoneKey, phoneNonce]))
+                                phoneKey: Data, phoneNonce: Data, phoneIdentity: Data? = nil) -> Data {
+        var fields = [domain, "typed-commit", origin, accountBinding, offerId].map(utf8) + [phoneKey, phoneNonce]
+        if let phoneIdentity { fields.append(phoneIdentity) }
+        return hash(framed(fields))
+    }
+
+    static func identitySharedSecret(identity: Curve25519.KeyAgreement.PrivateKey, peerKey: Data) throws -> Data {
+        let peer: Curve25519.KeyAgreement.PublicKey
+        do { peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerKey) }
+        catch { throw NativeDeviceLinkWireError.invalidIdentity }
+        let agreement: SharedSecret
+        do { agreement = try identity.sharedSecretFromKeyAgreement(with: peer) }
+        catch { throw NativeDeviceLinkWireError.invalidIdentity }
+        guard agreement.withUnsafeBytes({ !$0.allSatisfy({ $0 == 0 }) }) else {
+            throw NativeDeviceLinkWireError.invalidIdentity
+        }
+        return agreement.withUnsafeBytes { Data($0) }
     }
 
     static func root(identity: Curve25519.KeyAgreement.PrivateKey, phoneKey: Data,
-                     transcript: Data, qrSecret: Data?) throws -> SymmetricKey {
+                     transcript: Data, qrSecret: Data?, identityShared: Data? = nil,
+                     computerIdentityShared: Data? = nil) throws -> SymmetricKey {
         let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: phoneKey)
         let agreement = try identity.sharedSecretFromKeyAgreement(with: peer)
         guard agreement.withUnsafeBytes({ !$0.allSatisfy({ $0 == 0 }) }) else {
             throw NativeDeviceLinkWireError.invalidPairing
         }
-        let salt = qrSecret.map { Data(HMAC<SHA256>.authenticationCode(for: transcript, using: SymmetricKey(data: $0))) }
-            ?? hash(transcript)
+        var saltInput = transcript
+        defer {
+            if identityShared != nil || computerIdentityShared != nil {
+                saltInput.resetBytes(in: 0..<saltInput.count)
+            }
+        }
+        for shared in [identityShared, computerIdentityShared].compactMap({ $0 }) {
+            guard shared.count == 32, !shared.allSatisfy({ $0 == 0 }) else {
+                throw NativeDeviceLinkWireError.invalidIdentity
+            }
+            saltInput.append(shared)
+        }
+        let salt = qrSecret.map { Data(HMAC<SHA256>.authenticationCode(for: saltInput, using: SymmetricKey(data: $0))) }
+            ?? hash(saltInput)
         return agreement.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt,
                                                 sharedInfo: framed([domain, "pairing-root"].map(utf8)),
                                                 outputByteCount: 32)
@@ -216,6 +261,7 @@ enum NativeDeviceLinkEnvelope {
 @MainActor final class NativeDeviceLinkPairing {
     struct Display: Equatable, Sendable {
         let qrPayload: String
+        let identityQRPayload: String?
         let code: String
         let offerId: String
         let expiresAt: Int64
@@ -233,10 +279,15 @@ enum NativeDeviceLinkEnvelope {
         let accountBinding: String
         let id: String
         let expiresAt: Int64
+        let key: Curve25519.KeyAgreement.PrivateKey
+
+        var publicKey: String { NativeDeviceLinkCrypto.base64url(key.publicKey.rawRepresentation) }
     }
 
     private struct Comparison {
         let phoneKey: String
+        let phoneIdentity: String?
+        let includesComputerIdentity: Bool
         let transcript: Data
         let root: SymmetricKey
         var localApproved = false
@@ -244,8 +295,8 @@ enum NativeDeviceLinkEnvelope {
     }
 
     private enum State {
-        case offered(qrSecret: Data, code: Data)
-        case committed(code: Data, commitment: Data, deviceNonce: Data)
+        case offered(qrSecret: Data, identityQRSecret: Data?, code: Data)
+        case committed(code: Data, commitment: Data, deviceNonce: Data, includesComputerIdentity: Bool)
         case comparing(code: Data, comparison: Comparison)
 
         var admitted: Bool {
@@ -258,6 +309,7 @@ enum NativeDeviceLinkEnvelope {
 
     private let identity: Curve25519.KeyAgreement.PrivateKey
     private let sample: (Int) throws -> Data
+    private let makeOfferKey: () -> Curve25519.KeyAgreement.PrivateKey
     private var offer: Offer?
     private var state: State?
     private var issuedIDs: Set<String> = []
@@ -269,12 +321,15 @@ enum NativeDeviceLinkEnvelope {
 
     nonisolated static func newIdentity() -> Data { Curve25519.KeyAgreement.PrivateKey().rawRepresentation }
 
-    init(identity: Data, randomBytes: @escaping (Int) throws -> Data = NativeDeviceLinkCrypto.randomBytes) throws {
+    init(identity: Data, randomBytes: @escaping (Int) throws -> Data = NativeDeviceLinkCrypto.randomBytes,
+         makeOfferKey: @escaping () -> Curve25519.KeyAgreement.PrivateKey = { .init() }) throws {
         self.identity = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: identity)
         self.sample = randomBytes
+        self.makeOfferKey = makeOfferKey
     }
 
-    func begin(origin: String, accountBinding: String, offerId: String, expiresAt: Int64, now: Int64) throws -> Display {
+    func begin(origin: String, accountBinding: String, offerId: String, expiresAt: Int64, now: Int64,
+               includeComputerIdentityQR: Bool = false) throws -> Display {
         try NativeDeviceLinkCrypto.validate(origin: origin, accountBinding: accountBinding, offerId: offerId)
         try NativeDeviceLinkWire.requireTimestamp(now)
         try NativeDeviceLinkWire.requireTimestamp(expiresAt)
@@ -285,14 +340,25 @@ enum NativeDeviceLinkEnvelope {
         let qrSecret = try random(16)
         let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
         let code = try Data(random(6).map { alphabet[Int($0 & 31)] })
-        let qr = try JSONSerialization.data(withJSONObject: [
+        let identityQRSecret = includeComputerIdentityQR ? try random(16) : nil
+        guard identityQRSecret != qrSecret else { throw NativeDeviceLinkWireError.invalidPairing }
+        let offer = Offer(origin: origin, accountBinding: accountBinding, id: offerId,
+                          expiresAt: deadline, key: makeOfferKey())
+        let fields: [String: Any] = [
             "version": 1, "mode": "qr", "origin": origin, "offerId": offerId,
-            "devicePublicKey": publicKey, "secret": NativeDeviceLinkCrypto.base64url(qrSecret)
-        ], options: [.sortedKeys, .withoutEscapingSlashes])
+            "devicePublicKey": offer.publicKey, "secret": NativeDeviceLinkCrypto.base64url(qrSecret)
+        ]
+        let qr = try Self.encodeQR(fields)
+        let identityQR = try identityQRSecret.map { secret in
+            var fields = fields
+            fields["secret"] = NativeDeviceLinkCrypto.base64url(secret)
+            fields["computerIdentity"] = computerIdentity
+            return try Self.encodeQR(fields)
+        }
         issuedIDs.insert(offerId)
-        offer = Offer(origin: origin, accountBinding: accountBinding, id: offerId, expiresAt: deadline)
-        state = .offered(qrSecret: qrSecret, code: code)
-        return Display(qrPayload: String(decoding: qr, as: UTF8.self), code: String(decoding: code, as: UTF8.self),
+        self.offer = offer
+        state = .offered(qrSecret: qrSecret, identityQRSecret: identityQRSecret, code: code)
+        return Display(qrPayload: qr, identityQRPayload: identityQR, code: String(decoding: code, as: UTF8.self),
                        offerId: offerId, expiresAt: deadline)
     }
 
@@ -305,27 +371,45 @@ enum NativeDeviceLinkEnvelope {
             let fields = try NativeDeviceLinkWire.parseObject(bytes)
             guard fields["offerId"] as? String == offer.id else { throw NativeDeviceLinkWireError.invalidPairing }
             switch state {
-            case .offered(let qrSecret, let code):
+            case .offered(let qrSecret, let identityQRSecret, let code):
                 if fields["type"] as? String == "qr-phone-proof" {
-                    return try acceptQR(fields, offer: offer, secret: qrSecret)
+                    return try acceptQR(fields, offer: offer, secret: qrSecret, identitySecret: identityQRSecret)
                 }
-                try require(fields, type: "typed-commit", extras: ["commitment"])
+                try require(fields, type: "typed-commit", extras: ["commitment"], optional: ["acceptComputerIdentity"])
                 let commitment = try decodedField("commitment", length: 32, in: fields)
+                let includesComputerIdentity: Bool
+                if let option = fields["acceptComputerIdentity"] {
+                    guard try NativeDeviceLinkWire.boolean(option) else { throw NativeDeviceLinkWireError.invalidPairing }
+                    includesComputerIdentity = true
+                } else {
+                    includesComputerIdentity = false
+                }
                 let deviceNonce = try random(32)
-                self.state = .committed(code: code, commitment: commitment, deviceNonce: deviceNonce)
-                return try .send(frame: encode(type: "typed-frozen-key", offer: offer, fields: [
-                    "devicePublicKey": publicKey, "deviceNonce": NativeDeviceLinkCrypto.base64url(deviceNonce)
-                ]))
-            case .committed(let code, let commitment, let deviceNonce):
-                try require(fields, type: "typed-reveal", extras: ["phonePublicKey", "nonce"])
+                self.state = .committed(code: code, commitment: commitment, deviceNonce: deviceNonce,
+                                        includesComputerIdentity: includesComputerIdentity)
+                var reply = ["devicePublicKey": offer.publicKey, "deviceNonce": NativeDeviceLinkCrypto.base64url(deviceNonce)]
+                if includesComputerIdentity { reply["computerIdentity"] = computerIdentity }
+                return try .send(frame: encode(type: "typed-frozen-key", offer: offer, fields: reply))
+            case .committed(let code, let commitment, let deviceNonce, let includesComputerIdentity):
+                try require(fields, type: "typed-reveal", extras: ["phonePublicKey", "nonce"], optional: ["phoneIdentity"])
                 let peer = try decodedField("phonePublicKey", length: 32, in: fields)
                 let nonce = try decodedField("nonce", length: 32, in: fields)
+                let phoneIdentity = try optionalIdentity(in: fields)
                 let actual = NativeDeviceLinkCrypto.typedCommitment(origin: offer.origin,
-                    accountBinding: offer.accountBinding, offerId: offer.id, phoneKey: peer, phoneNonce: nonce)
-                guard commitment == actual else { throw NativeDeviceLinkWireError.invalidPairing }
-                let transcript = transcript(offer, mode: "typed", phoneKey: peer, typedFields: [nonce, commitment, deviceNonce])
-                let root = try NativeDeviceLinkCrypto.root(identity: identity, phoneKey: peer, transcript: transcript, qrSecret: nil)
-                let comparison = Comparison(phoneKey: NativeDeviceLinkCrypto.base64url(peer), transcript: transcript, root: root)
+                    accountBinding: offer.accountBinding, offerId: offer.id, phoneKey: peer,
+                    phoneNonce: nonce, phoneIdentity: phoneIdentity?.bytes)
+                guard commitment == actual else {
+                    throw phoneIdentity != nil ? NativeDeviceLinkWireError.invalidIdentity : NativeDeviceLinkWireError.invalidPairing
+                }
+                let transcript = transcript(offer, mode: "typed", phoneKey: peer,
+                                            typedFields: [nonce, commitment, deviceNonce],
+                                            phoneIdentity: phoneIdentity?.bytes, includesComputerIdentity: includesComputerIdentity)
+                let root = try pairingRoot(offer, phoneKey: peer, transcript: transcript, qrSecret: nil,
+                                           phoneIdentity: phoneIdentity?.bytes, includesComputerIdentity: includesComputerIdentity)
+                let comparison = Comparison(phoneKey: NativeDeviceLinkCrypto.base64url(peer),
+                                            phoneIdentity: phoneIdentity?.text,
+                                            includesComputerIdentity: includesComputerIdentity,
+                                            transcript: transcript, root: root)
                 self.state = .comparing(code: code, comparison: comparison)
                 return .words(NativeDeviceLinkCrypto.comparisonWords(transcript))
             case .comparing(let code, var comparison):
@@ -340,7 +424,14 @@ enum NativeDeviceLinkEnvelope {
                 }
                 guard !comparison.phoneApproved else { throw NativeDeviceLinkWireError.invalidPairing }
                 try require(fields, type: "typed-phone-approval", extras: ["nonce", "ciphertext", "tag"])
-                let receivedCode = try openApproval(fields, comparison: comparison)
+                let receivedCode: Data
+                do {
+                    receivedCode = try openApproval(fields, comparison: comparison)
+                } catch {
+                    throw comparison.phoneIdentity != nil || comparison.includesComputerIdentity
+                        ? NativeDeviceLinkWireError.invalidIdentity
+                        : NativeDeviceLinkWireError.invalidPairing
+                }
                 guard NativeDeviceLinkCrypto.equalCode(receivedCode, code, root: comparison.root) else {
                     throw NativeDeviceLinkWireError.invalidPairing
                 }
@@ -348,6 +439,9 @@ enum NativeDeviceLinkEnvelope {
                 self.state = .comparing(code: code, comparison: comparison)
                 return try completeComparison(comparison, offer: offer)
             }
+        } catch NativeDeviceLinkWireError.invalidIdentity {
+            fail()
+            throw NativeDeviceLinkWireError.invalidIdentity
         } catch {
             fail()
             throw NativeDeviceLinkWireError.invalidPairing
@@ -363,6 +457,9 @@ enum NativeDeviceLinkEnvelope {
         state = .comparing(code: code, comparison: comparison)
         do {
             return try completeComparison(comparison, offer: offer)
+        } catch NativeDeviceLinkWireError.invalidIdentity {
+            fail()
+            throw NativeDeviceLinkWireError.invalidIdentity
         } catch {
             fail()
             throw NativeDeviceLinkWireError.invalidPairing
@@ -391,19 +488,59 @@ enum NativeDeviceLinkEnvelope {
         failureCount = 0
     }
 
-    private var publicKey: String { NativeDeviceLinkCrypto.base64url(identity.publicKey.rawRepresentation) }
+    private var computerIdentity: String { NativeDeviceLinkCrypto.base64url(identity.publicKey.rawRepresentation) }
 
-    private func acceptQR(_ fields: [String: Any], offer: Offer, secret: Data) throws -> Step {
-        try require(fields, type: "qr-phone-proof", extras: ["phonePublicKey", "mac"])
+    private static func encodeQR(_ fields: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func acceptQR(_ fields: [String: Any], offer: Offer, secret: Data, identitySecret: Data?) throws -> Step {
+        try require(fields, type: "qr-phone-proof", extras: ["phonePublicKey", "mac"],
+                    optional: ["phoneIdentity", "computerIdentity"])
         let peer = try decodedField("phonePublicKey", length: 32, in: fields)
         let mac = try decodedField("mac", length: 32, in: fields)
-        let transcript = transcript(offer, mode: "qr", phoneKey: peer)
-        let root = try NativeDeviceLinkCrypto.root(identity: identity, phoneKey: peer, transcript: transcript, qrSecret: secret)
+        let phoneIdentity = try optionalIdentity(in: fields)
+        let includesComputerIdentity = fields["computerIdentity"] != nil
+        let selectedSecret: Data
+        if includesComputerIdentity {
+            guard fields["computerIdentity"] as? String == computerIdentity, let identitySecret else {
+                throw NativeDeviceLinkWireError.invalidIdentity
+            }
+            selectedSecret = identitySecret
+        } else {
+            selectedSecret = secret
+        }
+        let transcript = transcript(offer, mode: "qr", phoneKey: peer,
+                                    phoneIdentity: phoneIdentity?.bytes, includesComputerIdentity: includesComputerIdentity)
+        let root = try pairingRoot(offer, phoneKey: peer, transcript: transcript, qrSecret: selectedSecret,
+                                   phoneIdentity: phoneIdentity?.bytes, includesComputerIdentity: includesComputerIdentity)
         guard NativeDeviceLinkCrypto.verify(mac, root: root, transcript: transcript, role: "qr-phone-confirmation") else {
-            throw NativeDeviceLinkWireError.invalidPairing
+            throw phoneIdentity != nil || includesComputerIdentity
+                ? NativeDeviceLinkWireError.invalidIdentity : NativeDeviceLinkWireError.invalidPairing
         }
         return try complete(offer: offer, comparison: Comparison(phoneKey: NativeDeviceLinkCrypto.base64url(peer),
+                            phoneIdentity: phoneIdentity?.text, includesComputerIdentity: includesComputerIdentity,
                             transcript: transcript, root: root), proofType: "qr-device-proof", role: "qr-device-confirmation")
+    }
+
+    private func pairingRoot(_ offer: Offer, phoneKey: Data, transcript: Data, qrSecret: Data?,
+                             phoneIdentity: Data?, includesComputerIdentity: Bool) throws -> SymmetricKey {
+        var phoneShared: Data?
+        var computerShared: Data?
+        defer {
+            if let count = phoneShared?.count { phoneShared?.resetBytes(in: 0..<count) }
+            if let count = computerShared?.count { computerShared?.resetBytes(in: 0..<count) }
+        }
+        phoneShared = try phoneIdentity.map {
+            try NativeDeviceLinkCrypto.identitySharedSecret(identity: offer.key, peerKey: $0)
+        }
+        if includesComputerIdentity {
+            computerShared = try NativeDeviceLinkCrypto.identitySharedSecret(identity: identity, peerKey: phoneKey)
+        }
+        return try NativeDeviceLinkCrypto.root(identity: offer.key, phoneKey: phoneKey, transcript: transcript,
+                                              qrSecret: qrSecret, identityShared: phoneShared,
+                                              computerIdentityShared: computerShared)
     }
 
     private func openApproval(_ fields: [String: Any], comparison: Comparison) throws -> Data {
@@ -433,16 +570,19 @@ enum NativeDeviceLinkEnvelope {
             return key.withUnsafeBytes { Data($0) }
         }
         let material = NativeDeviceLinkMaterial(origin: offer.origin, accountBinding: offer.accountBinding,
-                                               linkId: offer.id, localPublicKey: publicKey, peerPublicKey: comparison.phoneKey,
+                                               linkId: offer.id, localPublicKey: offer.publicKey, peerPublicKey: comparison.phoneKey,
+                                               peerIdentity: comparison.phoneIdentity,
                                                sendKey: keyBytes("device-to-phone"), receiveKey: keyBytes("phone-to-device"))
         clear()
         return .completed(frame: frame, material: material)
     }
 
-    private func transcript(_ offer: Offer, mode: String, phoneKey: Data, typedFields: [Data] = []) -> Data {
+    private func transcript(_ offer: Offer, mode: String, phoneKey: Data, typedFields: [Data] = [],
+                            phoneIdentity: Data? = nil, includesComputerIdentity: Bool) -> Data {
         NativeDeviceLinkCrypto.transcript(mode: mode, origin: offer.origin, accountBinding: offer.accountBinding,
-                                         offerId: offer.id, deviceKey: identity.publicKey.rawRepresentation,
-                                         phoneKey: phoneKey, typedFields: typedFields)
+                                         offerId: offer.id, deviceKey: offer.key.publicKey.rawRepresentation,
+                                         phoneKey: phoneKey, typedFields: typedFields, phoneIdentity: phoneIdentity,
+                                         computerIdentity: includesComputerIdentity ? identity.publicKey.rawRepresentation : nil)
     }
 
     private func encode(type: String, offer: Offer, fields: [String: String]) throws -> String {
@@ -452,9 +592,22 @@ enum NativeDeviceLinkEnvelope {
         return try NativeDeviceLinkCrypto.base64url(JSONSerialization.data(withJSONObject: message, options: [.sortedKeys]))
     }
 
-    private func require(_ fields: [String: Any], type: String, extras: Set<String>) throws {
-        try NativeDeviceLinkWire.requireKeys(fields, extras.union(["type", "offerId"]))
-        guard fields["type"] as? String == type else { throw NativeDeviceLinkWireError.invalidPairing }
+    private func require(_ fields: [String: Any], type: String, extras: Set<String>, optional: Set<String> = []) throws {
+        let required = extras.union(["type", "offerId"])
+        let present = Set(fields.keys)
+        guard required.isSubset(of: present), present.isSubset(of: required.union(optional)),
+              fields["type"] as? String == type else {
+            throw NativeDeviceLinkWireError.invalidPairing
+        }
+    }
+
+    private func optionalIdentity(in fields: [String: Any]) throws -> (text: String, bytes: Data)? {
+        guard let raw = fields["phoneIdentity"] else { return nil }
+        guard let text = raw as? String,
+              let bytes = try? NativeDeviceLinkCrypto.decodeBase64url(text, expectedLength: 32) else {
+            throw NativeDeviceLinkWireError.invalidIdentity
+        }
+        return (text, bytes)
     }
 
     private func decodedField(_ field: String, length: Int, in fields: [String: Any]) throws -> Data {

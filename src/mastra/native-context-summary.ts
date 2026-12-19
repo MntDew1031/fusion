@@ -1,7 +1,7 @@
 import type { NativeTurnOutputBudget } from "./native-turn-output-budget";
 import { RequestContext } from "@mastra/core/request-context";
 import { combineReportedTokenUsage, reportedNativeTokenUsage } from "./native-token-usage";
-import { providerConfigSchema, type ProviderConfig } from "../lib/provider-config";
+import { nativeProviderConfigSchema, type NativeProviderConfig } from "./native-provider-config";
 import { nativeContextSummaryAgent } from "./agents/native-context-summary-agent";
 import { accountSerializedProviderBody, nativeWireEstimateRatio, type ContextBudgetPolicy } from "./native-context-budget";
 import { contextSummaryPolicy, type ContextSummarize, type ContextSummaryCharge } from "./native-context-coordinator";
@@ -13,7 +13,7 @@ import type { NativeProviderMessagePreparation } from "./native-provider-message
  * LiteLLM summary routes whose output budget must contain replacement memory.
  * @ai-sdk/openai-compatible derives the provider-options namespace from the
  * portion of its configured provider name before the first dot. */
-export function qwenChatReasoningProviderOptions(provider: ProviderConfig, internalSummary = false) {
+export function qwenChatReasoningProviderOptions(provider: NativeProviderConfig, internalSummary = false) {
   if (provider.kind !== "litellm" || (provider.modelId !== "SP-qwen3.8:27b"
     && !(internalSummary && provider.modelId === "SP-qwen4:35b"))) return undefined;
   const providerOptionKey = provider.providerId.split(".", 1)[0].trim();
@@ -25,7 +25,7 @@ export function qwenChatReasoningProviderOptions(provider: ProviderConfig, inter
 
 /** Trusted, request-scoped provider settings for tool-free internal summaries.
  * The wire carries only the semantic profile; vendor transport details stay here. */
-export function nativeContextSummaryModelProfile(provider: ProviderConfig, requestedMaxOutputTokens: number) {
+export function nativeContextSummaryModelProfile(provider: NativeProviderConfig, requestedMaxOutputTokens: number) {
   // All four local kinds, including custom, must pass the native private-route
   // endpoint validator before dispatch. The bundled compatible adapter maps
   // reasoningEffort to reasoning_effort; llama.cpp also supports template flags.
@@ -49,10 +49,10 @@ import type { NativeModelRouteDiagnostic, NativeNetworkRoute } from "./native-aw
 
 /** Pin the same connection/model once; no provider resolution or fallback during
  * compaction. The callback only accounts summary bodies, never calls a coordinator. */
-export function createNativeContextSummarizer(config: ProviderConfig, policy: ContextBudgetPolicy,
+export function createNativeContextSummarizer(config: NativeProviderConfig, policy: ContextBudgetPolicy,
   turnBudget?: NativeTurnOutputBudget, networkRoute?: NativeNetworkRoute,
   reportRoute?: (decision: NativeModelRouteDiagnostic) => Promise<void>): ContextSummarize {
-  const provider = Object.freeze(providerConfigSchema.parse(config));
+  const provider = Object.freeze(nativeProviderConfigSchema.parse(config));
   const ratio = nativeWireEstimateRatio(provider);
   const budget = contextSummaryPolicy(policy);
   return async (input, signal, reportUsage) => {
@@ -62,7 +62,7 @@ export function createNativeContextSummarizer(config: ProviderConfig, policy: Co
       if (!accountSerializedProviderBody(body, budget, ratio).isAdmitted) throw new NativeContextError("context-exceeded");
       return JSON.parse(body).messages;
     };
-    const context = new RequestContext<{ "provider-config": ProviderConfig;
+    const context = new RequestContext<{ "provider-config": NativeProviderConfig;
       "native-network-route"?: NativeNetworkRoute;
       "native-route-diagnostic"?: (decision: NativeModelRouteDiagnostic) => Promise<void>;
       "native-provider-message-preparation": NativeProviderMessagePreparation;

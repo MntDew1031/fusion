@@ -546,6 +546,7 @@ final class WorkspaceStore {
     let browsers: WorkspaceBrowserStore
     let browserTransferReviews = NativeBrowserTransferReviewStore()
     var isRavenSelected = false
+    private(set) var isPairedRavenSelected = false
     var destination: NavigationDestination = .chat {
         didSet { if destination != oldValue {
             chatModelChooserRequest = nil
@@ -4251,7 +4252,8 @@ final class WorkspaceStore {
         }
     }
 
-    func selectRaven() {
+    func selectRaven(paired: Bool = false) {
+        isPairedRavenSelected = paired
         isRavenSelected = true
     }
 

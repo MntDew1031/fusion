@@ -29,8 +29,9 @@ struct FusionMacApp: App {
     @State private var subscriptionStartup = NativeSubscriptionStartupRestorer()
     @State private var settingsRouter = NativeSettingsWorkspaceRouter()
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
-    @State private var linkedPhones = NativeDeviceLinkHost(localSuppression: .standard)
+    @State private var linkedPhones = NativeDeviceLinkHost(localSuppression: .standard, names: .application())
     @State private var ravenController = NativeRavenController()
+    @State private var accountRavenController = NativeAccountRavenController()
     @State private var linkedPhonesBinding = NativeDeviceLinkAppBinding()
 
     private var linkedPhoneModels: NativeDeviceLinkModelCatalogSource {
@@ -50,6 +51,15 @@ struct FusionMacApp: App {
     @State private var agentWorkerStopID: UUID?
     @State private var updates = NativeUpdateController.shared
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
+
+    private var workspaceColorScheme: ColorScheme? {
+#if FUSION_VISUAL_QA_PROFILE
+        if let captureAppearance = Native79EVisualEvidence.captureAppearance {
+            return captureAppearance.colorScheme
+        }
+#endif
+        return appearance.colorScheme
+    }
 
     var body: some Scene {
         WindowGroup("Fusion", id: "workspace", for: UUID.self) { sceneID in
@@ -108,6 +118,7 @@ struct FusionMacApp: App {
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
             .environment(linkedPhones)
             .environment(ravenController)
+            .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection))
             .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                 deviceServices: deviceServices, connection: connection, router: settingsRouter,
                 quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
@@ -188,7 +199,7 @@ struct FusionMacApp: App {
                 }
             }
 #endif
-            .preferredColorScheme(appearance.colorScheme)
+            .preferredColorScheme(workspaceColorScheme)
             .tint(Spectrum.accent)
         }
         .defaultSize(width: 1240, height: 820)
@@ -216,6 +227,7 @@ struct FusionMacApp: App {
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
                 .environment(linkedPhones)
                 .environment(ravenController)
+                .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection))
                 .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                     deviceServices: deviceServices, connection: connection, router: settingsRouter,
                     quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,

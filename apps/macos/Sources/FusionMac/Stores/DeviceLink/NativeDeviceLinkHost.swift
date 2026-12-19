@@ -59,15 +59,10 @@ final class NativeDeviceLinkHost {
         let name: String
         let isAllowed: Bool
     }
-    struct Phone: Identifiable, Equatable {
-        let id: String
-        let name: String
-        let linkedAt: Date
-        let status: String?
-    }
     struct PairingPresentation: Identifiable, Equatable {
         let id: String
         var qrPayload: String?
+        var identityQRPayload: String? = nil
         var code: String?
         var expiresAt: Date?
         var words: [String] = []
@@ -136,10 +131,28 @@ final class NativeDeviceLinkHost {
 
     typealias StartRun = @MainActor (NativePhoneRunRequest, @escaping @MainActor () -> Bool) async throws -> NativePhoneRunHandle
 
+    private struct DeviceIdentityKey: Hashable {
+        let origin: String
+        let accountBinding: String
+        let identity: String
+        let owner: LocalProfileID?
+    }
+
+    private struct Replacement: Codable {
+        let id: String
+        let origin: String
+        let account: String
+        let owner: LocalProfileID?
+        let peerKey: String
+        var cancelled = false
+    }
+
     private struct Link: Codable {
         let material: NativeDeviceLinkMaterial
         var session: UUID
-        let date: Date
+        var date: Date
+        var lastSeen: Date?
+        var replacement: Replacement?
         var localOwner: LocalProfileID?
         var attachmentPinned: Bool?
         var quarantined: Bool?
@@ -150,10 +163,65 @@ final class NativeDeviceLinkHost {
         var sendCounter: UInt64 = 1
         var receiveCounter: UInt64 = 1
         var supportsModels: Bool?
+        var lastComputerNameDigest: Data?
         var receivedDigests: [Data] = []
         var outbox: [String] = []
         var admittedRuns: Set<String> = []
         var threads: [String: UUID] = [:]
+
+        var outboxHasCapacity: Bool {
+            outbox.count < 64 && outbox.reduce(0, { $0 + $1.utf8.count }) < 400_000
+        }
+
+        init(material: NativeDeviceLinkMaterial, session: UUID, date: Date, lastSeen: Date? = nil,
+             localOwner: LocalProfileID? = nil, attachmentPinned: Bool? = nil, quarantined: Bool? = nil,
+             name: String = "Phone", confirmed: Bool = false, proof: String? = nil, proofSent: Bool = false,
+             sendCounter: UInt64 = 1, receiveCounter: UInt64 = 1, supportsModels: Bool? = nil,
+             receivedDigests: [Data] = [], outbox: [String] = [], admittedRuns: Set<String> = [],
+             threads: [String: UUID] = [:]) {
+            self.material = material
+            self.session = session
+            self.date = date
+            self.lastSeen = lastSeen
+            self.localOwner = localOwner
+            self.attachmentPinned = attachmentPinned
+            self.quarantined = quarantined
+            self.name = name
+            self.confirmed = confirmed
+            self.proof = proof
+            self.proofSent = proofSent
+            self.sendCounter = sendCounter
+            self.receiveCounter = receiveCounter
+            self.supportsModels = supportsModels
+            self.receivedDigests = receivedDigests
+            self.outbox = outbox
+            self.admittedRuns = admittedRuns
+            self.threads = threads
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            material = try c.decode(NativeDeviceLinkMaterial.self, forKey: .material)
+            session = try c.decode(UUID.self, forKey: .session)
+            date = try c.decode(Date.self, forKey: .date)
+            lastSeen = try c.decodeIfPresent(Date.self, forKey: .lastSeen)
+            replacement = try c.decodeIfPresent(Replacement.self, forKey: .replacement)
+            localOwner = try c.decodeIfPresent(LocalProfileID.self, forKey: .localOwner)
+            attachmentPinned = try c.decodeIfPresent(Bool.self, forKey: .attachmentPinned)
+            quarantined = try c.decodeIfPresent(Bool.self, forKey: .quarantined)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Phone"
+            confirmed = try c.decodeIfPresent(Bool.self, forKey: .confirmed) ?? false
+            proof = try c.decodeIfPresent(String.self, forKey: .proof)
+            proofSent = try c.decodeIfPresent(Bool.self, forKey: .proofSent) ?? false
+            sendCounter = try c.decodeIfPresent(UInt64.self, forKey: .sendCounter) ?? 1
+            receiveCounter = try c.decodeIfPresent(UInt64.self, forKey: .receiveCounter) ?? 1
+            supportsModels = try c.decodeIfPresent(Bool.self, forKey: .supportsModels)
+            lastComputerNameDigest = try c.decodeIfPresent(Data.self, forKey: .lastComputerNameDigest)
+            receivedDigests = try c.decodeIfPresent([Data].self, forKey: .receivedDigests) ?? []
+            outbox = try c.decodeIfPresent([String].self, forKey: .outbox) ?? []
+            admittedRuns = try c.decodeIfPresent(Set<String>.self, forKey: .admittedRuns) ?? []
+            threads = try c.decodeIfPresent([String: UUID].self, forKey: .threads) ?? [:]
+        }
     }
     private struct IssuedOffer: Codable {
         let account: String
@@ -188,6 +256,37 @@ final class NativeDeviceLinkHost {
         var revocations: [Revocation] = []
         var approvals: [Approval] = []
         var issuedOffers: [String: IssuedOffer]?
+
+        init(identity: Data, signingIdentity: Data? = nil, owner: LocalProfileID? = nil,
+             enabled: Bool = false, ceiling: NativeDeviceLinkMode = .askForApproval,
+             projects: Set<String> = [], links: [String: Link] = [:],
+             revocations: [Revocation] = [], approvals: [Approval] = [],
+             issuedOffers: [String: IssuedOffer]? = nil) {
+            self.identity = identity
+            self.signingIdentity = signingIdentity
+            self.owner = owner
+            self.enabled = enabled
+            self.ceiling = ceiling
+            self.projects = projects
+            self.links = links
+            self.revocations = revocations
+            self.approvals = approvals
+            self.issuedOffers = issuedOffers
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            identity = try c.decode(Data.self, forKey: .identity)
+            signingIdentity = try c.decodeIfPresent(Data.self, forKey: .signingIdentity)
+            owner = try c.decodeIfPresent(LocalProfileID.self, forKey: .owner)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            ceiling = try c.decodeIfPresent(NativeDeviceLinkMode.self, forKey: .ceiling) ?? .askForApproval
+            projects = try c.decodeIfPresent(Set<String>.self, forKey: .projects) ?? []
+            links = try c.decodeIfPresent([String: Link].self, forKey: .links) ?? [:]
+            revocations = try c.decodeIfPresent([Revocation].self, forKey: .revocations) ?? []
+            approvals = try c.decodeIfPresent([Approval].self, forKey: .approvals) ?? []
+            issuedOffers = try c.decodeIfPresent([String: IssuedOffer].self, forKey: .issuedOffers)
+        }
     }
     private struct RunKey: Hashable {
         let linkID: String
@@ -227,6 +326,8 @@ final class NativeDeviceLinkHost {
     private(set) var availableProjects: [ProjectChoice] = []
     private(set) var phones: [Phone] = []
     private(set) var pairingState = PairingState.idle
+    private(set) var relinkNotice: String?
+    @ObservationIgnored private var relinkNoticeTask: Task<Void, Never>?
     var pairing: PairingPresentation? {
         switch pairingState {
         case .offer(let presentation), .comparing(let presentation): presentation
@@ -240,13 +341,19 @@ final class NativeDeviceLinkHost {
 
     @ObservationIgnored private let storage: any NativeDeviceLinkSecretStorage
     @ObservationIgnored private let localSuppression: UserDefaults?
+    @ObservationIgnored private let names: NativeDeviceLinkNames?
     @ObservationIgnored private let now: () -> Int64
     @ObservationIgnored private let sleep: (Duration) async throws -> Void
+    @ObservationIgnored private let unitRandom: @Sendable () -> Double
+    @ObservationIgnored private var streamBackoff: NativeDeviceLinkReconnectBackoff
     @ObservationIgnored private var state: State?
     @ObservationIgnored private var persisted: Data?
     @ObservationIgnored private var secureStateLost = false
     @ObservationIgnored private var ceremony: NativeDeviceLinkPairing?
     @ObservationIgnored private weak var connection: NativeConnectionStore?
+    #if FUSION_VISUAL_QA_PROFILE || DEBUG
+    @ObservationIgnored private var isPreview = false
+    #endif
     @ObservationIgnored private var isFixture = false
     @ObservationIgnored private var profileID: LocalProfileID?
     @ObservationIgnored private var grantID: UUID?
@@ -259,6 +366,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var streamID = UUID()
     @ObservationIgnored private var offering: Task<Void, Never>?
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var replacement: Replacement?
     @ObservationIgnored private var ceremonyRequested = false
     @ObservationIgnored private var pairingRequest = UUID()
     @ObservationIgnored private var activePairingOffer: (id: String, expiresAt: Int64)?
@@ -280,13 +388,18 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var enableRequest = UUID()
 
     init(storage: any NativeDeviceLinkSecretStorage = KeychainNativeDeviceLinkSecretStorage(),
-         localSuppression: UserDefaults? = nil,
+         localSuppression: UserDefaults? = nil, names: NativeDeviceLinkNames? = nil,
          now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000) },
-         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         sleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         unitRandom: @escaping @Sendable () -> Double = { Double.random(in: 0...1) }) {
         self.storage = storage
         self.localSuppression = localSuppression
+        self.names = names
         self.now = now
         self.sleep = sleep
+        self.unitRandom = unitRandom
+        self.streamBackoff = NativeDeviceLinkReconnectBackoff(unitRandom: unitRandom)
+        names?.onChange = { [weak self] in self?.verifiedLinks.forEach { self?.publishComputerName($0) } }
     }
 
     func bind(connection: NativeConnectionStore, profileID: LocalProfileID?,
@@ -382,6 +495,7 @@ final class NativeDeviceLinkHost {
         if !enabled {
             isEnabling = false
             suppressResume()
+            cancelPairing()
             try? change { $0.enabled = false }
             isEnabled = false
             suspendConnection(deliveringStoppedRuns: true)
@@ -459,6 +573,10 @@ final class NativeDeviceLinkHost {
         try? change { $0.links[id]?.name = cleaned }
     }
 
+    func forgetPhone(_ id: String) {
+        unlink(id)
+    }
+
     func unlink(_ id: String) {
         guard let link = state?.links[id], link.confirmed, isPresented(link) else { return }
         removeLink(id, notifyRelay: true)
@@ -466,10 +584,59 @@ final class NativeDeviceLinkHost {
 
     func beginPairing() {
         guard isEnabled, ceremony != nil else { return }
+        dismissRelinkNotice()
         cancelPairing()
         ceremony?.resetFailures()
         retriedOfferAfterReconnect = false
         beginOfferPreparation()
+    }
+
+    func canPairAgain(_ phoneID: String) -> Bool {
+        #if FUSION_VISUAL_QA_PROFILE || DEBUG
+        if isPreview, isEnabled, let phone = phones.first(where: { $0.id == phoneID }) {
+            return phone.connectionStatus == .needsPairing ||
+                (phone.connectionStatus == .offline &&
+                 Double(now()) / 1_000 - (phone.lastSeenAt ?? phone.linkedAt).timeIntervalSince1970 > 86_400)
+        }
+        #endif
+        guard authorizationIsCurrent(), let relay, let link = state?.links[phoneID],
+              link.confirmed, isPresented(link), hasScope(link, over: relay),
+              let phone = phones.first(where: { $0.id == phoneID }) else { return false }
+        return phone.connectionStatus == .needsPairing ||
+            (phone.connectionStatus == .offline &&
+             Double(now()) / 1_000 - (link.lastSeen ?? link.date).timeIntervalSince1970 > 86_400)
+    }
+
+    @discardableResult
+    func beginPairing(replacing phoneID: String) -> Bool {
+        guard canPairAgain(phoneID), let link = state?.links[phoneID], ceremony != nil else { return false }
+        beginPairing()
+        guard isEnabled, ceremonyRequested else { return false }
+        replacement = Replacement(id: phoneID, origin: link.material.origin,
+                                  account: link.material.accountBinding,
+                                  owner: link.localOwner ?? state?.owner, peerKey: link.material.peerPublicKey)
+        return true
+    }
+
+    /// A sheet retry retains the selected phone; a fresh generic invitation does not.
+    func restartPairing() {
+        let target = replacement
+        if let target, let state, !replacementIsCurrent(target, in: state) {
+            cancelPairing()
+            pairingState = .failed(.verification)
+            return
+        }
+        beginPairing()
+        if isEnabled, ceremonyRequested { replacement = target }
+    }
+
+    private func replacementIsCurrent(_ target: Replacement, in record: State) -> Bool {
+        guard !target.cancelled, let old = record.links[target.id], old.confirmed,
+              old.material.origin == target.origin, old.material.accountBinding == target.account,
+              old.material.peerPublicKey == target.peerKey,
+              (old.localOwner ?? record.owner) == target.owner,
+              let relay, authorizationIsCurrent(), hasScope(old, over: relay) else { return false }
+        return true
     }
 
     private func beginOfferPreparation() {
@@ -486,7 +653,25 @@ final class NativeDeviceLinkHost {
         if connected { offer() }
     }
 
-    func cancelPairing() { endPairing(as: .idle) }
+    func cancelPairing() {
+        // Cancellation must survive a late relay confirmation and process restart.
+        let pending = (state?.links ?? [:]).filter {
+            !$0.value.confirmed && $0.value.replacement != nil && isPresented($0.value)
+        }
+        if !pending.isEmpty {
+            // Deny first in independent local storage: a failed protected-store
+            // transaction must never turn Cancel into a recoverable pairing.
+            retainLinkDigests(Set(pending.keys.map(suppressionDigest)), in: Self.cancelledReplacementsKey)
+            try? change { record in
+                for (id, _) in pending {
+                    record.links[id]?.replacement?.cancelled = true
+                }
+            }
+        }
+        replacement = nil
+        endPairing(as: .idle)
+        for (id, _) in pending { retirePairingOffer(id) }
+    }
 
     func cancelOtherPairingAttempts() {
         guard pairingState == .failed(.limit), let relay else { return }
@@ -498,7 +683,7 @@ final class NativeDeviceLinkHost {
             !link.confirmed && link.session == relay.binding.sessionID && hasScope(link, over: relay)
         }.map(\.key)
         for id in Set(owned + provisional) { retirePairingOffer(id) }
-        if !owned.isEmpty || !provisional.isEmpty { beginPairing() }
+        if !owned.isEmpty || !provisional.isEmpty { restartPairing() }
     }
 
     private func endPairing(as next: PairingState) {
@@ -554,6 +739,11 @@ final class NativeDeviceLinkHost {
     private static let suppressedLinksKey = "deviceLink.unlinkTombstones"
     private static let revokedLinksKey = "deviceLink.revokedTombstones"
     private static let quarantinedLinksKey = "deviceLink.suppressedLinkDigests"
+    private static let cancelledReplacementsKey = "deviceLink.cancelledReplacementDigests"
+
+    private func replacementWasCancelled(_ id: String) -> Bool {
+        localSuppression?.stringArray(forKey: Self.cancelledReplacementsKey)?.contains(suppressionDigest(id)) == true
+    }
 
     // These ordinary local preferences only deny access. They contain no
     // keys, counters, routing identifiers or queued messages.
@@ -599,12 +789,17 @@ final class NativeDeviceLinkHost {
         // Older builds used this marker for both unlink and uncertain vault
         // writes. Without a reliable reason, preserve and quarantine the row.
         let quarantined = Set(localSuppression?.stringArray(forKey: Self.quarantinedLinksKey) ?? [])
+        let cancelled = Set(localSuppression?.stringArray(forKey: Self.cancelledReplacementsKey) ?? [])
         let disabled = localSuppression?.bool(forKey: Self.suppressResumeKey) == true
-        if disabled || !unlinked.isEmpty || !revoked.isEmpty || !quarantined.isEmpty || !state.approvals.isEmpty {
+        let hasDuplicates = !Self.duplicateLinkMerges(in: state).isEmpty
+        if disabled || !unlinked.isEmpty || !revoked.isEmpty || !quarantined.isEmpty || !cancelled.isEmpty || !state.approvals.isEmpty || hasDuplicates {
             try change { record in
                 if disabled { record.enabled = false }
                 for (id, link) in state.links {
                     let digest = suppressionDigest(id)
+                    if cancelled.contains(digest), !link.confirmed, link.replacement != nil {
+                        record.links[id]?.replacement?.cancelled = true
+                    }
                     if unlinked.contains(digest) || revoked.contains(digest) {
                         record.links.removeValue(forKey: id)
                         if unlinked.contains(digest), !revoked.contains(digest),
@@ -616,11 +811,13 @@ final class NativeDeviceLinkHost {
                         record.links[id]?.quarantined = true
                     }
                 }
+                _ = Self.collapseDuplicates(in: &record)
                 record.approvals.removeAll()
             }
             retainLinkDigests([], in: Self.suppressedLinksKey, removing: unlinked)
             retainLinkDigests([], in: Self.revokedLinksKey, removing: revoked)
             retainLinkDigests([], in: Self.quarantinedLinksKey, removing: quarantined)
+            retainLinkDigests([], in: Self.cancelledReplacementsKey, removing: cancelled)
             var stoppedRuns: Set<RunKey> = []
             for approval in state.approvals {
                 enqueue(.approvalResult(runId: approval.runID, approvalId: approval.id.uuidString.lowercased(), allow: false),
@@ -648,6 +845,8 @@ final class NativeDeviceLinkHost {
             // Never keep routing with a cached counter after durable ownership is lost.
             // A restart can display the record, but only deliberate unlink removes its keys.
             suppressResume()
+            let unfinished = state?.links.filter { !$0.value.confirmed && $0.value.replacement != nil }.keys.map(suppressionDigest) ?? []
+            retainLinkDigests(Set(unfinished), in: Self.cancelledReplacementsKey)
             let known = state?.links.filter { $0.value.confirmed }.keys.map(suppressionDigest) ?? []
             retainLinkDigests(Set(known), in: Self.quarantinedLinksKey)
             secureStateLost = true
@@ -666,14 +865,123 @@ final class NativeDeviceLinkHost {
         availableProjects = projectNames.map { ProjectChoice(
             id: $0.key, name: $0.value, isAllowed: state?.projects.contains($0.key) == true
         ) }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
-        phones = (state?.links ?? [:]).compactMap { id, link in
-            guard link.confirmed, isPresented(link) else { return nil }
+        let presented: [(id: String, link: Link)] = (state?.links ?? [:])
+            .filter { $0.value.confirmed && isPresented($0.value) }
+            .map { (id: $0.key, link: $0.value) }
+            .sorted { ($0.link.date, $0.id) < ($1.link.date, $1.id) }
+        let labels = Self.displayNames(for: presented.map(\.link.name))
+        phones = zip(presented, labels).map { entry, displayName in
+            let (id, link) = entry
             let status: String?
-            if link.quarantined == true { status = "Pairing needs repair" }
-            else if !isEnabled { status = "Paused" }
-            else { status = verifiedLinks.contains(id) ? nil : "Reconnecting…" }
-            return Phone(id: id, name: link.name, linkedAt: link.date, status: status)
-        }.sorted { $0.linkedAt < $1.linkedAt }
+            let connectionStatus: Phone.ConnectionStatus
+            if link.quarantined == true {
+                status = "Pairing needs repair"
+                connectionStatus = .needsPairing
+            } else if !isEnabled {
+                status = "Paused"
+                connectionStatus = .offline
+            } else if connected && verifiedLinks.contains(id) {
+                status = nil
+                connectionStatus = .online
+            } else {
+                status = "Reconnecting…"
+                connectionStatus = .offline
+            }
+            return Phone(id: id, name: link.name, displayName: displayName,
+                         linkedAt: link.date, lastSeenAt: link.lastSeen,
+                         status: status, connectionStatus: connectionStatus)
+        }
+    }
+
+    func dismissRelinkNotice() {
+        relinkNoticeTask?.cancel()
+        relinkNoticeTask = nil
+        relinkNotice = nil
+    }
+
+    private func showRelinkNotice() {
+        relinkNoticeTask?.cancel()
+        relinkNotice = "Same phone, re-linked"
+        let generation = UUID()
+        relinkNoticeTask = Task { [weak self] in
+            do { try await self?.sleep(.seconds(4)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            _ = generation
+            self.relinkNotice = nil
+            self.relinkNoticeTask = nil
+        }
+    }
+
+    private static func identityKey(for link: Link, defaultOwner: LocalProfileID?) -> DeviceIdentityKey {
+        DeviceIdentityKey(origin: link.material.origin, accountBinding: link.material.accountBinding,
+                          identity: link.material.peerIdentity ?? link.material.peerPublicKey,
+                          owner: link.localOwner ?? defaultOwner)
+    }
+
+    private static func duplicateLinkMerges(in state: State) -> [(keep: String, drop: [String])] {
+        var groups: [DeviceIdentityKey: [(id: String, link: Link)]] = [:]
+        for (id, link) in state.links where link.confirmed {
+            groups[identityKey(for: link, defaultOwner: state.owner), default: []].append((id, link))
+        }
+        return groups.values.compactMap { entries in
+            guard entries.count > 1 else { return nil }
+            let sorted = entries.sorted { lhs, rhs in
+                let lhsWorking = lhs.link.quarantined != true
+                let rhsWorking = rhs.link.quarantined != true
+                if lhsWorking != rhsWorking { return lhsWorking }
+                let lhsSeen = lhs.link.lastSeen ?? lhs.link.date
+                let rhsSeen = rhs.link.lastSeen ?? rhs.link.date
+                if lhsSeen != rhsSeen { return lhsSeen > rhsSeen }
+                if lhs.link.date != rhs.link.date { return lhs.link.date > rhs.link.date }
+                return lhs.id > rhs.id
+            }
+            return (keep: sorted[0].id, drop: sorted.dropFirst().map(\.id))
+        }
+    }
+
+    @discardableResult
+    private static func collapseDuplicates(in state: inout State, preferring preferredID: String? = nil) -> [String] {
+        var dropped: [String] = []
+        let merges: [(keep: String, drop: [String])]
+        if let preferredID, let preferred = state.links[preferredID], preferred.confirmed {
+            let key = identityKey(for: preferred, defaultOwner: state.owner)
+            let others = state.links.compactMap { id, link -> String? in
+                guard id != preferredID, link.confirmed,
+                      identityKey(for: link, defaultOwner: state.owner) == key else { return nil }
+                return id
+            }
+            merges = others.isEmpty ? [] : [(keep: preferredID, drop: others)]
+        } else {
+            merges = duplicateLinkMerges(in: state)
+        }
+        for merge in merges {
+            guard var keeper = state.links[merge.keep] else { continue }
+            let orderedDrops = merge.drop.sorted { lhs, rhs in
+                let lWorking = state.links[lhs]?.quarantined != true
+                let rWorking = state.links[rhs]?.quarantined != true
+                if lWorking != rWorking { return lWorking }
+                let lDate = state.links[lhs]?.lastSeen ?? state.links[lhs]?.date ?? .distantPast
+                let rDate = state.links[rhs]?.lastSeen ?? state.links[rhs]?.date ?? .distantPast
+                return lDate > rDate
+            }
+            for oldID in orderedDrops {
+                guard let old = state.links.removeValue(forKey: oldID) else { continue }
+                if keeper.name == "Phone", old.name != "Phone" {
+                    keeper.name = old.name
+                }
+                for (chatKey, threadID) in old.threads where keeper.threads[chatKey] == nil {
+                    keeper.threads[chatKey] = threadID
+                }
+                state.approvals.removeAll { $0.linkID == oldID }
+                if !state.revocations.contains(where: { $0.id == oldID }) {
+                    state.revocations.append(.init(account: old.material.accountBinding,
+                                                   origin: old.material.origin, id: oldID, attachForUnlink: true))
+                }
+                dropped.append(oldID)
+            }
+            state.links[merge.keep] = keeper
+        }
+        return dropped
     }
 
     private func isPresented(_ link: Link) -> Bool {
@@ -704,36 +1012,34 @@ final class NativeDeviceLinkHost {
         relay = next
         refreshPresentation()
 
+        streamBackoff.reset()
         let id = UUID()
         listenerID = id
         listener?.cancel()
         listener = Task { [weak self] in
-            var backoff = 1
             while !Task.isCancelled, self?.listenerID == id, self?.isEnabled == true,
                   let stream = self?.streamID {
+                var cleanRollover = false
                 do {
                     try await next.receive { [weak self] event in
                         try await self?.receive(event, from: next, listenerID: id, stream: stream)
                     }
-                    backoff = 1
+                    cleanRollover = self?.connected == true
                 } catch HostError.attachmentMoved {
                     guard !Task.isCancelled, let self, self.listenerID == id, self.streamID == stream else { return }
-                    self.resetStream()
-                    backoff = 1
-                    continue
+                    self.resetStream(); self.streamBackoff.reset(); continue
                 } catch {
                     guard !Task.isCancelled, let self, self.listenerID == id, self.streamID == stream else { return }
                     if let failure = error as? NativeDeviceLinkRelayError,
                        case .http(let status, _) = failure, status == 401 || status == 403 || status == 404 {
-                        self.suspendConnection()
-                        self.statusMessage = "The account no longer allows linked phones."
+                        self.suspendConnection(); self.statusMessage = "The account no longer allows linked phones."
                         return
                     }
                 }
                 guard !Task.isCancelled, let self, self.listenerID == id, self.streamID == stream else { return }
                 self.resetStream()
-                do { try await self.sleep(.seconds(backoff)) } catch { return }
-                backoff = min(backoff * 2, 16)
+                do { try await self.sleep(cleanRollover ? self.streamBackoff.cleanRolloverDelay() : self.streamBackoff.nextDelay()) }
+                catch { return }
             }
         }
     }
@@ -817,8 +1123,17 @@ final class NativeDeviceLinkHost {
             guard let link = state?.links[linkID], link.session == relay.binding.sessionID,
                   hasScope(link, over: relay), link.quarantined != true,
                   link.proofSent || link.confirmed else { return }
+            if link.replacement?.cancelled == true || replacementWasCancelled(linkID) {
+                retirePairingOffer(linkID)
+                try await relay.acknowledge(id: delivery)
+                return
+            }
             if !link.confirmed {
-                try markPairingLinked(linkID)
+                do { try markPairingLinked(linkID) }
+                catch HostError.wrongScope {
+                    try await relay.acknowledge(id: delivery)
+                    return
+                }
             }
             try await relay.acknowledge(id: delivery)
             guard ownsTransport(relay, listener: listenerID, stream: stream) else { return }
@@ -842,6 +1157,9 @@ final class NativeDeviceLinkHost {
                         pairingDigests.append(digest)
                         try await apply(step, id: linkID, relay: relay)
                     }
+                } catch NativeDeviceLinkWireError.invalidIdentity {
+                    endPairing(as: .failed(.verification))
+                    return
                 } catch {
                     failPairing(linkID)
                     return
@@ -867,12 +1185,15 @@ final class NativeDeviceLinkHost {
         if moved { throw HostError.attachmentMoved }
         guard ownsTransport(relay, listener: listener, stream: stream) else { return }
         connected = true
+        streamBackoff.reset()
         refreshPresentation()
         for (id, link) in state?.links ?? [:] where !link.confirmed &&
             link.session == relay.binding.sessionID && hasScope(link, over: relay) {
-            resumePairProof(id: id, over: relay)
+            if link.replacement?.cancelled == true || replacementWasCancelled(id) { retirePairingOffer(id) }
+            else { resumePairProof(id: id, over: relay) }
         }
-        for id in verifiedLinks { drain(id) }
+        for run in runs.values where verifiedLinks.contains(run.linkID) && !run.pendingReply.isEmpty { flushReply(run) }
+        for id in verifiedLinks { publishComputerName(id); drain(id) }
         retryRevocations()
         if ceremonyRequested { offer() }
     }
@@ -893,7 +1214,7 @@ final class NativeDeviceLinkHost {
               hasScope(link, over: relay) else { return }
         let currentSession = link.session == relay.binding.sessionID
         if currentSession, listed, link.attachmentPinned == true {
-            verifiedLinks.insert(id)
+            verifyLink(id)
             return
         }
         let attempt = UUID()
@@ -907,7 +1228,7 @@ final class NativeDeviceLinkHost {
                 removeLink(id, notifyRelay: false)
             } else if currentSession, listed, link.attachmentPinned != true,
                       link.quarantined != true, Self.legacyAttachmentUnavailable(error) {
-                verifiedLinks.insert(id)
+                verifyLink(id)
             } else {
                 verifiedLinks.remove(id)
                 if Self.isTransient(error) { throw error }
@@ -926,7 +1247,7 @@ final class NativeDeviceLinkHost {
         // A move changes the relay's stream cursor. Restart even if the old
         // stream still has bytes buffered locally.
         if !currentSession { throw HostError.attachmentMoved }
-        if retained.quarantined != true { verifiedLinks.insert(id) }
+        if retained.quarantined != true { verifyLink(id) }
         refreshPresentation()
         drain(id)
     }
@@ -992,10 +1313,10 @@ final class NativeDeviceLinkHost {
                 guard expiresAt > self.now() else { self.endPairing(as: .failed(.expired)); return }
                 guard let display = try self.ceremony?.begin(origin: relay.binding.issuer.description,
                     accountBinding: offer.accountBinding, offerId: offer.linkID, expiresAt: expiresAt,
-                    now: self.now()) else { throw HostError.unavailable }
+                    now: self.now(), includeComputerIdentityQR: true) else { throw HostError.unavailable }
                 self.activePairingOffer = (display.offerId, display.expiresAt)
                 self.pairingState = .offer(PairingPresentation(id: display.offerId, qrPayload: display.qrPayload,
-                    code: display.code, expiresAt: Date(timeIntervalSince1970: Double(display.expiresAt) / 1_000)))
+                    identityQRPayload: display.identityQRPayload, code: display.code, expiresAt: Date(timeIntervalSince1970: Double(display.expiresAt) / 1_000)))
                 self.schedulePairingDeadline(id: display.offerId, waitingForPhone: false)
             } catch {
                 guard !Task.isCancelled, self.pairingRequest == request else { return }
@@ -1047,8 +1368,14 @@ final class NativeDeviceLinkHost {
             waitForPhone(id)
             try await relay.send(linkID: id, frame: frame)
         case .completed(let proof, let material):
-            try change { $0.links[id] = Link(material: material, session: relay.binding.sessionID,
-                                                date: Date(), localOwner: profileID, proof: proof, receivedDigests: pairingDigests) }
+            try change { record in
+                if let replacement, !replacementIsCurrent(replacement, in: record) { throw HostError.wrongScope }
+                var link = Link(material: material, session: relay.binding.sessionID,
+                                date: Date(timeIntervalSince1970: Double(now()) / 1_000), localOwner: profileID,
+                                proof: proof, receivedDigests: pairingDigests)
+                link.replacement = replacement
+                record.links[id] = link
+            }
             pairingDigests.removeAll()
             ceremonyRequested = false
             waitForPhone(id)
@@ -1069,21 +1396,78 @@ final class NativeDeviceLinkHost {
     }
 
     private func markPairingLinked(_ id: String) throws {
-        try change {
-            $0.links[id]?.confirmed = true
-            $0.links[id]?.proof = nil
-            $0.issuedOffers?.removeValue(forKey: id)
-            $0.revocations.removeAll { $0.id == id && $0.pairingSession != nil }
+        var superseded: [String] = []
+        let timestamp = Date(timeIntervalSince1970: Double(now()) / 1_000)
+        guard let relay, authorizationIsCurrent(), let pending = state?.links[id],
+              pending.session == relay.binding.sessionID, hasScope(pending, over: relay) else { throw HostError.wrongScope }
+        if let target = pending.replacement, let record = state {
+            let key = Self.identityKey(for: pending, defaultOwner: record.owner)
+            let conflicts = record.links.contains { otherID, other in
+                otherID != id && otherID != target.id && other.confirmed &&
+                    Self.identityKey(for: other, defaultOwner: record.owner) == key
+            }
+            guard !replacementWasCancelled(id), replacementIsCurrent(target, in: record), !conflicts else {
+                retainLinkDigests([suppressionDigest(id)], in: Self.cancelledReplacementsKey)
+                try change { $0.links[id]?.replacement?.cancelled = true }
+                if activePairingOffer?.id == id { endPairing(as: .failed(.verification)) }
+                else { retirePairingOffer(id) }
+                throw HostError.wrongScope
+            }
         }
-        verifiedLinks.insert(id)
+        try change { record in
+            if let target = pending.replacement {
+                guard replacementIsCurrent(target, in: record), var newLink = record.links[id],
+                      let old = record.links[target.id] else { throw HostError.wrongScope }
+                // Explicit intent cannot consume a different phone that proves an existing pin.
+                let key = Self.identityKey(for: newLink, defaultOwner: record.owner)
+                guard !record.links.contains(where: { otherID, other in
+                    otherID != id && otherID != target.id && other.confirmed &&
+                        Self.identityKey(for: other, defaultOwner: record.owner) == key
+                }) else { throw HostError.wrongScope }
+                newLink.name = old.name
+                newLink.threads = old.threads
+                newLink.date = old.date
+                newLink.replacement = nil
+                record.links[id] = newLink
+                record.links.removeValue(forKey: target.id)
+                record.approvals.removeAll { $0.linkID == target.id }
+                if !record.revocations.contains(where: { $0.id == target.id }) {
+                    record.revocations.append(.init(account: target.account, origin: target.origin,
+                                                    id: target.id, attachForUnlink: true))
+                }
+                superseded = [target.id]
+            }
+            record.links[id]?.confirmed = true
+            record.links[id]?.proof = nil
+            record.links[id]?.lastSeen = timestamp
+            record.issuedOffers?.removeValue(forKey: id)
+            record.revocations.removeAll { $0.id == id && $0.pairingSession != nil }
+            if pending.replacement == nil { superseded = Self.collapseDuplicates(in: &record, preferring: id) }
+        }
+        for oldID in superseded {
+            verifiedLinks.remove(oldID)
+            attachingLinks.removeValue(forKey: oldID)
+            sendTasks[oldID]?.cancel()
+            sendTasks[oldID] = nil
+            for run in runs.values where run.linkID == oldID { complete(run, reason: .stopped, cancel: true) }
+            endChatAccess?(.link(oldID))
+        }
+        verifyLink(id)
         if activePairingOffer?.id == id || timedOutPairingID == id {
             expiryTask?.cancel()
             expiryTask = nil
             activePairingOffer = nil
             timedOutPairingID = nil
             pairingState = .linked
+            replacement = nil
         }
         refreshPresentation()
+        if !superseded.isEmpty {
+            showRelinkNotice()
+            retryRevocations()
+        } else {
+            dismissRelinkNotice()
+        }
     }
 
     private func resumePairProof(id: String, over relay: any NativeDeviceLinkRelaying) {
@@ -1100,7 +1484,7 @@ final class NativeDeviceLinkHost {
                     self.drain(id)
                 }
             }
-            var delay = 1
+            var backoff = NativeDeviceLinkReconnectBackoff(unitRandom: self.unitRandom)
             while self.ownsTransport(relay, listener: generation, stream: stream), self.connected,
                   self.state?.links[id]?.proof == proof {
                 do {
@@ -1133,8 +1517,7 @@ final class NativeDeviceLinkHost {
                         }
                         return
                     }
-                    do { try await self.sleep(.seconds(delay)) } catch { return }
-                    delay = min(delay * 2, 16)
+                    do { try await self.sleep(backoff.nextDelay()) } catch { return }
                 }
             }
         }
@@ -1157,6 +1540,7 @@ final class NativeDeviceLinkHost {
         try change { state in
             guard var current = state.links[linkID] else { throw HostError.wrongScope }
             current.receiveCounter += 1
+            current.lastSeen = Date(timeIntervalSince1970: Double(now()) / 1_000)
             current.receivedDigests.append(digest)
             current.receivedDigests = Array(current.receivedDigests.suffix(64))
             state.links[linkID] = current
@@ -1208,17 +1592,29 @@ final class NativeDeviceLinkHost {
         }
     }
 
+    private func verifyLink(_ id: String) {
+        verifiedLinks.insert(id)
+        publishComputerName(id)
+    }
+
+    private func publishComputerName(_ id: String) {
+        guard connected, verifiedLinks.contains(id), linkCanContinue(id), let link = state?.links[id],
+              let body = names?.announcement(lastDigest: link.lastComputerNameDigest,
+                                             canEnqueue: link.sendCounter < .max && link.outboxHasCapacity) else { return }
+        enqueue(body, linkID: id)
+    }
+
     private func enqueue(_ body: NativeDeviceLinkBody, linkID: String, advertisesModels: Bool = false) {
         guard let link = state?.links[linkID], link.confirmed, link.quarantined != true else { return }
         do {
             try change { state in
                 guard var link = state.links[linkID], link.sendCounter < .max else { throw HostError.counterExhausted }
-                guard link.outbox.count < 64, link.outbox.reduce(0, { $0 + $1.utf8.count }) < 400_000
-                else { throw HostError.queueFull }
+                guard link.outboxHasCapacity else { throw HostError.queueFull }
                 let wire = try NativeDeviceLinkEnvelope.seal(body, counter: link.sendCounter, timestamp: now(),
                                                               material: link.material)
                 link.sendCounter += 1
                 link.outbox.append(wire)
+                if let digest = body.computerNameDigest { link.lastComputerNameDigest = digest }
                 if advertisesModels { link.supportsModels = true }
                 state.links[linkID] = link
             }
@@ -1240,7 +1636,7 @@ final class NativeDeviceLinkHost {
                     if self.stoppedDeliveryTimeout != nil, self.sendTasks.isEmpty { self.closeTransport() }
                 }
             }
-            var delay = 1
+            var backoff = NativeDeviceLinkReconnectBackoff(unitRandom: self.unitRandom)
             while !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                   self.connected, self.verifiedLinks.contains(id), let wire = self.state?.links[id]?.outbox.first {
                 do {
@@ -1248,7 +1644,8 @@ final class NativeDeviceLinkHost {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.verifiedLinks.contains(id), self.state?.links[id]?.outbox.first == wire else { return }
                     try self.change { $0.links[id]?.outbox.removeFirst() }
-                    delay = 1
+                    if self.state?.links[id]?.outbox.isEmpty == true { self.publishComputerName(id) }
+                    backoff.reset()
                 } catch {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.state?.links[id]?.outbox.first == wire else { return }
@@ -1261,8 +1658,7 @@ final class NativeDeviceLinkHost {
                         else { self.quarantine(id) }
                         return
                     }
-                    do { try await self.sleep(.seconds(delay)) } catch { return }
-                    delay = min(delay * 2, 16)
+                    do { try await self.sleep(backoff.nextDelay()) } catch { return }
                 }
             }
         }
@@ -1336,11 +1732,14 @@ final class NativeDeviceLinkHost {
         sendTasks[id] = nil
         // Once this Mac has prepared a proof, the phone might have already
         // confirmed. Wait out the server offer and check linked inventory.
-        let cutoff = link.map { link in
-            (offer?.expiresAt ?? Int64(link.date.timeIntervalSince1970 * 1_000) + 300_000) + 10_000
+        let cutoff = link.flatMap { link -> Int64? in
+            if link.replacement?.cancelled == true || replacementWasCancelled(id) { return nil }
+            return (offer?.expiresAt ?? Int64(link.date.timeIntervalSince1970 * 1_000) + 300_000) + 10_000
         }
         try? change {
-            if !$0.revocations.contains(where: { $0.id == id }) {
+            if let index = $0.revocations.firstIndex(where: { $0.id == id }) {
+                if link?.replacement?.cancelled == true || replacementWasCancelled(id) { $0.revocations[index].notBefore = nil }
+            } else {
                 $0.revocations.append(.init(account: binding.accountBinding, origin: binding.issuer.rawValue,
                                             id: id, pairingSession: binding.sessionID, notBefore: cutoff))
             }
@@ -1358,7 +1757,9 @@ final class NativeDeviceLinkHost {
         if let session = revocation.pairingSession {
             guard session == relay.binding.sessionID else { return false }
             if state?.links[revocation.id]?.confirmed == true { return true }
-            if state?.links[revocation.id] != nil {
+            if state?.links[revocation.id] != nil,
+               state?.links[revocation.id]?.replacement?.cancelled != true,
+               !replacementWasCancelled(revocation.id) {
                 guard let inventory = try? await relay.links(),
                       !Task.isCancelled, self.relay?.binding == relay.binding, authorizationIsCurrent() else { return false }
                 if inventory.contains(where: { $0.linkID == revocation.id }) {
@@ -1409,12 +1810,14 @@ final class NativeDeviceLinkHost {
                 self.revocationTask = nil
                 if self.relay?.binding != relay.binding { self.retryRevocations() }
             }
-            var delay = 1
+            var backoff = NativeDeviceLinkReconnectBackoff(unitRandom: self.unitRandom)
             while !Task.isCancelled {
                 guard self.relay?.binding == relay.binding, self.authorizationIsCurrent() else { return }
+                var progressed = false
                 for revocation in self.pendingRevocations(over: relay) {
-                    _ = await self.submitRevocation(revocation, over: relay)
+                    if await self.submitRevocation(revocation, over: relay) { progressed = true }
                 }
+                if progressed { backoff.reset() }
                 if self.ceremonyRequested,
                    !self.pendingRevocations(over: relay).contains(where: { self.blocksOffer($0) }) {
                     self.offer()
@@ -1424,8 +1827,7 @@ final class NativeDeviceLinkHost {
                     return
                 }
                 guard self.relay?.binding == relay.binding else { return }
-                do { try await self.sleep(.seconds(delay)) } catch { return }
-                delay = min(delay * 2, 16)
+                do { try await self.sleep(backoff.nextDelay()) } catch { return }
             }
         }
     }
@@ -1691,3 +2093,26 @@ private extension NativeDeviceLinkHost {
         scalar.value >= 32 || [9, 10, 13].contains(scalar.value)
     }
 }
+
+#if FUSION_VISUAL_QA_PROFILE || DEBUG
+extension NativeDeviceLinkHost {
+    static func preview(isEnabled: Bool = true, phones: [Phone] = [], relinkNotice: String? = nil) -> NativeDeviceLinkHost {
+        let host = NativeDeviceLinkHost(storage: InMemoryDeviceLinkPreviewStorage())
+        host.isEnabled = isEnabled
+        host.isPreview = true
+        host.phones = phones
+        host.relinkNotice = relinkNotice
+        return host
+    }
+}
+#endif
+
+#if FUSION_VISUAL_QA_PROFILE || DEBUG
+private final class InMemoryDeviceLinkPreviewStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
+    private var data: Data?
+    func load() throws -> Data? { data }
+    func save(_ data: Data) throws { self.data = data }
+    func replace(_ data: Data, expected: Data?) throws { self.data = data }
+    func delete() throws { data = nil }
+}
+#endif

@@ -9,7 +9,12 @@ struct NativeLinkedPhonesSettingsView: View {
     var canEnableLinking = true
     var canOpenFolder = false
     var onOpenFolder: (() -> Void)? = nil
+#if FUSION_VISUAL_QA_PROFILE || DEBUG
+    var initialConfirmingPhoneID: String? = nil
+#endif
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var showsPairing = false
+    @State private var replacingPhoneName: String?
     @State private var showsFullAccessConfirmation = false
 
     var body: some View {
@@ -32,6 +37,7 @@ struct NativeLinkedPhonesSettingsView: View {
                         .accessibilityIdentifier("settings.linkedPhones.status")
                 }
                 Button("Link a phone…", systemImage: "iphone") {
+                    replacingPhoneName = nil
                     host.beginPairing()
                     showsPairing = true
                 }
@@ -39,10 +45,14 @@ struct NativeLinkedPhonesSettingsView: View {
                 .accessibilityIdentifier("settings.linkedPhones.pair")
             }
             .sheet(isPresented: $showsPairing, onDismiss: {
-                if case .linked = host.pairingState { return }
+                if case .linked = host.pairingState {
+                    replacingPhoneName = nil
+                    return
+                }
                 host.cancelPairing()
+                replacingPhoneName = nil
             }) {
-                NativeLinkedPhonePairingSheet(host: host)
+                NativeLinkedPhonePairingSheet(host: host, replacingPhoneName: replacingPhoneName)
             }
             .onChange(of: host.isEnabled) { _, enabled in
                 if !enabled { showsPairing = false }
@@ -81,14 +91,87 @@ struct NativeLinkedPhonesSettingsView: View {
             }
 
             Section("Phones linked to this Mac") {
-                if host.phones.isEmpty {
-                    Text("No phones linked.")
-                        .foregroundStyle(Spectrum.secondary)
+                FusionMotionPresence(isPresented: host.relinkNotice != nil, style: .toast) {
+                    if let notice = host.relinkNotice {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Spectrum.success)
+                                .accessibilityHidden(true)
+                            Text(notice)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Spectrum.text)
+                            Spacer(minLength: 0)
+                            Button("Dismiss", systemImage: "xmark") {
+                                host.dismissRelinkNotice()
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Spectrum.secondary)
+                        }
+                        .padding(.horizontal, Spectrum.Space.md)
+                        .padding(.vertical, Spectrum.Space.sm)
+                        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                                .strokeBorder(Spectrum.success.opacity(0.35), lineWidth: 0.75)
+                        )
+                        .accessibilityIdentifier("settings.linkedPhones.relinkNotice")
+                    }
                 }
-                ForEach(host.phones, id: \.id) { phone in
-                    NativeLinkedPhoneRow(name: phone.name, linkedAt: phone.linkedAt, status: phone.status,
-                        onRename: { host.renamePhone(phone.id, name: $0) },
-                        onUnlink: { host.unlink(phone.id) })
+
+                if host.phones.isEmpty {
+                    VStack(spacing: Spectrum.Space.xs) {
+                        Image(systemName: "iphone")
+                            .font(.system(size: 20, weight: .regular))
+                            .foregroundStyle(Spectrum.tertiary)
+                            .accessibilityHidden(true)
+                        Text("No phones linked")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(Spectrum.text)
+                        Text("Choose Link a phone… above to start runs and approve actions from your phone.")
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Spectrum.Space.md)
+                    .transition(FusionMotion.rowCollapse(reduceMotion: reduceMotion))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("settings.linkedPhones.empty")
+                } else {
+                    VStack(spacing: Spectrum.Space.sm) {
+                        ForEach(host.phones, id: \.id) { phone in
+                            NativeLinkedPhoneRow(
+                                id: phone.id,
+                                name: phone.name,
+                                displayName: phone.displayName,
+                                linkedAt: phone.linkedAt,
+                                lastSeenAt: phone.lastSeenAt,
+                                connectionStatus: phone.connectionStatus,
+                                initiallyConfirmingForget: {
+#if FUSION_VISUAL_QA_PROFILE || DEBUG
+                                    return initialConfirmingPhoneID == phone.id
+#else
+                                    return false
+#endif
+                                }(),
+                                onRename: { host.renamePhone(phone.id, name: $0) },
+                                canPairAgain: host.canPairAgain(phone.id),
+                                onPairAgain: {
+                                    guard host.beginPairing(replacing: phone.id) else { return }
+                                    replacingPhoneName = phone.displayName
+                                    showsPairing = true
+                                },
+                                onForget: { host.forgetPhone(phone.id) }
+                            )
+                            .transition(FusionMotion.rowCollapse(reduceMotion: reduceMotion))
+                        }
+                    }
+                    .clipped()
+                    .animation(FusionMotion.animation(entering: false, reduceMotion: reduceMotion),
+                               value: host.phones.map(\.id))
                 }
             }
         }
@@ -182,35 +265,191 @@ struct NativeLinkedPhonesSettingsView: View {
     }
 }
 
+struct NativeForgetDevicePopover: View {
+    let title: String
+    let message: String
+    let confirmLabel: String
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var appeared = false
+    @FocusState private var focusedButton: ButtonKind?
+
+    private enum ButtonKind: Hashable { case cancel, confirm }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+            HStack(alignment: .top, spacing: Spectrum.Space.sm) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(Spectrum.danger)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.system(size: Spectrum.TypeSize.control, weight: .semibold))
+                        .foregroundStyle(Spectrum.text)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: Spectrum.Space.sm) {
+                Spacer(minLength: 0)
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .controlSize(.small)
+                    .focusEffectDisabled()
+                    .focused($focusedButton, equals: .cancel)
+                    .fusionKeyboardFocusRing(isFocused: focusedButton == .cancel, cornerRadius: Spectrum.Radius.sm)
+                    .accessibilityIdentifier("settings.forgetConfirm.cancel")
+
+                Button(role: .destructive, action: onConfirm) {
+                    Text(confirmLabel)
+                        .font(.system(size: Spectrum.TypeSize.small, weight: .medium))
+                        .foregroundStyle(colorScheme == .dark ? Spectrum.primaryButtonText : Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Spectrum.danger, in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm, style: .continuous))
+                }
+                .buttonStyle(FusionInteractiveSurfaceButtonStyle(
+                    cornerRadius: Spectrum.Radius.sm,
+                    hoverColor: Spectrum.danger.opacity(0.85),
+                    pressedScale: 0.97
+                ))
+                .focusEffectDisabled()
+                .focused($focusedButton, equals: .confirm)
+                .fusionKeyboardFocusRing(isFocused: focusedButton == .confirm, cornerRadius: Spectrum.Radius.sm)
+                .accessibilityIdentifier("settings.forgetConfirm.confirm")
+            }
+        }
+        .padding(Spectrum.Space.md)
+        .frame(width: 288)
+        .background(Spectrum.menu)
+        .scaleEffect(appeared || reduceMotion ? 1 : 0.92, anchor: .top)
+        .opacity(appeared || reduceMotion ? 1 : 0)
+        .onAppear {
+            if reduceMotion {
+                appeared = true
+            } else {
+                withAnimation(FusionMotion.spring(reduceMotion: false)) {
+                    appeared = true
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.forgetConfirm.popover")
+    }
+}
+
 private struct NativeLinkedPhoneRow: View {
+    let id: String
     let name: String
+    let displayName: String
     let linkedAt: Date
-    let status: String?
+    let lastSeenAt: Date?
+    let connectionStatus: NativeDeviceLinkHost.Phone.ConnectionStatus
+    var initiallyConfirmingForget = false
     let onRename: (String) -> Void
-    let onUnlink: () -> Void
+    let canPairAgain: Bool
+    let onPairAgain: () -> Void
+    let onForget: () -> Void
+
+    @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var editingName: String?
+    @State private var showsForgetConfirm = false
+    @FocusState private var focusedControl: Control?
+
+    private enum Control: Hashable { case pairAgain, rename, forget, nameField, cancelRename, saveRename }
+
+    private var statusColor: Color {
+        switch connectionStatus {
+        case .online: Spectrum.success
+        case .offline: Spectrum.tertiary
+        case .needsPairing: Spectrum.warning
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
-            HStack(spacing: Spectrum.Space.sm) {
-                Label(name, systemImage: "iphone")
-                    .lineLimit(1)
-                Spacer(minLength: Spectrum.Space.sm)
-                Button("Rename…") { editingName = name }
-                    .accessibilityLabel("Rename \(name)")
-                Button("Unlink", role: .destructive, action: onUnlink)
-                    .accessibilityLabel("Unlink \(name)")
-            }
-            LabeledContent("Date linked") {
-                Text(linkedAt, format: .dateTime.day().month(.abbreviated).year())
-            }
-            .font(.caption)
-            .foregroundStyle(Spectrum.secondary)
-
-            if let status {
-                Text(status)
-                    .font(.caption)
+            HStack(alignment: .center, spacing: Spectrum.Space.sm) {
+                Image(systemName: "iphone")
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Spectrum.secondary)
+                    .frame(width: 18, height: 18)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayName)
+                        .font(.system(size: Spectrum.TypeSize.control, weight: .medium))
+                        .foregroundStyle(Spectrum.text)
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        Text(connectionStatus.label)
+                            .id(connectionStatus.label)
+                            .transition(FusionMotion.textBlurSwap(reduceMotion: reduceMotion))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(connectionStatus == .needsPairing ? Spectrum.warning : Spectrum.secondary)
+                            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: connectionStatus)
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.tertiary)
+                            .accessibilityHidden(true)
+                        lastSeenText
+                    }
+                }
+
+                Spacer(minLength: Spectrum.Space.sm)
+
+                if canPairAgain {
+                    Button("Pair again", action: onPairAgain)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .focusEffectDisabled()
+                        .focused($focusedControl, equals: .pairAgain)
+                        .fusionKeyboardFocusRing(isFocused: focusedControl == .pairAgain, cornerRadius: Spectrum.Radius.sm)
+                        .accessibilityLabel("Pair again with \(displayName)")
+                        .accessibilityIdentifier("settings.linkedPhones.pairAgain.\(id)")
+                }
+
+                Button("Rename") { editingName = name }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .focusEffectDisabled()
+                    .focused($focusedControl, equals: .rename)
+                    .fusionKeyboardFocusRing(isFocused: focusedControl == .rename, cornerRadius: Spectrum.Radius.sm)
+                    .accessibilityLabel("Rename \(displayName)")
+                    .accessibilityIdentifier("settings.linkedPhones.rename.\(id)")
+
+                Button("Forget this phone", role: .destructive) { showsForgetConfirm = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .foregroundStyle(Spectrum.danger)
+                    .focusEffectDisabled()
+                    .focused($focusedControl, equals: .forget)
+                    .fusionKeyboardFocusRing(isFocused: focusedControl == .forget, cornerRadius: Spectrum.Radius.sm)
+                    .accessibilityLabel("Forget \(displayName)")
+                    .accessibilityIdentifier("settings.linkedPhones.forget.\(id)")
+                    .popover(isPresented: $showsForgetConfirm, arrowEdge: .bottom) {
+                        NativeForgetDevicePopover(
+                            title: "Forget \(displayName)?",
+                            message: "This revokes the link on the relay and clears its keys from this Mac. You can pair again later.",
+                            confirmLabel: "Forget this phone",
+                            onCancel: { showsForgetConfirm = false },
+                            onConfirm: {
+                                showsForgetConfirm = false
+                                onForget()
+                            }
+                        )
+                    }
             }
 
             if let editingName {
@@ -218,12 +457,56 @@ private struct NativeLinkedPhoneRow: View {
                     TextField("Name on this Mac", text: Binding(get: { self.editingName ?? "" },
                                                                set: { self.editingName = $0 }))
                         .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .focusEffectDisabled()
+                        .focused($focusedControl, equals: .nameField)
+                        .fusionKeyboardFocusRing(isFocused: focusedControl == .nameField, cornerRadius: Spectrum.Radius.sm)
                         .onSubmit { saveName() }
                     Button("Cancel") { self.editingName = nil }
+                        .controlSize(.small)
+                        .focusEffectDisabled()
+                        .focused($focusedControl, equals: .cancelRename)
+                        .fusionKeyboardFocusRing(isFocused: focusedControl == .cancelRename, cornerRadius: Spectrum.Radius.sm)
                     Button("Save") { saveName() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                         .disabled(editingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .focusEffectDisabled()
+                        .focused($focusedControl, equals: .saveRename)
+                        .fusionKeyboardFocusRing(isFocused: focusedControl == .saveRename, cornerRadius: Spectrum.Radius.sm)
                 }
+                .padding(.top, 2)
+                .transition(FusionMotion.menuGrow(anchor: .top, reduceMotion: reduceMotion))
             }
+        }
+        .padding(.horizontal, Spectrum.Space.md)
+        .padding(.vertical, 10)
+        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                .strokeBorder(Spectrum.separator, lineWidth: 0.5)
+        )
+        .onAppear {
+            if initiallyConfirmingForget {
+                showsForgetConfirm = true
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.linkedPhones.row.\(id)")
+    }
+
+    @ViewBuilder
+    private var lastSeenText: some View {
+        if let lastSeenAt {
+            Text("Last seen \(lastSeenAt.formatted(.relative(presentation: .named)))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(Spectrum.secondary)
+                .lineLimit(1)
+        } else {
+            Text("Linked \(linkedAt.formatted(date: .abbreviated, time: .omitted))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(Spectrum.secondary)
+                .lineLimit(1)
         }
     }
 
@@ -238,6 +521,7 @@ private struct NativeLinkedPhoneRow: View {
 struct NativeLinkedPhonePairingSheet: View {
     @MainActor private static let qrContext = CIContext()
     let host: NativeDeviceLinkHost
+    var replacingPhoneName: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var confirmedOffer: String?
 
@@ -246,6 +530,12 @@ struct NativeLinkedPhonePairingSheet: View {
             Text("Link a phone")
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
+            if let replacingPhoneName {
+                Text("Pairing again with \(replacingPhoneName). Finish pairing to replace this phone’s link.")
+                    .foregroundStyle(Spectrum.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.linkedPhones.pairing.replacingPhone")
+            }
             pairingContent
             HStack {
                 Spacer()
@@ -272,7 +562,9 @@ struct NativeLinkedPhonePairingSheet: View {
                 .accessibilityIdentifier("settings.linkedPhones.pairing.preparing")
         case .offer(let offer):
             NativeLinkedPhonePairingOfferView(qrImage: Self.renderQR(offer.qrPayload),
-                code: offer.code, offerSuffix: String(offer.id.suffix(6)), expiresAt: offer.expiresAt)
+                identityQRImage: Self.renderQR(offer.identityQRPayload),
+                code: offer.code, offerSuffix: String(offer.id.suffix(6)), expiresAt: offer.expiresAt,
+                offerID: offer.id)
                 .accessibilityIdentifier("settings.linkedPhones.pairing.offer")
         case .comparing(let offer):
             NativeLinkedPhoneCheckWordsView(words: offer.words,
@@ -293,8 +585,8 @@ struct NativeLinkedPhonePairingSheet: View {
             }
             .accessibilityIdentifier("settings.linkedPhones.pairing.waiting")
         case .linked:
-            Label("Phone linked", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(Spectrum.accent)
+            Label(host.relinkNotice ?? "Phone linked", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(Spectrum.success)
                 .accessibilityIdentifier("settings.linkedPhones.pairing.linked")
         case .failed(let failure):
             VStack(alignment: .leading, spacing: Spectrum.Space.md) {
@@ -307,7 +599,7 @@ struct NativeLinkedPhonePairingSheet: View {
                 }
                 Button("Try again") {
                     confirmedOffer = nil
-                    host.beginPairing()
+                    host.restartPairing()
                 }
                 .accessibilityIdentifier("settings.linkedPhones.restart")
             }
@@ -328,9 +620,12 @@ struct NativeLinkedPhonePairingSheet: View {
 
 struct NativeLinkedPhonePairingOfferView: View {
     let qrImage: Image?
+    var identityQRImage: Image? = nil
     let code: String?
     let offerSuffix: String
     let expiresAt: Date?
+    var offerID: String? = nil
+    @State private var showsIdentityQR = false
 
     var body: some View {
         if let expiresAt {
@@ -352,7 +647,7 @@ struct NativeLinkedPhonePairingOfferView: View {
 
     private var offerContent: some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.md) {
-            if let qrImage {
+            if let qrImage = showsIdentityQR ? identityQRImage : qrImage {
                 Text("Open Fusion on your phone and scan this code.")
                     .foregroundStyle(Spectrum.secondary)
                 qrImage
@@ -363,7 +658,7 @@ struct NativeLinkedPhonePairingOfferView: View {
                     .padding(Spectrum.Space.md)
                     .background(.white, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
                     .frame(maxWidth: .infinity)
-                    .accessibilityLabel("Phone pairing QR code")
+                    .accessibilityLabel(showsIdentityQR ? "Computer identity pairing QR code" : "Phone pairing QR code")
                     .accessibilityIdentifier("settings.linkedPhones.qr")
             } else if code != nil {
                 Label("Scan code unavailable", systemImage: "qrcode")
@@ -371,6 +666,17 @@ struct NativeLinkedPhonePairingOfferView: View {
             } else {
                 ProgressView("Waiting for your phone…")
                     .controlSize(.small)
+            }
+
+            if identityQRImage != nil {
+                Button(showsIdentityQR ? "Show standard QR" : "Show identity QR") {
+                    showsIdentityQR.toggle()
+                }
+                .controlSize(.small)
+                .accessibilityIdentifier("settings.linkedPhones.toggleIdentityQR")
+                Text("Use the identity QR with phones that support computer identity.")
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
             }
 
             if let code {
@@ -385,6 +691,7 @@ struct NativeLinkedPhonePairingOfferView: View {
                     .font(.system(.body, design: .monospaced))
             }
         }
+        .onChange(of: offerID) { _, _ in showsIdentityQR = false }
     }
 }
 

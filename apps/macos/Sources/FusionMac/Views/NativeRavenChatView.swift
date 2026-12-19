@@ -1,7 +1,7 @@
 import SwiftUI
 
-struct NativeRavenChatView: View {
-    @Bindable var controller: NativeRavenController
+struct NativeRavenChatView<Controller: NativeRavenChatPresenting>: View {
+    @Bindable var controller: Controller
     var onOpenSettings: (() -> Void)? = nil
 
     @Environment(\.fusionReduceMotion) private var reduceMotion
@@ -63,12 +63,36 @@ struct NativeRavenChatView: View {
                 .foregroundStyle(Spectrum.text)
             RavenStatusIndicator(status: controller.presenceStatus)
 
-            Text(statusSubtitle)
+            Text(controller.statusText)
                 .font(.caption)
                 .foregroundStyle(Spectrum.secondary)
                 .padding(.leading, 2)
 
             Spacer(minLength: 0)
+
+            if controller.agentChoices.count > 1 ||
+                (!controller.agentChoices.isEmpty && !controller.agentChoices.contains(where: { $0.id == controller.selectedAgentID })) {
+                Menu {
+                    ForEach(controller.agentChoices) { agent in
+                        Button {
+                            controller.selectAgent(agent.id)
+                        } label: {
+                            if agent.id == controller.selectedAgentID {
+                                Label(agent.name, systemImage: "checkmark")
+                            } else {
+                                Text(agent.name)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(controller.agentChoices.first(where: { $0.id == controller.selectedAgentID })?.name ?? "Agent", systemImage: "person.crop.circle")
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .disabled(controller.isRunActive)
+                .accessibilityIdentifier("raven.chat.agentPicker")
+            }
 
             if controller.projects.count > 1 {
                 Menu {
@@ -103,7 +127,7 @@ struct NativeRavenChatView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .tint(Spectrum.secondary)
-                .disabled(controller.activeRun != nil)
+                .disabled(controller.isRunActive)
                 .accessibilityIdentifier("raven.chat.projectPicker")
             } else if let name = selectedProjectName {
                 Text(name)
@@ -111,7 +135,7 @@ struct NativeRavenChatView: View {
                     .foregroundStyle(Spectrum.secondary)
             }
 
-            if !controller.messages.isEmpty && controller.activeRun == nil {
+            if !controller.messages.isEmpty && !controller.isRunActive {
                 Button("New chat", systemImage: "square.and.pencil") {
                     controller.startNewChat()
                 }
@@ -148,7 +172,7 @@ struct NativeRavenChatView: View {
                 .font(.system(size: Spectrum.TypeSize.heading, weight: .semibold))
                 .foregroundStyle(Spectrum.text)
 
-            Text(emptySubtitle)
+            Text(controller.emptyStateText)
                 .font(.callout)
                 .foregroundStyle(Spectrum.secondary)
                 .multilineTextAlignment(.center)
@@ -247,7 +271,7 @@ struct NativeRavenChatView: View {
         case .some(true): Spectrum.success
         case .some(false): Spectrum.tertiary
         }
-        let alreadySent = controller.activeRun?.decisionsSent.contains(approvalID) == true
+        let alreadySent = controller.decisionsSent.contains(approvalID)
 
         return TimelineView(.periodic(from: .now, by: 1)) { context in
             let remaining = max(0, Int(deadline.timeIntervalSince(context.date).rounded(.up)))
@@ -289,7 +313,7 @@ struct NativeRavenChatView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .disabled(alreadySent || controller.activeRun == nil)
+                            .disabled(alreadySent || !controller.isRunActive)
                             .accessibilityIdentifier("raven.approval.deny.\(approvalID)")
 
                             Button("Approve") {
@@ -297,7 +321,7 @@ struct NativeRavenChatView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                            .disabled(alreadySent || controller.activeRun == nil)
+                            .disabled(alreadySent || !controller.isRunActive)
                             .accessibilityIdentifier("raven.approval.approve.\(approvalID)")
                         }
                         .padding(.top, 2)
@@ -337,7 +361,7 @@ struct NativeRavenChatView: View {
                 .foregroundStyle(Spectrum.text)
                 .lineLimit(1...6)
                 .focused($isComposerFocused)
-                .disabled(!controller.isLinked || (!controller.isPeerOnline && controller.activeRun == nil))
+                .disabled(!controller.isLinked || (!controller.isPeerOnline && !controller.isRunActive))
                 .onSubmit {
                     if canSubmit { controller.sendDraft() }
                 }
@@ -346,13 +370,13 @@ struct NativeRavenChatView: View {
                 .accessibilityIdentifier("raven.chat.composer")
 
             HStack(spacing: Spectrum.Space.sm) {
-                if controller.supportsModels && !controller.models.isEmpty {
+                if controller.supportsModels && (!controller.models.isEmpty || controller.modelSelectionLabel != "Default model") {
                     modelChip
                 }
 
                 Spacer(minLength: 0)
 
-                if controller.activeRun != nil {
+                if controller.isRunActive {
                     Button {
                         controller.stop()
                     } label: {
@@ -397,6 +421,10 @@ struct NativeRavenChatView: View {
 
     private var modelChip: some View {
         Menu {
+            if controller.canResetModelSelection {
+                Button("Use default model") { controller.resetModelSelection() }
+                Divider()
+            }
             ForEach(controller.models, id: \.id) { model in
                 Button {
                     controller.selectModel(model.id)
@@ -412,7 +440,7 @@ struct NativeRavenChatView: View {
             HStack(spacing: 5) {
                 Image(systemName: "cpu")
                     .font(.system(size: 10, weight: .medium))
-                Text(controller.selectedModel?.name ?? "Default model")
+                Text(controller.modelSelectionLabel)
                     .font(.system(size: Spectrum.TypeSize.small, weight: .medium))
                     .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")
@@ -430,32 +458,14 @@ struct NativeRavenChatView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .tint(Spectrum.secondary)
-        .disabled(controller.activeRun != nil)
-        .accessibilityLabel("Model: \(controller.selectedModel?.name ?? "Default model")")
+        .disabled(controller.isRunActive)
+        .accessibilityLabel("Model: \(controller.modelSelectionLabel)")
         .accessibilityIdentifier("raven.chat.modelChip")
     }
 
     private var selectedProjectName: String? {
         guard let id = controller.selectedProjectID else { return controller.projects.first?.name }
         return controller.projects.first(where: { $0.id == id })?.name
-    }
-
-    private var statusSubtitle: String {
-        switch controller.presenceStatus {
-        case .online: "Online"
-        case .offline: controller.isLinked ? "Offline" : "Not linked"
-        case .paused: controller.hasPendingApproval ? "Waiting for approval" : "Paused"
-        }
-    }
-
-    private var emptySubtitle: String {
-        if !controller.isLinked {
-            return "Link Raven in Settings → Account → Linked agents to chat from this Mac."
-        }
-        if !controller.isPeerOnline {
-            return "Raven is currently offline. Make sure Raven is running to start a chat."
-        }
-        return "Send a message to Raven. Replies stream here and approvals appear inline."
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {

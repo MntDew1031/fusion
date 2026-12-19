@@ -18,6 +18,7 @@ enum NativeDeviceLinkMode: String, Codable, CaseIterable, Sendable {
 
 enum NativeDeviceLinkWireError: Error {
     case invalidPairing
+    case invalidIdentity
     case invalidEnvelope
 }
 
@@ -56,6 +57,7 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
 
     case listProjects(requestId: String)
     case projects(requestId: String, projects: [Project], supportsModels: Bool = false)
+    case computerName(name: String)
     case listModels(requestId: String)
     case models(requestId: String, models: [Model], defaultModelId: String?)
     case start(runId: String, chatId: String, projectId: String, mode: NativeDeviceLinkMode, prompt: String, modelId: String? = nil)
@@ -67,6 +69,11 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
     case decision(runId: String, approvalId: String, allow: Bool)
     case approvalResult(runId: String, approvalId: String, allow: Bool)
     case error(runId: String, code: ErrorCode)
+
+    var computerNameDigest: Data? {
+        if case .computerName(let name) = self { return NativeDeviceLinkNames.digest(name) }
+        return nil
+    }
 
     var originatesFromPhone: Bool {
         switch self {
@@ -105,6 +112,11 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             fields = [string("type", "projects"), try id("requestId", requestId),
                       "\"projects\":[" + entries.joined(separator: ",") + "]"]
             if supportsModels { fields.append("\"features\":[\"models\"]") }
+        case .computerName(let name):
+            guard NativeDeviceLinkNames.normalizedComputerName(name) == name else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            fields = [string("type", "computerName"), try text("name", name, 80)]
         case .listModels(let requestId):
             fields = [string("type", "listModels"), try id("requestId", requestId)]
         case .models(let requestId, let models, let defaultModelId):
@@ -177,6 +189,13 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
                 return try Project(id: Wire.id(row["id"]), name: Wire.text(row["name"], limit: 96))
             }
             return .projects(requestId: requestId, projects: projects, supportsModels: supportsModels)
+        case "computerName":
+            try keys(["name"])
+            let name = try text("name", 80)
+            guard NativeDeviceLinkNames.normalizedComputerName(name) == name else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            return .computerName(name: name)
         case "listModels":
             try keys(["requestId"])
             return try .listModels(requestId: id("requestId"))

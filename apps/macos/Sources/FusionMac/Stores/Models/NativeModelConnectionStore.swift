@@ -373,6 +373,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         try admitConnection(c.kind, c.baseURL)
         guard !pendingCredentials.contains(c.kind) else { throw NativeModelConnectionError.credentialPending }
         guard !keyFailures.contains(c.kind) else { throw NativeModelConnectionError.keychainUnavailable }
+        guard c.kind != .anthropic || keys[c.kind] != nil else { throw NativeModelConnectionError.authentication }
         return .init(provider: c.provider, apiKey: keys[c.kind], contextCapacity: c.contextCapacity)
     }
     /// Captures the route, model, verified-advertisement state and matching

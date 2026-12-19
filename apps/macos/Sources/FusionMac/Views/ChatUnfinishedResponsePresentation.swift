@@ -99,6 +99,7 @@ struct ChatUnfinishedResponsePresentation: Equatable, Sendable {
         case .ollama: "Ollama"
         case .openai: "OpenAI"
         case .openrouter: "OpenRouter"
+        case .anthropic: "Anthropic"
         case .custom, nil: "Custom provider"
         }
     }

@@ -9,6 +9,7 @@ struct NativeAccountSettingsView: View {
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
+    @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
     @State private var serverDraft: String?
     @State private var showsServerSwitch = false
@@ -101,10 +102,21 @@ struct NativeAccountSettingsView: View {
                 )
             }
 
-            if let ravenController, connection.hostedSession?.advertisesDeviceLinkRaven == true || ravenController.isLinked {
+            if let accountRavenController, accountRavenController.shouldShowInSidebar,
+               accountRavenController.presentationMatches(connection.connected?.credentialKey) {
+                Section("Raven") {
+                    LabeledContent("Account Raven", value: accountRavenController.statusText)
+                        .accessibilityIdentifier("settings.accountRaven.status")
+                }
+            }
+
+            if let ravenController,
+               ravenController.isLinked ||
+                (accountRavenController?.shouldShowInSidebar != true && connection.hostedSession?.advertisesDeviceLinkRaven == true) {
                 NativeLinkedAgentsSettingsView(
                     controller: ravenController,
-                    canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true
+                    canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true,
+                    accountRavenAvailable: accountRavenController?.shouldShowInSidebar == true
                 )
             }
 
