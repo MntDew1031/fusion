@@ -9,6 +9,7 @@ final class NativeModelEndpointTests: XCTestCase {
         let fixtures = [
             ("openai", "https://api.openai.com/v1", "https://openrouter.ai/api/v1"),
             ("openrouter", "https://openrouter.ai/api/v1", "https://api.openai.com/v1"),
+            ("anthropic", "https://api.anthropic.com/v1", "https://api.openai.com/v1"),
         ]
         for (name, endpoint, other) in fixtures {
             guard let kind = NativeLocalProviderKind(rawValue: name) else {
@@ -67,6 +68,16 @@ final class NativeModelEndpointTests: XCTestCase {
         for key in ["", "a\r\nb", String(repeating: "x", count: 1001)] {
             XCTAssertThrowsError(try NativeRuntimeGenerateRequest(prompt: "hello", provider: .developerDefault, apiKey: key))
         }
+    }
+    func testAnthropicRequestRejectsMissingKeyBeforeWireEncoding() throws {
+        let provider = NativeLocalModelProvider(kind: .anthropic, providerId: "anthropic",
+            modelId: "fixture-model", baseUrl: "https://api.anthropic.com/v1")
+        XCTAssertThrowsError(try NativeRuntimeGenerateRequest(prompt: "fixture", provider: provider))
+        let request = try NativeRuntimeGenerateRequest(prompt: "fixture", provider: provider,
+            apiKey: "synthetic-key")
+        let wire = try NativeRuntimeWireCodec.generate(request)
+        XCTAssertTrue(String(decoding: wire, as: UTF8.self).contains("synthetic-key"))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(provider), as: UTF8.self).contains("synthetic-key"))
     }
 }
 
@@ -142,6 +153,40 @@ private actor RecordingModelCatalog: NativeModelCatalog {
         XCTAssertNil(try store.configuration().apiKey)
         let removed = try await vault.load(kind: .custom, endpoint: first)
         XCTAssertNil(removed)
+    }
+    func testAnthropicAPIKeyAndSubscriptionIdentityStaySeparateAcrossReload() async throws {
+        let preferences = MemoryModelPreferences(), backend = MemoryModelKeychain()
+        let vault = KeychainNativeModelCredentialVault(backend: backend)
+        let store = NativeModelConnectionStore(preferences: preferences, vault: vault)
+        await store.load()
+        try await store.save(kind: .anthropic, baseURL: "https://api.anthropic.com/v1",
+                             modelID: "fixture-model", apiKeyUpdate: .replace("synthetic-anthropic-key"))
+        XCTAssertEqual(try store.configuration().provider.providerId, "anthropic")
+        XCTAssertEqual(try store.configuration().apiKey, "synthetic-anthropic-key")
+        XCTAssertFalse(String(decoding: try XCTUnwrap(preferences.data), as: UTF8.self).contains("synthetic-anthropic-key"))
+        XCTAssertTrue(NativeLocalProviderKind.claude.isSubscription)
+        XCTAssertFalse(NativeLocalProviderKind.anthropic.isSubscription)
+        let reopened = NativeModelConnectionStore(preferences: preferences, vault: vault)
+        await reopened.load()
+        XCTAssertEqual(try reopened.configuration().apiKey, "synthetic-anthropic-key")
+        try await reopened.save(kind: .anthropic, baseURL: "https://api.anthropic.com/v1",
+                                modelID: "fixture-model", apiKeyUpdate: .remove)
+        XCTAssertThrowsError(try reopened.configuration()) { error in
+            XCTAssertEqual(error as? NativeModelConnectionError, .authentication)
+        }
+    }
+    func testLegacyCustomProviderIDAndEndpointSurviveNewKind() async throws {
+        let preferences = MemoryModelPreferences(), vault = KeychainNativeModelCredentialVault(backend: MemoryModelKeychain())
+        let store = NativeModelConnectionStore(preferences: preferences, vault: vault)
+        await store.load()
+        try await store.save(kind: .custom, baseURL: "http://localhost:8000/v1", modelID: "fixture-model",
+                             apiKeyUpdate: .unchanged)
+        let before = try XCTUnwrap(preferences.data)
+        let reopened = NativeModelConnectionStore(preferences: preferences, vault: vault)
+        await reopened.load()
+        XCTAssertEqual(try reopened.configuration().provider.providerId, "custom")
+        XCTAssertEqual(try reopened.configuration().provider.baseUrl, "http://localhost:8000/v1")
+        XCTAssertEqual(preferences.data, before)
     }
     func testFailedPreferenceWriteRestoresCredentialAndLeavesCurrentSnapshot() async throws {
         let preferences = MemoryModelPreferences(), vault = KeychainNativeModelCredentialVault(backend: MemoryModelKeychain())

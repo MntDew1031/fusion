@@ -21,6 +21,8 @@ struct WorkspaceRootView: View {
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
+    @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
+    @Environment(NativeConnectionStore.self) private var ravenConnection: NativeConnectionStore?
     private struct QuitRegistration {
         let windowID: UUID
         let id: UUID
@@ -756,7 +758,16 @@ struct WorkspaceRootView: View {
 
     private var destinationContent: some View {
         Group {
-            if workspace.isRavenSelected, let ravenController {
+            if workspace.isRavenSelected && !workspace.isPairedRavenSelected, let accountRavenController,
+               accountRavenController.shouldShowInSidebar,
+               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
+                if accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey) {
+                    NativeRavenChatView(controller: accountRavenController)
+                } else {
+                    ProgressView("Checking Cloud account…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if workspace.isRavenSelected, let ravenController {
                 NativeRavenChatView(controller: ravenController, onOpenSettings: {
                     openWindow(id: FusionSettingsView.windowID)
                 })

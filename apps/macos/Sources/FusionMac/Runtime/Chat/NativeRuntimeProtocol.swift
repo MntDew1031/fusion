@@ -419,16 +419,18 @@ enum NativeLocalProviderKind: String, Codable, CaseIterable, Sendable {
     case custom
     case openai
     case openrouter
+    case anthropic
     case codex
     case claude
 
     var isSubscription: Bool { self == .codex || self == .claude }
-    static let localCases: [Self] = [.ollama, .llamacpp, .litellm, .custom, .openai, .openrouter]
+    static let localCases: [Self] = [.ollama, .llamacpp, .litellm, .custom, .openai, .openrouter, .anthropic]
 
     var publicAPIEndpoint: String? {
         switch self {
         case .openai: "https://api.openai.com/v1"
         case .openrouter: "https://openrouter.ai/api/v1"
+        case .anthropic: "https://api.anthropic.com/v1"
         default: nil
         }
     }
@@ -627,6 +629,9 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
         }
         if let apiKey, !NativeModelEndpoint.validAPIKey(apiKey) {
             throw NativeRuntimeError.invalidRequest("The model API key is invalid.")
+        }
+        if provider.kind == .anthropic && apiKey == nil {
+            throw NativeRuntimeError.invalidRequest("An Anthropic API key is required.")
         }
         if let criticalStateExpectation {
             guard !provider.kind.isSubscription, inferenceProfile == nil, contextPolicy != nil,

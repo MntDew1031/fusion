@@ -817,6 +817,10 @@ final class NativeRavenController {
         }
     }
 
+    func forget() {
+        unlink()
+    }
+
     func unlink() {
         let existingID = persisted?.link?.material.linkId
         let currentRelay = relay
@@ -1218,7 +1222,7 @@ final class NativeRavenController {
                 finishRun(error: "Raven isn't accepting requests right now. Check that Raven is running.")
             }
 
-        case .listProjects, .listModels, .start, .stop, .decision:
+        case .listProjects, .listModels, .start, .stop, .decision, .computerName:
             break
         }
     }

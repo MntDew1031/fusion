@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import FusionMac
@@ -243,7 +244,8 @@ final class NativeDeviceLinkCryptoTests: XCTestCase {
 
     private func makePairing() throws -> NativeDeviceLinkPairing {
         var codeGeneration: UInt8 = 0
-        return try NativeDeviceLinkPairing(identity: bytes(Vector.devicePrivate), randomBytes: { count in
+        let vectorOfferKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes(Vector.devicePrivate))
+        return try NativeDeviceLinkPairing(identity: Curve25519.KeyAgreement.PrivateKey().rawRepresentation, randomBytes: { count in
             switch count {
             case 6:
                 let next = codeGeneration
@@ -253,7 +255,7 @@ final class NativeDeviceLinkCryptoTests: XCTestCase {
             case 32: return try self.bytes(Vector.deviceNonce)
             default: throw NativeDeviceLinkWireError.invalidPairing
             }
-        })
+        }, makeOfferKey: { vectorOfferKey })
     }
 
     private func begin(_ pairing: NativeDeviceLinkPairing, id: String) throws -> NativeDeviceLinkPairing.Display {

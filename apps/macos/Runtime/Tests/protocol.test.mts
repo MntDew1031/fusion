@@ -1395,14 +1395,15 @@ test("DNS names, public addresses, and credential-bearing endpoints are rejected
 
 test("authenticated hosted generations accept only pinned endpoints without private network routes", async () => {
   for (const [kind, endpoint] of [["openai", "https://api.openai.com/v1"],
-    ["openrouter", "https://openrouter.ai/api/v1"]] as const) {
+    ["openrouter", "https://openrouter.ai/api/v1"], ["anthropic", "https://api.anthropic.com/v1"]] as const) {
     const valid = createHarness(async (incoming, _signal, onText) => {
       assert.equal(incoming.provider.baseUrl, endpoint);
       assert.equal(incoming.provider.kind, kind);
+      assert.equal(incoming.provider.apiKey, "fixture-secret");
       await onText("Ready");
       return { text: "Ready", finishReason: "stop" };
     });
-    const provider = { ...request().provider, kind, baseUrl: endpoint };
+    const provider = { ...request().provider, kind, providerId: kind, baseUrl: endpoint };
     send(valid, request({ provider }));
     assert.equal((await waitForPayload(valid, value => value.type === "result")).text, "Ready");
     valid.runtime.close();
@@ -1416,6 +1417,18 @@ test("authenticated hosted generations accept only pinned endpoints without priv
       assert.equal(generated, false);
       harness.runtime.close();
     }
+  }
+});
+
+test("authenticated Anthropic generation requires a nonempty key before dispatch", async () => {
+  for (const apiKey of [undefined, "   "]) {
+    let generated = false;
+    const harness = createHarness(async () => { generated = true; return { text: "unexpected" }; });
+    send(harness, request({ provider: { ...request().provider, kind: "anthropic", providerId: "anthropic",
+      baseUrl: "https://api.anthropic.com/v1", apiKey } }));
+    assert.equal((await waitForPayload(harness, value => value.type === "failure")).code, "invalid-request");
+    assert.equal(generated, false);
+    harness.runtime.close();
   }
 });
 

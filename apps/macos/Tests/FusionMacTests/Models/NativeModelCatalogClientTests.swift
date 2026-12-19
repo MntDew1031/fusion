@@ -109,6 +109,40 @@ final class NativeModelCatalogClientTests: XCTestCase {
         XCTAssertEqual(models, ["fixture:latest"])
         XCTAssertEqual(CatalogURLProtocol.state.snapshot().0.first?.url?.path, "/api/tags")
     }
+    func testAnthropicCatalogUsesPinnedHTTPSAndVersionWithSyntheticKey() async throws {
+        CatalogURLProtocol.state.reset(.response(200, [:], [Data(#"{"data":[{"id":"fixture-model"}]}"#.utf8)]))
+        let models = try await client().models(kind: .anthropic, baseURL: "https://api.anthropic.com/v1",
+                                               apiKey: "synthetic-key")
+        XCTAssertEqual(models, ["fixture-model"])
+        let request = try XCTUnwrap(CatalogURLProtocol.state.snapshot().0.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://api.anthropic.com/v1/models")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-key")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "anthropic-version"), "2026-10-21")
+    }
+    func testAnthropicCatalogMissingKeyStopsBeforeTransport() async throws {
+        CatalogURLProtocol.state.reset(.hang)
+        do {
+            _ = try await client().models(kind: .anthropic, baseURL: "https://api.anthropic.com/v1", apiKey: nil)
+            XCTFail("Missing key was accepted")
+        } catch {
+            XCTAssertEqual(error as? NativeModelConnectionError, .authentication)
+        }
+        XCTAssertTrue(CatalogURLProtocol.state.snapshot().0.isEmpty)
+    }
+    func testAnthropicCatalogRedirectStopsBeforeForwardingCredential() async throws {
+        CatalogURLProtocol.state.reset(.redirect)
+        do {
+            _ = try await client().models(kind: .anthropic, baseURL: "https://api.anthropic.com/v1",
+                                          apiKey: "synthetic-secret")
+            XCTFail("Redirect was accepted")
+        } catch {
+            XCTAssertEqual(error as? NativeModelConnectionError, .redirect)
+        }
+        let requests = CatalogURLProtocol.state.snapshot().0
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.url?.absoluteString, "https://api.anthropic.com/v1/models")
+        XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-secret")
+    }
     func testCatalogRejectsKeyEchoInModelIDForEachLocalKind() async throws {
         let key = "synthetic-secret"
         for kind in [NativeLocalProviderKind.litellm, .custom, .llamacpp, .ollama] {

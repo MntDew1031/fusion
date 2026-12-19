@@ -408,6 +408,7 @@ extension NativeLocalProviderKind {
         case .custom: "OpenAI compatible"
         case .openai: "OpenAI"
         case .openrouter: "OpenRouter"
+        case .anthropic: "Anthropic"
         case .codex: "Codex"
         case .claude: "Claude Code"
         }

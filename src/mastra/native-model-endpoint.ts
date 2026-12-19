@@ -1,13 +1,14 @@
 import { isIP } from "node:net";
-import type { ProviderKind } from "../lib/provider-config";
+import type { NativeProviderKind } from "./native-provider-config";
 
 const HOSTED_MODEL_ENDPOINTS = {
   openai: "https://api.openai.com/v1",
   openrouter: "https://openrouter.ai/api/v1",
+  anthropic: "https://api.anthropic.com/v1",
 } as const;
 
-export function validateNativeModelBaseUrl(input: string, kind: ProviderKind, route?: string) {
-  if (kind === "openai" || kind === "openrouter") {
+export function validateNativeModelBaseUrl(input: string, kind: NativeProviderKind, route?: string) {
+  if (kind === "openai" || kind === "openrouter" || kind === "anthropic") {
     if (input !== HOSTED_MODEL_ENDPOINTS[kind] || route !== undefined) {
       throw new Error("Hosted model endpoint or network route is invalid.");
     }

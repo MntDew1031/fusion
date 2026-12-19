@@ -2,7 +2,7 @@ import { nativeReasoningResponse } from "./native-reasoning-response";
 import { nativeRecoverableResponse } from "./native-stream-recovery";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { RequestContext } from "@mastra/core/request-context";
-import { providerConfigSchema, type ProviderConfig } from "../lib/provider-config";
+import { nativeProviderConfigSchema, type NativeProviderConfig } from "./native-provider-config";
 import { createNativeAwayTransport, NativePreRequestConnectionError,
   nativeAwayRecoveryTransport, type NativeModelRouteDiagnostic, type NativeNetworkRoute } from "./native-away-transport";
 import { validateNativeModelBaseUrl } from "./native-model-endpoint";
@@ -71,7 +71,7 @@ export function nativeProviderModel<TContext>({ requestContext }: { requestConte
   if (prepare !== undefined && typeof prepare !== "function") {
     throw new Error("Native provider message preparation is invalid.");
   }
-  return createNativeProviderModel(requestContext.get("provider-config" as never) as ProviderConfig,
+  return createNativeProviderModel(requestContext.get("provider-config" as never) as NativeProviderConfig,
     { networkRoute: requestContext.get("native-network-route" as never) as NativeNetworkRoute | undefined,
       prepareMessages: prepare as NativeProviderMessagePreparation | undefined,
       responseScope: responseScope as NativeProviderResponseScope | undefined,
@@ -87,7 +87,7 @@ export function nativeProviderModel<TContext>({ requestContext }: { requestConte
       claimFirstRequest: claimFirstRequest as (() => boolean) | undefined });
 }
 
-export function createNativeProviderModel(candidate: ProviderConfig,
+export function createNativeProviderModel(candidate: NativeProviderConfig,
   options: { networkRoute?: NativeNetworkRoute; prepareMessages?: NativeProviderMessagePreparation; responseScope?: NativeProviderResponseScope;
     transport?: typeof fetch;
     turnBudget?: NativeTurnOutputBudget; contextPolicy?: ContextBudgetPolicy;
@@ -122,7 +122,10 @@ export function createNativeProviderModel(candidate: ProviderConfig,
   if (prepareMessages !== undefined && typeof prepareMessages !== "function") {
     throw new Error("Native provider message preparation is invalid.");
   }
-  const config = providerConfigSchema.parse(candidate);
+  const config = nativeProviderConfigSchema.parse(candidate);
+  if (config.kind === "anthropic" && !config.apiKey?.trim()) {
+    throw new Error("An Anthropic API key is required.");
+  }
   const estimateRatio = nativeWireEstimateRatio(config);
   if (!/^[A-Za-z0-9._-]{1,80}$/.test(config.providerId)
     || /[\p{Cc}\p{Cf}]/u.test(config.modelId)
@@ -137,8 +140,10 @@ export function createNativeProviderModel(candidate: ProviderConfig,
   }
   const route = options.networkRoute;
   if (route && options.transport) throw new Error("Model transport override is invalid with a network route.");
-  const compatibleEndpoint = ["litellm", "llamacpp", "ollama", "custom"].includes(config.kind);
-  const usesPrivateTransport = !options.transport && compatibleEndpoint;
+  // Anthropic's documented Chat Completions compatibility route accepts this
+  // provider body. Its own Messages API has a different accounting contract.
+  const compatibleEndpoint = ["litellm", "llamacpp", "ollama", "custom", "anthropic"].includes(config.kind);
+  const usesPrivateTransport = !options.transport && compatibleEndpoint && config.kind !== "anthropic";
   // Private requests own the socket before posting and can retry only the connection.
   const transport = options.transport ?? (usesPrivateTransport
     ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined })
@@ -250,6 +255,35 @@ export function createNativeProviderModel(candidate: ProviderConfig,
         catch {
           try { await response.body?.cancel(); } catch { /* Preserve the fixed witness failure. */ }
           throw new NativeCriticalStateWitnessError();
+        }
+      }
+      // A streaming request cannot use a JSON reply. Some compatible servers
+      // send an error envelope with HTTP 200; inspect at most 8 KiB and keep
+      // provider text out of diagnostics and IPC.
+      if (response.ok && response.body && typeof body === "string"
+          && /^application\/(?:json|[^;]+\+json)(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
+        let streamingRequest = false;
+        try { streamingRequest = JSON.parse(body)?.stream === true; } catch { /* The adapter validates its serialized request. */ }
+        if (streamingRequest) {
+          const reader = response.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let size = 0;
+          while (size <= 8192) {
+            const next = await reader.read();
+            if (next.done) break;
+            size += next.value.byteLength;
+            if (size > 8192) break;
+            chunks.push(next.value);
+          }
+          await reader.cancel().catch(() => undefined);
+          let envelope: unknown;
+          if (size <= 8192) {
+            try { envelope = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))); } catch { /* Invalid JSON is still an invalid streaming reply. */ }
+          }
+          const error = new Error("Model server returned JSON instead of a response stream.");
+          error.name = envelope !== null && typeof envelope === "object" && "error" in envelope
+            ? "NativeProviderErrorEnvelopeError" : "NativeProviderUnexpectedJSONError";
+          throw error;
         }
       }
       const readback = usesPrivateTransport ? nativeAwayRecoveryTransport(response) : transport;

@@ -7,6 +7,7 @@ struct WorkspaceSceneBootstrap: View {
     @State private var workspace: WorkspaceStore?
 #if FUSION_VISUAL_QA_PROFILE
     @State private var visualQARavenController = NativeRavenController.preview(showRaven: false)
+    @State private var visualQAAccountRavenController = NativeAccountRavenController()
 #endif
 
     var body: some View {
@@ -15,8 +16,11 @@ struct WorkspaceSceneBootstrap: View {
 #if FUSION_VISUAL_QA_PROFILE
                 WorkspaceRootView(workspace: workspace, memoryVaults: Native78AVisualEvidence.memoryBookmarks)
                     .environment(visualQARavenController)
+                    .environment(visualQAAccountRavenController)
                     .modifier(Native78AVisualEvidence(workspace: workspace))
                     .modifier(Native78WVisualEvidence(workspace: workspace, controller: visualQARavenController))
+                    .modifier(Native78YVisualEvidence())
+                    .modifier(Native79EVisualEvidence(workspace: workspace, controller: visualQAAccountRavenController))
 #else
                 WorkspaceRootView(workspace: workspace)
 #endif

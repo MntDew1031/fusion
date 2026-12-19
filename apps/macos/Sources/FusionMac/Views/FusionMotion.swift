@@ -104,6 +104,24 @@ enum FusionMotion {
             identity: FusionBlurScaleModifier(scale: 1, blur: 0, opacity: 1)
         )
     }
+
+    /// Soft blur + opacity transition for inline status text changes.
+    static func textBlurSwap(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .modifier(
+            active: FusionBlurScaleModifier(scale: 0.98, blur: 3, opacity: 0),
+            identity: FusionBlurScaleModifier(scale: 1, blur: 0, opacity: 1)
+        )
+    }
+
+    /// Quick fade and vertical collapse when a row is removed from a stack.
+    static func rowCollapse(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: .top)),
+            removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top)).combined(with: .offset(y: -4))
+        )
+    }
 }
 
 /// Observes NSWorkspace Reduce Motion changes so AppKit-backed views stay in sync.

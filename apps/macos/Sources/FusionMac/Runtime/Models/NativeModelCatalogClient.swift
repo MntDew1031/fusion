@@ -111,10 +111,12 @@ struct NativeModelCatalogClient: NativeModelCatalog {
             throw NativeModelConnectionError.invalidEndpoint
         }
         if let apiKey, !NativeModelEndpoint.validAPIKey(apiKey) { throw NativeModelConnectionError.invalidKey }
+        if kind == .anthropic && apiKey == nil { throw NativeModelConnectionError.authentication }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let apiKey { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
+        if kind == .anthropic { request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version") }
         let config = configuredSession()
         let admit: @Sendable () -> Bool = { gate?(nil) ?? true }
         let load: @Sendable (URLRequest) async throws -> Data = { [admitted] request in
@@ -298,7 +300,7 @@ struct NativeModelCatalogClient: NativeModelCatalog {
     }
 
     private static func isPublic(_ kind: NativeLocalProviderKind) -> Bool {
-        kind == .openai || kind == .openrouter
+        kind == .openai || kind == .openrouter || kind == .anthropic
     }
 
     static func statusFailure(_ status: Int) -> NativeModelConnectionError? {
@@ -333,7 +335,7 @@ struct NativeModelCatalogClient: NativeModelCatalog {
                     throw NativeModelConnectionError.invalidResponse
                 }
                 let rowResult = kind == .llamacpp ? extractLlamaActiveContext(from: entry)
-                    : kind == .ollama || kind == .openai ? .absent : extractRowContextLimit(
+                    : kind == .ollama || kind == .openai || kind == .anthropic ? .absent : extractRowContextLimit(
                     from: entry,
                     kind: kind,
                     modelID: id

@@ -17,6 +17,8 @@ final class NativeHostedSession {
     private(set) var vaultServiceDisabled = false
     private(set) var chatSyncGrantID = UUID()
     private(set) var deviceLinkGrantID = UUID()
+    private(set) var accountRavenGrantID = UUID()
+    @ObservationIgnored private var accountRavenLease = NativeMemoryVault.Lease()
     @ObservationIgnored private var deviceLinkLease = NativeMemoryVault.Lease()
     @ObservationIgnored private var chatSyncLease = NativeMemoryVault.Lease()
     private(set) var shareGrantID = UUID()
@@ -46,6 +48,7 @@ final class NativeHostedSession {
         revokeVaultAccess()
         revokeChatSyncAccess()
         revokeDeviceLinkAccess()
+        revokeAccountRavenAccess()
         self.grant = grant
     }
 
@@ -54,6 +57,7 @@ final class NativeHostedSession {
         revokeVaultAccess()
         revokeChatSyncAccess()
         revokeDeviceLinkAccess()
+        revokeAccountRavenAccess()
         revokeShareAccess()
         grant = nil
     }
@@ -91,6 +95,26 @@ final class NativeHostedSession {
         chatSyncLease.revoke()
         chatSyncLease = NativeMemoryVault.Lease()
         chatSyncGrantID = UUID()
+    }
+
+    var advertisesAccountRaven: Bool {
+        _ = accountRavenGrantID
+        return !isBlocked && handshake?.isCompatible == true &&
+            handshake?.capabilities.contains("account-raven-v1") == true &&
+            (grant?.session.expiresAt ?? .distantPast) > now()
+    }
+
+    func accountRavenClient() -> NativeAccountRavenClient? {
+        guard advertisesAccountRaven, let grant else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(
+            lease: accountRavenLease, deadline: grant.session.expiresAt, now: now)
+        return NativeAccountRavenClient(grant: grant, publication: publication, now: now)
+    }
+
+    private func revokeAccountRavenAccess() {
+        accountRavenLease.revoke()
+        accountRavenLease = NativeMemoryVault.Lease()
+        accountRavenGrantID = UUID()
     }
 
     var hasCurrentDeviceLinkConsent: Bool {
@@ -275,6 +299,9 @@ final class NativeHostedSession {
                     let value = try await client.handshake(issuer: grant.session.issuer, accessToken: grant.accessToken)
                     try check(id)
                     handshake = value
+                    if !value.isCompatible || !value.capabilities.contains("account-raven-v1") {
+                        revokeAccountRavenAccess()
+                    }
                     if !value.isCompatible || !value.capabilities.contains(NativeSession.deviceLinkCapability) {
                         revokeDeviceLinkAccess()
                     }
@@ -296,6 +323,7 @@ final class NativeHostedSession {
                 guard operationID == id else { return }
                 if (error as? NativeHostedError)?.requiresUpdate == true {
                     isBlocked = true
+                    revokeAccountRavenAccess()
                     revokeDeviceLinkAccess()
                 }
                 hasError = !(error is CancellationError)

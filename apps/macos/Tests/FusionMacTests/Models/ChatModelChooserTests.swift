@@ -5,11 +5,42 @@ import FusionCore
 @MainActor final class ChatModelChooserTests: XCTestCase {
     func test77CProviderPickerLabelsKeepStoredIdentifiers() {
         XCTAssertEqual(NativeLocalProviderKind.localCases.map(\.connectionPickerName), [
-            "Ollama", "llama.cpp", "LiteLLM", "OpenAI compatible", "OpenAI (frontier models)", "OpenRouter"
+            "Ollama", "llama.cpp", "LiteLLM", "OpenAI compatible", "OpenAI (frontier models)", "OpenRouter", "Anthropic"
         ])
         XCTAssertEqual(NativeLocalProviderKind.localCases.map(\.rawValue), [
-            "ollama", "llamacpp", "litellm", "custom", "openai", "openrouter"
+            "ollama", "llamacpp", "litellm", "custom", "openai", "openrouter", "anthropic"
         ])
+    }
+
+    func testProviderPickerKeepsVLLMOnTheCompatibleRouteAndSeparatesAnthropicSetup() {
+        XCTAssertEqual(NativeModelSettingsConnectionPreset.pickerCases.map(\.name), [
+            "OpenAI (frontier models)", "OpenAI compatible", "OpenRouter", "vLLM", "Anthropic",
+            "Ollama", "llama.cpp", "LiteLLM",
+        ])
+        let saved = NativeModelConnection(kind: .custom, baseURL: "http://127.0.0.1:4321/v1", modelID: "existing")
+        var draft = NativeModelSettingsDraft()
+        draft.load(kind: .custom, connections: [saved])
+        draft.apiKey = "synthetic-key"
+        draft.changePreset(.vllm, connections: [saved])
+        XCTAssertEqual(draft.kind, .custom)
+        XCTAssertEqual(draft.baseURL, "http://localhost:8000/v1")
+        XCTAssertTrue(draft.apiKey.isEmpty)
+        draft.changePreset(.provider(.custom), connections: [saved])
+        XCTAssertEqual(draft.baseURL, saved.baseURL)
+        XCTAssertEqual(draft.modelID, saved.modelID)
+        draft.changePreset(.provider(.anthropic), connections: [saved])
+        XCTAssertEqual(draft.baseURL, "https://api.anthropic.com/v1")
+        XCTAssertTrue(draft.apiKey.isEmpty)
+    }
+
+    func testSavedAnthropicKeyCanBeRemovedWithoutAnotherCatalogRequest() {
+        let saved = NativeModelConnection(kind: .anthropic, baseURL: "https://api.anthropic.com/v1", modelID: "saved-model")
+        var draft = NativeModelSettingsDraft()
+        draft.load(kind: .anthropic, connections: [saved])
+        draft.removeSavedKey = true
+        XCTAssertTrue(NativeModelSettingsSaveDecision.allowsSave(draft: draft, savedConnection: saved))
+        draft.updateModelID("different-model")
+        XCTAssertFalse(NativeModelSettingsSaveDecision.allowsSave(draft: draft, savedConnection: saved))
     }
 
     private let model = "SP-qwen3.8:27b"

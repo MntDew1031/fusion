@@ -4,6 +4,7 @@ import { nativeWorkspaceSchema, nativeWorkspaceIDSchema, parseNativeWorkspaceInp
 import { nativeMemorySchema, nativeMemoryResultSchema, validateNativeMemoryCall, NativeMemoryResultBudget, NATIVE_MEMORY_MAX_CALLS, NATIVE_MEMORY_TOOL_NAMES, type NativeMemory, type NativeMemoryExecute, type NativeMemoryCall, type NativeMemoryResult } from "../../../src/mastra/tools/native-memory-tool-schema";
 import { nativeBrowserSchema, nativeBrowserIDSchema, nativeBrowserCallSchema, nativeBrowserResultSchema, BrowserResultBudget, NATIVE_BROWSER_TOOL_NAMES, NATIVE_BROWSER_MAX_CALLS, NATIVE_BROWSER_RESULT_BYTES, NATIVE_BROWSER_RESULTS_PER_TURN_BYTES, validateNativeBrowserCall, type NativeBrowser, type NativeBrowserCall, type NativeBrowserExecute, type NativeBrowserResult } from "../../../src/mastra/tools/native-browser-tool-schema";
 import { validateNativeModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
+import { nativeProviderKindSchema } from "../../../src/mastra/native-provider-config";
 import type { NativeModelRouteDiagnostic } from "../../../src/mastra/native-away-transport";
 export { validatePrivateModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
 import {
@@ -68,7 +69,7 @@ const encodedRequestPayloadSchema = z.string().regex(/^[A-Za-z0-9_-]{2,4194304}$
 const encodedResponsePayloadSchema = z.string().regex(/^[A-Za-z0-9_-]{2,4194304}$/);
 
 const localProviderSchema = z.object({
-  kind: z.enum(["ollama", "llamacpp", "litellm", "openai", "openrouter", "custom"]),
+  kind: nativeProviderKindSchema,
   providerId: z.string().trim().min(1).max(80).regex(/^[A-Za-z0-9._-]+$/),
   modelId: z.string().trim().min(1).max(200),
   baseUrl: z.string().trim().min(1).max(500),
@@ -81,7 +82,8 @@ const localProviderSchema = z.object({
     }).strict(),
     z.object({ path: z.literal("tailscale") }).strict(),
   ]).optional(),
-}).strict();
+}).strict().refine(provider => provider.kind !== "anthropic" || Boolean(provider.apiKey?.trim()),
+  { path: ["apiKey"], message: "Anthropic requires an API key." });
 
 const historyMessageSchema = z.object({
   role: z.enum(["user", "assistant"]),

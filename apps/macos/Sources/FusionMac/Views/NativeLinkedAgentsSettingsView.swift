@@ -4,17 +4,21 @@ import SwiftUI
 struct NativeLinkedAgentsSettingsView: View {
     let controller: NativeRavenController
     var canLinkRaven = true
+    var accountRavenAvailable = false
     @State private var showsPairing = false
-    @State private var showsUnlinkConfirmation = false
+    @State private var showsForgetConfirmation = false
+    @FocusState private var isForgetFocused: Bool
 
     var body: some View {
         Section("Linked agents") {
-            Toggle(
-                "Show Raven in sidebar",
-                isOn: Binding(get: { controller.showRaven }, set: { controller.showRaven = $0 })
-            )
-            .disabled(!canLinkRaven && !controller.isLinked)
-            .accessibilityIdentifier("settings.linkedAgents.showRaven")
+            if !accountRavenAvailable {
+                Toggle(
+                    "Show Raven in sidebar",
+                    isOn: Binding(get: { controller.showRaven }, set: { controller.showRaven = $0 })
+                )
+                .disabled(!canLinkRaven && !controller.isLinked)
+                .accessibilityIdentifier("settings.linkedAgents.showRaven")
+            }
 
             if controller.isAuthorizing {
                 ProgressView("Requesting consent…")
@@ -27,7 +31,7 @@ struct NativeLinkedAgentsSettingsView: View {
                     RavenMark(size: 18)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: Spectrum.Space.xs) {
-                            Text("Raven")
+                            Text(accountRavenAvailable ? "Paired the older way" : "Raven")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Spectrum.text)
                             RavenStatusIndicator(status: controller.presenceStatus)
@@ -37,15 +41,34 @@ struct NativeLinkedAgentsSettingsView: View {
                             .foregroundStyle(Spectrum.secondary)
                     }
                     Spacer()
-                    Button("Unlink", role: .destructive) {
-                        showsUnlinkConfirmation = true
+                    Button("Forget", role: .destructive) {
+                        showsForgetConfirmation = true
                     }
-                    .accessibilityIdentifier("settings.linkedAgents.unlink")
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .foregroundStyle(Spectrum.danger)
+                    .focusEffectDisabled()
+                    .focused($isForgetFocused)
+                    .fusionKeyboardFocusRing(isFocused: isForgetFocused, cornerRadius: Spectrum.Radius.sm)
+                    .accessibilityLabel("Forget Raven")
+                    .accessibilityIdentifier("settings.linkedAgents.forget")
+                    .popover(isPresented: $showsForgetConfirmation, arrowEdge: .bottom) {
+                        NativeForgetDevicePopover(
+                            title: "Forget Raven?",
+                            message: "This revokes the link on the relay and clears its keys from this Mac. You can pair again later.",
+                            confirmLabel: "Forget Raven",
+                            onCancel: { showsForgetConfirmation = false },
+                            onConfirm: {
+                                showsForgetConfirmation = false
+                                controller.forget()
+                            }
+                        )
+                    }
                 }
                 .padding(.vertical, 2)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("settings.linkedAgents.ravenRow")
-            } else {
+            } else if !accountRavenAvailable {
                 Text("Pair this Mac with Raven to start runs, switch models, and approve actions from the sidebar.")
                     .font(.callout)
                     .foregroundStyle(Spectrum.secondary)
@@ -81,16 +104,6 @@ struct NativeLinkedAgentsSettingsView: View {
             controller.cancelPairing()
         }) {
             NativeRavenPairingSheet(controller: controller)
-        }
-        .confirmationDialog(
-            "Unlink Raven from this Mac?",
-            isPresented: $showsUnlinkConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Unlink Raven", role: .destructive) { controller.unlink() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("You can link Raven again later with a new pairing code.")
         }
     }
 }

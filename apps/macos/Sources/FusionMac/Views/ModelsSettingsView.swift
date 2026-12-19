@@ -8,8 +8,11 @@ enum NativeModelSettingsConnectionPreset: Hashable {
     case vllm
 
     static let vllmDefaultURL = "http://localhost:8000/v1"
-    static let vllmToolHelp = "Tools require vLLM to start with --enable-auto-tool-choice --tool-call-parser <parser>."
-    static var pickerCases: [Self] { NativeLocalProviderKind.localCases.map(Self.provider) + [.vllm] }
+    static let vllmToolHelp = "For tool calling, start vLLM with --enable-auto-tool-choice and --tool-call-parser <parser>. Choose the parser for your model."
+    static let pickerCases: [Self] = [
+        .provider(.openai), .provider(.custom), .provider(.openrouter), .vllm, .provider(.anthropic),
+        .provider(.ollama), .provider(.llamacpp), .provider(.litellm),
+    ]
 
     var kind: NativeLocalProviderKind {
         switch self {
@@ -220,8 +223,12 @@ enum NativeModelSettingsSaveDecision {
                            tested: NativeModelSettingsConnectionTest? = nil) -> Bool {
         guard !draft.baseURL.isEmpty, !draft.modelID.isEmpty else { return false }
         if let savedConnection, savedConnection.kind == draft.kind,
-           savedConnection.baseURL == draft.baseURL,
-           !draft.removeSavedKey, draft.apiKey.isEmpty { return true }
+           savedConnection.baseURL == draft.baseURL, draft.apiKey.isEmpty {
+            if !draft.removeSavedKey { return true }
+            if draft.kind == .anthropic && savedConnection.modelID.utf8.elementsEqual(draft.exactModelID.utf8) {
+                return true
+            }
+        }
         return tested?.admits(draft) == true
     }
 }
@@ -384,6 +391,10 @@ struct ModelsSettingsView: View {
 #else
         if connections.pendingCredentials.contains(draft.kind) { return "Checking Keychain…" }
         if connections.keyFailures.contains(draft.kind) { return "Keychain unavailable" }
+        if draft.kind == .anthropic {
+            return connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL)
+                ? "Saved in Keychain" : "Required"
+        }
         return connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL)
             ? "Saved in Keychain" : "Leave blank if not required"
 #endif
@@ -444,42 +455,54 @@ struct ModelsSettingsView: View {
         return savedQwenWorkerRoute
     }
 
+    private var canLoadProviderCatalog: Bool {
+        guard draft.kind == .anthropic else { return true }
+        guard !draft.removeSavedKey else { return false }
+        return !draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL)
+    }
+
     var body: some View {
         Form {
             Section("Local & API models") {
                 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
                 LabeledContent("Connection", value: NativeLocalProviderKind.custom.connectionPickerName)
                 #else
-                Text("Connect Ollama, LiteLLM or an OpenAI-compatible server for chat and project tools.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Picker("Connection", selection: Binding(get: { draft.preset }, set: changePreset)) {
+                Picker("Provider", selection: Binding(get: { draft.preset }, set: changePreset)) {
                     ForEach(NativeModelSettingsConnectionPreset.pickerCases, id: \.self) { preset in
                         Text(preset.name).tag(preset)
                     }
                 }
                 .disabled(isWorking)
-                if draft.preset == .vllm {
-                    Text(NativeModelSettingsConnectionPreset.vllmToolHelp)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .accessibilityIdentifier("models.connectionPreset")
                 #endif
                 if let endpoint = draft.kind.publicAPIEndpoint {
                     LabeledContent("API endpoint", value: endpoint)
-                    Text("Community tested").font(.caption).foregroundStyle(.secondary)
+                    if draft.kind == .anthropic {
+                        Text("Use a Claude Console API key. API usage is billed separately from Claude Code.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Community tested").font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
                     TextField("Home address", text: Binding(get: { draft.baseURL }, set: { draft.changeEndpoint($0); clearCatalog() }), prompt: Text("Enter the server URL"))
                         .textContentType(.URL)
                         .autocorrectionDisabled()
                         .disabled(isWorking)
                 }
+                if draft.preset == .vllm {
+                    Text(NativeModelSettingsConnectionPreset.vllmToolHelp)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if draft.usesPlainHTTP {
                     Label("HTTP sends prompts and any API key unencrypted on your network.", systemImage: "lock.open")
                         .font(.caption).foregroundStyle(Spectrum.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                SecureField("API key (optional)", text: Binding(get: { draft.apiKey }, set: { draft.apiKey = $0; clearCatalog() }),
+                SecureField(draft.kind == .anthropic ? "API key" : "API key (optional)",
+                    text: Binding(get: { draft.apiKey }, set: { draft.apiKey = $0; clearCatalog() }),
                     prompt: Text(keyPrompt))
                     .disabled(isWorking || draft.removeSavedKey)
                 if connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL) {
@@ -789,7 +812,8 @@ struct ModelsSettingsView: View {
     @ViewBuilder private var modelActions: some View {
         Button("Load Models", systemImage: "arrow.clockwise", action: loadModels)
             .buttonStyle(.borderedProminent)
-            .disabled(isWorking || draft.baseURL.isEmpty || connections.pendingCredentials.contains(draft.kind))
+            .disabled(isWorking || draft.baseURL.isEmpty || !canLoadProviderCatalog ||
+                      connections.pendingCredentials.contains(draft.kind))
             .help("Test this endpoint and discover the model IDs it advertises.")
         Button("Save", action: save)
             .accessibilityIdentifier("models.saveConnection")

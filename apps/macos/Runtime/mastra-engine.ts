@@ -19,9 +19,8 @@ import { nativeMemorySchema, nativeMemoryProviderInputSchemas, nativeMemoryResul
 import { nativeMemoryTools } from "../../../src/mastra/tools/native-memory-tools";
 import { nativeExtensionsSchema, nativeExtensionInstructions, nativeExtensionTools, extensionToolId,
   NativeExtensionToolCollector, NATIVE_EXTENSION_MAX_CALLS, type NativeExtensions, type NativeExtensionExecute } from "./native-extensions";
-import type { ProviderConfig } from "../../../src/lib/provider-config";
 import { nativeLocalChatAgent } from "../../../src/mastra/agents/native-local-chat-agent";
-import { providerConfigSchema } from "../../../src/lib/provider-config";
+import { nativeProviderConfigSchema, type NativeProviderConfig } from "../../../src/mastra/native-provider-config";
 import { nativeContextSummaryAgent } from "../../../src/mastra/agents/native-context-summary-agent";
 import { NATIVE_FILE_TEXT_BYTES, NATIVE_FILE_TOOL_NAME, nativeFileAssistanceSchema, nativeFileProposalSchema, nativeFileToolInputSchema, nativeFileInputSchemaForMode, validateNativeFileToolResult, hasValidUnicode, type NativeFileAssistance, type NativeFileProposal } from "../../../src/mastra/tools/native-file-proposal-schema";
 import { BrowserResultBudget, nativeBrowserCallSchema, nativeBrowserInputSchemas, nativeBrowserResultSchema, nativeBrowserSchema, NATIVE_BROWSER_MAX_CALLS, validateNativeBrowserCall, validateNativeBrowserResult, type NativeBrowser, type NativeBrowserExecute, type NativeBrowserToolName } from "../../../src/mastra/tools/native-browser-tool-schema";
@@ -42,7 +41,7 @@ type NativeRuntimeContext = {
   "native-network-route"?: NativeNetworkRoute;
   "native-route-diagnostic"?: (decision: NativeModelRouteDiagnostic) => Promise<void>;
   "native-claim-first-provider-request"?: () => boolean;
-  "provider-config": ProviderConfig;
+  "provider-config": NativeProviderConfig;
   "native-turn-output-budget"?: NativeTurnOutputBudget;
   "native-omit-response-limit"?: boolean;
   "native-normalize-tool-input"?: boolean;
@@ -599,7 +598,7 @@ export async function generateNativeLocalResponse(
   const turnBudget = ordinaryChat || request.maxTurnOutputTokens === undefined ? undefined : new NativeTurnOutputBudget(request.maxTurnOutputTokens);
   // Include preflight rejection in zero-charge settlement ownership.
   try {
-  const provider = Object.freeze(providerConfigSchema.parse(request.provider));
+  const provider = Object.freeze(nativeProviderConfigSchema.parse(request.provider));
   let responseEndedAtLength = false;
   let emptyLengthContinuations = 0;
   const requestContext = new RequestContext<NativeRuntimeContext>();

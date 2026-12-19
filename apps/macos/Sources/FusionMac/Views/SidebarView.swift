@@ -56,6 +56,7 @@ struct SidebarView: View {
     @Environment(NativeChatLibraryService.self) private var chats
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
+    @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
     @Bindable var workspace: WorkspaceStore
     var memoryVaultName: String? = nil
@@ -337,36 +338,61 @@ struct SidebarView: View {
             .disabled(!workspace.canCreateChat)
             .help("New chat outside any project (Command-N)")
 
-            if let ravenController,
-               ravenController.shouldShowInSidebar(advertisesRavenCapability: connection.hostedSession?.advertisesDeviceLinkRaven == true) {
-                Button { workspace.selectRaven() } label: {
-                    HStack(spacing: Spectrum.Space.sm) {
-                        RavenMark(size: 15)
-                            .frame(width: 16, height: 16)
-                        Text("Raven")
-                            .font(.system(size: Spectrum.TypeSize.control, weight: workspace.isRavenSelected ? .medium : .regular))
-                            .foregroundStyle(Spectrum.text)
-                        Spacer(minLength: 0)
-                        RavenStatusIndicator(status: ravenController.presenceStatus)
+            if let accountRavenController, accountRavenController.shouldShowInSidebar,
+               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
+                let current = accountRavenController.presentationMatches(connection.connected?.credentialKey)
+                ravenRow(
+                    status: current ? accountRavenController.statusText : "Checking Cloud account",
+                    presence: current ? accountRavenController.presenceStatus : .offline,
+                    selected: workspace.isRavenSelected && !workspace.isPairedRavenSelected,
+                    action: { workspace.selectRaven() }
+                )
+                .contextMenu {
+                    if let ravenController, ravenController.isLinked {
+                        Button("Open paired Raven") { workspace.selectRaven(paired: true) }
                     }
-                    .padding(.horizontal, Spectrum.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: Spectrum.Metric.sidebarRow)
-                    .background(
-                        workspace.isRavenSelected ? Spectrum.selection : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
-                    )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
-                .focusEffectDisabled()
-                .padding(.horizontal, Spectrum.Space.sm)
-                .help("Open Raven (\(ravenController.presenceStatus.accessibilityLabel))")
-                .accessibilityLabel("Raven, \(ravenController.presenceStatus.accessibilityLabel)")
-                .accessibilityIdentifier("sidebar.raven")
+            } else if let ravenController,
+                      ravenController.shouldShowInSidebar(advertisesRavenCapability: connection.hostedSession?.advertisesDeviceLinkRaven == true) {
+                ravenRow(
+                    status: ravenController.statusText,
+                    presence: ravenController.presenceStatus,
+                    selected: workspace.isRavenSelected,
+                    action: { workspace.selectRaven(paired: true) }
+                )
             }
         }
         .padding(.bottom, 1)
+    }
+
+    private func ravenRow(status: String, presence: NativeRavenController.PresenceStatus,
+                          selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Spectrum.Space.sm) {
+                RavenMark(size: 15)
+                    .frame(width: 16, height: 16)
+                Text("Raven")
+                    .font(.system(size: Spectrum.TypeSize.control, weight: selected ? .medium : .regular))
+                    .foregroundStyle(Spectrum.text)
+                Spacer(minLength: 0)
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+                    .lineLimit(1)
+                RavenStatusIndicator(status: presence)
+            }
+            .padding(.horizontal, Spectrum.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Spectrum.Metric.sidebarRow)
+            .background(selected ? Spectrum.selection : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
+        .padding(.horizontal, Spectrum.Space.sm)
+        .help("Open Raven (\(status))")
+        .accessibilityLabel("Raven, \(status)")
+        .accessibilityIdentifier("sidebar.raven")
     }
 
     private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool) -> some View {
