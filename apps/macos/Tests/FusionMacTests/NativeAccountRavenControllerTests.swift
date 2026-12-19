@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FusionCore
 import XCTest
@@ -89,6 +90,140 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(retry.sentAt, first.sentAt)
     }
 
+    func testCloudRunFailuresIdentifyTheProblemAndRestoreDraftAndModel() async throws {
+        let cases: [(NativeAccountRavenEvent.Kind, String)] = [
+            (.error("start_expired"), "That prompt took too long to reach Raven. Send it again."),
+            (.error("model_unavailable"), "The selected model is unavailable. Choose a model to send again."),
+            (.error("agent_unavailable"), "This Raven node is unavailable. Check that it's linked and online."),
+            (.error("run_busy"), "Raven is already replying. Try again when the reply finishes."),
+            (.error("run_failed"), "Raven couldn't complete the model run. Try again, or pick another model."),
+            (.error("run_expired"), "This Raven run expired. Send your message again."),
+            (.error("reply_too_large"), "Raven's reply was too large for Cloud. Try asking for a shorter reply."),
+            (.error("future_failure"), "Raven couldn't finish the reply (code: future_failure)"),
+            (.finished(.failed), "Raven's model run failed on Studio Raven. Try again, or pick another model."),
+        ]
+        for (event, expected) in cases {
+            let client = ControlledAccountRaven([agent])
+            let controller = makeController()
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            controller.bind(scope: try scope(), grantID: UUID(), client: client)
+            try await wait("Raven catalog is ready") { controller.canSend }
+            controller.selectModel("explicit")
+            let start = try await send("Keep this synthetic draft.", through: controller, client: client)
+            await client.event(start.runID, 1, .started)
+            await client.event(start.runID, 2, event)
+            try await wait("failed run has ended") { !controller.isRunActive }
+            XCTAssertEqual(controller.chatError, expected)
+            XCTAssertEqual(controller.draft, start.text, expected)
+            XCTAssertEqual(controller.selectedModel?.id, "explicit", expected)
+            let record = try XCTUnwrap(controller.lastFailedRun)
+            XCTAssertEqual(record.runSuffix, String(start.runID.uuidString.suffix(4)))
+            XCTAssertEqual(record.modelID, "explicit")
+            XCTAssertEqual(record.lastFrameType, event.frameType)
+            XCTAssertEqual(record.lastSequence, 2)
+            XCTAssertNil(record.httpStatus)
+            if case .error(let code) = event { XCTAssertEqual(record.code, code) }
+            if case .finished = event { XCTAssertEqual(record.code, "run_failed") }
+        }
+    }
+
+    func testFailureRecordCopiesOnlyMetadataAndFollowsAccountScope() async throws {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let controller = NativeAccountRavenController(now: { time })
+        let client = ControlledAccountRaven([agent])
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        let identity = try scope()
+        controller.bind(scope: identity, grantID: UUID(), client: client)
+        XCTAssertNil(controller.lastFailedRun)
+        let start = try await send("Synthetic private prompt", through: controller, client: client)
+        XCTAssertNil(start.modelID)
+        controller.draft = "Newer synthetic private draft"
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Synthetic private reply"))
+        await client.closeStream(start.runID, throwing: NativeAccountRavenError.server(status: 409, code: "run_conflict"))
+        try await wait("HTTP failure finishes the run") { !controller.isRunActive }
+        let record = try XCTUnwrap(controller.lastFailedRun)
+        XCTAssertEqual(record.time, time)
+        XCTAssertEqual(record.runSuffix, String(start.runID.uuidString.suffix(4)))
+        XCTAssertEqual(record.modelID, "default")
+        XCTAssertEqual(record.lastFrameType, "reply")
+        XCTAssertEqual(record.lastSequence, 2)
+        XCTAssertEqual(record.httpStatus, 409)
+        XCTAssertEqual(record.code, "run_conflict")
+        XCTAssertEqual(controller.draft, "Newer synthetic private draft")
+        XCTAssertEqual(controller.selectedModel?.id, "default")
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        NativeLinkedAgentsSettingsView.copyRavenError(record.details, to: pasteboard)
+        let copied = try XCTUnwrap(pasteboard.string(forType: .string))
+        XCTAssertEqual(copied, record.details)
+        for expected in [record.runSuffix, "Model ID default", "Last frame reply (seq 2)", "HTTP 409, run_conflict"] {
+            XCTAssertTrue(copied.contains(expected))
+        }
+        for privateValue in [start.runID.uuidString, start.text, controller.draft, "Synthetic private reply"] {
+            XCTAssertFalse(copied.contains(privateValue))
+        }
+
+        let rotated = ControlledAccountRaven([agent])
+        controller.bind(scope: identity, grantID: UUID(), client: rotated)
+        try await wait("rotated grant ready") { controller.canSend }
+        XCTAssertEqual(controller.lastFailedRun, record)
+        let second = try await send("Synthetic success", through: controller, client: rotated)
+        await rotated.event(second.runID, 1, .started)
+        await rotated.event(second.runID, 2, .finished(.complete))
+        try await wait("successful run finishes") { !controller.isRunActive }
+        XCTAssertEqual(controller.lastFailedRun, record)
+
+        controller.bind(scope: try scope(owner: "different-fixture-owner"), grantID: UUID(), client: client)
+        XCTAssertNil(controller.lastFailedRun)
+        XCTAssertEqual(controller.draft, "")
+    }
+
+    func testFailedRunOmittedUntrustedCodeAndModelText() async throws {
+        let modelID = "bad model with private text"
+        let client = ControlledAccountRaven([.init(id: agent.id, name: agent.name, status: .online,
+            models: [.init(id: modelID, name: "Synthetic fixture model", provider: "fixture")], defaultModelID: modelID)])
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Synthetic private prompt", through: controller, client: client)
+        await client.event(start.runID, 1, .error("bad code with private text"))
+        try await wait("invalid diagnostic inputs failed safely") { !controller.isRunActive }
+        let record = try XCTUnwrap(controller.lastFailedRun)
+        XCTAssertEqual(record.code, "request_failed")
+        XCTAssertNil(record.modelID)
+        XCTAssertFalse(record.details.contains("private text"))
+        XCTAssertEqual(controller.chatError, "Raven couldn't finish the reply (code: request_failed)")
+        XCTAssertEqual(controller.draft, start.text)
+    }
+
+    func testUnknownHTTPFailureStillShowsCodeAfterResumeRetries() async throws {
+        let failure = NativeAccountRavenError.server(status: 503, code: "fixture_node_fault")
+        let client = ControlledAccountRaven([agent], resumeFailure: failure)
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Synthetic prompt", through: controller, client: client)
+        await client.closeStream(start.runID, throwing: failure)
+        try await wait("resume exhaustion ends the run") { !controller.isRunActive }
+        XCTAssertEqual(controller.chatError, "Raven couldn't finish the reply (code: fixture_node_fault)")
+        XCTAssertEqual(controller.lastFailedRun?.httpStatus, 503)
+        XCTAssertNil(controller.lastFailedRun?.lastFrameType)
+        XCTAssertEqual(controller.lastFailedRun?.lastSequence, 0)
+        XCTAssertEqual(controller.draft, start.text)
+        let starts = await client.starts
+        XCTAssertEqual(starts.count, 1)
+    }
+
+    func testFailureCodesOmitCredentialShapedValues() {
+        for prefix in ["sk_", "org_", "acct_", "proj_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+                       "xoxa_", "xoxb_", "xoxp_", "xoxr_", "xoxs_"] {
+            XCTAssertEqual(NativeAccountRavenError.safeCode(prefix + "synthetic"), "request_failed")
+        }
+        XCTAssertEqual(NativeAccountRavenError.safeCode("future_failure"), "future_failure")
+    }
+
     func testApprovalWinnerIsAuthoritativeInEitherOrder() async throws {
         let client = ControlledAccountRaven([agent], decisionResult: false)
         let controller = makeController()
@@ -168,10 +303,12 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         await client.setAgents([])
         try await wait("Raven Off ends the current run") { controller.availability == .unavailable && !controller.isRunActive }
         XCTAssertFalse(controller.canSend)
+        XCTAssertEqual(controller.lastFailedRun?.code, "agent_unavailable")
         await client.revokeDirectory()
         try await wait("Cloud revoked the session") { controller.availability == .revoked }
         XCTAssertFalse(controller.canSend)
         XCTAssertTrue(controller.messages.isEmpty)
+        XCTAssertNil(controller.lastFailedRun)
         controller.bind(scope: nil, grantID: nil, client: nil)
         XCTAssertEqual(controller.availability, .signedOut)
         XCTAssertTrue(controller.messages.isEmpty)
@@ -246,13 +383,15 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     private let decisionResult: Bool
     private let holdStop: Bool
     private let failFirstStart: Bool
+    private let resumeFailure: NativeAccountRavenError?
 
     init(_ directory: [NativeAccountRavenAgent], decisionResult: Bool = true,
-         holdStop: Bool = false, failFirstStart: Bool = false) {
+         holdStop: Bool = false, failFirstStart: Bool = false, resumeFailure: NativeAccountRavenError? = nil) {
         self.directory = directory
         self.decisionResult = decisionResult
         self.holdStop = holdStop
         self.failFirstStart = failFirstStart
+        self.resumeFailure = resumeFailure
     }
 
     func agents() async throws -> [NativeAccountRavenAgent] {
@@ -270,6 +409,7 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
 
     func resume(runID: UUID, after: Int) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         resumes.append(.init(runID: runID, after: after))
+        if let resumeFailure { throw resumeFailure }
         return stream(runID)
     }
 
@@ -283,7 +423,9 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
         streams[runID]?.yield(.init(runID: runID, seq: sequence, kind: kind))
     }
 
-    func closeStream(_ runID: UUID) { streams.removeValue(forKey: runID)?.finish() }
+    func closeStream(_ runID: UUID, throwing error: (any Error)? = nil) {
+        streams.removeValue(forKey: runID)?.finish(throwing: error)
+    }
 
     func decide(runID: UUID, approvalID: String, allow: Bool) async throws -> Bool {
         decisions.append(.init(runID: runID, id: approvalID, allow: allow))

@@ -26,6 +26,17 @@ struct NativeAccountRavenEvent: Equatable, Sendable {
         case approvalResult(id: String, allow: Bool)
         case finished(NativeDeviceLinkBody.FinishReason)
         case error(String)
+
+        var frameType: String {
+            switch self {
+            case .started: "started"
+            case .reply: "reply"
+            case .approval: "approval"
+            case .approvalResult: "approvalResult"
+            case .finished: "finished"
+            case .error: "error"
+            }
+        }
     }
     let runID: UUID
     let seq: Int
@@ -35,6 +46,17 @@ struct NativeAccountRavenEvent: Equatable, Sendable {
 enum NativeAccountRavenError: Error, Equatable, Sendable, LocalizedError {
     case server(status: Int, code: String)
     case invalidResponse
+
+    static func safeCode(_ value: String) -> String {
+        guard !value.isEmpty, value.utf8.count <= 128, value.utf8.allSatisfy({
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 95
+        }), value.range(of: #"^(?:sk_|org_|acct_|proj_|gh[pousr]_|github_pat_|xox[baprs]_)"#,
+                        options: .regularExpression) == nil else {
+            return "request_failed"
+        }
+        return value
+    }
+
     var errorDescription: String? {
         switch self {
         case .server: "The Cloud server could not complete this Raven request."
@@ -231,10 +253,7 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         guard status == 200 else {
             struct Refusal: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
             let code = (try? decode(Refusal.self, data))?.error.code ?? "request_failed"
-            let valid = !code.isEmpty && code.utf8.count <= 128 && code.utf8.allSatisfy {
-                (97...122).contains($0) || (48...57).contains($0) || $0 == 95
-            }
-            throw NativeAccountRavenError.server(status: status, code: valid ? code : "request_failed")
+            throw NativeAccountRavenError.server(status: status, code: NativeAccountRavenError.safeCode(code))
         }
     }
 
