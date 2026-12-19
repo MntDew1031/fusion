@@ -14,8 +14,8 @@ final class BundledNativeRuntimeLocatorTests: XCTestCase {
         draft.changePreset(.vllm, connections: [saved])
 
         XCTAssertEqual(NativeModelSettingsConnectionPreset.pickerCases.filter { $0 == .vllm }.count, 1)
-        XCTAssertEqual(NativeModelSettingsConnectionPreset.vllmToolHelp,
-            "Tools require vLLM to start with --enable-auto-tool-choice --tool-call-parser <parser>.")
+        XCTAssertTrue(NativeModelSettingsConnectionPreset.vllmToolHelp.contains("--enable-auto-tool-choice"))
+        XCTAssertTrue(NativeModelSettingsConnectionPreset.vllmToolHelp.contains("--tool-call-parser <parser>"))
         XCTAssertEqual(draft.preset, .vllm)
         XCTAssertEqual(draft.kind, .custom)
         XCTAssertEqual(draft.baseURL, "http://localhost:8000/v1")

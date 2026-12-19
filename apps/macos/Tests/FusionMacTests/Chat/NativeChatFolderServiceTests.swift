@@ -242,8 +242,10 @@ final class NativeChatFolderServiceTests: XCTestCase {
             let presentation = WorkspacePresentationCoordinator(ownerID: fixture.owner, storage: persistence)
             await presentation.load()
             let session = presentation.claim(sceneID: nil)
+            let fixtureCredential: String? = kind == .anthropic ? "synthetic-side-chat-key" : nil
             let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
-                chatConfiguration: { .init(provider: provider) }, presentationSession: session)
+                chatConfiguration: { .init(provider: provider, apiKey: fixtureCredential) },
+                presentationSession: session)
             workspace.nativeCompositionIsClear = { true }
             workspace.bindChatLibrary(library)
             workspace.selectChat(threadID: seeded.id)
