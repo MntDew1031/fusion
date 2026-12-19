@@ -13,6 +13,8 @@ actor NativeDeviceLinkStreamMultiplexer {
     nonisolated let binding: NativeDeviceLinkBinding
     private let upstream: any NativeDeviceLinkRelaying
 
+    private struct ReopenStream: Error {}
+
     private struct Subscriber {
         let handler: @Sendable (NativeDeviceLinkEvent) async throws -> Void
         var continuation: CheckedContinuation<Void, any Error>?
@@ -21,6 +23,8 @@ actor NativeDeviceLinkStreamMultiplexer {
     private var subscribers: [UUID: Subscriber] = [:]
     private var streamTask: Task<Void, Never>?
     private var streamReady = false
+    private var reopenStream = false
+    private var dispatchingEvent = false
     private var inFlightDeliveryID: String?
     private var inFlightShouldAck = false
 
@@ -36,10 +40,6 @@ actor NativeDeviceLinkStreamMultiplexer {
     func receive(_ handler: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
         try Task.checkCancellation()
         let id = UUID()
-        if streamReady {
-            try await handler(.ready)
-            try Task.checkCancellation()
-        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 if Task.isCancelled {
@@ -47,6 +47,12 @@ actor NativeDeviceLinkStreamMultiplexer {
                     return
                 }
                 subscribers[id] = Subscriber(handler: handler, continuation: continuation)
+                if streamReady {
+                    // A late subscriber needs the relay's unacknowledged queue
+                    // from the beginning. The current cursor may have passed a
+                    // delivery before that subscriber could handle it.
+                    requestReopen()
+                }
                 ensureStreamStarted()
             }
         } onCancel: {
@@ -77,11 +83,13 @@ actor NativeDeviceLinkStreamMultiplexer {
             } catch {
                 outcome = .failure(error)
             }
-            self.finishStream(outcome)
+            self.finishStream(outcome, cancelled: Task.isCancelled)
         }
     }
 
     private func dispatch(_ event: NativeDeviceLinkEvent) async throws {
+        guard !reopenStream else { throw ReopenStream() }
+        dispatchingEvent = true
         if case .ready = event {
             streamReady = true
         }
@@ -89,6 +97,7 @@ actor NativeDeviceLinkStreamMultiplexer {
         inFlightDeliveryID = deliveryID
         inFlightShouldAck = false
         defer {
+            dispatchingEvent = false
             inFlightDeliveryID = nil
             inFlightShouldAck = false
         }
@@ -107,6 +116,14 @@ actor NativeDeviceLinkStreamMultiplexer {
             inFlightShouldAck = false
             try await upstream.acknowledge(id: deliveryID)
         }
+        if reopenStream { throw ReopenStream() }
+    }
+
+    private func requestReopen() {
+        reopenStream = true
+        // A consumer can commit receipt before it finishes handling the frame.
+        // Let that callback and its acknowledgement finish before rewinding.
+        if !dispatchingEvent { streamTask?.cancel() }
     }
 
     private func failSubscriber(_ id: UUID, error: any Error) {
@@ -115,9 +132,9 @@ actor NativeDeviceLinkStreamMultiplexer {
         subscriber.continuation = nil
         continuation?.resume(throwing: error)
         if subscribers.isEmpty {
-            streamTask?.cancel()
-            streamTask = nil
-            streamReady = false
+            // Keep ownership until upstream actually returns. A replacement
+            // subscriber must never start a second stream during cancellation.
+            requestReopen()
         }
     }
 
@@ -125,9 +142,21 @@ actor NativeDeviceLinkStreamMultiplexer {
         failSubscriber(id, error: CancellationError())
     }
 
-    private func finishStream(_ outcome: Result<Void, any Error>) {
+    private func finishStream(_ outcome: Result<Void, any Error>, cancelled: Bool) {
         streamTask = nil
         streamReady = false
+        let requested = reopenStream
+        reopenStream = false
+        switch outcome {
+        case .failure(let error) where requested && (cancelled || error is ReopenStream):
+            ensureStreamStarted()
+            return
+        case .success where requested:
+            ensureStreamStarted()
+            return
+        default:
+            break
+        }
         let remaining = subscribers
         subscribers.removeAll()
         for (_, subscriber) in remaining {

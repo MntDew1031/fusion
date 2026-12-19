@@ -425,6 +425,7 @@ final class NativeRavenControllerTests: XCTestCase {
                 }
             }
         }
+        defer { t1.cancel() }
         try await waitUntil("upstream stream opened") { upstream.receiveCallCount == 1 }
         upstream.emit(.ready)
         try await waitUntil("host ready") { await box.count() == 1 }
@@ -437,17 +438,69 @@ final class NativeRavenControllerTests: XCTestCase {
                 }
             }
         }
-        try await waitUntil("raven synthetic ready") { await box.count() == 2 }
-        XCTAssertEqual(upstream.receiveCallCount, 1)
+        defer { t2.cancel() }
+        try await waitUntil("shared stream reopened for the late Raven subscriber") { upstream.receiveCallCount == 2 }
+        upstream.emit(.ready)
+        try await waitUntil("both ready on the replacement stream") { await box.count() == 3 }
 
         upstream.emit(.revoked(id: deliveryID, linkID: linkID))
-        try await waitUntil("both received revoked") { await box.count() == 4 }
+        try await waitUntil("both received revoked") { await box.count() == 5 }
         try await waitUntil("single coalesced ack") { upstream.acknowledged.count == 1 }
         XCTAssertEqual(upstream.acknowledged, [deliveryID])
-        XCTAssertEqual(upstream.receiveCallCount, 1)
+        XCTAssertEqual(upstream.receiveCallCount, 2)
+    }
 
-        t1.cancel()
-        t2.cancel()
+    func testLatePhoneHostReceivesUnacknowledgedFramesInRelayOrder() async throws {
+        let upstream = MockRavenRelay(binding: try makeBinding())
+        let multiplexer = NativeDeviceLinkStreamMultiplexer(upstream: upstream)
+        let phoneHost = multiplexer.makeClient()
+        let raven = multiplexer.makeClient()
+        let ravenEvents = EventBox()
+        let phoneEvents = EventBox()
+        let linkID = makeOfferID()
+        let first = NativeDeviceLinkEvent.frame(id: "first", linkID: linkID, frame: "queued-during-upgrade")
+        let second = NativeDeviceLinkEvent.frame(id: "second", linkID: linkID, frame: "fresh-project-request")
+
+        let ravenTask = Task {
+            try await raven.receive { event in
+                if case .frame(let id, _, _) = event { await ravenEvents.record(id) }
+            }
+        }
+        defer { ravenTask.cancel() }
+        try await waitUntil("Raven opened the shared stream") { upstream.receiveCallCount == 1 }
+        upstream.emit(.ready)
+        upstream.emit(first)
+        try await waitUntil("first frame advanced the relay cursor") { await ravenEvents.count() == 1 }
+        XCTAssertTrue(upstream.acknowledged.isEmpty)
+
+        let phoneTask = Task {
+            try await phoneHost.receive { event in
+                switch event {
+                case .ready:
+                    await phoneEvents.record("ready")
+                case .frame(let id, _, _):
+                    await phoneEvents.record(id)
+                    try await phoneHost.acknowledge(id: id)
+                default:
+                    break
+                }
+            }
+        }
+        defer { phoneTask.cancel() }
+        try await waitUntil("the shared stream reopened from the unacknowledged queue") {
+            upstream.receiveCallCount == 2
+        }
+        guard upstream.receiveCallCount == 2 else { return }
+
+        // The first delivery is still pending at the relay. A new stream sees
+        // it before the later request. The original stream could only see the latter.
+        upstream.emit(.ready)
+        upstream.emit(first)
+        upstream.emit(second)
+        try await waitUntil("both project deliveries acknowledged in order") { upstream.acknowledged.count == 2 }
+        let received = await phoneEvents.values()
+        XCTAssertEqual(received, ["ready", "first", "second"])
+        XCTAssertEqual(upstream.acknowledged, ["first", "second"])
     }
 
     func testRelayOffersClaimAndPhoneAttachment() async throws {
@@ -640,6 +693,7 @@ private actor EventBox {
     private var items: [String] = []
     func record(_ value: String) { items.append(value) }
     func count() -> Int { items.count }
+    func values() -> [String] { items }
 }
 
 private final class InMemoryStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
@@ -657,7 +711,9 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
     private var streamContinuation: AsyncThrowingStream<NativeDeviceLinkEvent, any Error>.Continuation?
     private var queuedEvents: [NativeDeviceLinkEvent] = []
 
-    var receiveCallCount = 0
+    private var receiveCalls = 0
+    private var acknowledgements: [String] = []
+    var receiveCallCount: Int { lock.withLock { receiveCalls } }
     var availableOffers: [NativeDeviceLinkOffer] = []
     var offerToClaim: NativeDeviceLinkOffer?
     var listedLinks: [NativeDeviceLinkRelayLink] = []
@@ -666,7 +722,7 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
     var confirmed: [String] = []
     var sentFrames: [(linkID: String, frame: String)] = []
     var attached: [(linkID: String, role: String)] = []
-    var acknowledged: [String] = []
+    var acknowledged: [String] { lock.withLock { acknowledgements } }
     var revoked: [String] = []
 
     init(binding: NativeDeviceLinkBinding) {
@@ -697,7 +753,7 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
         let stream = AsyncThrowingStream<NativeDeviceLinkEvent, any Error> { continuation in
             lock.withLock {
-                receiveCallCount += 1
+                receiveCalls += 1
                 streamContinuation = continuation
                 for pending in queuedEvents {
                     continuation.yield(pending)
@@ -731,7 +787,7 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
     func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws {
         attached.append((linkID, role))
     }
-    func acknowledge(id: String) async throws { acknowledged.append(id) }
+    func acknowledge(id: String) async throws { lock.withLock { acknowledgements.append(id) } }
     func revoke(linkID: String) async throws { revoked.append(linkID) }
 }
 
