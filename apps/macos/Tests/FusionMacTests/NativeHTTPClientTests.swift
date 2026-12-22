@@ -24,6 +24,22 @@ final class NativeHTTPClientTests: XCTestCase {
         catch { XCTAssertEqual(error as? NativeAuthStatus, .http(503)) }
     }
 
+    func testPlainCancel429AndRevokeRefusalRetainOnlyHTTPStatus() async throws {
+        let issuer = try NativeIssuer("https://fusion.example"), id = UUID()
+        let attempt = try NativePKCE.makeAttempt(issuer: issuer)
+        let start = try NativeAuthStart(issuer: issuer, transactionId: id,
+            authorizationURL: issuer.endpoint("/native/auth/authorize?transactionId=" + id.uuidString), expiresAt: now.addingTimeInterval(300))
+        let transport = StubNativeHTTPTransport { request in
+            NativeHTTPResult(statusCode: request.url?.path == "/api/native/v1/auth/cancel" ? 429 : 503,
+                             url: request.url!, mimeType: nil, data: Data(), retryAfter: "60")
+        }
+        let client = URLSessionNativeAuthClient(transport: transport, now: { self.now })
+        do { try await client.cancel(start: start, attempt: attempt); XCTFail("Expected cancellation refusal") }
+        catch { XCTAssertEqual(error as? NativeAuthStatus, .http(429)) }
+        do { try await client.revoke(issuer: issuer, accessToken: NativeAccessToken("fna1_" + String(repeating: "a", count: 43))); XCTFail("Expected revocation refusal") }
+        catch { XCTAssertEqual(error as? NativeAuthStatus, .http(503)) }
+    }
+
 
     func testRefreshCapableServerAndOptInExchangeAreAccepted() async throws {
         let issuer = try NativeIssuer("https://fusion.example")

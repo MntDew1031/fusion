@@ -9,7 +9,7 @@ struct NativeLinkedPhonesSettingsView: View {
     var canEnableLinking = true
     var canOpenFolder = false
     var onOpenFolder: (() -> Void)? = nil
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
     var initialConfirmingPhoneID: String? = nil
 #endif
     @Environment(\.fusionReduceMotion) private var reduceMotion
@@ -151,7 +151,7 @@ struct NativeLinkedPhonesSettingsView: View {
                                 lastSeenAt: phone.lastSeenAt,
                                 connectionStatus: phone.connectionStatus,
                                 initiallyConfirmingForget: {
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
                                     return initialConfirmingPhoneID == phone.id
 #else
                                     return false

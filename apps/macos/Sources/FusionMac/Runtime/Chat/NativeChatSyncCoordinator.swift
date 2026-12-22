@@ -43,6 +43,8 @@ actor NativeChatSyncCoordinator {
         var tombstone: NativeHostedChatSyncTombstone?
         var messageIDs: Set<String> = []
         var conflict = false
+        // Older known headers can still be in the feed after a write receipt advances the head.
+        var supersededChatRevisions: Set<String>?
         // Persist with the feed cursor, so a skipped inbound change can be recovered.
         var deferredOnChat: UUID?
     }
@@ -414,8 +416,10 @@ actor NativeChatSyncCoordinator {
             wireIDs[id] = raw
             var prior = state.threads[raw] ?? ThreadState()
             let rows = groups[raw] ?? []
+            let superseded = fromSnapshot ? [] : (prior.supersededChatRevisions ?? [])
             let newest = rows.reversed().first {
                 if case .message = $0 { return false }
+                if case .chat(let chat) = $0, superseded.contains(chat.revision) { return false }
                 return true
             }
             var incoming = [UUID: NativeChatSyncMessage]()
@@ -438,6 +442,14 @@ actor NativeChatSyncCoordinator {
                 continue
             }
             prior.deferredOnChat = nil
+            if fromSnapshot || rows.contains(where: { entry in
+                if case .chat(let chat) = entry { return chat.revision == prior.chat?.revision }
+                return false
+            }) {
+                // A revision can occur in several pages when only updatedAt changes.
+                // Retire older revisions only after the feed reaches the known head.
+                prior.supersededChatRevisions = nil
+            }
             if case .tombstone(let tombstone) = newest {
                 if prior.tombstone?.revision != tombstone.revision, let original = local.snapshot {
                     _ = try await storage.syncTrash(threadID: id, expectedRevision: original.chat.revision,
@@ -452,16 +464,32 @@ actor NativeChatSyncCoordinator {
             if case .chat(let chat) = newest { remote = chat } else { remote = prior.chat }
             guard let remote else { throw NativeChatSyncError.fullResync }
             if case .removed(let tombstone) = local {
+                let echoesOnly = rows.allSatisfy { entry in
+                    switch entry {
+                    case .chat(let chat):
+                        if let known = prior.chat, chat.revision == known.revision {
+                            return known.detailsMatch(chat)
+                        }
+                        return superseded.contains(chat.revision)
+                    case .message(let message):
+                        return prior.messageIDs.contains(message.messageId)
+                    case .tombstone(let seen):
+                        return seen.revision == prior.tombstone?.revision
+                    }
+                }
                 // An undeleted server chat is not authority to restore an independently
-                // deleted Mac chat. Restore only a tombstone that the server superseded.
-                if prior.tombstone != nil && newest != nil {
+                // deleted Mac chat. A confirmed Cloud tombstone can be superseded by
+                // a current live snapshot or a new live header, but not a feed echo.
+                if prior.tombstone != nil && newest != nil && (fromSnapshot || !echoesOnly) {
                     try await storage.syncRestore(threadID: id, expectedTombstoneRevision: tombstone.revision,
                         refreshPresentation: false, authorize: client.authorize, publication: client.publication)
                     local = try await storage.inspectChatForSync(threadID: id)
                     guard local.snapshot != nil else { throw NativeChatLibraryError.staleThread }
                 } else {
-                    prior.conflict = true
-                    prior.chat = remote
+                    if !echoesOnly {
+                        prior.conflict = true
+                        prior.chat = remote
+                    }
                     state.threads[raw] = prior
                     continue
                 }
@@ -639,6 +667,9 @@ actor NativeChatSyncCoordinator {
                 switch change.entry {
                 case .chat(let write):
                     guard let revision = result.revision, NativeChatSyncEntry.revision(revision) else { throw NativeChatSyncError.invalidResponse }
+                    if result.status == .applied, let previous = known.chat?.revision, previous != revision {
+                        known.supersededChatRevisions = (known.supersededChatRevisions ?? []).union([previous])
+                    }
                     known.chat = .init(chatId: raw, revision: revision, title: write.title, createdAt: write.createdAt,
                         updatedAt: write.updatedAt, pinned: write.pinned, archived: write.archived, summary: write.summary)
                 case .message(let message):

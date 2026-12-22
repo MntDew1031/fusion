@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import Darwin
 
-// Opaque preservation: private bytes are copied, never decoded, hashed or logged.
+// Opaque preservation: private bytes are copied or compared, never decoded, hashed or logged.
 // All traversal uses pinned, no-follow descriptors, including parent components.
 private struct PairedFailure: Error, CustomStringConvertible {
     let description: String
@@ -110,9 +110,9 @@ private enum PairedFS {
 
 enum PairedUpdateBackup {
     private static let support = "Library/Application Support/com.obsidian-raven.fusion.mac.dev"
-    private static let roots = ["chats", "chats-v2", "presentation", "projects", "source-saving", "local-worker/tasks", "local-worker/tasks-v2", "device-profile.json"]
-    private static let optional: Set<String> = ["chats", "chats-v2", "projects", "source-saving", "local-worker/tasks-v2"]
-    private static let citation = "local-citation(?:s|-status)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    static let roots = ["chats", "chats-v2", "presentation", "projects", "source-saving", "local-worker/tasks", "local-worker/tasks-v2", "device-profile.json"]
+    static let optional: Set<String> = ["chats", "chats-v2", "projects", "source-saving", "local-worker/tasks-v2"]
+    static let citation = "local-citation(?:s|-status)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
     private static let workPattern = "fusion-update-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
     private static let validation = "scoped opaque copies and metadata inventory"
 
@@ -163,6 +163,12 @@ enum PairedUpdateBackup {
         return result
     }
 
+    static func privateEntryCount(_ path: String, directory: Bool) throws -> Int {
+        let entries = try inventory(path)
+        guard entries["."]?.kind == (directory ? S_IFDIR : S_IFREG) else { throw PairedFailure("private backup root has the wrong type") }
+        return entries.count
+    }
+
     private static func copyPrivate(_ source: String, _ destination: String) throws -> Int {
         func copy(_ parent: Int32, _ name: String, _ target: Int32, _ leaf: String) throws {
             let before = try PairedFS.statAt(parent, name)
@@ -201,6 +207,52 @@ enum PairedUpdateBackup {
         guard try inventory(source) == expected, try inventory(destination) == expected else { throw PairedFailure("opaque backup metadata differs") }
         guard try PairedFS.identity(PairedFS.statPath(source)) != PairedFS.identity(PairedFS.statPath(destination)) else { throw PairedFailure("backup aliases its source") }
         return expected.count
+    }
+
+    /// Compare the live and backup trees without interpreting private contents.
+    static func verifyPrivateCopy(_ source: String, _ destination: String, directory: Bool, preference: Bool = false) throws -> Int {
+        func compare(_ left: Int32, _ lhs: String, _ right: Int32, _ rhs: String, directory: Bool) throws -> Int {
+            let sourceInfo = try PairedFS.statAt(left, lhs), backupInfo = try PairedFS.statAt(right, rhs)
+            try PairedFS.owned(sourceInfo, directory: directory)
+            try PairedFS.owned(backupInfo, directory: directory, privateMode: preference)
+            let sourceStamp = PairedFS.stamp(sourceInfo), backupStamp = PairedFS.stamp(backupInfo)
+            guard PairedFS.identity(sourceInfo) != PairedFS.identity(backupInfo),
+                  preference || sourceInfo.st_mode == backupInfo.st_mode else { throw PairedFailure("private copy metadata differs") }
+            let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (directory ? O_DIRECTORY : 0)
+            let sourceFD = try PairedFS.check(openat(left, lhs, flags), "open live preservation entry")
+            defer { close(sourceFD) }
+            let backupFD = try PairedFS.check(openat(right, rhs, flags), "open copied preservation entry")
+            defer { close(backupFD) }
+            guard try PairedFS.stamp(PairedFS.statFD(sourceFD)) == sourceStamp,
+                  try PairedFS.stamp(PairedFS.statFD(backupFD)) == backupStamp else { throw PairedFailure("private copy changed while opening") }
+
+            var count = 1
+            if directory {
+                let names = try PairedFS.entries(sourceFD)
+                guard try names == PairedFS.entries(backupFD) else { throw PairedFailure("private copy entries differ") }
+                for name in names {
+                    let info = try PairedFS.statAt(sourceFD, name)
+                    count += try compare(sourceFD, name, backupFD, name, directory: info.st_mode & S_IFMT == S_IFDIR)
+                }
+            } else {
+                guard sourceInfo.st_size == backupInfo.st_size,
+                      sourceInfo.st_mtimespec.tv_sec == backupInfo.st_mtimespec.tv_sec,
+                      sourceInfo.st_mtimespec.tv_nsec == backupInfo.st_mtimespec.tv_nsec else { throw PairedFailure("private copy metadata differs") }
+                while true {
+                    let bytes = try PairedFS.read(sourceFD)
+                    guard try bytes == PairedFS.read(backupFD) else { throw PairedFailure("private copy bytes differ") }
+                    if bytes.isEmpty { break }
+                }
+            }
+            guard try PairedFS.stamp(PairedFS.statFD(sourceFD)) == sourceStamp,
+                  try PairedFS.stamp(PairedFS.statFD(backupFD)) == backupStamp,
+                  try PairedFS.stamp(PairedFS.statAt(left, lhs)) == sourceStamp,
+                  try PairedFS.stamp(PairedFS.statAt(right, rhs)) == backupStamp else { throw PairedFailure("private copy changed during comparison") }
+            return count
+        }
+        let left = try PairedFS.descriptor(PairedFS.parent(source)); defer { close(left) }
+        let right = try PairedFS.descriptor(PairedFS.parent(destination)); defer { close(right) }
+        return try compare(left, PairedFS.leaf(source), right, PairedFS.leaf(destination), directory: directory)
     }
 
     private static func command(_ arguments: [String], timeout: TimeInterval = 120) throws -> Data {
@@ -335,8 +387,16 @@ enum PairedUpdateBackup {
         try PairedFS.owned(PairedFS.statPath(backup + "/preferences/" + (typed ? "nonsecret.plist" : "production-preferences.plist")))
     }
     private static func backup(_ home: String, _ installed: String, _ build: String, _ scope: Scope, _ lockCount: Int) throws -> String {
-        let backups = home + "/Fusion-Recovery-Backups.noindex"
-        let directory = try PairedFS.descriptor(backups); defer { close(directory) }
+        let backupName = "Fusion-Recovery-Backups.noindex", backups = home + "/" + backupName
+        let homeFD = try PairedFS.descriptor(home); defer { close(homeFD) }
+        try PairedFS.owned(PairedFS.statFD(homeFD), directory: true)
+        if mkdirat(homeFD, backupName, 0o700) == 0 {
+            _ = try PairedFS.check(fsync(homeFD), "sync backup root parent")
+        } else if errno != EEXIST {
+            throw PairedFailure("create backup root failed (errno \(errno))")
+        }
+        let directory = try PairedFS.check(openat(homeFD, backupName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "open backup root")
+        defer { close(directory) }
         try PairedFS.owned(PairedFS.statFD(directory), directory: true, privateMode: true)
         let name = "scoped-preinstall-" + build + "-" + timestamp()
         _ = try PairedFS.check(mkdirat(directory, name, 0o700), "create paired backup")
@@ -368,7 +428,7 @@ enum PairedUpdateBackup {
         if let activeIdentity, try PairedFS.identity(PairedFS.statPath(active)) != activeIdentity { throw PairedFailure("active chat root changed") }
         var receipt: [String: Any] = ["status": "verified", "backup": backup, "privateRootCount": scope.roots.count - scope.absent.count,
             "privateEntryCount": count, "privateRootsAbsent": scope.absent, "privateValidation": validation, "locksHeld": lockCount,
-            "excludedProtectedRoots": ["subscriptions", "account metadata"], "separateGuardBaseline": "most recent earlier full paired backup",
+            "excludedProtectedRoots": ["subscriptions", "account metadata"], "separateGuardBaseline": "earlier full paired backup when present",
             "opaquePreferenceBackup": true, "preferenceValuesParsed": false]
         if let activeIdentity { receipt["chatV2SourceInode"] = activeIdentity[1] }
         var data = try JSONSerialization.data(withJSONObject: receipt, options: [.prettyPrinted, .sortedKeys]); data.append(0x0a)

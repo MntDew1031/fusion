@@ -13,9 +13,9 @@ enum PrivateRootGuard {
 #endif
     static let roots = ["chats", "presentation", "projects", "source-saving", "local-worker/tasks", "local-worker/tasks-v2", "device-profile.json", "chatgpt-registration/registrations.json", "accounts.json"]
     static let optional: Set<String> = ["projects", "source-saving", "local-worker/tasks-v2", "accounts.json"]
-    static let scopedRoots = ["chats", "chats-v2", "presentation", "projects", "source-saving", "local-worker/tasks", "local-worker/tasks-v2", "device-profile.json"]
-    static let scopedOptional: Set<String> = ["chats", "chats-v2", "projects", "source-saving", "local-worker/tasks-v2"]
-    static let citation = "local-citation(?:s|-status)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    static let scopedRoots = PairedUpdateBackup.roots
+    static let scopedOptional = PairedUpdateBackup.optional
+    static let citation = PairedUpdateBackup.citation
     static let retiredPattern = "chats-legacy-[0-9]+-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
 
     static func count(_ path: String) throws -> Int {
@@ -41,12 +41,92 @@ enum PrivateRootGuard {
     static func livePath(_ home: String, _ root: String) -> String {
         home.guardJoin(root == "chatgpt-registration/registrations.json" ? "Library/Application Support/Fusion/Subscriptions/ChatGPT/registrations.json" : "Library/Application Support/com.obsidian-raven.fusion.mac.dev/" + root)
     }
-    static func selectPrior(_ backups: String, _ build: Int) throws -> String {
+    static func selectPrior(_ backups: String, _ build: Int) throws -> String? {
         try F.requireDirectory(backups)
         let pairs = try F.earlierPairs(backups, build, nil).filter { !$0.scoped && $0.build < build }
-        guard let first = pairs.first else { throw GuardFailure("no earlier paired backup exists") }
+        guard let first = pairs.first else { return nil }
         try F.check(pairs.filter { $0.date == first.date }.count == 1, "ambiguous newest earlier paired backup")
         try F.requireDirectory(first.path); return first.path
+    }
+    static func knownScopedBaseline(_ receipt: [String: Any]) -> Bool {
+        guard let baseline = receipt["separateGuardBaseline"] as? String else { return false }
+        return baseline == "earlier full paired backup when present" || baseline == "most recent earlier full paired backup"
+    }
+
+    static func scopedReceipt(_ paired: String, _ backups: String) throws -> (receipt: [String: Any], info: stat, absent: Set<String>, citations: [String]) {
+        try F.requireDirectory(backups)
+        try F.requireDirectory(paired)
+        let backupInfo = try F.statPath(paired)
+        try F.check(F.mode(backupInfo) == 0o700 && backupInfo.st_dev == F.statPath(backups).st_dev, "scoped paired backup is not a private directory on the backup volume")
+        let receipt = try F.verifiedReceipt(paired, F.validation(true))
+        guard F.bool(receipt["opaquePreferenceBackup"], true), F.bool(receipt["preferenceValuesParsed"], false),
+              F.equal(receipt["excludedProtectedRoots"], ["subscriptions", "account metadata"]), knownScopedBaseline(receipt),
+              let absent = receipt["privateRootsAbsent"] as? [String], Set(absent).count == absent.count,
+              Set(absent).isSubset(of: scopedOptional), !(absent.contains("chats") && absent.contains("chats-v2")) else {
+            throw GuardFailure("scoped backup has a malformed preservation receipt")
+        }
+        let citations = try F.names(paired).filter { F.match(citation, $0) != nil }.sorted()
+        return (receipt, backupInfo, Set(absent), citations)
+    }
+
+    static func verifyScopedTotals(_ receipt: [String: Any], _ absent: Set<String>, _ citations: [String], _ entries: Int) throws {
+        let roots = scopedRoots.count + citations.count - absent.count
+        let activeChats = ["chats", "chats-v2"].filter { !absent.contains($0) }.count
+        try F.check(F.integer(receipt["privateRootCount"]) == Int64(roots) && F.integer(receipt["privateEntryCount"]) == Int64(entries) && F.integer(receipt["locksHeld"]) == Int64(2 + 2 * activeChats + citations.count), "scoped backup metadata differs from its receipt")
+    }
+
+    static func verifyEarlierScope(_ paired: String, _ backups: String) throws {
+        let (receipt, info, absent, citations) = try scopedReceipt(paired, backups)
+        var entries = 0
+        for root in scopedRoots + citations {
+            let copy = paired.guardJoin(root)
+            try checkParents(copy, paired)
+            if absent.contains(root) {
+                try F.check(!F.exists(copy), "\(root) contradicts the earlier scoped backup absence inventory")
+            } else {
+                do { entries += try PairedUpdateBackup.privateEntryCount(copy, directory: !root.hasSuffix(".json")) }
+                catch { throw GuardFailure("\(root) missing or unsafe in the earlier scoped backup") }
+            }
+        }
+        do { try verifyScopedTotals(receipt, absent, citations, entries) }
+        catch { throw GuardFailure("earlier scoped backup metadata differs from its receipt") }
+        try F.check(absent.contains("chats-v2") || recordedChatInode(receipt) != nil, "earlier scoped backup has no valid chat identity")
+        try F.check(try F.equal(F.verifiedReceipt(paired, F.validation(true)), receipt) && F.id(F.statPath(paired)) == F.id(info), "earlier scoped backup changed during verification")
+    }
+
+    static func verifyCurrentScope(_ home: String, _ backups: String, _ build: Int, _ paired: String?) throws {
+        guard let paired, paired.guardParent == backups,
+              F.match("scoped-preinstall-\(build)-[0-9]{8}T[0-9]{6}Z", paired.guardName) != nil else {
+            throw GuardFailure("a verified current scoped backup for this build is required")
+        }
+        let (receipt, backupInfo, absent, citations) = try scopedReceipt(paired, backups)
+        let support = livePath(home, "chats").guardParent
+        try F.check(try F.names(support).filter { F.match(citation, $0) != nil }.sorted() == citations, "citation roots differ from the current scoped backup")
+        var entries = 0
+        for root in scopedRoots + citations {
+            let live = livePath(home, root), copy = paired.guardJoin(root)
+            try checkParents(live, home); try checkParents(copy, paired)
+            if absent.contains(root) {
+                try F.check(!F.exists(live) && !F.exists(copy), "\(root) contradicts the current scoped backup absence inventory")
+                continue
+            }
+            try F.check(F.exists(live), "\(root) disappeared from the current scoped profile")
+            try F.check(F.exists(copy), "\(root) missing from the current scoped backup")
+            do { entries += try PairedUpdateBackup.verifyPrivateCopy(live, copy, directory: !root.hasSuffix(".json")) }
+            catch { throw GuardFailure("\(root) differs from the current scoped backup") }
+        }
+        if !absent.contains("chats-v2") {
+            let live = try privateChatDirectory(livePath(home, "chats-v2")), copy = try privateChatDirectory(paired.guardJoin("chats-v2"))
+            try F.check(recordedChatInode(receipt) == Int64(live.st_ino) && live.st_dev == copy.st_dev && copy.st_dev == backupInfo.st_dev, "chats-v2 identity differs from the current scoped backup")
+        }
+        let preferences = home.guardJoin("Library/Preferences/com.obsidian-raven.fusion.mac.app.plist")
+        let copiedPreferences = paired.guardJoin("preferences/production-preferences.plist")
+        do { _ = try PairedUpdateBackup.verifyPrivateCopy(preferences, copiedPreferences, directory: false, preference: true) }
+        catch { throw GuardFailure("preferences differ from the current scoped backup") }
+        try verifyScopedTotals(receipt, absent, citations, entries)
+        try F.check(try F.equal(F.verifiedReceipt(paired, F.validation(true)), receipt) && F.id(F.statPath(paired)) == F.id(backupInfo), "current scoped backup changed during verification")
+        F.output("Private-root baseline: \(paired)")
+        F.output("Private-root scoped entries verified: \(entries)")
     }
     static func recordedChatInode(_ receipt: [String: Any]) -> Int64? {
         let inode = F.integer(receipt["chatV2SourceInode"])
@@ -193,7 +273,7 @@ enum PrivateRootGuard {
         let required: Set<String> = ["backup", "status", "privateRootCount", "privateEntryCount", "privateRootsAbsent", "privateValidation", "locksHeld", "excludedProtectedRoots", "separateGuardBaseline", "opaquePreferenceBackup", "preferenceValuesParsed"]
         if Set(receipt.keys).subtracting(["chatV2SourceInode", "chatV2SourceIdentity"]) != required || recordedChatInode(receipt) == nil { return false }
         let names = try F.names(path)
-        guard F.bool(receipt["opaquePreferenceBackup"], true), F.bool(receipt["preferenceValuesParsed"], false), F.equal(receipt["excludedProtectedRoots"], ["subscriptions", "account metadata"]), receipt["separateGuardBaseline"] as? String == "most recent earlier full paired backup", let absent = receipt["privateRootsAbsent"] as? [String], Set(absent).count == absent.count, Set(absent).isSubset(of: scopedOptional), absent.contains("chats"), !absent.contains("chats-v2"), !names.contains(where: { $0.hasPrefix("chats-legacy-") }) else { throw GuardFailure("stopped scoped backup has a malformed preservation receipt") }
+        guard F.bool(receipt["opaquePreferenceBackup"], true), F.bool(receipt["preferenceValuesParsed"], false), F.equal(receipt["excludedProtectedRoots"], ["subscriptions", "account metadata"]), knownScopedBaseline(receipt), let absent = receipt["privateRootsAbsent"] as? [String], Set(absent).count == absent.count, Set(absent).isSubset(of: scopedOptional), absent.contains("chats"), !absent.contains("chats-v2"), !names.contains(where: { $0.hasPrefix("chats-legacy-") }) else { throw GuardFailure("stopped scoped backup has a malformed preservation receipt") }
         let citations = names.filter { F.match(citation, $0) != nil }; var present: [Int] = []
         for name in scopedRoots + citations {
             let root = path.guardJoin(name); try checkParents(root, path)
@@ -302,7 +382,18 @@ enum PrivateRootGuard {
         return RenameProof(identity: F.id(info), receipt: receipt, proof: try legacyContentProof(support, backups, build, paired), retired: nil)
     }
     static func guardRoots(_ home: String, _ backups: String, _ build: Int, _ paired: String?, _ retire: Bool) throws {
-        let prior = try selectPrior(backups, build); F.output("Private-root baseline: \(prior)")
+        guard let prior = try selectPrior(backups, build) else {
+            let support = livePath(home, "chats").guardParent
+            try F.check(!F.names(support).contains { $0.hasPrefix("chats-legacy-") }, "legacy chats require an earlier full backup")
+            let earlierScoped = try F.earlierPairs(backups, build, paired).filter { $0.scoped }
+            if let first = earlierScoped.first {
+                try F.check(earlierScoped.dropFirst().first?.date != first.date, "ambiguous newest earlier scoped backup")
+                try verifyEarlierScope(first.path, backups)
+            }
+            try verifyCurrentScope(home, backups, build, paired)
+            return
+        }
+        F.output("Private-root baseline: \(prior)")
         let receipt = try F.verifiedReceipt(prior, F.validation(false))
         guard let absent = receipt["privateRootsAbsent"] as? [String], Set(absent).count == absent.count, Set(absent).isSubset(of: optional) else { throw GuardFailure("invalid prior private-root absence inventory") }
         var previous: [String: Int] = [:]
@@ -339,9 +430,15 @@ enum PrivateRootGuard {
     }
     static func run(_ args: [String]) throws -> Int32 {
         do {
-            let parsed = try F.arguments(args, values: ["--home", "--backups", "--build", "--paired-backup"], flags: ["--retire-legacy"])
-            guard let home = parsed["--home"], let backups = parsed["--backups"], let build = parsed["--build"].flatMap(Int.init), home.hasPrefix("/"), backups.hasPrefix("/"), build > 0 else { throw GuardFailure("home, backup root, and build must be absolute and valid") }
-            try guardRoots(F.normalized(home), F.normalized(backups), build, parsed["--paired-backup"].map(F.normalized), parsed["--retire-legacy"] != nil); return 0
+            let parsed = try F.arguments(args, values: ["--home", "--backups", "--build", "--paired-backup"], flags: ["--retire-legacy", "--check-scoped"])
+            guard let rawHome = parsed["--home"], let rawBackups = parsed["--backups"], let build = parsed["--build"].flatMap(Int.init), rawHome.hasPrefix("/"), rawBackups.hasPrefix("/"), build > 0 else { throw GuardFailure("home, backup root, and build must be absolute and valid") }
+            let home = F.normalized(rawHome), backups = F.normalized(rawBackups), paired = parsed["--paired-backup"].map(F.normalized)
+            if parsed["--check-scoped"] != nil {
+                try verifyCurrentScope(home, backups, build, paired)
+            } else {
+                try guardRoots(home, backups, build, paired, parsed["--retire-legacy"] != nil)
+            }
+            return 0
         } catch { F.error("Private-root install guard refused: \(error)"); return 1 }
     }
 }

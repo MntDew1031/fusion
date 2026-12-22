@@ -41,12 +41,14 @@ def decode_receipt(contents):
 
 
 class GuardEquivalence(guard_cases.GuardFixture):
-    def compare(self, home, build, paired=None, retire=False):
+    def compare(self, home, build, paired=None, retire=False, check_scoped=False):
         args = ['--home', str(home), '--backups', str(self.backups), '--build', str(build)]
         if paired is not None:
             args += ['--paired-backup', str(paired)]
         if retire:
             args += ['--retire-legacy']
+        if check_scoped:
+            args += ['--check-scoped']
         original = receipts_under(self.backups)
         support = self.live('chats').parent
         legacy = sorted(support.glob('chats-legacy-*')) if not support.is_symlink() else []
@@ -89,6 +91,9 @@ class GuardEquivalence(guard_cases.GuardFixture):
 
     def run_migrated_guard(self, paired, retire=False, build=322):
         return self.compare(self.home, build, paired, retire)
+
+    def run_scoped_check(self, paired):
+        return self.compare(self.home, 322, paired, check_scoped=True)
 
     def test_relative_home_refused(self):
         result = self.compare('relative', 322)
@@ -207,6 +212,16 @@ class PairedBackupEquivalence(paired_cases.PairedBackupTests):
         with ExitStack() as held:
             backup.acquire_locks(backup.preservation_scope(self.home)[2], held)
             self.assertNotEqual(native('--fixture-backup', self.fixture, 402).returncode, 0)
+
+    def test_native_backup_creates_missing_root(self):
+        backups = self.home/'Fusion-Recovery-Backups.noindex'
+        backups.rmdir()
+        result = native('--fixture-backup', self.fixture, 401)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = Path(result.stdout.strip())
+        self.assertEqual(current.parent, backups)
+        self.assertEqual(stat.S_IMODE(backups.stat().st_mode), 0o700)
+        self.assertTrue((current/'VERIFIED.json').is_file())
 
     def test_private_symlink_and_hardlink_are_refused(self):
         super().test_private_symlink_and_hardlink_are_refused()

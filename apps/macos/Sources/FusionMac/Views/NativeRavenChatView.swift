@@ -266,78 +266,8 @@ struct NativeRavenChatView<Controller: NativeRavenChatPresenting>: View {
     }
 
     private func approvalCard(approvalID: String, summary: String, deadline: Date, result: Bool?) -> some View {
-        let accentColor: Color = switch result {
-        case .none: Spectrum.warning
-        case .some(true): Spectrum.success
-        case .some(false): Spectrum.tertiary
-        }
-        let alreadySent = controller.decisionsSent.contains(approvalID)
-
-        return TimelineView(.periodic(from: .now, by: 1)) { context in
-            let remaining = max(0, Int(deadline.timeIntervalSince(context.date).rounded(.up)))
-            let isExpired = result == nil && remaining <= 0
-
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(accentColor)
-                    .frame(width: 3)
-
-                VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
-                    HStack(spacing: Spectrum.Space.sm) {
-                        Image(systemName: result == nil ? "hand.raised" : (result == true ? "checkmark.circle" : "xmark.circle"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(accentColor)
-                            .accessibilityHidden(true)
-                        Text(result == nil ? (isExpired ? "Approval expired" : "Approval requested") : (result == true ? "Approved" : "Denied"))
-                            .font(.system(size: Spectrum.TypeSize.control, weight: .semibold))
-                            .foregroundStyle(Spectrum.text)
-                        Spacer()
-                        if result == nil && !isExpired {
-                            Text(String(format: "%d:%02d", remaining / 60, remaining % 60))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(remaining <= 15 ? Spectrum.warning : Spectrum.tertiary)
-                        }
-                    }
-
-                    Text(summary)
-                        .font(.system(size: Spectrum.TypeSize.control))
-                        .foregroundStyle(Spectrum.text)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if result == nil && !isExpired {
-                        HStack(spacing: Spectrum.Space.sm) {
-                            Spacer()
-                            Button("Deny") {
-                                controller.decide(approvalID: approvalID, allow: false)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(alreadySent || !controller.isRunActive)
-                            .accessibilityIdentifier("raven.approval.deny.\(approvalID)")
-
-                            Button("Approve") {
-                                controller.decide(approvalID: approvalID, allow: true)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(alreadySent || !controller.isRunActive)
-                            .accessibilityIdentifier("raven.approval.approve.\(approvalID)")
-                        }
-                        .padding(.top, 2)
-                    }
-                }
-                .padding(Spectrum.Space.md)
-            }
-            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous)
-                    .strokeBorder(Spectrum.separator, lineWidth: 0.5)
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("raven.approval.card.\(approvalID)")
-        }
+        NativeRavenApprovalCard(controller: controller, approvalID: approvalID,
+                                summary: summary, deadline: deadline, result: result)
     }
 
     private var thinkingRow: some View {
@@ -473,6 +403,90 @@ struct NativeRavenChatView<Controller: NativeRavenChatPresenting>: View {
         guard let target else { return }
         withAnimation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion)) {
             proxy.scrollTo(target, anchor: .bottom)
+        }
+    }
+}
+
+
+struct NativeRavenApprovalCard<Controller: NativeRavenChatPresenting>: View {
+    let controller: Controller
+    let approvalID: String
+    let summary: String
+    let deadline: Date
+    let result: Bool?
+
+    var body: some View {
+        let accentColor: Color = switch result {
+        case .none: Spectrum.warning
+        case .some(true): Spectrum.success
+        case .some(false): Spectrum.tertiary
+        }
+        let alreadySent = controller.decisionsSent.contains(approvalID)
+
+        return TimelineView(.periodic(from: .now, by: 1)) { context in
+            let remaining = max(0, Int(deadline.timeIntervalSince(context.date).rounded(.up)))
+            let isExpired = result == nil && remaining <= 0
+
+            HStack(spacing: 0) {
+                Rectangle()
+                    .fill(accentColor)
+                    .frame(width: 3)
+
+                VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+                    HStack(spacing: Spectrum.Space.sm) {
+                        Image(systemName: result == nil ? "hand.raised" : (result == true ? "checkmark.circle" : "xmark.circle"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(accentColor)
+                            .accessibilityHidden(true)
+                        Text(result == nil ? (isExpired ? "Approval expired" : "Approval requested") : (result == true ? "Approved" : "Denied"))
+                            .font(.system(size: Spectrum.TypeSize.control, weight: .semibold))
+                            .foregroundStyle(Spectrum.text)
+                        Spacer()
+                        if result == nil && !isExpired {
+                            Text(String(format: "%d:%02d", remaining / 60, remaining % 60))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(remaining <= 15 ? Spectrum.warning : Spectrum.tertiary)
+                        }
+                    }
+
+                    Text(summary)
+                        .font(.system(size: Spectrum.TypeSize.control))
+                        .foregroundStyle(Spectrum.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if result == nil && !isExpired {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Spacer()
+                            Button("Deny") {
+                                controller.decide(approvalID: approvalID, allow: false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(alreadySent || !controller.isRunActive)
+                            .accessibilityIdentifier("raven.approval.deny.\(approvalID)")
+
+                            Button("Approve") {
+                                controller.decide(approvalID: approvalID, allow: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(alreadySent || !controller.isRunActive)
+                            .accessibilityIdentifier("raven.approval.approve.\(approvalID)")
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(Spectrum.Space.md)
+            }
+            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Spectrum.Radius.lg, style: .continuous)
+                    .strokeBorder(Spectrum.separator, lineWidth: 0.5)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("raven.approval.card.\(approvalID)")
         }
     }
 }

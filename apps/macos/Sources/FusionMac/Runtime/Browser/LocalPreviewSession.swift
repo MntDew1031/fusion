@@ -637,7 +637,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = sitePreferences.websiteDataStore(for: profileID)
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         NativeTestWebKitNetwork.configure(config)
 #endif
 
@@ -843,7 +843,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private static func permitsFixtureNavigation(to url: URL?) -> Bool {
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         NativeTestWebKitNetwork.permitsNavigation(to: url)
         #else
         true

@@ -19,7 +19,7 @@ final class NativeUpdateRestartResultTests: XCTestCase {
             XCTAssertEqual(update.updateProblem?.message,
                            "Fusion can't update itself on this Mac (no permission to replace the app).")
             XCTAssertEqual(update.updateProblem?.downloadTitle, "Download the update")
-            XCTAssertEqual(update.updateProblem?.downloadURL.absoluteString, releaseDMG)
+            XCTAssertEqual(update.updateProblem?.downloadURL?.absoluteString, releaseDMG)
             update.restartToUpdate()
             XCTAssertEqual(chmod(locked.path, 0o700), 0)
         }
@@ -43,7 +43,7 @@ final class NativeUpdateRestartResultTests: XCTestCase {
         XCTAssertFalse(update.isRestartPending)
         XCTAssertNil(update.readyPresentation)
         XCTAssertNil(fixture.defaults.dictionary(forKey: NativeUpdateRestartResult.targetKey))
-        XCTAssertEqual(update.updateProblem?.downloadURL.absoluteString, releaseDMG)
+        XCTAssertEqual(update.updateProblem?.downloadURL?.absoluteString, releaseDMG)
     }
 
     func testInstallParentMayBeProtectedFromDeletion() {
@@ -91,7 +91,7 @@ final class NativeUpdateRestartResultTests: XCTestCase {
         update.restartToUpdate()
         XCTAssertNil(update.readyPresentation)
         XCTAssertEqual(update.updateProblem?.message, "Fusion couldn't prepare its local update files.")
-        XCTAssertEqual(update.updateProblem?.downloadURL.absoluteString, releaseDMG)
+        XCTAssertEqual(update.updateProblem?.downloadURL?.absoluteString, releaseDMG)
     }
 
     func testOldBuildRelaunchShowsTypedReasonAndDownload() async throws {
@@ -117,8 +117,24 @@ final class NativeUpdateRestartResultTests: XCTestCase {
             XCTAssertNil(update.takeInstalledUpdateNotice())
             XCTAssertEqual(update.updateProblem?.message, "Update to 1.0.0 didn't install: \(explanation).")
             XCTAssertEqual(update.updateProblem?.downloadTitle, "Download it instead")
-            XCTAssertEqual(update.updateProblem?.downloadURL.absoluteString, releaseDMG)
+            XCTAssertEqual(update.updateProblem?.downloadURL?.absoluteString, releaseDMG)
             XCTAssertNil(fixture.controller().updateProblem)
+        }
+    }
+
+    func testRestartProblemLinksToTheBoundBetaAssetAndOmitsDeveloperLink() throws {
+        let fixture = try Fixture()
+        defer { fixture.trash() }
+        for (track, expected) in [
+            ("beta", "https://github.com/MntDew1031/fusion/releases/download/fusion-beta-1.0.0-482/Fusion-1.0.0.dmg"),
+            ("stable", releaseDMG), ("developer", nil), ("damaged", nil)
+        ] {
+            var target: [String: Any] = ["version": "1.0.0", "build": 482]
+            target["downloadTrack"] = track
+            fixture.defaults.set(target, forKey: NativeUpdateRestartResult.targetKey)
+            let update = fixture.controller()
+            XCTAssertNotNil(update.updateProblem)
+            XCTAssertEqual(update.updateProblem?.downloadURL?.absoluteString, expected)
         }
     }
 

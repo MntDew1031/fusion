@@ -207,7 +207,7 @@ final class NativeRavenController {
     }
 
     func shouldShowInSidebar(advertisesRavenCapability: Bool) -> Bool {
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
         if forceShowInSidebarPreview { return showRaven }
 #endif
         return advertisesRavenCapability && showRaven
@@ -280,7 +280,7 @@ final class NativeRavenController {
     @ObservationIgnored private var chatID: String = UUID().uuidString.lowercased()
     @ObservationIgnored private var signedInOriginOverride: String?
     @ObservationIgnored private var isPreviewMode = false
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
     var forceShowInSidebarPreview = false
 #endif
 
@@ -1276,7 +1276,7 @@ final class NativeRavenController {
 
     // MARK: - QA / Preview configuration
 
-    #if FUSION_VISUAL_QA_PROFILE || DEBUG
+    #if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
     static func preview(
         status: PresenceStatus = .online,
         pairingState: PairingState = .idle,
@@ -1336,7 +1336,7 @@ final class NativeRavenController {
     #endif
 }
 
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
 private final class InMemoryRavenPreviewStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
     private var data: Data?
     func load() throws -> Data? { data }

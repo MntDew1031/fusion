@@ -73,6 +73,171 @@ class GuardFixture(unittest.TestCase):
                                '--backups', str(self.backups), '--build', '322'],
                               text=True, capture_output=True)
 
+    def fresh_scoped_backup(self, build=322, stamp='20261114T211615Z'):
+        self.backup.rename(self.backup.with_name('unavailable-' + self.backup.name))
+        chats = self.live('chats')
+        shutil.rmtree(chats)
+        active = self.live('chats-v2')
+        active.mkdir(mode=0o700)
+        (active/'messages.jsonl').write_bytes(b'fixture journal')
+        (active/'messages.jsonl').chmod(0o600)
+        paired = self.backups/f'scoped-preinstall-{build}-{stamp}'
+        paired.mkdir(mode=0o700)
+        live_preferences = self.home/'Library/Preferences/com.obsidian-raven.fusion.mac.app.plist'
+        live_preferences.parent.mkdir(parents=True, exist_ok=True)
+        live_preferences.write_bytes(b'fixture preferences')
+        shutil.copytree(self.backup.with_name('unavailable-' + self.backup.name)/'Fusion.app', paired/'Fusion.app')
+        (paired/'preferences').mkdir(mode=0o700)
+        shutil.copy2(live_preferences, paired/'preferences/production-preferences.plist')
+        (paired/'preferences/production-preferences.plist').chmod(0o600)
+        roots = ('chats-v2', 'presentation', 'projects', 'source-saving',
+                 'local-worker/tasks', 'local-worker/tasks-v2', 'device-profile.json')
+        entries = 0
+        for root in roots:
+            source, target = self.live(root), paired/root
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target)
+                entries += len(list(source.iterdir())) + 1
+            else:
+                shutil.copy2(source, target)
+                entries += 1
+        receipt = dict(status='verified', backup=str(paired), privateRootCount=len(roots),
+                       privateEntryCount=entries, privateRootsAbsent=['chats'],
+                       privateValidation='scoped opaque copies and metadata inventory', locksHeld=4,
+                       excludedProtectedRoots=['subscriptions', 'account metadata'],
+                       separateGuardBaseline='most recent earlier full paired backup',
+                       opaquePreferenceBackup=True, preferenceValuesParsed=False,
+                       chatV2SourceInode=active.stat().st_ino)
+        (paired/'VERIFIED.json').write_text(json.dumps(receipt))
+        return paired
+
+    def test_fresh_install_uses_current_verified_scoped_backup(self):
+        paired = self.fresh_scoped_backup()
+        result = self.run_migrated_guard(paired)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(paired), result.stdout)
+        self.assertIn('Private-root scoped entries verified:', result.stdout)
+
+    def test_second_fresh_install_update_uses_new_current_scoped_backup(self):
+        earlier = self.fresh_scoped_backup(build=321)
+        current = self.backups/'scoped-preinstall-322-20261115T211615Z'
+        shutil.copytree(earlier, current)
+        (current/'VERIFIED.json').write_text(json.dumps(dict(
+            json.loads((earlier/'VERIFIED.json').read_text()), backup=str(current))))
+        result = self.run_migrated_guard(current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(current), result.stdout)
+
+    def test_damaged_newest_earlier_scoped_backup_refuses(self):
+        earlier = self.fresh_scoped_backup(build=321)
+        current = self.backups/'scoped-preinstall-322-20261115T211615Z'
+        shutil.copytree(earlier, current)
+        (current/'VERIFIED.json').write_text(json.dumps(dict(
+            json.loads((earlier/'VERIFIED.json').read_text()), backup=str(current))))
+        (earlier/'VERIFIED.json').unlink()
+        result = self.run_migrated_guard(current)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('VERIFIED.json', result.stderr)
+
+    def damaged_earlier_scoped(self, damage):
+        earlier = self.fresh_scoped_backup(build=321)
+        current = self.backups/'scoped-preinstall-322-20261115T211615Z'
+        shutil.copytree(earlier, current)
+        (current/'VERIFIED.json').write_text(json.dumps(dict(
+            json.loads((earlier/'VERIFIED.json').read_text()), backup=str(current))))
+        if damage == 'nested':
+            (earlier/'presentation/entry-0').unlink()
+        elif damage == 'root':
+            shutil.rmtree(earlier/'presentation')
+        elif damage == 'unsafe':
+            (earlier/'presentation/entry-0').unlink()
+            (earlier/'presentation/entry-0').symlink_to(self.live('presentation')/'entry-0')
+        else:
+            receipt = json.loads((earlier/'VERIFIED.json').read_text())
+            receipt['privateEntryCount'] += 1
+            (earlier/'VERIFIED.json').write_text(json.dumps(receipt))
+        result = self.run_migrated_guard(current)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('earlier scoped backup', result.stderr)
+
+    def test_newest_earlier_scoped_missing_nested_data_refuses(self):
+        self.damaged_earlier_scoped('nested')
+
+    def test_newest_earlier_scoped_missing_root_refuses(self):
+        self.damaged_earlier_scoped('root')
+
+    def test_newest_earlier_scoped_unsafe_child_refuses(self):
+        self.damaged_earlier_scoped('unsafe')
+
+    def test_newest_earlier_scoped_changed_totals_refuses(self):
+        self.damaged_earlier_scoped('totals')
+
+    def test_damaged_earlier_full_backup_still_refuses(self):
+        paired = self.fresh_scoped_backup()
+        damaged = self.make_backup(320, '20261113T200115Z')
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('VERIFIED.json', result.stderr)
+
+    def test_fresh_scoped_missing_or_shrunken_private_data_refused(self):
+        paired = self.fresh_scoped_backup()
+        self.live('presentation').rename(self.live('presentation').with_name('missing-presentation'))
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('presentation disappeared', result.stderr)
+        self.populate(self.live('presentation'), 1)
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('presentation', result.stderr)
+
+    def test_interrupted_fresh_backup_without_receipt_refuses(self):
+        paired = self.fresh_scoped_backup()
+        (paired/'VERIFIED.json').unlink()
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('VERIFIED.json', result.stderr)
+
+    def test_scoped_check_detects_same_size_changed_bytes_and_settings(self):
+        paired = self.fresh_scoped_backup()
+        self.assertEqual(self.run_migrated_guard(paired).returncode, 0)
+        result = self.run_scoped_check(paired)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Private-root scoped entries verified:', result.stdout)
+        entry = self.live('presentation')/'entry-0'
+        entry.write_bytes(b'Fixture')
+        copied = (paired/'presentation/entry-0').stat()
+        os.utime(entry, ns=(copied.st_atime_ns, copied.st_mtime_ns))
+        result = self.run_scoped_check(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('differs', result.stderr)
+        shutil.copy2(paired/'presentation/entry-0', entry)
+        source = self.home/'Library/Preferences/com.obsidian-raven.fusion.mac.app.plist'
+        source.write_bytes(b'Fixture preferences')
+        copied = (paired/'preferences/production-preferences.plist').stat()
+        os.utime(source, ns=(copied.st_atime_ns, copied.st_mtime_ns))
+        result = self.run_scoped_check(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('preferences', result.stderr)
+
+    def test_fresh_scoped_wrong_chat_identity_refused(self):
+        paired = self.fresh_scoped_backup()
+        path = paired/'VERIFIED.json'
+        receipt = json.loads(path.read_text())
+        receipt['chatV2SourceInode'] += 1
+        path.write_text(json.dumps(receipt))
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('chats-v2 identity differs', result.stderr)
+
+    def test_fresh_scoped_missing_citation_copy_refused(self):
+        paired = self.fresh_scoped_backup()
+        citation = self.live('local-citations-11111111-1111-1111-1111-111111111111')
+        citation.mkdir(mode=0o700)
+        result = self.run_migrated_guard(paired)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('citation roots differ', result.stderr)
+
     def migrated_chats(self):
         original = self.live('chats')
         retired = original.with_name('chats-legacy-1795135052724-6D8E9612-4A32-446D-9529-E2E138B675CE')
@@ -98,6 +263,12 @@ class GuardFixture(unittest.TestCase):
         return subprocess.run(['/usr/bin/python3', str(GUARD), '--home', str(self.home),
                                '--backups', str(self.backups), '--build', str(build),
                                '--paired-backup', str(paired)] + (['--retire-legacy'] if retire else []),
+                              text=True, capture_output=True)
+
+    def run_scoped_check(self, paired, build=322):
+        return subprocess.run(['/usr/bin/python3', str(GUARD), '--home', str(self.home),
+                               '--backups', str(self.backups), '--build', str(build),
+                               '--paired-backup', str(paired), '--check-scoped'],
                               text=True, capture_output=True)
 
     def prepare_retirement(self):

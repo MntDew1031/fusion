@@ -165,7 +165,7 @@ final class NativeSubscriptionNativeSettlementCoordinator: @unchecked Sendable {
         retained = self
     }
 
-    #if DEBUG
+    #if DEBUG && !FUSION_RELEASE_BUILD
     /// Read-only observation for a held-waiter regression; it grants no authority.
     var activeAttemptID: UUID? { lock.withLock { join?.id } }
     var hasCachedSettlement: Bool { lock.withLock { settlement != nil } }

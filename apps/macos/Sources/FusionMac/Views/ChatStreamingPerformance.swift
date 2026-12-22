@@ -12,7 +12,7 @@ enum ChatStreamingPerformance {
         return action()
     }
 
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     @MainActor static var bodyEvaluated: ((String) -> Void)?
 #endif
 }

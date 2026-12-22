@@ -4,24 +4,26 @@ import XCTest
 
 @MainActor
 final class NativeUpdateControllerTests: XCTestCase {
-    func testSignedBundleSelectsPrivateAndPublicFeedsWithoutFallback() throws {
-        let privateURL = "https://private-gitea.example.invalid/api/v1/repos/owner/fusion/releases/latest"
-        let publicURL = "https://github.com/OWNER/fusion/releases/latest/download/fusion-macos-update.json"
-        for value in [privateURL, publicURL] {
-            let root = try feedBundle(value)
-            defer { try? FileManager.default.removeItem(at: root) }
-            let bundle = try XCTUnwrap(Bundle(url: root))
-            XCTAssertEqual(NativeUpdateController.productionFeedURL(in: bundle)?.absoluteString, value)
-        }
+    func testSignedBundleOnlyAcceptsConfiguredOwnerStableLatest() throws {
+        let publicURL = NativeUpdateFeed.GitHubRelease.publicRelease.feedURL.absoluteString
+        let root = try feedBundle(publicURL)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundle = try XCTUnwrap(Bundle(url: root))
+        XCTAssertEqual(NativeUpdateController.productionFeedURL(in: bundle)?.absoluteString, publicURL)
+
         for value in [nil, "http://example.invalid/latest",
+                      "https://private-gitea.example.invalid/api/v1/repos/owner/fusion/releases/latest",
+                      "https://github.com/OTHER/fusion/releases/latest/download/fusion-macos-update.json",
+                      "https://github.com/MntDew1031/fusion/releases/download/macos-beta-latest/fusion-macos-update.json",
+                      "https://github.com/MntDew1031/fusion/releases/latest/download/other.json",
                       "https:///fusion-macos-update.json",
                       "https://updates.example.invalid:bad/fusion-macos-update.json",
                       "https://updates.example.invalid/./fusion-macos-update.json",
                       "https://updates.example.invalid/../fusion-macos-update.json",
                       "https://updates.example.invalid/other/releases/latest"] {
-            let root = try feedBundle(value)
-            defer { try? FileManager.default.removeItem(at: root) }
-            XCTAssertNil(NativeUpdateController.productionFeedURL(in: try XCTUnwrap(Bundle(url: root))))
+            let fixture = try feedBundle(value)
+            defer { try? FileManager.default.removeItem(at: fixture) }
+            XCTAssertNil(NativeUpdateController.productionFeedURL(in: try XCTUnwrap(Bundle(url: fixture))))
         }
     }
 

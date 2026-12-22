@@ -11,7 +11,7 @@ struct NativeSideChatView: View {
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
     @ScaledMetric(relativeTo: .body) private var proseSize = Spectrum.TypeSize.body
     @FocusState private var composerFocused: Bool
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     @MainActor static var messageFrameDidChange: ((UUID, CGRect) -> Void)?
 #endif
 
@@ -121,7 +121,7 @@ struct NativeSideChatView: View {
             .background(isUser ? Spectrum.raised : Color.clear, in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(isUser ? "chat.sideChatUserMessage" : "chat.sideChatAssistantMessage")
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
                 Self.messageFrameDidChange?(message.id, $0)
             }

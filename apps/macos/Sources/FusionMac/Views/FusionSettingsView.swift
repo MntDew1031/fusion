@@ -247,19 +247,27 @@ struct FusionSettingsView: View {
     }
 }
 
-private struct NativeUpdatesSettingsSection: View {
+struct NativeUpdatesSettingsSection: View {
     @Bindable var updates: NativeUpdateController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingNotes = false
+    @State private var confirmingBeta = false
 
     var body: some View {
         Section("Updates") {
-            Text("Installed: Fusion \(updates.installedVersion)")
+            LabeledContent("Installed") {
+                Text("Fusion \(updates.installedVersion) · \(updates.profileTitle)")
+                    .foregroundStyle(Spectrum.secondary)
+            }
+            .accessibilityIdentifier("fusion.update.settings.installedProfile")
+            profilePicker
             Text("Last checked: \(updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "Never")")
                 .foregroundStyle(.secondary)
             Toggle("Check for updates automatically", isOn: $updates.checksAutomatically)
             HStack {
                 Button("Check now") { Task { await updates.checkNow() } }
-                    .disabled(updates.isChecking || updates.isRestartPending)
+                    .disabled(updates.isChecking || updates.isRestartPending ||
+                              (updates.profile != .stable && !updates.isProfileAvailable(updates.profile)))
                 if updates.readyPresentation != nil {
                     Button("Update") { updates.restartToUpdate() }
                         .buttonStyle(.borderedProminent)
@@ -281,15 +289,31 @@ private struct NativeUpdatesSettingsSection: View {
                         .accessibilityIdentifier("fusion.update.settings.progress")
                 }
             }
-            if let status = updates.status { Text(status).foregroundStyle(.secondary) }
-            if let problem = updates.updateProblem { NativeUpdateProblemLabel(problem: problem) }
-            if let available = updates.availablePresentation {
-                Text(available.title)
-                    .accessibilityIdentifier("fusion.update.settings.available")
-                if !available.notes.isEmpty {
-                    Text(verbatim: available.notes)
+            if let status = updates.status {
+                updateNotice(dismiss: updates.dismissStatus) {
+                    Text(status)
                         .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("fusion.update.settings.notes")
+                        .contentTransition(.opacity)
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: status)
+                        .accessibilityIdentifier("fusion.update.settings.status")
+                }
+            }
+            if let problem = updates.updateProblem {
+                updateNotice(dismiss: updates.dismissUpdateProblem) {
+                    NativeUpdateProblemLabel(problem: problem)
+                }
+            }
+            if let available = updates.availablePresentation {
+                updateNotice(dismiss: updates.dismissAvailableUpdate) {
+                    VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                        Text(available.title)
+                            .accessibilityIdentifier("fusion.update.settings.available")
+                        if !available.notes.isEmpty {
+                            Text(verbatim: available.notes)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("fusion.update.settings.notes")
+                        }
+                    }
                 }
             }
             if let version = updates.readyVersion {
@@ -298,6 +322,13 @@ private struct NativeUpdatesSettingsSection: View {
                 Button("Release notes") { showingNotes = true }
             }
         }
+        .alert("Switch to Beta?", isPresented: $confirmingBeta) {
+            Button("Cancel", role: .cancel) {}
+            Button("Switch to Beta") { Task { await updates.selectProfile(.beta, confirmingBeta: true) } }
+        } message: {
+            Text("Beta may have bugs and uses your real chats. Switching back won’t undo an installed update.")
+        }
+        .onChange(of: updates.profile) { _, _ in showingNotes = false }
         .sheet(isPresented: $showingNotes) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Fusion \(updates.readyVersion ?? "") release notes").font(.headline)
@@ -311,6 +342,58 @@ private struct NativeUpdatesSettingsSection: View {
             }
             .padding()
             .frame(minWidth: 420, minHeight: 260)
+        }
+    }
+
+    private var profilePicker: some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+            LabeledContent("Update Profile") {
+                Menu(updates.profileTitle) {
+                    ForEach(updates.offeredProfiles, id: \.self) { profile in
+                        Button {
+                            if profile == .beta && updates.needsBetaConfirmation && updates.profile != .beta {
+                                confirmingBeta = true
+                            } else {
+                                Task { await updates.selectProfile(profile) }
+                            }
+                        } label: {
+                            if profile == updates.profile {
+                                Label(profile.title, systemImage: "checkmark")
+                            } else {
+                                Text(profile.title)
+                            }
+                        }
+                        .disabled(!updates.isProfileAvailable(profile))
+                        .help(profile.summary)
+                        .accessibilityIdentifier("fusion.update.settings.profile.\(profile.rawValue)")
+                    }
+                }
+                .disabled(!updates.canSwitchProfiles)
+                .accessibilityLabel("Update Profile")
+                .accessibilityValue(updates.profileTitle)
+                .accessibilityIdentifier("fusion.update.settings.profile")
+            }
+            Text(updates.profileSummary)
+                .foregroundStyle(Spectrum.secondary)
+                .font(.callout)
+            if !updates.isProfileAvailable(.beta) {
+                Text("Beta is unavailable because this build has no Beta feed.")
+                    .foregroundStyle(Spectrum.secondary)
+                    .font(.callout)
+                    .accessibilityIdentifier("fusion.update.settings.betaUnavailable")
+            }
+        }
+    }
+
+    private func updateNotice<Content: View>(dismiss: @escaping () -> Void,
+                                            @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: Spectrum.Space.sm) {
+            content()
+            Spacer(minLength: Spectrum.Space.sm)
+            Button("Dismiss update notice", systemImage: "xmark", action: dismiss)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("Dismiss")
         }
     }
 }

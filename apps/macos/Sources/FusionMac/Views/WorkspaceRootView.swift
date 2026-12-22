@@ -535,12 +535,21 @@ struct WorkspaceRootView: View {
         }
     }
 
+    private var showsSharedRaven: Bool {
+        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController,
+              accountRavenController.shouldShowInSidebar, !accountRavenController.showsLegacyChat,
+              accountRavenController.prefersAccountChat || ravenController?.isLinked != true else { return false }
+        return accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey)
+    }
+
     private var toolbarChatPaneID: UUID? {
-        visibleToolbarPaneIDs.first { workspace.chatStore(for: $0) != nil }
+        guard !showsSharedRaven else { return nil }
+        return visibleToolbarPaneIDs.first { workspace.chatStore(for: $0) != nil }
     }
 
     private var workspaceContextTitle: String {
-        toolbarChatPaneID.flatMap { workspace.chatStore(for: $0)?.selectedThreadID }
+        if showsSharedRaven { return "Raven" }
+        return toolbarChatPaneID.flatMap { workspace.chatStore(for: $0)?.selectedThreadID }
             .flatMap { chatServices.thread(id: $0)?.title }
             ?? workspace.projects?.selection?.displayName
             ?? "Workspace"
@@ -762,7 +771,11 @@ struct WorkspaceRootView: View {
                accountRavenController.shouldShowInSidebar,
                accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
                 if accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey) {
-                    NativeRavenChatView(controller: accountRavenController)
+                    if accountRavenController.showsLegacyChat {
+                        NativeRavenChatView(controller: accountRavenController)
+                    } else {
+                        NativeAccountRavenChatPane(controller: accountRavenController)
+                    }
                 } else {
                     ProgressView("Checking Cloud account…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

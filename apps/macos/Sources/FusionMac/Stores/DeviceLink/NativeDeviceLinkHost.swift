@@ -351,7 +351,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var secureStateLost = false
     @ObservationIgnored private var ceremony: NativeDeviceLinkPairing?
     @ObservationIgnored private weak var connection: NativeConnectionStore?
-    #if FUSION_VISUAL_QA_PROFILE || DEBUG
+    #if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
     @ObservationIgnored private var isPreview = false
     #endif
     @ObservationIgnored private var isFixture = false
@@ -530,6 +530,7 @@ final class NativeDeviceLinkHost {
         }
     }
 
+#if !FUSION_RELEASE_BUILD
     // The reference endpoint tests inject an already-authorized loopback session
     // and an in-memory vault. The app always goes through setEnabled.
     func useFixture(relay: any NativeDeviceLinkRelaying,
@@ -546,6 +547,7 @@ final class NativeDeviceLinkHost {
     }
 
     func disconnectFixture() { suspendConnection() }
+#endif
 
     func setCeiling(_ mode: NativeDeviceLinkMode) {
         if state == nil { try? loadState() }
@@ -592,7 +594,7 @@ final class NativeDeviceLinkHost {
     }
 
     func canPairAgain(_ phoneID: String) -> Bool {
-        #if FUSION_VISUAL_QA_PROFILE || DEBUG
+        #if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
         if isPreview, isEnabled, let phone = phones.first(where: { $0.id == phoneID }) {
             return phone.connectionStatus == .needsPairing ||
                 (phone.connectionStatus == .offline &&
@@ -2094,7 +2096,7 @@ private extension NativeDeviceLinkHost {
     }
 }
 
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
 extension NativeDeviceLinkHost {
     static func preview(isEnabled: Bool = true, phones: [Phone] = [], relinkNotice: String? = nil) -> NativeDeviceLinkHost {
         let host = NativeDeviceLinkHost(storage: InMemoryDeviceLinkPreviewStorage())
@@ -2107,7 +2109,7 @@ extension NativeDeviceLinkHost {
 }
 #endif
 
-#if FUSION_VISUAL_QA_PROFILE || DEBUG
+#if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
 private final class InMemoryDeviceLinkPreviewStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
     private var data: Data?
     func load() throws -> Data? { data }

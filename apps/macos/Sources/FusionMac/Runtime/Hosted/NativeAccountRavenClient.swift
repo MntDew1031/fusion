@@ -8,6 +8,13 @@ struct NativeAccountRavenAgent: Identifiable, Equatable, Sendable {
     let status: Status
     let models: [NativeDeviceLinkBody.Model]
     let defaultModelID: String?
+    let localityByModelID: [String: String]
+
+    init(id: String, name: String, status: Status, models: [NativeDeviceLinkBody.Model],
+         defaultModelID: String?, localityByModelID: [String: String] = [:]) {
+        self.id = id; self.name = name; self.status = status; self.models = models
+        self.defaultModelID = defaultModelID; self.localityByModelID = localityByModelID
+    }
 }
 
 struct NativeAccountRavenStart: Sendable {
@@ -17,6 +24,59 @@ struct NativeAccountRavenStart: Sendable {
     let text: String
     let modelID: String?
     let sentAt: Int64
+    let threadGeneration: String?
+    let shareLocalHistory: Bool?
+    let privacyReview: NativeAccountRavenPrivacyStartReview?
+    var wireRunID: String { privacyReview == nil ? runID.uuidString : runID.uuidString.lowercased() }
+
+    init(agentID: String, runID: UUID, chatID: UUID, text: String, modelID: String?, sentAt: Int64,
+         threadGeneration: String? = nil, shareLocalHistory: Bool? = nil,
+         privacyReview: NativeAccountRavenPrivacyStartReview? = nil) {
+        self.agentID = agentID; self.runID = runID; self.chatID = chatID; self.text = text
+        self.modelID = modelID; self.sentAt = sentAt; self.threadGeneration = threadGeneration
+        self.shareLocalHistory = shareLocalHistory
+        self.privacyReview = privacyReview
+    }
+}
+
+struct NativeAccountRavenThread: Decodable, Equatable, Sendable {
+    struct Message: Decodable, Equatable, Sendable {
+        enum Role: String, Decodable, Sendable { case user, assistant }
+        struct Model: Decodable, Equatable, Sendable {
+            let id: String
+            let label: String
+            let provider: String
+            let locality: String
+            let nodeName: String
+        }
+        let sequence: Int
+        let runId: UUID
+        let createdAt: Int64
+        let role: Role
+        let text: String
+        let model: Model?
+    }
+    let chatId: UUID
+    let generation: String
+    let messages: [Message]
+    let headSequence: Int
+    let hasOlder: Bool
+    let hasMore: Bool
+    let reset: Bool
+    let activeRunWireID: String?
+    var activeRunId: UUID? { activeRunWireID.flatMap(UUID.init(uuidString:)) }
+
+    private enum CodingKeys: String, CodingKey {
+        case chatId, generation, messages, headSequence, hasOlder, hasMore, reset
+        case activeRunWireID = "activeRunId"
+    }
+
+    init(chatId: UUID, generation: String, messages: [Message], headSequence: Int,
+         hasOlder: Bool, hasMore: Bool, reset: Bool, activeRunId: UUID?) {
+        self.chatId = chatId; self.generation = generation; self.messages = messages
+        self.headSequence = headSequence; self.hasOlder = hasOlder; self.hasMore = hasMore; self.reset = reset
+        activeRunWireID = activeRunId?.uuidString.lowercased()
+    }
 }
 
 struct NativeAccountRavenEvent: Equatable, Sendable {
@@ -45,6 +105,8 @@ struct NativeAccountRavenEvent: Equatable, Sendable {
 
 enum NativeAccountRavenError: Error, Equatable, Sendable, LocalizedError {
     case server(status: Int, code: String)
+    case startRefused(status: Int, code: String)
+    case temporary(status: Int, retryAfter: TimeInterval?)
     case invalidResponse
 
     static func safeCode(_ value: String) -> String {
@@ -60,17 +122,40 @@ enum NativeAccountRavenError: Error, Equatable, Sendable, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .server: "The Cloud server could not complete this Raven request."
+        case .startRefused: "Cloud didn’t accept the Raven message."
+        case .temporary(let status, _): status == 429
+            ? "Fusion Cloud is busy. Try again in a moment."
+            : "Could not reach Fusion Cloud. Try again in a moment."
         case .invalidResponse: "The Cloud server returned an invalid Raven response."
         }
     }
 }
 
 protocol NativeAccountRavenServing: Sendable {
+    var supportsPrivacy: Bool { get }
+    func privacy() async throws -> NativeAccountRavenPrivacyReview
     func agents() async throws -> [NativeAccountRavenAgent]
+    func thread(generation: String?, after: Int?, before: Int?) async throws -> NativeAccountRavenThread
+    func clearThread(generation: String) async throws -> NativeAccountRavenThread
     func start(_ request: NativeAccountRavenStart) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
-    func resume(runID: UUID, after: Int) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
-    func decide(runID: UUID, approvalID: String, allow: Bool) async throws -> Bool
-    func stop(runID: UUID) async throws
+    func resume(runID: UUID, after: Int, wireID: String?) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
+    func decide(runID: UUID, approvalID: String, allow: Bool, wireID: String?) async throws -> Bool
+    func stop(runID: UUID, wireID: String?) async throws
+}
+
+extension NativeAccountRavenServing {
+    var supportsPrivacy: Bool { false }
+
+    func privacy() async throws -> NativeAccountRavenPrivacyReview {
+        throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
+    }
+    func thread(generation: String? = nil, after: Int? = nil, before: Int? = nil) async throws -> NativeAccountRavenThread {
+        throw NativeAccountRavenError.server(status: 404, code: "request_failed")
+    }
+
+    func clearThread(generation: String) async throws -> NativeAccountRavenThread {
+        throw NativeAccountRavenError.server(status: 404, code: "request_failed")
+    }
 }
 
 /// One grant and one issuer for its entire lifetime. Configuration injection permits
@@ -80,23 +165,81 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
     private let transport: any NativeHTTPTransport
     private let configuration: URLSessionConfiguration
     private let publication: NativeMemoryVault.ImportPublication
+    let supportsPrivacy: Bool
 
     init(grant: NativeSessionGrant,
          transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
          streamConfiguration: URLSessionConfiguration = .ephemeral,
          publication: NativeMemoryVault.ImportPublication? = nil,
+         supportsPrivacy: Bool = false,
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.grant = grant
         self.transport = transport
         configuration = CookieFreeNativeHTTPTransport.makeConfiguration(from: streamConfiguration,
             requestTimeout: 65, resourceTimeout: 70)
         self.publication = publication ?? .init(lease: .init(), deadline: grant.session.expiresAt, now: now)
+        self.supportsPrivacy = supportsPrivacy
+    }
+
+    func privacy() async throws -> NativeAccountRavenPrivacyReview {
+        guard supportsPrivacy else {
+            throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
+        }
+        struct Discovery: Decodable {
+            struct Thread: Decodable { let chatId: UUID; let generation: String; let headSequence: Int }
+            struct Context: Decodable { let enabled: Bool; let revision: Int }
+            struct Agent: Decodable {
+                struct Model: Decodable {
+                    let id: String; let label: String; let provider: String; let locality: String
+                    let destinationId: String; let routeRevision: String
+                }
+                let id: String; let name: String; let status: String
+                let models: [Model]; let defaultModelId: String?
+            }
+            let `protocol`: String; let sessionScope: String
+            let thread: Thread; let context: Context; let agents: [Agent]
+        }
+        let data = try await json(path: "privacy")
+        let decoded = try Self.decode(Discovery.self, data)
+        guard decoded.protocol == "account-raven-privacy-v1", decoded.thread.headSequence >= 0,
+              decoded.context.revision >= 0, decoded.agents.count <= 256,
+              Set(decoded.agents.map(\.id)).count == decoded.agents.count else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        try Self.text(decoded.sessionScope, limit: 256)
+        try Self.text(decoded.thread.generation, limit: 256)
+        let agents = try decoded.agents.map { agent in
+            try Self.text(agent.id, limit: 256); try Self.text(agent.name, limit: 1024)
+            guard let status = NativeAccountRavenAgent.Status(rawValue: agent.status),
+                  agent.models.count <= 256, Set(agent.models.map(\.id)).count == agent.models.count,
+                  agent.defaultModelId == nil || agent.models.contains(where: { $0.id == agent.defaultModelId }) else {
+                throw NativeAccountRavenError.invalidResponse
+            }
+            let models = try agent.models.map { model in
+                try Self.text(model.id, limit: 512); try Self.text(model.label, limit: 1024)
+                try Self.text(model.provider, limit: 256)
+                try Self.text(model.destinationId, limit: 256)
+                try Self.text(model.routeRevision, limit: 256)
+                guard let locality = NativeAccountRavenPrivacyLocality(rawValue: model.locality) else {
+                    throw NativeAccountRavenError.invalidResponse
+                }
+                return NativeAccountRavenPrivacyRoute(agentID: agent.id, id: model.id, label: model.label,
+                    provider: model.provider, locality: locality, destinationId: model.destinationId,
+                    routeRevision: model.routeRevision)
+            }
+            return NativeAccountRavenPrivacyAgent(id: agent.id, name: agent.name, status: status,
+                models: models, defaultModelId: agent.defaultModelId)
+        }
+        return .init(sessionScope: decoded.sessionScope,
+            thread: .init(chatId: decoded.thread.chatId, generation: decoded.thread.generation,
+                          headSequence: decoded.thread.headSequence),
+            context: .init(enabled: decoded.context.enabled, revision: decoded.context.revision), agents: agents)
     }
 
     func agents() async throws -> [NativeAccountRavenAgent] {
         struct Catalog: Decodable {
             struct Agent: Decodable {
-                struct Model: Decodable { let id: String; let label: String; let provider: String }
+                struct Model: Decodable { let id: String; let label: String; let provider: String; let locality: String? }
                 let id: String; let name: String; let status: String
                 let models: [Model]; let defaultModelId: String?
             }
@@ -117,33 +260,134 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
             let models = try row.models.map { model in
                 try Self.text(model.id, limit: 512); try Self.text(model.label, limit: 1024)
                 try Self.text(model.provider, limit: 256)
+                if let locality = model.locality, locality != "local" && locality != "remote" {
+                    throw NativeAccountRavenError.invalidResponse
+                }
                 return NativeDeviceLinkBody.Model(id: model.id, name: model.label, provider: model.provider)
             }
             return NativeAccountRavenAgent(id: row.id, name: row.name, status: status,
-                                          models: models, defaultModelID: row.defaultModelId)
+                models: models, defaultModelID: row.defaultModelId,
+                localityByModelID: Dictionary(uniqueKeysWithValues: row.models.compactMap { model in
+                    model.locality.map { (model.id, $0) }
+                }))
         }
+    }
+
+    func thread(generation: String? = nil, after: Int? = nil, before: Int? = nil) async throws -> NativeAccountRavenThread {
+        guard (after == nil && before == nil) || (generation != nil && (after == nil || before == nil)),
+              after.map({ $0 >= 0 }) ?? true, before.map({ $0 > 0 }) ?? true else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        if let generation { try Self.text(generation, limit: 256) }
+        var items: [String] = []
+        if let generation {
+            let unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+            guard let encoded = generation.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+                throw NativeAccountRavenError.invalidResponse
+            }
+            items.append("generation=" + encoded)
+        }
+        if let after { items.append("after=\(after)") }
+        if let before { items.append("before=\(before)") }
+        let data = try await json(path: "thread" + (items.isEmpty ? "" : "?" + items.joined(separator: "&")),
+                                  maximumResponseBytes: 2_097_152)
+        return try Self.decodeThread(data)
+    }
+
+    func clearThread(generation: String) async throws -> NativeAccountRavenThread {
+        try Self.text(generation, limit: 256)
+        let data = try await json(path: "thread", body: ["generation": generation],
+                                  maximumResponseBytes: 2_097_152)
+        return try Self.decodeThread(data)
+    }
+
+    private static func decodeThread(_ data: Data) throws -> NativeAccountRavenThread {
+        let page = try decode(NativeAccountRavenThread.self, data)
+        try text(page.generation, limit: 256)
+        guard page.headSequence >= 0, page.messages.count <= 16,
+              page.activeRunWireID == nil || page.activeRunId != nil else { throw NativeAccountRavenError.invalidResponse }
+        var previous = 0
+        for message in page.messages {
+            guard message.sequence > previous, message.sequence <= page.headSequence,
+                  message.createdAt > 0, message.createdAt <= 253_402_300_799_000,
+                  message.text.utf8.count <= (message.role == .user ? 16_384 : 256 * 1024) else { throw NativeAccountRavenError.invalidResponse }
+            if let model = message.model {
+                guard message.role == .assistant,
+                      model.locality == "local" || model.locality == "remote" else {
+                    throw NativeAccountRavenError.invalidResponse
+                }
+                try text(model.id, limit: 512); try text(model.label, limit: 1024)
+                try text(model.provider, limit: 256); try text(model.nodeName, limit: 1024)
+            }
+            previous = message.sequence
+        }
+        return page
     }
 
     func start(_ value: NativeAccountRavenStart) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         try Self.text(value.agentID, limit: 256); try Self.text(value.text, limit: 16_384)
         if let model = value.modelID { try Self.text(model, limit: 512) }
         guard value.sentAt > 0 else { throw NativeAccountRavenError.invalidResponse }
-        var body: [String: Any] = ["agentId": value.agentID, "runId": value.runID.uuidString,
+        if let reviewed = value.privacyReview {
+            guard supportsPrivacy else {
+                throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
+            }
+            let review = reviewed.review, route = reviewed.route, choices = reviewed.choices
+            guard value.chatID == review.thread.chatId,
+                  value.threadGeneration == review.thread.generation,
+                  value.agentID == route.agentID, value.modelID == route.id,
+                  review.agents.contains(where: { $0.id == route.agentID && $0.models.contains(route) }),
+                  !choices.syncedContext || review.context.enabled,
+                  route.locality == .remote || (!choices.priorLocal && !choices.priorOtherProviders) else {
+                throw NativeAccountRavenError.invalidResponse
+            }
+            let body: [String: Any] = [
+                "agentId": value.agentID, "runId": value.wireRunID,
+                "chatId": value.chatID.uuidString.lowercased(),
+                "threadGeneration": review.thread.generation,
+                "text": value.text, "modelId": route.id, "sentAt": value.sentAt,
+                "review": [
+                    "sessionScope": review.sessionScope,
+                    "headSequence": review.thread.headSequence,
+                    "contextRevision": review.context.revision,
+                    "destinationId": route.destinationId,
+                    "routeRevision": route.routeRevision,
+                    "locality": route.locality.rawValue,
+                    "choices": ["syncedContext": choices.syncedContext,
+                                "priorLocal": choices.priorLocal,
+                                "priorOtherProviders": choices.priorOtherProviders]
+                ]
+            ]
+            let request = try request(path: "private-start", body: body, streaming: true)
+            return stream(request, runID: value.runID, after: 0, acceptsStartRefusal: true)
+        }
+        guard !supportsPrivacy else {
+            throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
+        }
+        var body: [String: Any] = ["agentId": value.agentID, "runId": value.wireRunID,
             "chatId": value.chatID.uuidString, "text": value.text, "sentAt": value.sentAt]
         if let model = value.modelID { body["modelId"] = model }
+        if let generation = value.threadGeneration {
+            try Self.text(generation, limit: 256)
+            // Cloud compares the canonical lowercase UUID assigned to the shared thread.
+            body["chatId"] = value.chatID.uuidString.lowercased()
+            body["threadGeneration"] = generation
+        }
+        if let share = value.shareLocalHistory { body["shareLocalHistory"] = share }
         let request = try request(path: "runs", body: body, streaming: true)
         return stream(request, runID: value.runID, after: 0)
     }
 
-    func resume(runID: UUID, after: Int) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+    func resume(runID: UUID, after: Int, wireID: String? = nil) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         guard (0...4_096).contains(after) else { throw NativeAccountRavenError.invalidResponse }
-        let request = try request(path: "runs?runId=\(runID.uuidString)&after=\(after)", streaming: true)
+        let literal = try runIdentifier(runID, wireID: wireID)
+        let request = try request(path: "runs?runId=\(literal)&after=\(after)", streaming: true)
         return stream(request, runID: runID, after: after)
     }
 
-    func decide(runID: UUID, approvalID: String, allow: Bool) async throws -> Bool {
+    func decide(runID: UUID, approvalID: String, allow: Bool, wireID: String? = nil) async throws -> Bool {
         try Self.text(approvalID, limit: 256)
-        let data = try await json(path: "actions", body: ["runId": runID.uuidString,
+        let data = try await json(path: "actions", body: ["runId": try runIdentifier(runID, wireID: wireID),
             "type": "decision", "approvalId": approvalID, "allow": allow])
         struct Decision: Decodable { let ok: Bool; let allow: Bool }
         let result = try Self.decode(Decision.self, data)
@@ -151,10 +395,18 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         return result.allow
     }
 
-    func stop(runID: UUID) async throws {
-        let data = try await json(path: "actions", body: ["runId": runID.uuidString, "type": "stop"])
+    func stop(runID: UUID, wireID: String? = nil) async throws {
+        let data = try await json(path: "actions", body: ["runId": try runIdentifier(runID, wireID: wireID), "type": "stop"])
         struct Result: Decodable { let ok: Bool }
         guard try Self.decode(Result.self, data).ok else { throw NativeAccountRavenError.invalidResponse }
+    }
+
+    private func runIdentifier(_ id: UUID, wireID: String?) throws -> String {
+        guard let wireID else { return supportsPrivacy ? id.uuidString.lowercased() : id.uuidString }
+        guard wireID.utf8.count == 36, UUID(uuidString: wireID) == id else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        return wireID
     }
 
     private func request(path: String, body: [String: Any]? = nil, streaming: Bool = false) throws -> URLRequest {
@@ -172,19 +424,21 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         return request
     }
 
-    private func json(path: String, body: [String: Any]? = nil) async throws -> Data {
+    private func json(path: String, body: [String: Any]? = nil,
+                      maximumResponseBytes: Int = 262_144) async throws -> Data {
         let request = try request(path: path, body: body)
         try publication.active {}
-        let result = try await transport.send(request, maximumResponseBytes: 262_144)
+        let result = try await transport.send(request, maximumResponseBytes: maximumResponseBytes)
         return try publication.active {
             guard result.url == request.url else { throw NativeAccountRavenError.invalidResponse }
-            try Self.status(result.statusCode, data: result.data)
+            try Self.status(result.statusCode, data: result.data, retryAfter: result.retryAfter)
             guard result.mimeType == "application/json" else { throw NativeAccountRavenError.invalidResponse }
             return result.data
         }
     }
 
-    private func stream(_ request: URLRequest, runID: UUID, after: Int) -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+    private func stream(_ request: URLRequest, runID: UUID, after: Int,
+                        acceptsStartRefusal: Bool = false) -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingOldest(64)) { continuation in
             let session = URLSession(configuration: configuration, delegate: AccountRavenRedirectDelegate(), delegateQueue: nil)
             let task = Task {
@@ -213,7 +467,17 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
                             guard data.count < 65_536 else { throw NativeAccountRavenError.invalidResponse }
                             data.append(byte)
                         }
-                        try Self.status(response.statusCode, data: data)
+                        let status = response.statusCode
+                        // Only private Start can certify non-admission. Authentication
+                        // failures still follow the existing account revocation path.
+                        if acceptsStartRefusal, (400...599).contains(status), status != 401, status != 403,
+                           response.value(forHTTPHeaderField: "X-Fusion-Raven-Admission") == "refused" {
+                            let code = Self.refusalCode(in: data) ?? (status == 429 ? "rate_limited" : "start_refused")
+                            throw NativeAccountRavenError.startRefused(status: status,
+                                code: NativeAccountRavenError.safeCode(code))
+                        }
+                        try Self.status(status, data: data,
+                                        retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
                         throw NativeAccountRavenError.invalidResponse
                     }
                     guard response.mimeType == "text/event-stream" else { throw NativeAccountRavenError.invalidResponse }
@@ -249,12 +513,43 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         }
     }
 
-    private static func status(_ status: Int, data: Data) throws {
+    private static func refusalCode(in data: Data) -> String? {
+        struct Refusal: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
+        return (try? decode(Refusal.self, data))?.error.code
+    }
+
+    private static func status(_ status: Int, data: Data, retryAfter: String? = nil) throws {
         guard status == 200 else {
-            struct Refusal: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
-            let code = (try? decode(Refusal.self, data))?.error.code ?? "request_failed"
-            throw NativeAccountRavenError.server(status: status, code: NativeAccountRavenError.safeCode(code))
+            let code = refusalCode(in: data)
+            let recognized = code.map(recognizedRefusals.contains) ?? false
+            // A replay of an accepted run can encounter Cloud stream pressure.
+            // Its coded 429 must follow the same bounded retry path as a plain 429.
+            if (status == 429 && (code == nil || code == "rate_limited")) ||
+                ([502, 503, 504].contains(status) && !recognized) {
+                throw NativeAccountRavenError.temporary(status: status, retryAfter: retryDelay(retryAfter))
+            }
+            throw NativeAccountRavenError.server(status: status,
+                                                 code: NativeAccountRavenError.safeCode(code ?? "request_failed"))
         }
+    }
+
+    private static let recognizedRefusals: Set<String> = [
+        "agent_unavailable", "agent_offline", "run_busy", "thread_changed", "thread_limit",
+        "session_revoked", "session_expired", "invalid_session", "invalid_request",
+        "model_unavailable", "start_expired", "rate_limited", "forbidden", "unauthorized",
+        "run_not_found", "run_conflict", "run_expired", "run_failed", "reply_too_large", "account_raven_disabled",
+        "route_changed", "context_changed", "privacy_upgrade_required"
+    ]
+
+    private static func retryDelay(_ header: String?) -> TimeInterval? {
+        guard let header else { return nil }
+        if let seconds = TimeInterval(header), seconds.isFinite, (0...3600).contains(seconds) { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        guard let date = formatter.date(from: header) else { return nil }
+        return min(3600, max(0, date.timeIntervalSinceNow))
     }
 
     fileprivate static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {

@@ -149,7 +149,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         return "fdla1_" + DeviceLinkRelayWire.base64URL(Data(SHA256.hash(data: input)))
     }
 
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     /// The pinned reference uses a synthetic HTTPS identity in transcripts but
     /// moves the resulting requests only over its local test socket.
     init(fixtureGrant: NativeSessionGrant) throws {

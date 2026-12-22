@@ -1,0 +1,447 @@
+import AppKit
+import SwiftUI
+
+struct NativeAccountRavenChatPane: View {
+    @Bindable var controller: NativeAccountRavenController
+    @FocusState private var composerFocused: Bool
+    @FocusState private var modelPickerFocused: Bool
+    @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
+    @ScaledMetric(relativeTo: .body) private var proseSize: CGFloat = 14
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @State private var showsModels = false
+    @State private var showsSharingChoices = false
+    @State private var clearGeneration: String?
+    @State private var nearTop = false
+    @State private var followsLatest = true
+    @State private var userIsScrolling = false
+    @State private var olderAnchor: String?
+
+    private let latestAnchor = "raven-latest"
+    private var canSend: Bool {
+        controller.canSend && !controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            transcript
+            composer
+                .frame(maxWidth: Spectrum.Metric.threadWidth)
+                .padding(.horizontal, Spectrum.Space.md)
+                .padding(.bottom, Spectrum.Space.lg)
+                .frame(maxWidth: .infinity)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("raven.chat.root")
+        .task {
+            controller.refreshThread()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                if NSApplication.shared.isActive { controller.refreshThread() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            controller.refreshThread()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            controller.refreshThread()
+        }
+        .confirmationDialog("Clear conversation?", isPresented: Binding(
+            get: { clearGeneration != nil },
+            set: { if !$0 { clearGeneration = nil } }
+        ), titleVisibility: .visible, presenting: clearGeneration) { generation in
+            Button("Clear conversation", role: .destructive) {
+                controller.clearConversation(generation: generation)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This clears the shared Raven conversation and stops the current reply. Updated devices clear it when they sync. Older apps may still show messages. Copies stored on your server or sent to a provider remain.")
+        }
+    }
+
+    private var transcript: some View {
+        let messages = controller.messages
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: Spectrum.Space.xxl) {
+                    if controller.hasOlderMessages {
+                        olderButton(messages.first?.id)
+                    }
+                    if messages.isEmpty && !controller.isRunActive {
+                        emptyState
+                    }
+                    ForEach(messages) { message in
+                        messageRow(message)
+                            .id(message.id)
+                    }
+                    if controller.isThinking && !controller.isReconnecting {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text("Thinking…")
+                        }
+                        .font(.callout)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("raven.chat.thinking")
+                    }
+                    Color.clear.frame(height: 1).id(latestAnchor)
+                }
+                .frame(maxWidth: Spectrum.Metric.threadWidth, alignment: .leading)
+                .padding(.horizontal, Spectrum.Space.lg)
+                .padding(.vertical, Spectrum.Space.xxl)
+                .frame(maxWidth: .infinity)
+            }
+            .coordinateSpace(name: "raven-transcript")
+            .background {
+                ChatScrollIntentMonitor(isNearLatest: followsLatest,
+                    onUserScrollBegan: { userIsScrolling = true },
+                    onUserScrollEnded: {
+                        userIsScrolling = false
+                        if nearTop && !followsLatest { loadOlder(messages.first?.id) }
+                    },
+                    onScrollPositionChanged: { followsLatest = $0 })
+            }
+            .onPreferenceChange(RavenHistoryTopPreference.self) { nearTop = $0 }
+            .onChange(of: messages.last, initial: true) { _, _ in
+                if followsLatest && !userIsScrolling && olderAnchor == nil {
+                    proxy.scrollTo(latestAnchor, anchor: .bottom)
+                }
+            }
+            .onChange(of: controller.transcriptGeneration) {
+                followsLatest = true
+                olderAnchor = nil
+                proxy.scrollTo(latestAnchor, anchor: .bottom)
+            }
+            .onChange(of: controller.isLoadingOlder) { _, loading in
+                if !loading, let anchor = olderAnchor {
+                    olderAnchor = nil
+                    if messages.contains(where: { $0.id == anchor }) {
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("raven.chat.transcript")
+    }
+
+    private func olderButton(_ anchor: String?) -> some View {
+        Button(controller.isLoadingOlder ? "Loading earlier messages…" : "Load earlier messages") {
+            loadOlder(anchor)
+        }
+        .buttonStyle(.link)
+        .disabled(controller.isLoadingOlder)
+        .frame(maxWidth: .infinity)
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: RavenHistoryTopPreference.self,
+                    value: geometry.frame(in: .named("raven-transcript")).maxY >= 0)
+            }
+        }
+        .accessibilityIdentifier("raven.chat.olderMessages")
+    }
+
+    private func loadOlder(_ anchor: String?) {
+        guard let anchor, controller.hasOlderMessages, !controller.isLoadingOlder else { return }
+        controller.loadOlderMessages()
+        if controller.isLoadingOlder { olderAnchor = anchor }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: Spectrum.Space.md) {
+            FusionGlyph()
+            if controller.isCheckingThread && controller.availability != .revoked && controller.availability != .signedOut {
+                ProgressView("Loading Raven history…")
+                    .controlSize(.small)
+            } else if controller.isPeerOnline {
+                Text("Raven").font(.title3.weight(.medium))
+            } else {
+                Text(controller.statusText).font(.callout).foregroundStyle(Spectrum.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Spectrum.Space.xxl)
+    }
+
+    @ViewBuilder
+    private func messageRow(_ message: NativeRavenController.Message) -> some View {
+        switch message.kind {
+        case .user:
+            chatRow(message, isUser: true, isStreaming: false)
+        case .reply(let streaming):
+            chatRow(message, isUser: false, isStreaming: streaming)
+        case .approval(let id, let deadline, let result):
+            NativeRavenApprovalCard(controller: controller, approvalID: id, summary: message.text,
+                                    deadline: deadline, result: result)
+        case .status:
+            EmptyView()
+        }
+    }
+
+    private func chatRow(_ message: NativeRavenController.Message, isUser: Bool, isStreaming: Bool) -> some View {
+        ChatMessageRow(isUser: isUser) {
+            ChatMessageContentView(source: message.text, isStreaming: isStreaming, showMemoryCitations: false)
+                .font(.system(size: proseSize))
+                .chatMessageBubble(isUser: isUser)
+            if !isUser {
+                if let label = controller.replyModelLabel(message.id) {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("chat.reply.answeringModel")
+                }
+                if !isStreaming { ChatCopyMessageButton(content: message.text, isIconOnly: true) }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(isUser ? "Your message" : "Fusion message")
+        .accessibilityIdentifier("raven.message.\(message.id)")
+    }
+
+    private var composer: some View {
+        let editorFont = Font.system(size: proseSize, design: monospacedComposer ? .monospaced : .default)
+        return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
+            composerNotice
+            ChatComposerEditor(text: $controller.draft, font: editorFont, placeholder: "Message Raven…",
+                               placeholderFont: .system(size: proseSize)) { editor in
+                editor
+                    .focused($composerFocused)
+                    .accessibilityLabel("Message Raven")
+                    .accessibilityIdentifier("raven.chat.composer")
+                    .background {
+                        ChatComposerReturnMonitor(isActive: { composerFocused }, onFocus: {}, send: send)
+                    }
+            }
+            HStack(spacing: Spectrum.Space.xs) {
+                if controller.agentChoices.count >= 2 {
+                    nodePicker
+                }
+                if controller.canClearThread && !controller.messages.isEmpty {
+                    Menu {
+                        Button("Clear conversation", role: .destructive) { requestClear() }
+                    } label: {
+                        Label("Chat actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityIdentifier("raven.chat.actions")
+                }
+                Spacer(minLength: Spectrum.Space.xs)
+                modelPicker
+                ChatComposerPrimaryAction(isRunning: controller.isRunActive, canContinue: false,
+                    draftIsEmpty: controller.draft.isEmpty, canSend: canSend,
+                    accessibilityID: controller.isRunActive ? "raven.chat.stop" : "raven.chat.send",
+                    stop: controller.stop, continueResponse: {}, send: send)
+            }
+        }
+        .chatComposerSurface(isFocused: composerFocused)
+    }
+
+    @ViewBuilder
+    private var composerNotice: some View {
+        if controller.hasSharedRun {
+            Text(controller.statusText)
+                .font(.caption)
+                .foregroundStyle(Spectrum.secondary)
+                .accessibilityIdentifier("raven.chat.sharedRunStatus")
+        }
+        if controller.isReconnecting {
+            HStack(spacing: Spectrum.Space.sm) {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text("Reconnecting…")
+                    .accessibilityIdentifier("raven.chat.reconnecting")
+                if let notice = controller.connectionNotice {
+                    Text(notice).transition(.opacity)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Spectrum.secondary)
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: controller.connectionNotice)
+        }
+        if let error = controller.chatError ?? controller.historyError {
+            HStack(alignment: .top, spacing: Spectrum.Space.sm) {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(Spectrum.warning)
+                    .accessibilityIdentifier("raven.chat.error")
+                Spacer(minLength: 0)
+                if controller.isThreadFull {
+                    Button("Clear…", action: requestClear).buttonStyle(.link)
+                } else if controller.lastStartExpiredPrompt != nil {
+                    Button("Retry", action: controller.retryExpiredPrompt).buttonStyle(.link)
+                } else if controller.chatError == nil {
+                    Button("Retry", action: controller.refreshThread).buttonStyle(.link)
+                }
+                Button("Dismiss", systemImage: "xmark") {
+                    if controller.chatError != nil { controller.dismissChatError() }
+                    else { controller.dismissHistoryError() }
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+            }
+            .font(.caption)
+        }
+        if controller.recoverableDraft != nil {
+            Button("Restore submitted message", action: controller.restoreSubmittedDraft)
+                .font(.caption)
+                .buttonStyle(.link)
+                .disabled(!controller.draft.isEmpty)
+        }
+        if let notice = controller.privacyNotice {
+            Text(notice).font(.caption).foregroundStyle(Spectrum.secondary)
+                .accessibilityIdentifier("raven.chat.privacyStatus")
+        }
+        if let recipient = controller.selectedRecipient {
+            VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                Text("To \(recipient)").fontWeight(.medium)
+                Text("Messages pass through and are stored by your Cloud.")
+                if controller.isExternalRecipient {
+                    Text("By default, this message and eligible earlier questions and replies with this recipient on this Node may be sent.")
+                    DisclosureGroup(isExpanded: $showsSharingChoices) {
+                        Toggle("Include earlier questions and replies from Your server", isOn: privacyChoice(\.priorLocal))
+                            .accessibilityIdentifier("raven.chat.priorLocal")
+                            .disabled(!controller.canSend)
+                        Toggle("Include earlier questions and replies from other verified providers", isOn: privacyChoice(\.priorOtherProviders))
+                            .accessibilityIdentifier("raven.chat.priorOtherProviders")
+                            .disabled(!controller.canSend)
+                        Toggle("Include synced chat titles, project names and descriptions", isOn: privacyChoice(\.syncedContext))
+                            .accessibilityIdentifier("raven.chat.syncedContext")
+                            .disabled(!controller.canSend || !controller.accountAllowsSyncedContext)
+                        Text(controller.accountAllowsSyncedContext
+                             ? "Choices apply to this send. Synced message bodies are excluded."
+                             : "Synced context is off for this account. Other choices apply to this send.")
+                    } label: {
+                        Text(extraSharingLabel)
+                    }
+                    .accessibilityIdentifier("raven.chat.sharingChoices")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Spectrum.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("raven.chat.sharingDisclosure")
+        }
+    }
+
+    private var extraSharingLabel: String {
+        let choices = controller.privacyChoices
+        let count = [choices.priorLocal, choices.priorOtherProviders, choices.syncedContext].filter { $0 }.count
+        return count == 0 ? "Choose what else to share" : "Additional sources for this send (\(count))"
+    }
+
+    private func privacyChoice(_ key: WritableKeyPath<NativeAccountRavenPrivacyChoices, Bool>) -> Binding<Bool> {
+        Binding(get: { controller.privacyChoices[keyPath: key] },
+                set: { controller.choosePrivacy(key, include: $0) })
+    }
+
+    private var nodePicker: some View {
+        Menu {
+            ForEach(controller.agentChoices) { agent in
+                Button { controller.selectAgent(agent.id) } label: {
+                    if agent.id == controller.selectedAgentID { Label(agent.name, systemImage: "checkmark") }
+                    else { Text(agent.name) }
+                }
+            }
+        } label: {
+            Text(controller.agentChoices.first { $0.id == controller.selectedAgentID }?.name ?? "Raven")
+                .lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(controller.isRunActive)
+        .accessibilityLabel("Raven node")
+        .accessibilityIdentifier("raven.chat.agentPicker")
+    }
+
+    @ViewBuilder
+    private var modelPicker: some View {
+        if controller.supportsModels {
+            ChatModelPickerButton(title: controller.modelSelectionLabel,
+                route: controller.selectedModel.map(controller.modelProviderLabel),
+                isPresented: showsModels, isEnabled: !controller.isRunActive,
+                focus: $modelPickerFocused) { showsModels.toggle() }
+                .accessibilityLabel("Model and connection for the next message")
+                .accessibilityValue([controller.modelSelectionLabel,
+                    controller.selectedModel.map(controller.modelProviderLabel)]
+                    .compactMap { $0 }.joined(separator: ", "))
+                .accessibilityIdentifier("chat.modelChooser")
+                .sheet(isPresented: $showsModels) {
+                    NativeRavenModelCatalogSheet(controller: controller)
+                }
+        }
+    }
+
+    private func requestClear() {
+        if controller.canClearThread { clearGeneration = controller.transcriptGeneration }
+    }
+
+    private func send() {
+        guard canSend else { return }
+        followsLatest = true
+        controller.sendDraft()
+    }
+}
+
+private struct RavenHistoryTopPreference: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+private struct NativeRavenModelCatalogSheet: View {
+    let controller: NativeAccountRavenController
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+            Text("Model & connection").font(.system(size: Spectrum.TypeSize.control, weight: .medium))
+            TextField("Find a model…", text: $query)
+            ScrollView {
+                LazyVStack(spacing: Spectrum.Space.xs) {
+                    ForEach(controller.models.filter { model in
+                        query.isEmpty || model.name.localizedStandardContains(query) ||
+                            model.id.localizedStandardContains(query) ||
+                            controller.modelProviderLabel(model).localizedStandardContains(query)
+                    }, id: \.id) { model in
+                        let isSelected = model.id == controller.selectedModel?.id
+                        Button {
+                            controller.selectModel(model.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: Spectrum.Space.sm) {
+                                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                                    Text(model.name).lineLimit(2)
+                                    Text(controller.modelProviderLabel(model))
+                                        .font(.caption).foregroundStyle(Spectrum.secondary)
+                                }
+                                Spacer(minLength: Spectrum.Space.xs)
+                                if isSelected {
+                                    Image(systemName: "checkmark").font(.caption).accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.horizontal, Spectrum.Space.md)
+                            .padding(.vertical, Spectrum.Space.sm)
+                            .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.menuRow, alignment: .leading)
+                            .background(isSelected ? Spectrum.selection : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+            }
+            HStack {
+                if controller.canResetModelSelection {
+                    Button("Use default model") {
+                        controller.resetModelSelection()
+                        dismiss()
+                    }
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(Spectrum.Space.lg)
+        .frame(width: 460, height: 360)
+        .background(Spectrum.raised)
+        .accessibilityIdentifier("raven.chat.modelCatalog")
+    }
+}

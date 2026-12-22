@@ -53,6 +53,42 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         var explicitModelID: String?
         var error: String?
         var expiredPrompt: String?
+        var recoverableDraft: String?
+    }
+
+    private struct ThreadHistory {
+        let chatID: UUID
+        let generation: String
+        var rows: [NativeAccountRavenThread.Message]
+        var hasOlder: Bool
+        var activeRunID: UUID?
+        var activeRunWireID: String?
+        var headSequence: Int
+
+        init(_ page: NativeAccountRavenThread) {
+            chatID = page.chatId
+            generation = page.generation
+            rows = page.messages
+            hasOlder = page.hasOlder
+            activeRunID = page.activeRunId
+            activeRunWireID = page.activeRunWireID
+            headSequence = page.headSequence
+        }
+
+        mutating func merge(_ page: NativeAccountRavenThread, older: Bool) {
+            let wasEmpty = rows.isEmpty
+            if !page.messages.isEmpty {
+                var bySequence = Dictionary(uniqueKeysWithValues: rows.map { ($0.sequence, $0) })
+                for row in page.messages { bySequence[row.sequence] = row }
+                rows = bySequence.values.sorted { $0.sequence < $1.sequence }
+            }
+            if older || wasEmpty { hasOlder = page.hasOlder }
+            if !older {
+                activeRunID = page.activeRunId
+                activeRunWireID = page.activeRunWireID
+                headSequence = page.headSequence
+            }
+        }
     }
 
     private struct ActiveRun {
@@ -62,12 +98,28 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         var sequence = 0
         var lastFrameType: String?
         var admitted = false
+        var confirmedInThread = false
         var attemptedStart = false
+        var draftEditedAfterStart = false
         var stopping = false
+        var stopAcknowledged = false
+        var reconnecting = false
+        var temporaryStatus: Int?
         var pendingDecisions: [String: Bool] = [:]
 
+        var deadline: Date { Date(timeIntervalSince1970: Double(start.sentAt) / 1_000 + 12 * 60 + 30) }
         var userMessageID: String { "user:" + start.runID.uuidString }
         var replyMessageID: String { "reply:" + start.runID.uuidString }
+    }
+
+    private enum StartRefusal {
+        case recognizedCode
+        case confirmed(keepCurrentDraft: Bool)
+
+        var restoresDraft: Bool {
+            if case .confirmed(let keepCurrentDraft) = self { return !keepCurrentDraft }
+            return true
+        }
     }
 
     private(set) var availability: Availability = .hidden
@@ -77,17 +129,36 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private(set) var lastFailedRun: FailedRun?
     private var conversations: [String: Conversation] = [:]
     private var activeRun: ActiveRun?
+    private var stoppingSharedRunID: UUID?
+    private var history: ThreadHistory?
+    private var sharedConversation = Conversation()
+    private var usesLegacyThread = false
+    private var needsLatestPage = false
+    private(set) var isLoadingOlder = false
+    private(set) var isClearingThread = false
+    private(set) var isThreadFull = false
+    private(set) var historyError: String?
+    private var privacyReview: NativeAccountRavenPrivacyReview?
+    private var lastSelectedRoute: NativeAccountRavenPrivacyRoute?
+    private(set) var routeRequiresSelection = false
+    private(set) var privacyChoices = NativeAccountRavenPrivacyChoices()
+    private var legacyRetryAt: Date?
 
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     private var scope: NativeCredentialKey?
     @ObservationIgnored private var grantID: UUID?
     @ObservationIgnored private var bindingHasClient = false
+    @ObservationIgnored private var bindingSupportsPrivacy = false
     @ObservationIgnored private var client: (any NativeAccountRavenServing)?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var directoryRequest = UUID()
     @ObservationIgnored private var directoryTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var deadlineTask: Task<Void, Never>?
+    @ObservationIgnored private var threadTask: Task<Void, Never>?
+    @ObservationIgnored private var threadRequest = UUID()
+    @ObservationIgnored private var threadRefreshPending = false
     @ObservationIgnored private var actionTasks: [String: Task<Void, Never>] = [:]
 
     init(now: @escaping @Sendable () -> Date = Date.init,
@@ -97,11 +168,15 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     var shouldShowInSidebar: Bool { availability != .hidden }
-    var prefersAccountChat: Bool { shouldShowInSidebar && availability != .noAgent }
+    var prefersAccountChat: Bool {
+        shouldShowInSidebar && (availability != .noAgent || (!usesLegacyThread && history != nil))
+    }
     func presentationMatches(_ current: NativeCredentialKey?) -> Bool { scope == current }
     var agentChoices: [NativeRavenAgentChoice] { agents.map { .init(id: $0.id, name: $0.name) } }
     var statusText: String {
-        if activeRun?.stopping == true { return "Stopping" }
+        if activeRun?.stopping == true || stoppingSharedRunID != nil { return "Stopping" }
+        if hasSharedRun { return "Raven is replying in this conversation." }
+        if isReconnecting { return "Reconnecting…" }
         return hasPendingApproval ? "Waiting for approval" : availability.label
     }
     var emptyStateText: String {
@@ -122,67 +197,173 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     var supportsModels: Bool { !models.isEmpty || currentConversation?.explicitModelID != nil }
     var selectedModel: NativeDeviceLinkBody.Model? {
         if let id = currentConversation?.explicitModelID { return models.first { $0.id == id } }
-        if let id = selectedAgent?.defaultModelID { return models.first { $0.id == id } }
+        if let id = selectedAgent?.defaultModelID, selectedAgent?.localityByModelID[id] == "local" {
+            return models.first { $0.id == id }
+        }
         return nil
     }
     var modelSelectionLabel: String {
-        if currentConversation?.explicitModelID != nil, selectedModel == nil { return "Model unavailable" }
-        return selectedModel?.name ?? "Default model"
+        if routeRequiresSelection || (currentConversation?.explicitModelID != nil && selectedModel == nil) {
+            return "Review model"
+        }
+        return selectedModel?.name ?? "Choose a model"
     }
-    var canResetModelSelection: Bool { currentConversation?.explicitModelID != nil && !isRunActive }
-    var messages: [NativeRavenController.Message] { currentConversation?.messages ?? [] }
+    var canResetModelSelection: Bool { (currentConversation?.explicitModelID != nil || routeRequiresSelection) && !isRunActive }
+    var messages: [NativeRavenController.Message] {
+        let overlay = (currentConversation?.messages ?? []).filter {
+            if case .approval(_, _, let result) = $0.kind { return result != nil || hasApprovalAuthority }
+            return true
+        }
+        guard let history, !usesLegacyThread else { return overlay }
+        let committed = history.rows.map {
+            NativeRavenController.Message(id: Self.messageID($0), text: $0.text,
+                kind: $0.role == .user ? .user : .reply(isStreaming: false))
+        }
+        let committedIDs = Set(committed.map(\.id))
+        return committed + overlay.filter { !committedIDs.contains($0.id) }
+    }
+
+    var isCheckingThread: Bool { !usesLegacyThread && history == nil && historyError == nil }
+    var showsLegacyChat: Bool { usesLegacyThread }
+    var transcriptGeneration: String? { history?.generation }
+    var hasOlderMessages: Bool { !usesLegacyThread && history?.hasOlder == true }
+    var canClearThread: Bool { history != nil && !usesLegacyThread && !needsLatestPage && !isClearingThread }
+    var isReconnecting: Bool { activeRun?.reconnecting == true }
+    var connectionNotice: String? { activeRun?.temporaryStatus == 429 ? Self.cloudBusyMessage : nil }
+    var hasSharedRun: Bool { activeRun == nil && !usesLegacyThread && history?.activeRunID != nil }
+    var recoverableDraft: String? { currentConversation?.recoverableDraft }
+
+    private var selectedRoute: NativeAccountRavenPrivacyRoute? {
+        guard let selectedAgentID, let selectedModel else { return nil }
+        return privacyReview?.agents.first { $0.id == selectedAgentID }?.models.first { $0.id == selectedModel.id }
+    }
+
+    var selectedRecipient: String? { selectedModel.map(modelProviderLabel) }
+    var isExternalRecipient: Bool {
+        guard let selectedModel else { return false }
+        return selectedAgent?.localityByModelID[selectedModel.id] == "remote"
+    }
+    var accountAllowsSyncedContext: Bool { privacyReview?.context.enabled == true }
+    var privacyNotice: String? {
+        guard client != nil, isPeerOnline, !isRunActive else { return nil }
+        if !bindingSupportsPrivacy || usesLegacyThread {
+            return "This Cloud connection needs Raven privacy support before you can send."
+        }
+        if routeRequiresSelection { return "The model's route changed. Choose the model again to review its destination." }
+        if privacyReview == nil { return "Cloud couldn't verify what this message can share yet." }
+        if selectedModel != nil && !hasCurrentPrivacyReview { return "Syncing the conversation before you can send." }
+        return nil
+    }
+    private var hasCurrentPrivacyReview: Bool {
+        guard let history, let review = privacyReview, !usesLegacyThread else { return false }
+        return review.thread.chatId == history.chatID && review.thread.generation == history.generation &&
+            review.thread.headSequence == history.headSequence &&
+            review.thread.headSequence == (history.rows.last?.sequence ?? 0) &&
+            zip(history.rows, history.rows.dropFirst()).allSatisfy { first, next in next.sequence - first.sequence == 1 }
+    }
+
+    func modelProviderLabel(_ model: NativeDeviceLinkBody.Model) -> String {
+        Self.localityLabel(selectedAgent?.localityByModelID[model.id], provider: model.provider)
+    }
+
+    func replyModelLabel(_ id: String) -> String? {
+        if let run = activeRun, id == run.replyMessageID, let route = run.start.privacyReview?.route {
+            return "\(route.label) · \(Self.localityLabel(route.locality.rawValue, provider: route.provider))"
+        }
+        guard let model = history?.rows.first(where: { Self.messageID($0) == id })?.model else { return nil }
+        return "\(model.label) · \(Self.localityLabel(model.locality, provider: model.provider))"
+    }
+
+    private static func localityLabel(_ locality: String?, provider: String) -> String {
+        switch locality {
+        case "local": "Your server"
+        case "remote": "Third-party · \(provider)"
+        default: provider
+        }
+    }
+
+    private static func messageID(_ row: NativeAccountRavenThread.Message) -> String {
+        (row.role == .user ? "user:" : "reply:") + row.runId.uuidString
+    }
     var chatError: String? { currentConversation?.error }
-    var lastStartExpiredPrompt: String? { currentConversation?.expiredPrompt }
+    var lastStartExpiredPrompt: String? {
+        guard let prompt = currentConversation?.expiredPrompt, prompt.utf8.elementsEqual(draft.utf8) else { return nil }
+        return prompt
+    }
     var isLinked: Bool { selectedAgentID != nil && availability != .signedOut && availability != .revoked }
     var isPeerOnline: Bool { availability == .online }
-    var isRunActive: Bool { activeRun != nil }
+    var isRunActive: Bool { activeRun != nil || hasSharedRun }
     var decisionsSent: Set<String> { Set(activeRun?.pendingDecisions.keys.map { $0 } ?? []) }
     var isThinking: Bool {
         guard let activeRun, !hasPendingApproval else { return false }
         return !messages.contains { $0.id == activeRun.replyMessageID && !$0.text.isEmpty }
     }
     var hasPendingApproval: Bool {
-        guard isRunActive else { return false }
+        guard hasApprovalAuthority else { return false }
         return messages.contains {
             if case .approval(_, _, nil) = $0.kind { return true }
             return false
         }
     }
+    private var hasApprovalAuthority: Bool {
+        guard let scope = activeRun?.start.privacyReview?.review.sessionScope else { return false }
+        return privacyReview?.sessionScope == scope
+    }
     var canSend: Bool {
-        client != nil && isPeerOnline && !isRunActive &&
-            (currentConversation?.explicitModelID == nil || selectedModel != nil)
+        client != nil && isPeerOnline && !isRunActive && !isClearingThread &&
+            !needsLatestPage && !isThreadFull && !routeRequiresSelection &&
+            hasCurrentPrivacyReview && selectedRoute != nil
     }
 
     var draft: String {
         get { currentConversation?.draft ?? "" }
-        set { editConversation { $0.draft = newValue } }
+        set {
+            if !draft.utf8.elementsEqual(newValue.utf8) {
+                privacyChoices = .init()
+                activeRun?.draftEditedAfterStart = true
+            }
+            editConversation { $0.draft = newValue }
+        }
     }
 
     private var currentConversation: Conversation? {
-        selectedAgentID.flatMap { conversations[$0] }
+        if !usesLegacyThread { return sharedConversation }
+        return selectedAgentID.flatMap { conversations[$0] }
     }
 
     private func editConversation(_ edit: (inout Conversation) -> Void) {
+        if !usesLegacyThread {
+            edit(&sharedConversation)
+            return
+        }
         guard let selectedAgentID, conversations[selectedAgentID] != nil else { return }
         edit(&conversations[selectedAgentID, default: Conversation()])
     }
 
     func bind(scope: NativeCredentialKey?, grantID: UUID?, client: (any NativeAccountRavenServing)?) {
-        guard self.scope != scope || self.grantID != grantID || bindingHasClient != (client != nil) else { return }
+        let supportsPrivacy = client?.supportsPrivacy == true
+        guard self.scope != scope || self.grantID != grantID || bindingHasClient != (client != nil) ||
+                bindingSupportsPrivacy != supportsPrivacy else { return }
         let wasVisible = shouldShowInSidebar
         let preserve = self.scope == scope && scope != nil && bindingHasClient && client != nil
         generation = UUID()
         directoryTask?.cancel()
         streamTask?.cancel()
+        deadlineTask?.cancel()
+        cancelThreadRequest()
         cancelActions()
         self.scope = scope
         self.grantID = grantID
         self.client = client
         bindingHasClient = client != nil
+        bindingSupportsPrivacy = supportsPrivacy
+        privacyReview = nil
+        privacyChoices = .init()
         advertisesAccount = client != nil
         if !preserve {
             lastFailedRun = nil
             activeRun = nil
+            resetThreadState()
             conversations = [:]
             agents = []
             selectedAgentID = nil
@@ -193,28 +374,22 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
 
         if !preserve { availability = .checking }
+        refreshThread()
         let generation = generation
         let sleep = sleep
         directoryTask = Task { [weak self] in
             while self?.isCurrent(generation) == true {
                 await self?.refreshDirectory(client, generation: generation)
+                if self?.usesLegacyThread == true { self?.refreshThread() }
                 guard self?.isCurrent(generation) == true else { return }
                 do { try await sleep(.seconds(12)) } catch { return }
             }
         }
         if let run = activeRun {
             let id = run.start.runID
+            activeRun?.pendingDecisions.removeAll()
             startStream(runID: id, initial: nil)
-            // A replacement bearer resumes the same conversation and any
-            // still-unconfirmed user actions for that exact run.
             if run.stopping { submitStop(runID: id, client: client) }
-            for (approvalID, allow) in run.pendingDecisions {
-                if approvalIsPending(approvalID, runID: id) {
-                    submitDecision(approvalID, allow: allow, runID: id, client: client)
-                } else {
-                    activeRun?.pendingDecisions.removeValue(forKey: approvalID)
-                }
-            }
         }
     }
 
@@ -226,8 +401,13 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         let request = UUID()
         directoryRequest = request
         do {
-            let discovered = try await client.agents()
+            let review = client.supportsPrivacy ? try await client.privacy() : nil
+            let discovered: [NativeAccountRavenAgent]
+            if let review { discovered = review.catalog }
+            else { discovered = try await client.agents() }
             guard isCurrent(generation), directoryRequest == request else { return }
+            let previousReview = privacyReview
+            privacyReview = review
             agents = discovered
             if selectedAgentID == nil, let first = discovered.first(where: { $0.status == .online }) ?? discovered.first {
                 selectAgent(first.id)
@@ -237,13 +417,29 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             } else {
                 availability = selectedAgentID == nil ? .noAgent : .unavailable
             }
-            if !isPeerOnline, isRunActive {
+            if previousReview?.thread != review?.thread || previousReview?.context != review?.context ||
+                previousReview?.sessionScope != review?.sessionScope || lastSelectedRoute != selectedRoute {
+                privacyChoices = .init()
+            }
+            if let previous = lastSelectedRoute, let next = selectedRoute,
+               previous.id != next.id || previous.agentID != next.agentID ||
+                previous.destinationId != next.destinationId || previous.routeRevision != next.routeRevision ||
+                previous.locality != next.locality {
+                routeRequiresSelection = true
+            }
+            if let selectedRoute { lastSelectedRoute = selectedRoute }
+            if activeRun != nil && (availability == .unavailable || (!isPeerOnline && usesLegacyThread)) {
                 handleRunError(availability == .offline ? "agent_offline" : "agent_unavailable")
             }
         } catch {
             guard isCurrent(generation), directoryRequest == request else { return }
+            privacyReview = nil
+            privacyChoices = .init()
             if let status = authorizationFailure(error) {
-                revokePresentation(status)
+                revokeForFailure(status)
+            } else if Self.isRateLimited(error) {
+                historyError = Self.cloudBusyMessage
+                if selectedAgent == nil { availability = .unreachable }
             } else {
                 availability = .unreachable
             }
@@ -261,10 +457,13 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         generation = UUID()
         directoryTask?.cancel()
         streamTask?.cancel()
+        deadlineTask?.cancel()
+        cancelThreadRequest()
         cancelActions()
         client = nil
         lastFailedRun = nil
         activeRun = nil
+        resetThreadState()
         conversations = [:]
         agents = []
         selectedAgentID = nil
@@ -272,61 +471,338 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     func selectAgent(_ id: String) {
-        guard !isRunActive, let agent = agents.first(where: { $0.id == id }) else { return }
+        guard activeRun == nil, let agent = agents.first(where: { $0.id == id }) else { return }
+        guard selectedAgentID != id else { return }
         selectedAgentID = id
-        if conversations[id] == nil { conversations[id] = Conversation() }
+        if conversations[id] == nil {
+            conversations[id] = usesLegacyThread && conversations.isEmpty
+                ? Conversation(draft: sharedConversation.draft, explicitModelID: sharedConversation.explicitModelID,
+                               recoverableDraft: sharedConversation.recoverableDraft)
+                : Conversation()
+        }
+        reviewSelectedRoute()
         availability = agent.status == .online ? .online : .offline
     }
 
     func selectModel(_ id: String) {
         guard !isRunActive, models.contains(where: { $0.id == id }) else { return }
+        guard routeRequiresSelection || currentConversation?.explicitModelID != id else { return }
         editConversation { $0.explicitModelID = id }
+        reviewSelectedRoute()
     }
 
     func resetModelSelection() {
         guard canResetModelSelection else { return }
         editConversation { $0.explicitModelID = nil }
+        reviewSelectedRoute()
     }
 
     func startNewChat() {
-        guard !isRunActive, let selectedAgentID else { return }
+        guard usesLegacyThread, !isRunActive, let selectedAgentID else { return }
         let model = currentConversation?.explicitModelID
         conversations[selectedAgentID] = Conversation(explicitModelID: model)
     }
 
+    private func reviewSelectedRoute() {
+        privacyChoices = .init()
+        routeRequiresSelection = false
+        lastSelectedRoute = selectedRoute
+    }
+
+    func choosePrivacy(_ choice: WritableKeyPath<NativeAccountRavenPrivacyChoices, Bool>, include: Bool) {
+        guard canSend, isExternalRecipient, choice != \.syncedContext || accountAllowsSyncedContext else { return }
+        privacyChoices[keyPath: choice] = include
+    }
+
     func dismissChatError() { editConversation { $0.error = nil } }
+    func dismissHistoryError() { historyError = nil }
+
+    func restoreSubmittedDraft() {
+        guard draft.isEmpty, let recoverableDraft else { return }
+        privacyChoices = .init()
+        editConversation {
+            $0.draft = recoverableDraft
+            $0.recoverableDraft = nil
+        }
+    }
     func sendDraft() { send(draft) }
     func retryExpiredPrompt() {
         if let lastStartExpiredPrompt { send(lastStartExpiredPrompt) }
     }
 
     private func send(_ text: String) {
-        guard let agent = selectedAgent, let conversation = currentConversation,
-              client != nil, isPeerOnline, !isRunActive else { return }
+        guard canSend, let agent = selectedAgent, let review = privacyReview, let route = selectedRoute else { return }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard text.utf8.count <= 16_384 else {
             editConversation { $0.error = "This message is too long for Raven." }
             return
         }
-        guard conversation.explicitModelID == nil || selectedModel != nil else {
-            editConversation { $0.error = "The selected model is unavailable. Choose a model to send again." }
-            return
-        }
-        let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: conversation.chatID,
-            text: text, modelID: conversation.explicitModelID, sentAt: Int64(now().timeIntervalSince1970 * 1_000))
+        let choices = route.locality == .local
+            ? NativeAccountRavenPrivacyChoices(syncedContext: review.context.enabled) : privacyChoices
+        let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: review.thread.chatId,
+            text: text, modelID: route.id, sentAt: Int64(now().timeIntervalSince1970 * 1_000),
+            threadGeneration: review.thread.generation,
+            privacyReview: .init(review: review, route: route, choices: choices))
+        privacyChoices = .init()
         editConversation {
             $0.error = nil
             $0.expiredPrompt = nil
             if $0.draft == text { $0.draft = "" }
         }
         activeRun = ActiveRun(start: start, agentName: agent.name,
-                              modelID: conversation.explicitModelID ?? agent.defaultModelID)
+                              modelID: route.id)
         startStream(runID: start.runID, initial: start)
     }
 
+    func refreshThread() {
+        guard let client, !usesLegacyThread || (!isRunActive && (legacyRetryAt ?? .distantPast) <= now()) else { return }
+        guard threadTask == nil else {
+            threadRefreshPending = true
+            return
+        }
+        performThreadRequest { controller, request in
+            try await controller.readThread(client, before: nil, request: request)
+        }
+    }
+
+    func loadOlderMessages() {
+        guard threadTask == nil, hasOlderMessages, let client,
+              let before = history?.rows.first?.sequence else { return }
+        isLoadingOlder = true
+        performThreadRequest { controller, request in
+            try await controller.readThread(client, before: before, request: request)
+        }
+    }
+
+    func clearConversation(generation reviewedGeneration: String) {
+        guard canClearThread, let client else { return }
+        guard history?.generation == reviewedGeneration else {
+            historyError = "The conversation changed on another device. Review it before clearing."
+            return
+        }
+        cancelThreadRequest()
+        isClearingThread = true
+        performThreadRequest { controller, request in
+            let page = try await client.clearThread(generation: reviewedGeneration)
+            guard controller.isCurrentThreadRequest(request) else { return }
+            controller.installThread(page, replacing: true, older: false)
+            controller.editConversation { $0.error = nil }
+        }
+    }
+
+    private func performThreadRequest(
+        _ work: @escaping @MainActor (NativeAccountRavenController, UUID) async throws -> Void
+    ) {
+        let request = UUID()
+        threadRequest = request
+        threadTask = Task { [weak self] in
+            guard let self, self.isCurrentThreadRequest(request) else { return }
+            do {
+                try await work(self, request)
+                guard self.isCurrentThreadRequest(request) else { return }
+                self.historyError = nil
+            } catch {
+                guard self.isCurrentThreadRequest(request) else { return }
+                if let status = self.authorizationFailure(error) {
+                    self.revokeForFailure(status)
+                    return
+                }
+                if case .server(409, "thread_changed")? = error as? NativeAccountRavenError {
+                    self.needsLatestPage = true
+                    self.historyError = "The conversation changed on another device. Try again after it reloads."
+                    self.threadRefreshPending = true
+                } else if Self.isRateLimited(error) {
+                    self.historyError = Self.cloudBusyMessage
+                } else {
+                    self.historyError = self.isClearingThread
+                        ? "Couldn't clear the conversation. Try again." : "Couldn't load Raven history. Try again."
+                }
+            }
+            let refresh = self.threadRefreshPending
+            self.threadRefreshPending = false
+            self.threadTask = nil
+            self.isLoadingOlder = false
+            self.isClearingThread = false
+            if refresh { self.refreshThread() }
+        }
+    }
+
+    private func readThread(_ client: any NativeAccountRavenServing, before: Int?, request: UUID) async throws {
+        var cursor = (needsLatestPage || usesLegacyThread) ? nil : history
+        let older = before != nil && cursor != nil
+        while isCurrentThreadRequest(request) {
+            let prior = cursor
+            let after = older ? nil : cursor.map { $0.rows.last?.sequence ?? 0 }
+            let page: NativeAccountRavenThread
+            do {
+                page = try await client.thread(generation: prior?.generation, after: after, before: older ? before : nil)
+            } catch {
+                guard isCurrentThreadRequest(request) else { return }
+                if case .server(let status, _)? = error as? NativeAccountRavenError, status == 400 || status == 404 {
+                    if prior != nil {
+                        return try await probeThread(client, request: request)
+                    }
+                    useLegacyThread()
+                    return
+                }
+                throw error
+            }
+            guard isCurrentThreadRequest(request) else { return }
+            installThread(page, replacing: false, older: older)
+            needsLatestPage = false
+            guard !older, !page.reset, page.hasMore else { return }
+            cursor = history
+            guard let next = cursor?.rows.last?.sequence, next > (after ?? 0) else {
+                throw NativeAccountRavenError.invalidResponse
+            }
+        }
+    }
+
+    private func probeThread(_ client: any NativeAccountRavenServing, request: UUID) async throws {
+        do {
+            let page = try await client.thread(generation: nil, after: nil, before: nil)
+            guard isCurrentThreadRequest(request) else { return }
+            installThread(page, replacing: false, older: false)
+            needsLatestPage = false
+        } catch {
+            guard isCurrentThreadRequest(request) else { return }
+            if case .server(let status, _)? = error as? NativeAccountRavenError, status == 400 || status == 404 {
+                useLegacyThread()
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private func useLegacyThread() {
+        // An in-flight shared run still belongs to its generation. Resolve it before switching transports.
+        guard activeRun == nil else { return }
+        legacyRetryAt = now().addingTimeInterval(60)
+        guard !usesLegacyThread else { return }
+        usesLegacyThread = true
+        needsLatestPage = false
+        if let selectedAgentID {
+            var legacy = conversations[selectedAgentID] ?? Conversation()
+            if !sharedConversation.draft.isEmpty { legacy.draft = sharedConversation.draft }
+            if let choice = sharedConversation.explicitModelID { legacy.explicitModelID = choice }
+            conversations[selectedAgentID] = legacy
+        }
+    }
+
+    private func installThread(_ page: NativeAccountRavenThread, replacing: Bool, older: Bool) {
+        let headChanged = history?.chatID != page.chatId || history?.generation != page.generation ||
+            (!older && history?.headSequence != page.headSequence)
+        let previousLatest = history?.rows.last?.sequence
+        if usesLegacyThread {
+            guard activeRun == nil else { return }
+            if let legacy = currentConversation {
+                sharedConversation.draft = legacy.draft
+                sharedConversation.explicitModelID = legacy.explicitModelID
+                sharedConversation.recoverableDraft = legacy.recoverableDraft
+            }
+        }
+        if replacing || page.reset || history?.generation != page.generation || history?.chatID != page.chatId {
+            if let run = activeRun {
+                activeRun = nil
+                streamTask?.cancel()
+                streamTask = nil
+                deadlineTask?.cancel()
+                cancelActions()
+                // An attempted Start may already have committed, even before its first event.
+                if !run.attemptedStart && sharedConversation.draft.isEmpty { sharedConversation.draft = run.start.text }
+            }
+            history = ThreadHistory(page)
+            sharedConversation.messages.removeAll()
+            sharedConversation.expiredPrompt = nil
+            sharedConversation.recoverableDraft = nil
+            if isThreadFull { sharedConversation.error = nil }
+            isThreadFull = false
+        } else {
+            history?.merge(page, older: older)
+        }
+        if !sharedConversation.messages.isEmpty, let history {
+            let committedIDs = Set(history.rows.map(Self.messageID))
+            sharedConversation.messages.removeAll { committedIDs.contains($0.id) }
+        }
+        usesLegacyThread = false
+        legacyRetryAt = nil
+        needsLatestPage = false
+        if headChanged {
+            privacyChoices = .init()
+        }
+        if bindingSupportsPrivacy && !older && !page.hasMore &&
+            (headChanged || previousLatest != history?.rows.last?.sequence) && !hasCurrentPrivacyReview {
+            reloadDirectory()
+        }
+        if let run = activeRun {
+            let id = run.start.runID
+            if page.activeRunId == id || page.messages.contains(where: { $0.runId == id && $0.role == .user }) {
+                activeRun?.confirmedInThread = true
+            }
+            if run.stopAcknowledged && !older && page.activeRunId != id { finish(stopped: true) }
+        } else if let stoppingID = stoppingSharedRunID, history?.activeRunID != stoppingID {
+            cancelActions()
+        }
+    }
+
+    private func isCurrentThreadRequest(_ request: UUID) -> Bool {
+        threadRequest == request && client != nil && !Task.isCancelled
+    }
+
+    private func cancelThreadRequest() {
+        threadRequest = UUID()
+        threadTask?.cancel()
+        threadTask = nil
+        threadRefreshPending = false
+        isLoadingOlder = false
+        isClearingThread = false
+    }
+
+    private func resetThreadState() {
+        history = nil
+        sharedConversation = Conversation()
+        usesLegacyThread = false
+        legacyRetryAt = nil
+        needsLatestPage = false
+        historyError = nil
+        privacyReview = nil
+        reviewSelectedRoute()
+        isThreadFull = false
+    }
+
+    private static let cloudBusyMessage = "Fusion Cloud is busy. Try again in a moment."
+
+    private static func isRateLimited(_ error: Error) -> Bool {
+        if case .temporary(429, _)? = error as? NativeAccountRavenError { return true }
+        return false
+    }
+
+    private func revokeForFailure(_ status: Availability) {
+        let failedDraft = activeRun.flatMap { $0.attemptedStart ? nil : $0.start.text }
+        let existing = currentConversation
+        revokePresentation(status)
+        if let existing, !existing.draft.isEmpty { sharedConversation.draft = existing.draft }
+        else if let failedDraft { sharedConversation.draft = failedDraft }
+        sharedConversation.explicitModelID = existing?.explicitModelID
+        if let failedDraft, failedDraft != sharedConversation.draft {
+            sharedConversation.recoverableDraft = failedDraft
+        }
+    }
+
     private func startStream(runID: UUID, initial: NativeAccountRavenStart?) {
-        guard let client else { return }
+        guard let client, let run = activeRun else { return }
         let generation = generation
+        let remaining = max(0, run.deadline.timeIntervalSince(now()))
+        deadlineTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard let self, let current = self.currentRun(runID, generation: generation) else { return }
+            if current.reconnecting {
+                self.failRun("Couldn't confirm the reply. Check the conversation before sending again.", code: "connection_ended",
+                             httpStatus: current.temporaryStatus)
+            } else {
+                self.handleRunError("run_expired")
+            }
+        }
         streamTask = Task { [weak self] in
             await self?.consume(client, runID: runID, generation: generation, initial: initial)
         }
@@ -341,22 +817,25 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                          generation: UUID, initial: NativeAccountRavenStart?) async {
         var pendingStart = initial
         var interruptions = 0
-        var serverFailure: (status: Int, code: String)?
+        var malformedCursor: Int?
         while let run = currentRun(runID, generation: generation) {
             let before = now()
-            guard before.timeIntervalSince1970 * 1_000 - Double(run.start.sentAt) <= 13 * 60 * 1_000 else {
-                handleRunError("run_expired")
+            let deadline = run.deadline
+            guard before < deadline else {
+                failRun("Couldn't confirm the reply. Check the conversation before sending again.", code: "connection_ended",
+                        httpStatus: run.temporaryStatus)
                 return
             }
             let start = pendingStart
             pendingStart = nil
+            var retryAfter: TimeInterval?
             do {
                 let events: AsyncThrowingStream<NativeAccountRavenEvent, Error>
                 if let start {
                     activeRun?.attemptedStart = true
                     events = try await client.start(start)
                 } else {
-                    events = try await client.resume(runID: runID, after: run.sequence)
+                    events = try await client.resume(runID: runID, after: run.sequence, wireID: run.start.wireRunID)
                 }
                 for try await event in events {
                     guard let current = currentRun(runID, generation: generation) else { return }
@@ -365,43 +844,50 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                     }
                     activeRun?.sequence = event.seq
                     activeRun?.lastFrameType = event.kind.frameType
+                    activeRun?.reconnecting = false
                     interruptions = 0
+                    activeRun?.temporaryStatus = nil
                     apply(event.kind)
                 }
-                serverFailure = nil
             } catch {
-                guard currentRun(runID, generation: generation) != nil else { return }
+                guard let current = currentRun(runID, generation: generation) else { return }
                 if let status = authorizationFailure(error) {
-                    revokePresentation(status)
+                    revokeForFailure(status)
                     return
                 }
                 switch error as? NativeAccountRavenError {
-                case .server(let status, let code) where status < 500 || code == "agent_offline":
-                    handleRunError(code, httpStatus: status)
-                    return
                 case .server(let status, let code):
-                    serverFailure = (status, code)
-                case .invalidResponse:
-                    failRun("Cloud returned an invalid Raven stream.", code: "invalid_response")
+                    let refused = start != nil && Self.explicitStartRefusals.contains(code)
+                    handleRunError(code, httpStatus: status, refusal: refused ? .recognizedCode : nil)
                     return
+                case .startRefused(let status, let code):
+                    if start != nil, !current.admitted, !current.confirmedInThread {
+                        handleRunError(code, httpStatus: status,
+                            refusal: .confirmed(keepCurrentDraft: current.draftEditedAfterStart))
+                        return
+                    }
+                case .temporary(let status, let delay):
+                    activeRun?.temporaryStatus = status
+                    retryAfter = delay
+                case .invalidResponse:
+                    let cursor = activeRun?.sequence ?? 0
+                    if malformedCursor == cursor {
+                        failRun("Cloud returned an invalid Raven stream. Check the conversation before sending again.",
+                                code: "invalid_response")
+                        return
+                    }
+                    // The server may have accepted Start before its response was damaged.
+                    malformedCursor = cursor
                 case nil:
-                    serverFailure = nil
+                    if error is CancellationError { return }
                 }
             }
             guard currentRun(runID, generation: generation) != nil else { return }
-
-            // A normal Cloud stream rotates after 55 seconds. Only rapid
-            // interruptions count toward the limit, even if Raven is quiet.
-            interruptions = now().timeIntervalSince(before) >= 30 ? 0 : interruptions + 1
-            guard interruptions <= 5 else {
-                if let serverFailure {
-                    handleRunError(serverFailure.code, httpStatus: serverFailure.status)
-                } else {
-                    failRun("The Raven connection ended. Cloud could not resume this run.", code: "connection_ended")
-                }
-                return
-            }
-            do { try await sleep(.milliseconds(250 * (1 << interruptions))) } catch { return }
+            activeRun?.reconnecting = true
+            interruptions = now().timeIntervalSince(before) >= 30 ? 0 : min(interruptions + 1, 5)
+            let backoff = 0.25 * Double(1 << interruptions)
+            let delay = min(max(backoff, retryAfter ?? 0), max(0, deadline.timeIntervalSince(now())))
+            do { try await sleep(.seconds(delay)) } catch { return }
         }
     }
 
@@ -447,37 +933,66 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
-    private func handleRunError(_ suppliedCode: String, httpStatus: Int? = nil) {
+    private static let explicitStartRefusals: Set<String> = [
+        "agent_unavailable", "agent_offline", "model_unavailable", "start_expired", "run_busy",
+        "thread_changed", "thread_limit", "route_changed", "context_changed", "privacy_upgrade_required",
+        "account_raven_disabled", "invalid_request"
+    ]
+
+    private func handleRunError(_ suppliedCode: String, httpStatus: Int? = nil, refusal: StartRefusal? = nil) {
         let code = NativeAccountRavenError.safeCode(suppliedCode)
         let message = switch code {
         case "start_expired": "That prompt took too long to reach Raven. Send it again."
         case "model_unavailable": "The selected model is unavailable. Choose a model to send again."
         case "agent_unavailable": "This Raven node is unavailable. Check that it's linked and online."
         case "agent_offline": "This Raven node is offline. Try again when it's back online."
+        case "run_busy" where !usesLegacyThread || httpStatus == 409: "Raven is busy with another message."
         case "run_busy": "Raven is already replying. Try again when the reply finishes."
+        case "thread_changed": "The conversation changed on another device. Try again after it reloads."
+        case "route_changed": "The model's route changed. Choose the model again before you send."
+        case "context_changed": "Synced context permission changed. Review what this message will share."
+        case "privacy_upgrade_required": "This Cloud connection needs Raven privacy support before you can send."
+        case "thread_limit": "This conversation is full. Clear it to keep chatting."
         case "run_failed": "Raven couldn't complete the model run. Try again, or pick another model."
         case "run_expired": "This Raven run expired. Send your message again."
         case "reply_too_large": "Raven's reply was too large for Cloud. Try asking for a shorter reply."
         case "run_not_found": "Cloud no longer has this Raven run. Send your message again."
         case "run_conflict": "This Raven run changed on Cloud. Send your message again."
+        case "rate_limited" where refusal != nil: "Fusion Cloud is busy. Your message wasn’t sent to Raven. Try again in a moment."
         case "rate_limited": "Raven is busy. Try again in a moment."
         case "account_raven_disabled": "Account Raven is turned off on this Cloud server."
-        default: "Raven couldn't finish the reply (code: \(code))"
+        default:
+            if case .confirmed? = refusal { "Cloud refused the request. Your message wasn’t sent to Raven. Try again." }
+            else { "Raven couldn't finish the reply (code: \(code))" }
         }
         if code == "agent_offline" { availability = .offline }
         if code == "agent_unavailable" { availability = .unavailable }
-        let expiredPrompt = code == "start_expired" ? activeRun?.start.text : nil
-        failRun(message, code: code, httpStatus: httpStatus)
+        let expiredPrompt = code == "start_expired" && refusal?.restoresDraft == true ? activeRun?.start.text : nil
+        if code == "thread_changed" {
+            needsLatestPage = true
+            cancelThreadRequest()
+        }
+        if code == "thread_limit" { isThreadFull = true }
+        if ["route_changed", "context_changed", "privacy_upgrade_required"].contains(code) {
+            privacyReview = nil
+            privacyChoices = .init()
+            if code == "route_changed" { routeRequiresSelection = true }
+            reloadDirectory()
+        }
+        failRun(message, code: code, httpStatus: httpStatus, refusal: refusal)
         if let expiredPrompt { editConversation { $0.expiredPrompt = expiredPrompt } }
         if code == "model_unavailable" { reloadDirectory() }
     }
 
-    private func failRun(_ message: String, code: String, httpStatus: Int? = nil) {
+    private func failRun(_ message: String, code: String, httpStatus: Int? = nil, refusal: StartRefusal? = nil) {
         guard let run = activeRun else { return }
         lastFailedRun = FailedRun(time: now(), runSuffix: String(run.start.runID.uuidString.suffix(4)),
             modelID: Self.diagnosticModelID(run.modelID), lastFrameType: run.lastFrameType,
             lastSequence: run.sequence, httpStatus: httpStatus, code: NativeAccountRavenError.safeCode(code))
-        finish(error: message, restoreDraft: true)
+        if refusal == nil && !run.admitted && !run.confirmedInThread && run.lastFrameType == nil {
+            editConversation { $0.recoverableDraft = run.start.text }
+        }
+        finish(error: message, restoreDraft: refusal?.restoresDraft == true)
     }
 
     // Only copy a catalog model identifier that fits the Cloud contract.
@@ -501,11 +1016,19 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         activeRun = nil
         streamTask?.cancel()
         streamTask = nil
+        deadlineTask?.cancel()
+        deadlineTask = nil
         cancelActions()
         let approvalPrefix = "approval:" + run.start.runID.uuidString + ":"
         editConversation {
-            if restoreDraft, $0.draft.isEmpty { $0.draft = run.start.text }
+            if restoreDraft && (usesLegacyThread || (!run.admitted && !run.confirmedInThread)) {
+                if $0.draft.isEmpty { $0.draft = run.start.text }
+                else if $0.draft != run.start.text { $0.recoverableDraft = run.start.text }
+            }
             $0.error = error
+            if !usesLegacyThread && (error != nil || stopped) {
+                $0.messages.removeAll { $0.id == run.replyMessageID }
+            }
             for index in $0.messages.indices {
                 if $0.messages[index].id == run.replyMessageID {
                     $0.messages[index].kind = .reply(isStreaming: false)
@@ -515,36 +1038,82 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                     $0.messages[index].text = "Approval outcome unavailable."
                 }
             }
-            if stopped { $0.messages.append(.init(id: "stop:" + run.start.runID.uuidString, text: "Reply stopped.", kind: .status)) }
+            if stopped && usesLegacyThread {
+                $0.messages.append(.init(id: "stop:" + run.start.runID.uuidString, text: "Reply stopped.", kind: .status))
+            }
         }
+        refreshThread()
     }
 
     func stop() {
-        guard let run = activeRun, !run.stopping, let client else { return }
+        guard let client else { return }
+        guard let run = activeRun else {
+            if hasSharedRun, let id = history?.activeRunID, let wireID = history?.activeRunWireID,
+               stoppingSharedRunID == nil {
+                stopSharedRun(id, wireID: wireID, client: client)
+            }
+            return
+        }
+        guard !run.stopping else { return }
         if !run.attemptedStart {
             finish(stopped: true, restoreDraft: true)
             return
         }
         activeRun?.stopping = true
+        editConversation { $0.error = nil }
         submitStop(runID: run.start.runID, client: client)
+    }
+
+    private func stopSharedRun(_ id: UUID, wireID: String, client: any NativeAccountRavenServing) {
+        let generation = generation
+        stoppingSharedRunID = id
+        editConversation { $0.error = nil }
+        actionTasks["stop"] = Task { [weak self] in
+            guard let self, self.isCurrent(generation), self.stoppingSharedRunID == id else { return }
+            do {
+                try await client.stop(runID: id, wireID: wireID)
+            } catch {
+                guard self.isCurrent(generation), self.stoppingSharedRunID == id else { return }
+                if let status = self.authorizationFailure(error) { self.revokeForFailure(status); return }
+                self.editConversation { $0.error = "Cloud couldn't confirm Stop. Try again." }
+            }
+            guard self.isCurrent(generation), self.stoppingSharedRunID == id else { return }
+            self.stoppingSharedRunID = nil
+            self.actionTasks["stop"] = nil
+            self.refreshThread()
+        }
     }
 
     private func submitStop(runID id: UUID, client: any NativeAccountRavenServing) {
         let generation = generation
         let wasAdmitted = activeRun?.admitted == true
         actionTasks["stop"] = Task { [weak self] in
-            guard let self, self.currentRun(id, generation: generation) != nil else { return }
-            do { try await client.stop(runID: id) }
-            catch {
+            guard let self, let run = self.currentRun(id, generation: generation) else { return }
+            do {
+                try await client.stop(runID: id, wireID: run.start.wireRunID)
                 guard let current = self.currentRun(id, generation: generation) else { return }
-                if let status = self.authorizationFailure(error) { self.revokePresentation(status); return }
+                if current.reconnecting {
+                    self.finish(stopped: true)
+                } else if !self.usesLegacyThread {
+                    self.activeRun?.stopAcknowledged = true
+                    self.refreshThread()
+                }
+            } catch {
+                guard let current = self.currentRun(id, generation: generation) else { return }
+                if let status = self.authorizationFailure(error) { self.revokeForFailure(status); return }
                 if case .server(404, "run_not_found")? = error as? NativeAccountRavenError, !wasAdmitted {
                     self.actionTasks["stop"] = nil
-                    if current.admitted { self.submitStop(runID: id, client: client) }
-                    return
+                    if current.admitted {
+                        self.submitStop(runID: id, client: client)
+                        return
+                    }
                 }
                 self.activeRun?.stopping = false
-                self.editConversation { $0.error = "Cloud couldn't confirm Stop. Try again." }
+                self.editConversation {
+                    $0.error = Self.isRateLimited(error)
+                        ? "Cloud couldn't confirm Stop. Fusion Cloud is busy. Try again in a moment."
+                        : "Cloud couldn't confirm Stop. Try again."
+                }
             }
             if self.currentRun(id, generation: generation) != nil { self.actionTasks["stop"] = nil }
         }
@@ -558,7 +1127,8 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     private func approvalIsPending(_ approvalID: String, runID: UUID) -> Bool {
-        guard let message = messages.first(where: { $0.id == approvalMessageID(approvalID, runID: runID) }),
+        guard hasApprovalAuthority,
+              let message = messages.first(where: { $0.id == approvalMessageID(approvalID, runID: runID) }),
               case .approval(_, let deadline, nil) = message.kind else { return false }
         return deadline > now()
     }
@@ -570,15 +1140,19 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         actionTasks[key] = Task { [weak self] in
             guard let self, self.currentRun(id, generation: generation) != nil else { return }
             do {
-                let winner = try await client.decide(runID: id, approvalID: approvalID, allow: allow)
+                let winner = try await client.decide(runID: id, approvalID: approvalID, allow: allow,
+                                                     wireID: self.activeRun?.start.wireRunID)
                 guard self.currentRun(id, generation: generation) != nil else { return }
                 self.applyDecision(approvalID, allow: winner, runID: id)
             } catch {
                 guard self.currentRun(id, generation: generation) != nil else { return }
-                if let status = self.authorizationFailure(error) { self.revokePresentation(status); return }
+                if let status = self.authorizationFailure(error) { self.revokeForFailure(status); return }
                 self.activeRun?.pendingDecisions.removeValue(forKey: approvalID)
                 if self.approvalIsPending(approvalID, runID: id) {
-                    self.editConversation { $0.error = "Cloud couldn't confirm the approval decision. Try again." }
+                    self.editConversation {
+                        $0.error = Self.isRateLimited(error) ? Self.cloudBusyMessage :
+                            "Cloud couldn't confirm the approval decision. Try again."
+                    }
                 }
             }
             if self.currentRun(id, generation: generation) != nil { self.actionTasks[key] = nil }
@@ -598,6 +1172,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     private func cancelActions() {
+        stoppingSharedRunID = nil
         actionTasks.values.forEach { $0.cancel() }
         actionTasks.removeAll()
     }
@@ -611,16 +1186,25 @@ extension NativeAccountRavenController {
         let agent = NativeAccountRavenAgent(id: "synthetic-agent", name: "Raven",
             status: mode == .offline ? .offline : .online,
             models: [.init(id: "fixture-model", name: "Studio model", provider: "fixture")],
-            defaultModelID: "fixture-model")
+            defaultModelID: "fixture-model", localityByModelID: ["fixture-model": "local"])
         availability = mode == .offline ? .offline : .online
         advertisesAccount = true
         agents = [agent]
         selectedAgentID = agent.id
+        usesLegacyThread = true
         conversations = [agent.id: Conversation()]
         activeRun = nil
         guard mode == .approval else { return }
-        let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: UUID(),
-            text: "Review the project's onboarding notes.", modelID: nil, sentAt: 1)
+        let route = NativeAccountRavenPrivacyRoute(agentID: agent.id, id: "fixture-model", label: "Studio model",
+            provider: "fixture", locality: .local, destinationId: "fixture-recipient", routeRevision: "fixture-route")
+        let thread = NativeAccountRavenPrivacyReview.Thread(chatId: UUID(), generation: "fixture-thread", headSequence: 0)
+        let review = NativeAccountRavenPrivacyReview(sessionScope: "fixture-session", thread: thread,
+            context: .init(enabled: false, revision: 0),
+            agents: [.init(id: agent.id, name: agent.name, status: agent.status, models: [route], defaultModelId: route.id)])
+        privacyReview = review
+        let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: thread.chatId,
+            text: "Review the project's onboarding notes.", modelID: route.id, sentAt: 1, threadGeneration: thread.generation,
+            privacyReview: .init(review: review, route: route))
         activeRun = ActiveRun(start: start, agentName: agent.name, modelID: agent.defaultModelID, admitted: true)
         editConversation {
             $0.messages = [

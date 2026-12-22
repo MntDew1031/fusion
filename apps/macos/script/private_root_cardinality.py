@@ -88,13 +88,211 @@ def select_prior(backups, build):
             if name and int(name.group(1)) < build:
                 matches.append((name.group(2), Path(entry.path)))
     if not matches:
-        raise ValueError('no earlier paired backup exists')
+        return None
     newest = max(stamp for stamp, _ in matches)
     chosen = [path for stamp, path in matches if stamp == newest]
     if len(chosen) != 1:
         raise ValueError('ambiguous newest earlier paired backup')
     require_directory(chosen[0])
     return chosen[0]
+
+
+def compare_opaque_tree(source, copy, *, expected_directory=True, preference=False):
+    """Compare owned private trees through pinned no-follow descriptors."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_size, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+
+    def visit(source_parent, copy_parent, source_name, copy_name, required_directory=None):
+        left = os.stat(source_name, dir_fd=source_parent, follow_symlinks=False)
+        right = os.stat(copy_name, dir_fd=copy_parent, follow_symlinks=False)
+        directory = stat.S_ISDIR(left.st_mode)
+        if (left.st_uid != os.getuid() or right.st_uid != os.getuid()
+                or stat.S_IFMT(left.st_mode) != stat.S_IFMT(right.st_mode)
+                or not (directory or stat.S_ISREG(left.st_mode))
+                or (required_directory is not None and directory != required_directory)
+                or (stat.S_IMODE(right.st_mode) != 0o600 if preference else
+                    stat.S_IMODE(left.st_mode) != stat.S_IMODE(right.st_mode))
+                or (not directory and (left.st_size != right.st_size
+                                       or left.st_mtime_ns != right.st_mtime_ns
+                                       or left.st_nlink != 1 or right.st_nlink != 1))
+                or (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)):
+            raise ValueError(f'scoped private root differs: {source_name}')
+        kind = os.O_DIRECTORY if directory else 0
+        source_fd = os.open(source_name, flags | kind, dir_fd=source_parent)
+        try:
+            copy_fd = os.open(copy_name, flags | kind, dir_fd=copy_parent)
+        except BaseException:
+            os.close(source_fd)
+            raise
+        try:
+            if stamp(os.fstat(source_fd)) != stamp(left) or stamp(os.fstat(copy_fd)) != stamp(right):
+                raise ValueError(f'scoped private root changed: {source_name}')
+            if directory:
+                source_names = sorted(os.listdir(source_fd))
+                if source_names != sorted(os.listdir(copy_fd)):
+                    raise ValueError(f'scoped private root differs: {source_name}')
+                count = 1 + sum(visit(source_fd, copy_fd, child, child) for child in source_names)
+            else:
+                while True:
+                    left_bytes = os.read(source_fd, 1024 * 1024)
+                    right_bytes = os.read(copy_fd, 1024 * 1024)
+                    if left_bytes != right_bytes:
+                        raise ValueError(f'scoped private root differs: {source_name}')
+                    if not left_bytes:
+                        break
+                count = 1
+            if (stamp(os.fstat(source_fd)) != stamp(left)
+                    or stamp(os.fstat(copy_fd)) != stamp(right)
+                    or stamp(os.stat(source_name, dir_fd=source_parent, follow_symlinks=False)) != stamp(left)
+                    or stamp(os.stat(copy_name, dir_fd=copy_parent, follow_symlinks=False)) != stamp(right)):
+                raise ValueError(f'scoped private root changed: {source_name}')
+            return count
+        finally:
+            os.close(source_fd)
+            os.close(copy_fd)
+
+    with directory_descriptor(source.parent) as source_parent, directory_descriptor(copy.parent) as copy_parent:
+        return visit(source_parent, copy_parent, source.name, copy.name, expected_directory)
+
+
+def verify_current_scoped(home, backups, build, paired):
+    if (paired is None or not paired.is_absolute() or paired.parent != backups
+            or not re.fullmatch(rf'scoped-preinstall-{build}-[0-9]{{8}}T[0-9]{{6}}Z', paired.name)):
+        raise ValueError('current scoped paired backup is required')
+    require_directory(backups)
+    require_directory(paired)
+    pair_info = paired.lstat()
+    if stat.S_IMODE(pair_info.st_mode) != 0o700:
+        raise ValueError('current scoped paired backup is not private')
+    if pair_info.st_dev != backups.lstat().st_dev:
+        raise ValueError('current scoped paired backup is outside the backup volume')
+    receipt = verified_receipt(paired, 'scoped opaque copies and metadata inventory')
+    absent = receipt.get('privateRootsAbsent')
+    if (not isinstance(absent, list) or any(not isinstance(root, str) for root in absent)
+            or len(absent) != len(set(absent)) or not set(absent) <= SCOPED_OPTIONAL
+            or {'chats', 'chats-v2'} <= set(absent)
+            or receipt.get('opaquePreferenceBackup') is not True
+            or receipt.get('preferenceValuesParsed') is not False
+            or receipt.get('excludedProtectedRoots') != ['subscriptions', 'account metadata']
+            or receipt.get('separateGuardBaseline') not in (
+                'most recent earlier full paired backup', 'earlier full paired backup when present')):
+        raise ValueError('invalid current scoped backup absence inventory')
+    support = home/'Library/Application Support/com.obsidian-raven.fusion.mac.dev'
+    require_directory(support)
+    live_citations = {path.name for path in support.iterdir() if SCOPED_CITATION.fullmatch(path.name)}
+    copy_citations = {path.name for path in paired.iterdir() if SCOPED_CITATION.fullmatch(path.name)}
+    if live_citations != copy_citations:
+        raise ValueError('citation roots differ')
+    entries = 0
+    roots = (*SCOPED_ROOTS, *sorted(live_citations))
+    for root in roots:
+        source, copy = support/root, paired/root
+        check_parents(source, home)
+        check_parents(copy, paired)
+        if root in absent:
+            if os.path.lexists(source) or os.path.lexists(copy):
+                raise ValueError(f'scoped absent root exists: {root}')
+            continue
+        if not os.path.lexists(source) or not os.path.lexists(copy):
+            raise ValueError(f'{root} disappeared from scoped profile or backup')
+        if root.endswith('.json'):
+            root_count(source, root)
+            root_count(copy, root)
+        entries += compare_opaque_tree(source, copy, expected_directory=not root.endswith('.json'))
+    expected_roots = len(roots) - len(absent)
+    expected_locks = 2 + 2 * sum(root not in absent for root in ('chats', 'chats-v2')) + len(live_citations)
+    if (type(receipt.get('privateRootCount')) is not int or receipt['privateRootCount'] != expected_roots
+            or type(receipt.get('privateEntryCount')) is not int or receipt['privateEntryCount'] != entries
+            or type(receipt.get('locksHeld')) is not int or receipt['locksHeld'] != expected_locks):
+        raise ValueError('current scoped backup metadata differs from its receipt')
+    if 'chats-v2' not in absent:
+        active, copy = private_chat_directory(support/'chats-v2'), private_chat_directory(paired/'chats-v2')
+        if (recorded_chat_inode(receipt) != active.st_ino or active.st_dev != copy.st_dev
+                or identity(active) == identity(copy)):
+            raise ValueError('chats-v2 identity differs')
+    preferences = home/'Library/Preferences/com.obsidian-raven.fusion.mac.app.plist'
+    copy_preferences = paired/'preferences/production-preferences.plist'
+    check_parents(preferences, home)
+    check_parents(copy_preferences, paired)
+    try:
+        compare_opaque_tree(preferences, copy_preferences, expected_directory=False, preference=True)
+    except ValueError as error:
+        raise ValueError('production preferences differ from scoped backup') from error
+    if identity(paired.lstat()) != identity(pair_info) or read_receipt_from_path(paired) != receipt:
+        raise ValueError('current scoped paired backup changed during verification')
+    return entries
+
+
+def read_receipt_from_path(path):
+    with directory_descriptor(path) as directory:
+        return read_receipt(directory)
+
+
+def validate_earlier_scoped_inventory(path, receipt):
+    """Check the earlier copy against its own receipt without using current live data."""
+    def copy_count(entry):
+        def stamp(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        def visit(parent, name):
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            directory = stat.S_ISDIR(before.st_mode)
+            if (before.st_uid != os.getuid() or not (directory or stat.S_ISREG(before.st_mode))
+                    or (not directory and before.st_nlink != 1)):
+                raise ValueError('earlier scoped backup contains an unsafe entry')
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+            descriptor = os.open(name, flags | (os.O_DIRECTORY if directory else 0), dir_fd=parent)
+            try:
+                if stamp(os.fstat(descriptor)) != stamp(before):
+                    raise ValueError('earlier scoped backup changed during inventory')
+                total = 1 + sum(visit(descriptor, child) for child in os.listdir(descriptor)) if directory else 1
+                if (stamp(os.fstat(descriptor)) != stamp(before)
+                        or stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp(before)):
+                    raise ValueError('earlier scoped backup changed during inventory')
+                return total
+            finally:
+                os.close(descriptor)
+
+        with directory_descriptor(entry.parent) as parent:
+            return visit(parent, entry.name)
+
+    absent = receipt.get('privateRootsAbsent')
+    if (not isinstance(absent, list) or any(not isinstance(root, str) for root in absent)
+            or len(absent) != len(set(absent)) or not set(absent) <= SCOPED_OPTIONAL
+            or {'chats', 'chats-v2'} <= set(absent)
+            or receipt.get('opaquePreferenceBackup') is not True
+            or receipt.get('preferenceValuesParsed') is not False
+            or receipt.get('excludedProtectedRoots') != ['subscriptions', 'account metadata']
+            or receipt.get('separateGuardBaseline') not in (
+                'most recent earlier full paired backup', 'earlier full paired backup when present')):
+        raise ValueError('earlier scoped backup has a malformed inventory receipt')
+    citations = {entry.name for entry in path.iterdir() if SCOPED_CITATION.fullmatch(entry.name)}
+    roots = (*SCOPED_ROOTS, *sorted(citations))
+    count_total = 0
+    for root in roots:
+        entry = path/root
+        check_parents(entry, path)
+        if root in absent:
+            if os.path.lexists(entry):
+                raise ValueError('earlier scoped backup contradicts absence inventory')
+            continue
+        if not os.path.lexists(entry):
+            raise ValueError(f'earlier scoped backup is missing {root}')
+        root_info = entry.lstat()
+        if not (stat.S_ISREG(root_info.st_mode) if root.endswith('.json') else stat.S_ISDIR(root_info.st_mode)):
+            raise ValueError(f'earlier scoped backup has an unsafe root: {root}')
+        count_total += copy_count(entry)
+    lock_count = 2 + 2 * sum(root not in absent for root in ('chats', 'chats-v2')) + len(citations)
+    if (type(receipt.get('privateRootCount')) is not int or receipt['privateRootCount'] != len(roots) - len(absent)
+            or type(receipt.get('privateEntryCount')) is not int or receipt['privateEntryCount'] != count_total
+            or type(receipt.get('locksHeld')) is not int or receipt['locksHeld'] != lock_count):
+        raise ValueError('earlier scoped backup metadata differs from its receipt')
+    if 'chats-v2' not in absent and recorded_chat_inode(receipt) is None:
+        raise ValueError('earlier scoped backup has no valid chat identity')
 
 
 def read_receipt(directory):
@@ -355,7 +553,8 @@ def verified_backup_before_guard(path, receipt):
     absent = receipt['privateRootsAbsent']
     if (receipt['opaquePreferenceBackup'] is not True or receipt['preferenceValuesParsed'] is not False
             or receipt['excludedProtectedRoots'] != ['subscriptions', 'account metadata']
-            or receipt['separateGuardBaseline'] != 'most recent earlier full paired backup'
+            or receipt['separateGuardBaseline'] not in (
+                'most recent earlier full paired backup', 'earlier full paired backup when present')
             or not isinstance(absent, list) or not all(isinstance(root, str) for root in absent)
             or len(set(absent)) != len(absent) or not set(absent) <= SCOPED_OPTIONAL
             or 'chats' not in absent or 'chats-v2' in absent
@@ -531,8 +730,25 @@ def verify_chats_rename(support, backups, build, paired):
     return identity(pair_info), pair_receipt, legacy_content_proof(support, backups, build, paired)
 
 
-def guard(home, backups, build, paired=None, retire=False):
+def guard(home, backups, build, paired=None, retire=False, check_scoped=False):
+    if check_scoped:
+        entries = verify_current_scoped(home, backups, build, paired)
+        print(f'Private-root baseline: {paired}', flush=True)
+        print(f'Private-root scoped entries verified: {entries}', flush=True)
+        return
     prior = select_prior(backups, build)
+    if prior is None:
+        support = home/'Library/Application Support/com.obsidian-raven.fusion.mac.dev'
+        require_directory(support)
+        if any(path.name.startswith('chats-legacy-') for path in support.iterdir()):
+            raise ValueError('legacy chats require an earlier full backup')
+        if any(scoped for _, _, scoped in earlier_pairs(backups, build, paired)):
+            earlier_receipt = newest_scoped_receipt(backups, build, paired)
+            validate_earlier_scoped_inventory(Path(earlier_receipt['backup']), earlier_receipt)
+        entries = verify_current_scoped(home, backups, build, paired)
+        print(f'Private-root baseline: {paired}', flush=True)
+        print(f'Private-root scoped entries verified: {entries}', flush=True)
+        return
     print(f'Private-root baseline: {prior}', flush=True)
     receipt = verified_receipt(prior, 'opaque copies and metadata inventory')
     absent = receipt.get('privateRootsAbsent')
@@ -598,11 +814,12 @@ if __name__ == '__main__':
     parser.add_argument('--build', type=int, required=True)
     parser.add_argument('--paired-backup', type=Path)
     parser.add_argument('--retire-legacy', action='store_true')
+    parser.add_argument('--check-scoped', action='store_true')
     args = parser.parse_args()
     try:
         if not args.home.is_absolute() or not args.backups.is_absolute() or args.build <= 0:
             raise ValueError('home, backup root, and build must be absolute and valid')
-        guard(args.home, args.backups, args.build, args.paired_backup, args.retire_legacy)
+        guard(args.home, args.backups, args.build, args.paired_backup, args.retire_legacy, args.check_scoped)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f'Private-root install guard refused: {error}', file=sys.stderr)
         sys.exit(1)

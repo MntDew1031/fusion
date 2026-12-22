@@ -580,6 +580,34 @@ final class NativeConnectionStoreTests: XCTestCase {
         XCTAssertEqual(writes, 0)
     }
 
+    func testCancel429ReportsOnlyLocalCancellationAndSafeStatus() async throws {
+        let fixture = try ConnectionFixture()
+        fixture.browser.failure = CancellationError()
+        await fixture.client.failCancellation(NativeAuthStatus.http(429))
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertEqual(fixture.store.notice,
+            "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [transactionCancel HTTP 429].")
+        XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .transactionCancel, status: .http(429))])
+        XCTAssertNil(fixture.store.connected)
+        XCTAssertTrue(fixture.store.accounts.isEmpty)
+    }
+
+    func testRevokeRefusalReportsLocalSignOutWithoutClaimingRemoteRevocation() async throws {
+        let fixture = try ConnectionFixture()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        await fixture.client.failRevocation(NativeAuthStatus.http(503))
+        fixture.store.signOut()
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertEqual(fixture.store.notice,
+            "Signed out locally. Remote revocation was not confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [sessionRevoke HTTP 503].")
+        XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .sessionRevoke, status: .http(503))])
+        XCTAssertNil(fixture.store.connected)
+        let credential = try await fixture.vault.load(for: fixture.grant.session.credentialKey)
+        XCTAssertNil(credential)
+    }
+
     func testNonFusionCapabilitiesStopsBeforeBrowserAndShowsAddressError() async throws {
         let fixture = try ConnectionFixture()
         await fixture.client.failCapabilities()

@@ -103,11 +103,16 @@ final class NativeUpdateFeed: @unchecked Sendable {
 #endif
 
     struct GitHubRelease: Sendable {
+        enum Track: String, Sendable { case stable, beta }
+
         private static let manifestName = "fusion-macos-update.json"
+        private static let betaPointerTag = "macos-beta-latest"
         static let publicRelease = GitHubRelease(feedURL: URL(string:
             "https://github.com/MntDew1031/fusion/releases/latest/download/fusion-macos-update.json")!)!
-        let latestURL: URL
-        private let repository: String
+        let feedURL: URL
+        let track: Track
+        let owner: String
+        private var repository: String { "/\(owner)/fusion" }
 
         init?(feedURL: URL) {
             guard let parts = URLComponents(url: feedURL, resolvingAgainstBaseURL: false),
@@ -116,31 +121,43 @@ final class NativeUpdateFeed: @unchecked Sendable {
                   parts.query == nil, parts.fragment == nil else { return nil }
             let path = parts.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
             guard path.count == 7, path[0].isEmpty, path[2] == "fusion", path[3] == "releases",
-                  path[4] == "latest", path[5] == "download", path[6] == Self.manifestName,
+                  path[6] == Self.manifestName,
                   path[1].range(of: #"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}\z"#,
-                                options: .regularExpression) != nil else { return nil }
-            latestURL = feedURL
-            repository = "/\(path[1])/fusion"
+                                options: .regularExpression) != nil,
+                  !path[1].hasSuffix("-"), !path[1].contains("--") else { return nil }
+            if path[4] == "latest" && path[5] == "download" {
+                track = .stable
+            } else if path[4] == "download" && path[5] == Self.betaPointerTag {
+                track = .beta
+            } else {
+                return nil
+            }
+            self.feedURL = feedURL
+            owner = String(path[1])
         }
 
         func manifestURL(for manifest: NativeUpdateManifest) -> URL {
-            assetURL(Self.manifestName, tag: tag(for: manifest))
+            assetURL(Self.manifestName, tag: tag(version: manifest.version, build: manifest.build, track: .stable))
         }
 
-        func dmgURL(for manifest: NativeUpdateManifest) -> URL {
-            dmgURL(version: manifest.version, build: manifest.build)
+        func dmgURL(version: String, build: Int, track: Track = .stable) -> URL {
+            assetURL("Fusion-\(version).dmg", tag: tag(version: version, build: build, track: track))
         }
 
-        func dmgURL(version: String, build: Int) -> URL {
-            assetURL("Fusion-\(version).dmg", tag: tag(version: version, build: build))
+        func artifactTrack(for manifest: NativeUpdateManifest) -> Track? {
+            guard manifest.version.range(of: #"\A[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
+                  (1...999_999_999).contains(manifest.build) else { return nil }
+            let location = manifest.dmgURL.absoluteString
+            if location == dmgURL(version: manifest.version, build: manifest.build).absoluteString { return .stable }
+            if track == .beta,
+               location == dmgURL(version: manifest.version, build: manifest.build, track: .beta).absoluteString {
+                return .beta
+            }
+            return nil
         }
 
-        private func tag(for manifest: NativeUpdateManifest) -> String {
-            tag(version: manifest.version, build: manifest.build)
-        }
-
-        private func tag(version: String, build: Int) -> String {
-            "fusion-\(version)-\(build)"
+        private func tag(version: String, build: Int, track: Track) -> String {
+            track == .beta ? "fusion-beta-\(version)-\(build)" : "fusion-\(version)-\(build)"
         }
 
         private func assetURL(_ name: String, tag: String) -> URL {
@@ -148,13 +165,15 @@ final class NativeUpdateFeed: @unchecked Sendable {
         }
 
         func allowsRedirect(from current: URL, to next: URL) -> Bool {
-            if current == latestURL {
+            if track == .stable && current == feedURL {
                 let segments = next.path.split(separator: "/")
                 guard segments.count == 6,
                       segments[4].range(of: #"\Afusion-[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]{0,8}\z"#,
                                         options: .regularExpression) != nil else { return false }
                 return next.absoluteString == assetURL(Self.manifestName, tag: String(segments[4])).absoluteString
             }
+            // Only the fixed Beta pointer or a validated versioned asset can
+            // reach this hop. Never allow a CDN to redirect the request again.
             guard current.host == "github.com",
                   let parts = URLComponents(url: next, resolvingAgainstBaseURL: false),
                   parts.scheme == "https", parts.port == nil, parts.user == nil, parts.password == nil,
@@ -215,8 +234,8 @@ final class NativeUpdateFeed: @unchecked Sendable {
         let reply = try await metadata(at: url, maximum: Self.maximumManifestBytes, github: github)
         let manifest = try Self.parse(reply.data)
         if let github {
-            guard reply.taggedManifestURL == github.manifestURL(for: manifest),
-                  manifest.dmgURL == github.dmgURL(for: manifest) else {
+            guard github.artifactTrack(for: manifest) != nil,
+                  github.track == .beta || reply.taggedManifestURL == github.manifestURL(for: manifest) else {
                 throw NativeUpdateFeedError.invalidManifest
             }
         }
@@ -320,7 +339,7 @@ final class NativeUpdateFeed: @unchecked Sendable {
     func download(_ manifest: NativeUpdateManifest, to destination: URL, github: GitHubRelease? = nil,
                   progress: (@Sendable (Int64) async -> Void)? = nil) async throws {
         guard Self.isAllowedURL(manifest.dmgURL) else { throw NativeUpdateFeedError.invalidURL }
-        if let github, manifest.dmgURL != github.dmgURL(for: manifest) {
+        if let github, github.artifactTrack(for: manifest) == nil {
             throw NativeUpdateFeedError.invalidManifest
         }
         guard destination.isFileURL, !destination.path.isEmpty else { throw NativeUpdateFeedError.destinationUnavailable }
@@ -390,7 +409,7 @@ final class NativeUpdateFeed: @unchecked Sendable {
                   github.allowsRedirect(from: logicalURL, to: target) else {
                 throw NativeUpdateFeedError.invalidResponse
             }
-            if logicalURL == github.latestURL { taggedManifestURL = target }
+            if github.track == .stable && logicalURL == github.feedURL { taggedManifestURL = target }
             // The redirect delegate never forwards the original request. Each
             // approved location gets a new GET without app headers or cookies.
             request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,

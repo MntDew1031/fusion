@@ -4,12 +4,16 @@ import Foundation
 struct NativeUpdateProblem {
     let message: String
     let downloadTitle: String
-    let downloadURL: URL
+    let downloadURL: URL?
 
-    init(_ message: String, version: String, build: Int, afterRestart: Bool = false) {
+    init(_ message: String, version: String, build: Int, afterRestart: Bool = false,
+         downloadTrack: NativeUpdateFeed.GitHubRelease.Track? = .stable,
+         github: NativeUpdateFeed.GitHubRelease = .publicRelease) {
         self.message = message
         downloadTitle = afterRestart ? "Download it instead" : "Download the update"
-        downloadURL = NativeUpdateFeed.GitHubRelease.publicRelease.dmgURL(version: version, build: build)
+        downloadURL = downloadTrack.map {
+            github.dmgURL(version: version, build: build, track: $0)
+        }
     }
 }
 
@@ -40,7 +44,8 @@ enum NativeUpdateRestartResult {
     static let targetKey = "fusion.native.updates.restartTarget"
     private static let maximumResultSize = 64
 
-    static func consume(defaults: UserDefaults, profile: URL?, version: String?, build: Int) -> Self? {
+    static func consume(defaults: UserDefaults, profile: URL?, version: String?, build: Int,
+                        github: NativeUpdateFeed.GitHubRelease = .publicRelease) -> Self? {
         guard let target = defaults.dictionary(forKey: targetKey) else { return nil }
         defaults.removeObject(forKey: targetKey)
         guard let targetVersion = target["version"] as? String,
@@ -49,8 +54,15 @@ enum NativeUpdateRestartResult {
               let targetBuild = target["build"] as? Int, (1...999_999_999).contains(targetBuild) else { return nil }
         if targetVersion == version && targetBuild == build { return .installed(version: targetVersion, build: targetBuild) }
         let reason = readReason(profile: profile, attempt: target["attempt"] as? String) ?? .unknown
+        // Older restart records predate profiles and used the Stable download link.
+        let downloadTrack: NativeUpdateFeed.GitHubRelease.Track? = if let raw = target["downloadTrack"] {
+            (raw as? String).flatMap(NativeUpdateFeed.GitHubRelease.Track.init(rawValue:))
+        } else {
+            .stable
+        }
         return .failed(NativeUpdateProblem("Update to \(targetVersion) didn't install: \(reason.explanation).",
-                                           version: targetVersion, build: targetBuild, afterRestart: true))
+                                           version: targetVersion, build: targetBuild, afterRestart: true,
+                                           downloadTrack: downloadTrack, github: github))
     }
 
     static func canPrepare(in profile: URL) -> Bool {

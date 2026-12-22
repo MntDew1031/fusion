@@ -45,6 +45,12 @@ installer_require_stopped() { [[ ! -f "$case_root/running" ]] || packaging_fail 
 updater_install_location() { assert_real_directory_chain "$(dirname "$FUSION_INSTALL_PATH")"; }
 updater_compare_resources() { :; }
 installer_private_root_guard() { [[ "$1" == "$case_root/paired-backup" ]] || packaging_fail 'wrong backup'; }
+updater_verify_scoped_backup() {
+  [[ "$1" == "$case_root/paired-backup" ]] || packaging_fail 'wrong post-swap backup'
+  [[ "$(packaging_plist_value "$FUSION_INSTALL_PATH/Contents/Info.plist" CFBundleVersion)" == "$new_build" ]]
+  printf 'profile-after-swap\n' >> "$case_root/events"
+  [[ "${mode:-}" != post-swap-profile-failure ]] || packaging_fail 'fixture profile changed after swap'
+}
 installer_register() { printf 'register\n' >> "$case_root/events"; }
 installer_prune_retained() {
   printf 'retention\n' >> "$case_root/events"
@@ -143,12 +149,12 @@ refused changed-handoff-bundle updater_publish_locked "$case_root/work" "$versio
 [[ "$(atomic_publication_identity "$scratch/atomic-publication" "$FUSION_INSTALL_PATH")" == "$initial_identity" ]]
 /usr/bin/grep -F 'installed application changed before updater handoff' "$scratch/changed-handoff-bundle.log" >/dev/null
 
-for mode in success retention-failure launch-failure post-swap-failure; do
+for mode in success retention-failure launch-failure post-swap-failure post-swap-profile-failure; do
   fixture "$mode"
   old_identity="$(atomic_publication_identity "$scratch/atomic-publication" "$FUSION_INSTALL_PATH")"
   if (updater_publish_locked "$case_root/work" "$version" "$new_build" "$case_root/paired-backup" '') > "$case_root/result.log" 2>&1; then
     [[ "$mode" == success ]] || { cat "$case_root/result.log"; exit 1; }
-    [[ "$(cat "$case_root/events")" == "$(printf 'register\nretention\nlaunch-%s\ntrash-work' "$new_build")" ]] || exit 1
+    [[ "$(cat "$case_root/events")" == "$(printf 'profile-after-swap\nregister\nretention\nlaunch-%s\ntrash-work' "$new_build")" ]] || exit 1
     [[ "$(packaging_plist_value "$FUSION_INSTALL_PATH/Contents/Info.plist" CFBundleVersion)" == "$new_build" ]] || exit 1
   else
     [[ "$mode" != success ]] || { cat "$case_root/result.log"; exit 1; }
@@ -156,6 +162,9 @@ for mode in success retention-failure launch-failure post-swap-failure; do
     [[ "$(tail -2 "$case_root/events")" == "$(printf 'launch-%s\ntrash-work' "$old_build")" ]] || exit 1
     if [[ "$mode" == retention-failure ]]; then
       ! /usr/bin/grep -q "launch-$new_build" "$case_root/events" || exit 1
+    fi
+    if [[ "$mode" == post-swap-profile-failure ]]; then
+      [[ "$(cat "$case_root/events")" == "$(printf 'profile-after-swap\nlaunch-%s\ntrash-work' "$old_build")" ]] || exit 1
     fi
   fi
   [[ ! -e "$case_root/Applications/.fusion-install.lock" ]] || exit 1

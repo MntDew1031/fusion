@@ -9,7 +9,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
     private let agent = NativeAccountRavenAgent(id: "synthetic-raven", name: "Studio Raven", status: .online,
         models: [.init(id: "explicit", name: "Explicit model", provider: "fixture"),
                  .init(id: "default", name: "Default model", provider: "fixture")],
-        defaultModelID: "default")
+        defaultModelID: "default", localityByModelID: ["explicit": "local", "default": "local"])
 
     func testResumeKeepsRunAndSequenceWithoutCreatingAnAdditionalRun() async throws {
         let client = ControlledAccountRaven([agent])
@@ -45,6 +45,215 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertEqual(starts.map(\.runID), [start.runID])
     }
 
+    func testReplayPressurePreservesCursorAndStopDuringBackoff() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = NativeAccountRavenController(sleep: { duration in
+            try await Task.sleep(for: duration == .seconds(2) ? duration : .milliseconds(20))
+        })
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("One accepted prompt.", through: controller, client: client)
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Incomplete"))
+        try await wait("stream advances through the partial reply") { controller.messages.count == 2 }
+        await client.setReplayFailures([.temporary(status: 429, retryAfter: 2)])
+        await client.closeStream(start.runID, throwing: URLError(.networkConnectionLost))
+        try await wait("pressure is shown while retaining the original run") { controller.connectionNotice != nil }
+        XCTAssertFalse(controller.canSend)
+        controller.stop()
+        try await wait("acknowledged Stop during replay backoff") { !controller.isRunActive }
+        let starts = await client.starts
+        let resumes = await client.resumes
+        let stops = await client.stops
+        XCTAssertEqual(starts.map(\.runID), [start.runID])
+        XCTAssertEqual(resumes, [.init(runID: start.runID, after: 2)])
+        XCTAssertEqual(stops, [start.runID])
+        XCTAssertEqual(controller.messages.map(\.text), ["One accepted prompt."])
+    }
+
+    func testMalformedStartReconcilesTheOriginalRunBeforeGivingUp() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("An accepted prompt with a damaged response.", through: controller, client: client)
+        await client.closeStream(start.runID, throwing: NativeAccountRavenError.invalidResponse)
+        try await wait("same run is reconciled") {
+            await client.resumes == [.init(runID: start.runID, after: 0)]
+        }
+        XCTAssertEqual(controller.draft, "")
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Recovered once."))
+        await client.event(start.runID, 3, .finished(.complete))
+        try await wait("one reply from the same run") { !controller.isRunActive }
+        let starts = await client.starts
+        XCTAssertEqual(starts.map(\.runID), [start.runID])
+        XCTAssertEqual(controller.messages.map(\.text), [start.text, "Recovered once."])
+    }
+
+    func testColdSharedRunBlocksSendAndOffersStopWithoutTakingOverApprovals() async throws {
+        let client = ControlledAccountRaven([agent], stopFailures: [.temporary(status: 429, retryAfter: 2)])
+        let controller = makeController()
+        let id = UUID(), chat = UUID()
+        await client.setSharedPage(thread(chat, generation: "original", runID: id))
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("cold run is shown") { controller.isRunActive && controller.availability == .online }
+        XCTAssertFalse(controller.hasPendingApproval)
+        XCTAssertFalse(controller.canSend)
+        controller.draft = "A new  unsent draft\non another device."
+        controller.sendDraft()
+        controller.decide(approvalID: "another-session", allow: true)
+
+        controller.stop()
+        try await wait("rejected Stop is reported") { controller.chatError?.contains("couldn't confirm") == true }
+        XCTAssertTrue(controller.isRunActive)
+        XCTAssertFalse(controller.canSend)
+        controller.stop()
+        try await wait("retry and thread acknowledgement settled") { controller.canSend }
+        let starts = await client.starts
+        let resumes = await client.resumes
+        let decisions = await client.decisions
+        let stops = await client.stops
+        XCTAssertTrue(starts.isEmpty)
+        XCTAssertTrue(resumes.isEmpty)
+        XCTAssertTrue(decisions.isEmpty)
+        XCTAssertEqual(stops, [id, id])
+        XCTAssertEqual(controller.draft, "A new  unsent draft\non another device.")
+    }
+
+    func testExternalReviewResetsOnRecipientContextDraftAndSuccessiveSends() async throws {
+        let catalog = NativeAccountRavenAgent(id: agent.id, name: agent.name, status: .online,
+            models: [agent.models[1], .init(id: "a", name: "Same name", provider: "Fixture A"),
+                     .init(id: "b", name: "Same name", provider: "Fixture B")],
+            defaultModelID: "default", localityByModelID: ["default": "local", "a": "remote", "b": "remote"])
+        let client = ControlledAccountRaven([catalog])
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("verified local default") { controller.canSend }
+        XCTAssertEqual(controller.selectedRecipient, "Your server")
+        controller.draft = "Exact  unsent text\nfor the selected recipient"
+        controller.selectModel("a")
+        XCTAssertEqual(controller.selectedRecipient, "Third-party · Fixture A")
+        controller.choosePrivacy(\.priorLocal, include: true)
+        controller.selectModel("b")
+        XCTAssertEqual(controller.privacyChoices, .init())
+        controller.selectModel("a")
+        XCTAssertEqual(controller.privacyChoices, .init())
+        controller.choosePrivacy(\.syncedContext, include: true)
+        await client.setPrivacyContext(enabled: false, revision: 2)
+        try await wait("permission change arrives") { !controller.accountAllowsSyncedContext }
+        XCTAssertEqual(controller.privacyChoices, .init())
+        controller.choosePrivacy(\.syncedContext, include: true)
+        XCTAssertFalse(controller.privacyChoices.syncedContext)
+
+        await client.changeRoute("a", revision: "changed-same-label")
+        try await wait("same name no longer authorizes the changed route") { controller.routeRequiresSelection }
+        controller.sendDraft()
+        XCTAssertEqual(controller.draft, "Exact  unsent text\nfor the selected recipient")
+        controller.selectModel("a")
+        controller.choosePrivacy(\.priorOtherProviders, include: true)
+        controller.draft += "!"
+        XCTAssertEqual(controller.privacyChoices, .init())
+        controller.choosePrivacy(\.priorOtherProviders, include: true)
+        controller.sendDraft()
+        try await wait("reviewed private Start") { await client.starts.count == 1 }
+        let firstStarts = await client.starts
+        let first = try XCTUnwrap(firstStarts.first)
+        XCTAssertEqual(first.privacyReview?.route.routeRevision, "changed-same-label")
+        XCTAssertEqual(first.privacyReview?.choices, .init(priorOtherProviders: true))
+        XCTAssertEqual(first.privacyReview?.review.context.revision, 2)
+        await client.event(first.runID, 1, .started)
+        await client.event(first.runID, 2, .finished(.complete))
+        try await wait("first send settles") { controller.canSend }
+        controller.draft = "A second message has independent choices."
+        controller.sendDraft()
+        try await wait("second Start") { await client.starts.count == 2 }
+        let secondStarts = await client.starts
+        XCTAssertEqual(secondStarts.last?.privacyReview?.choices, .init())
+        XCTAssertNotEqual(first.runID, secondStarts.last?.runID)
+    }
+
+    func testSharedClearBeforeFirstEventNeverRestoresAnAttemptedSubmission() async throws {
+        for newDraft in ["", "Fresh\nunsent  edit"] {
+            let controller = makeController()
+            let client = ControlledAccountRaven([agent])
+            let chat = UUID()
+            await client.setSharedPage(thread(chat, generation: "first", runID: nil))
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            controller.bind(scope: try scope(), grantID: UUID(), client: client)
+            let start = try await send("Already submitted before Clear.", through: controller, client: client)
+            XCTAssertTrue(controller.messages.isEmpty)
+            controller.draft = newDraft
+            await client.setSharedPage(thread(chat, generation: "second", runID: nil))
+            controller.refreshThread()
+            try await wait("new generation has no in-flight run") {
+                controller.transcriptGeneration == "second" && !controller.isRunActive
+            }
+            await client.event(start.runID, 1, .started)
+            await client.event(start.runID, 2, .reply("Late old-generation reply."))
+            XCTAssertEqual(controller.draft, newDraft)
+            XCTAssertNil(controller.recoverableDraft)
+            XCTAssertTrue(controller.messages.isEmpty)
+        }
+    }
+
+    func testUnseenHeadBlocksPrivateStartUntilExactDraftAndHistoryAreReviewed() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = makeController()
+        let chat = UUID()
+        await client.setSharedPage(thread(chat, generation: "reviewed", runID: nil))
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("empty thread reviewed") { controller.canSend }
+        controller.draft = "Exact unsent  text\nfor a reviewed head."
+
+        await client.setSharedPage(.init(chatId: chat, generation: "reviewed", messages: [],
+            headSequence: 1, hasOlder: false, hasMore: false, reset: false, activeRunId: nil))
+        controller.refreshThread()
+        try await wait("unseen head blocks sending") { !controller.canSend }
+        controller.sendDraft()
+        let blockedStarts = await client.starts
+        XCTAssertTrue(blockedStarts.isEmpty)
+        XCTAssertEqual(controller.draft, "Exact unsent  text\nfor a reviewed head.")
+
+        let row = NativeAccountRavenThread.Message(sequence: 1, runId: UUID(), createdAt: 1,
+                                                   role: .user, text: "New on the other device", model: nil)
+        await client.setSharedPage(.init(chatId: chat, generation: "reviewed", messages: [row],
+            headSequence: 1, hasOlder: false, hasMore: false, reset: false, activeRunId: nil))
+        controller.refreshThread()
+        try await wait("new head is visible and reviewed") { controller.canSend && controller.messages.first?.text == row.text }
+        controller.sendDraft()
+        try await wait("one reviewed request") { await client.starts.count == 1 }
+        let starts = await client.starts
+        XCTAssertEqual(starts.first?.privacyReview?.review.thread.headSequence, 1)
+        XCTAssertEqual(starts.first?.text, "Exact unsent  text\nfor a reviewed head.")
+    }
+
+    func testStopAcknowledgedWithAnOpenStreamSettlesFromSharedHead() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = makeController()
+        let chat = UUID()
+        await client.setSharedPage(thread(chat, generation: "shared", runID: nil))
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Hold this run open.", through: controller, client: client)
+        await client.setSharedPage(thread(chat, generation: "shared", runID: start.runID))
+        await client.event(start.runID, 1, .started)
+        try await wait("run visible") { controller.messages.first?.text == start.text }
+        controller.stop()
+        try await wait("acknowledged Stop ends the run without its stream") { !controller.isRunActive }
+        let stops = await client.stops
+        XCTAssertEqual(stops, [start.runID])
+        XCTAssertEqual(controller.draft, "")
+    }
+
+    private func thread(_ chat: UUID, generation: String, runID: UUID?) -> NativeAccountRavenThread {
+        .init(chatId: chat, generation: generation, messages: [], headSequence: 0, hasOlder: false,
+              hasMore: false, reset: false, activeRunId: runID)
+    }
+
     func testExplicitStaleModelNeverFallsBackToDefault() async throws {
         let client = ControlledAccountRaven([agent])
         let controller = makeController()
@@ -53,11 +262,12 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         try await wait("models available") { controller.canSend }
         controller.selectModel("explicit")
         await client.setAgents([.init(id: agent.id, name: agent.name, status: .online,
-            models: [try XCTUnwrap(agent.models.last)], defaultModelID: "default")])
+            models: [try XCTUnwrap(agent.models.last)], defaultModelID: "default",
+            localityByModelID: ["default": "local"])])
         try await wait("model disappearance") { controller.models.count == 1 }
         controller.draft = "Use the explicit selection."
         controller.sendDraft()
-        XCTAssertEqual(controller.modelSelectionLabel, "Model unavailable")
+        XCTAssertEqual(controller.modelSelectionLabel, "Review model")
         XCTAssertFalse(controller.canSend)
         XCTAssertEqual(controller.draft, "Use the explicit selection.")
         let refusedStarts = await client.starts
@@ -66,7 +276,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         controller.sendDraft()
         try await wait("explicit reset admits a request") { await client.starts.count == 1 }
         let starts = await client.starts
-        XCTAssertNil(starts.first?.modelID)
+        XCTAssertEqual(starts.first?.modelID, "default")
     }
 
     func testExpiredStartKeepsDraftAndOnlyManualRetryUsesFreshID() async throws {
@@ -75,7 +285,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         controller.bind(scope: try scope(), grantID: UUID(), client: client)
         let first = try await send("Keep this draft.", through: controller, client: client)
-        await client.event(first.runID, 1, .error("start_expired"))
+        await client.closeStream(first.runID, throwing: NativeAccountRavenError.server(status: 409, code: "start_expired"))
         try await wait("restored draft") { controller.lastStartExpiredPrompt != nil }
         XCTAssertEqual(controller.draft, "Keep this draft.")
         let originalStarts = await client.starts
@@ -95,7 +305,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
             (.error("start_expired"), "That prompt took too long to reach Raven. Send it again."),
             (.error("model_unavailable"), "The selected model is unavailable. Choose a model to send again."),
             (.error("agent_unavailable"), "This Raven node is unavailable. Check that it's linked and online."),
-            (.error("run_busy"), "Raven is already replying. Try again when the reply finishes."),
+            (.error("run_busy"), "Raven is busy with another message."),
             (.error("run_failed"), "Raven couldn't complete the model run. Try again, or pick another model."),
             (.error("run_expired"), "This Raven run expired. Send your message again."),
             (.error("reply_too_large"), "Raven's reply was too large for Cloud. Try asking for a shorter reply."),
@@ -114,7 +324,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
             await client.event(start.runID, 2, event)
             try await wait("failed run has ended") { !controller.isRunActive }
             XCTAssertEqual(controller.chatError, expected)
-            XCTAssertEqual(controller.draft, start.text, expected)
+            XCTAssertEqual(controller.draft, "", expected)
             XCTAssertEqual(controller.selectedModel?.id, "explicit", expected)
             let record = try XCTUnwrap(controller.lastFailedRun)
             XCTAssertEqual(record.runSuffix, String(start.runID.uuidString.suffix(4)))
@@ -136,7 +346,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         controller.bind(scope: identity, grantID: UUID(), client: client)
         XCTAssertNil(controller.lastFailedRun)
         let start = try await send("Synthetic private prompt", through: controller, client: client)
-        XCTAssertNil(start.modelID)
+        XCTAssertEqual(start.modelID, "default")
         controller.draft = "Newer synthetic private draft"
         await client.event(start.runID, 1, .started)
         await client.event(start.runID, 2, .reply("Synthetic private reply"))
@@ -183,7 +393,8 @@ final class NativeAccountRavenControllerTests: XCTestCase {
     func testFailedRunOmittedUntrustedCodeAndModelText() async throws {
         let modelID = "bad model with private text"
         let client = ControlledAccountRaven([.init(id: agent.id, name: agent.name, status: .online,
-            models: [.init(id: modelID, name: "Synthetic fixture model", provider: "fixture")], defaultModelID: modelID)])
+            models: [.init(id: modelID, name: "Synthetic fixture model", provider: "fixture")], defaultModelID: modelID,
+            localityByModelID: [modelID: "local"])])
         let controller = makeController()
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         controller.bind(scope: try scope(), grantID: UUID(), client: client)
@@ -195,10 +406,10 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertNil(record.modelID)
         XCTAssertFalse(record.details.contains("private text"))
         XCTAssertEqual(controller.chatError, "Raven couldn't finish the reply (code: request_failed)")
-        XCTAssertEqual(controller.draft, start.text)
+        XCTAssertEqual(controller.draft, "")
     }
 
-    func testUnknownHTTPFailureStillShowsCodeAfterResumeRetries() async throws {
+    func testCodedHTTPFailureStopsImmediatelyAndRetainsDiagnostics() async throws {
         let failure = NativeAccountRavenError.server(status: 503, code: "fixture_node_fault")
         let client = ControlledAccountRaven([agent], resumeFailure: failure)
         let controller = makeController()
@@ -206,14 +417,17 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         controller.bind(scope: try scope(), grantID: UUID(), client: client)
         let start = try await send("Synthetic prompt", through: controller, client: client)
         await client.closeStream(start.runID, throwing: failure)
-        try await wait("resume exhaustion ends the run") { !controller.isRunActive }
+        try await wait("coded refusal ends the run") { !controller.isRunActive }
         XCTAssertEqual(controller.chatError, "Raven couldn't finish the reply (code: fixture_node_fault)")
         XCTAssertEqual(controller.lastFailedRun?.httpStatus, 503)
         XCTAssertNil(controller.lastFailedRun?.lastFrameType)
         XCTAssertEqual(controller.lastFailedRun?.lastSequence, 0)
-        XCTAssertEqual(controller.draft, start.text)
+        XCTAssertEqual(controller.draft, "")
+        XCTAssertEqual(controller.recoverableDraft, start.text)
         let starts = await client.starts
         XCTAssertEqual(starts.count, 1)
+        let resumes = await client.resumes
+        XCTAssertTrue(resumes.isEmpty)
     }
 
     func testFailureCodesOmitCredentialShapedValues() {
@@ -251,7 +465,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
 
     func testStopSurvivesGrantRotationAndUsesSameRun() async throws {
         let original = ControlledAccountRaven([agent], holdStop: true)
-        let replacement = ControlledAccountRaven([agent])
+        let replacement = ControlledAccountRaven([agent], holdStop: true)
         let controller = makeController()
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         let identity = try scope()
@@ -271,7 +485,31 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         try await wait("authoritative stopped frame") { !controller.isRunActive }
         let replacementStarts = await replacement.starts
         XCTAssertTrue(replacementStarts.isEmpty)
-        XCTAssertEqual(controller.messages.last?.text, "Reply stopped.")
+        XCTAssertEqual(controller.messages.last?.text, start.text)
+    }
+
+    func testDifferentReviewSessionCannotInheritAnExistingApproval() async throws {
+        let original = ControlledAccountRaven([agent], privacyScope: "originating-session")
+        let replacement = ControlledAccountRaven([agent], privacyScope: "different-session")
+        let controller = makeController()
+        let identity = try scope()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: identity, grantID: UUID(), client: original)
+        let start = try await send("Start under the original review.", through: controller, client: original)
+        await original.event(start.runID, 1, .started)
+        await original.event(start.runID, 2, .approval(id: "original-approval", summary: "Synthetic review",
+                                                      deadline: Date().addingTimeInterval(60)))
+        try await wait("originating session sees its approval") { controller.hasPendingApproval }
+        controller.decide(approvalID: "original-approval", allow: true)
+        controller.bind(scope: identity, grantID: UUID(), client: replacement)
+        try await wait("same run resumes without approval") {
+            await replacement.resumes == [.init(runID: start.runID, after: 2)]
+        }
+        XCTAssertFalse(controller.hasPendingApproval)
+        XCTAssertEqual(controller.messages.map(\.text), [start.text])
+        controller.decide(approvalID: "original-approval", allow: true)
+        let decisions = await replacement.decisions
+        XCTAssertTrue(decisions.isEmpty)
     }
 
     func testStopBeforeDispatchNeverCreatesARun() async throws {
@@ -384,14 +622,26 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     private let holdStop: Bool
     private let failFirstStart: Bool
     private let resumeFailure: NativeAccountRavenError?
+    private var sharedPage: NativeAccountRavenThread?
+    private var stopFailures: [NativeAccountRavenError]
+    private var context = NativeAccountRavenPrivacyReview.Context(enabled: true, revision: 1)
+    private var revisionByModel: [String: String] = [:]
+    private var replayFailures: [NativeAccountRavenError] = []
+    private let privacyScope: String
+    nonisolated let supportsPrivacy: Bool
+    private static let sharedID = UUID()
 
     init(_ directory: [NativeAccountRavenAgent], decisionResult: Bool = true,
-         holdStop: Bool = false, failFirstStart: Bool = false, resumeFailure: NativeAccountRavenError? = nil) {
+         holdStop: Bool = false, failFirstStart: Bool = false, resumeFailure: NativeAccountRavenError? = nil,
+         stopFailures: [NativeAccountRavenError] = [], supportsPrivacy: Bool = true, privacyScope: String = "owner-session") {
         self.directory = directory
         self.decisionResult = decisionResult
         self.holdStop = holdStop
         self.failFirstStart = failFirstStart
         self.resumeFailure = resumeFailure
+        self.stopFailures = stopFailures
+        self.supportsPrivacy = supportsPrivacy
+        self.privacyScope = privacyScope
     }
 
     func agents() async throws -> [NativeAccountRavenAgent] {
@@ -400,6 +650,35 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     }
     func setAgents(_ agents: [NativeAccountRavenAgent]) { directory = agents }
     func revokeDirectory() { directoryRevoked = true }
+    func setSharedPage(_ value: NativeAccountRavenThread) { sharedPage = value }
+    func setPrivacyContext(enabled: Bool, revision: Int) { context = .init(enabled: enabled, revision: revision) }
+    func changeRoute(_ model: String, revision: String) { revisionByModel[model] = revision }
+    func setReplayFailures(_ failures: [NativeAccountRavenError]) { replayFailures = failures }
+
+    func privacy() async throws -> NativeAccountRavenPrivacyReview {
+        let catalog = try await agents()
+        let rows = catalog.map { agent in
+            let routes = agent.models.compactMap { model -> NativeAccountRavenPrivacyRoute? in
+                guard let token = agent.localityByModelID[model.id],
+                      let locality = NativeAccountRavenPrivacyLocality(rawValue: token) else { return nil }
+                return .init(agentID: agent.id, id: model.id, label: model.name, provider: model.provider,
+                             locality: locality, destinationId: "destination-" + model.id,
+                             routeRevision: revisionByModel[model.id] ?? "route-" + model.id)
+            }
+            return NativeAccountRavenPrivacyAgent(id: agent.id, name: agent.name, status: agent.status,
+                                                  models: routes, defaultModelId: agent.defaultModelID)
+        }
+        let page = try await thread(generation: nil, after: nil, before: nil)
+        return .init(sessionScope: privacyScope, thread: .init(chatId: page.chatId, generation: page.generation,
+                                                              headSequence: page.headSequence),
+                     context: context, agents: rows)
+    }
+
+    func thread(generation: String?, after: Int?, before: Int?) async throws -> NativeAccountRavenThread {
+        sharedPage ?? .init(chatId: Self.sharedID, generation: "original",
+                            messages: [], headSequence: 0, hasOlder: false, hasMore: false,
+                            reset: false, activeRunId: nil)
+    }
 
     func start(_ request: NativeAccountRavenStart) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         starts.append(request)
@@ -407,8 +686,9 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
         return stream(request.runID)
     }
 
-    func resume(runID: UUID, after: Int) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+    func resume(runID: UUID, after: Int, wireID: String?) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         resumes.append(.init(runID: runID, after: after))
+        if !replayFailures.isEmpty { throw replayFailures.removeFirst() }
         if let resumeFailure { throw resumeFailure }
         return stream(runID)
     }
@@ -427,13 +707,19 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
         streams.removeValue(forKey: runID)?.finish(throwing: error)
     }
 
-    func decide(runID: UUID, approvalID: String, allow: Bool) async throws -> Bool {
+    func decide(runID: UUID, approvalID: String, allow: Bool, wireID: String?) async throws -> Bool {
         decisions.append(.init(runID: runID, id: approvalID, allow: allow))
         return decisionResult
     }
 
-    func stop(runID: UUID) async throws {
+    func stop(runID: UUID, wireID: String?) async throws {
         stops.append(runID)
+        if !stopFailures.isEmpty { throw stopFailures.removeFirst() }
         if holdStop { try await Task.sleep(for: .seconds(30)) }
+        if let page = sharedPage, page.activeRunId == runID {
+            sharedPage = .init(chatId: page.chatId, generation: page.generation, messages: page.messages,
+                               headSequence: page.headSequence, hasOlder: page.hasOlder, hasMore: page.hasMore,
+                               reset: page.reset, activeRunId: nil)
+        }
     }
 }

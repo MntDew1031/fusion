@@ -104,11 +104,16 @@ final class NativeHostedSession {
             (grant?.session.expiresAt ?? .distantPast) > now()
     }
 
+    var advertisesAccountRavenPrivacy: Bool {
+        advertisesAccountRaven && handshake?.capabilities.contains("account-raven-privacy-v1") == true
+    }
+
     func accountRavenClient() -> NativeAccountRavenClient? {
         guard advertisesAccountRaven, let grant else { return nil }
         let publication = NativeMemoryVault.ImportPublication(
             lease: accountRavenLease, deadline: grant.session.expiresAt, now: now)
-        return NativeAccountRavenClient(grant: grant, publication: publication, now: now)
+        return NativeAccountRavenClient(grant: grant, publication: publication,
+                                        supportsPrivacy: advertisesAccountRavenPrivacy, now: now)
     }
 
     private func revokeAccountRavenAccess() {

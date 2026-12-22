@@ -22,19 +22,21 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "499" ]] || packaging_fail "unexpected candidate build"
-  validate_update_feed_url "$FUSION_UPDATE_FEED_URL" || \
-    packaging_fail "update feed URL must be an HTTPS Gitea release or direct manifest endpoint"
+  [[ "$FUSION_EXPECTED_BUILD" == "500" ]] || packaging_fail "unexpected candidate build"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&
      "$FUSION_GITHUB_OWNER" != *--* ]] || packaging_fail "invalid GitHub owner"
+  [[ "$FUSION_UPDATE_FEED_URL" == "https://github.com/$FUSION_GITHUB_OWNER/fusion/releases/latest/download/fusion-macos-update.json" ]] || \
+    packaging_fail "stable update feed must match the configured GitHub owner"
   FUSION_RELEASE_PROFILE="${FUSION_RELEASE_PROFILE-public}"
   case "$FUSION_RELEASE_PROFILE" in
     private) FUSION_EFFECTIVE_UPDATE_FEED_URL="$FUSION_UPDATE_FEED_URL" ;;
-    public) FUSION_EFFECTIVE_UPDATE_FEED_URL="https://github.com/$FUSION_GITHUB_OWNER/fusion/releases/latest/download/fusion-macos-update.json" ;;
+    public) FUSION_EFFECTIVE_UPDATE_FEED_URL="$FUSION_UPDATE_FEED_URL" ;;
     *) packaging_fail "release profile must be private or public" ;;
   esac
   validate_update_feed_url "$FUSION_EFFECTIVE_UPDATE_FEED_URL" || \
     packaging_fail "profile-derived update feed URL is invalid"
+
+  if declare -F packaging_freeze_extra_feeds >/dev/null; then packaging_freeze_extra_feeds; fi
 
   readonly FUSION_APP_BUNDLE_NAME FUSION_BUNDLE_IDENTIFIER FUSION_EXECUTABLE_NAME
   readonly FUSION_INSTALL_PATH FUSION_EXPECTED_VERSION FUSION_EXPECTED_BUILD
@@ -79,6 +81,7 @@ verify_packaged_update_feed_plist() {
   [[ -f "$plist" && ! -L "$plist" ]] || packaging_fail "packaged update feed plist is missing or symbolic"
   [[ "$(packaging_plist_value "$plist" FusionUpdateFeedURL)" == "$FUSION_EFFECTIVE_UPDATE_FEED_URL" ]] || \
     packaging_fail "packaged update feed URL differs from packaging contract"
+  if declare -F packaging_verify_extra_feeds >/dev/null; then packaging_verify_extra_feeds "$plist"; fi
 }
 
 stamp_update_feed_plist() {
@@ -88,6 +91,7 @@ stamp_update_feed_plist() {
     packaging_fail "update feed plist lacks the build placeholder"
   /usr/libexec/PlistBuddy -c "Set :FusionUpdateFeedURL $FUSION_EFFECTIVE_UPDATE_FEED_URL" "$plist" || \
     packaging_fail "cannot stamp update feed URL"
+  if declare -F packaging_stamp_extra_feeds >/dev/null; then packaging_stamp_extra_feeds "$plist"; fi
   verify_packaged_update_feed_plist "$plist"
 }
 
@@ -226,7 +230,7 @@ stage_updater_packaging_contract() {
   local destination="$1"
   assert_new_path "$destination"
   (set -o noclobber
-   /usr/bin/awk '!/^FUSION_UPDATE_FEED_URL=/ && !/^FUSION_GITHUB_OWNER=/' \
+   /usr/bin/awk '!/^FUSION_[A-Z_]*UPDATE_FEED_URL=/ && !/^FUSION_GITHUB_OWNER=/' \
      "$packaging_contract" > "$destination") || packaging_fail "cannot stage updater contract"
   [[ -f "$destination" && ! -L "$destination" && -s "$destination" ]] || \
     packaging_fail "staged updater contract is missing or empty"
@@ -694,3 +698,9 @@ swap_validated_directories_atomically() {
   fi
   "$helper" rename-swap-exact "$source" "$destination" "${identities[@]}"
 }
+
+# Source-only feed stamping is excluded from the installed updater payload.
+if [[ -f "$packaging_app_root/script/packaging_update_feeds.sh" &&
+      ! -L "$packaging_app_root/script/packaging_update_feeds.sh" ]]; then
+  source "$packaging_app_root/script/packaging_update_feeds.sh"
+fi

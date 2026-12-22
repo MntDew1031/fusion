@@ -166,7 +166,7 @@ struct NativeMemoryGalaxy3DLayout: Sendable {
         id.reduce(UInt64(0xcbf29ce484222325)) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
     }
 
-    #if DEBUG
+    #if DEBUG && !FUSION_RELEASE_BUILD
     static func threadedForceMatchesStackOracle(_ points: [SIMD3<Float>]) throws -> Bool {
         let tree = try Octree(points: points, indices: Array(points.indices))
         for index in points.indices {
@@ -359,7 +359,7 @@ private struct Octree {
         return result
     }
 
-    #if DEBUG
+    #if DEBUG && !FUSION_RELEASE_BUILD
     func forceWithStack(on index: Int, points: [SIMD3<Float>]) throws -> SIMD3<Float> {
         var result = SIMD3<Float>.zero
         var stack = [0]

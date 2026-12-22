@@ -176,6 +176,84 @@ final class NativeUpdateFeedTests: XCTestCase {
         }
     }
 
+    func testBetaPointerDownloadsExactVersionedPrereleaseWithExistingRedirectPolicy() async throws {
+        let bytes = Data("dmg".utf8)
+        let routes = try GitHubFixture(sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        let prerelease = routes.manifestBody.replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")
+        let betaAsset = try XCTUnwrap(URL(string: routes.dmg.absoluteString
+            .replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")))
+        let pointer = try await AdmissionLoopbackServer(body: "", redirect: routes.metadata)
+        let metadata = try await AdmissionLoopbackServer(body: prerelease)
+        let release = try await AdmissionLoopbackServer(body: "", redirect: routes.payload)
+        let asset = try await AdmissionLoopbackServer(bodyBytes: bytes)
+        let feed = try loopbackFeed([routes.beta: pointer, routes.metadata: metadata, betaAsset: release, routes.payload: asset])
+        let manifest = try await feed.manifest(at: routes.beta)
+        let github = try XCTUnwrap(NativeUpdateFeed.GitHubRelease(feedURL: routes.beta))
+        XCTAssertEqual(github.artifactTrack(for: manifest), .beta)
+        let staged = try disposablePath("beta-dmg")
+        try await feed.download(manifest, to: staged, github: github)
+        XCTAssertEqual(try Data(contentsOf: staged), bytes)
+        for server in [pointer, metadata, release, asset] {
+            XCTAssertEqual(server.requestCount, 1)
+            XCTAssertFalse(server.sawAuthorization)
+            XCTAssertFalse(server.text.lowercased().contains("\r\ncookie:"))
+        }
+    }
+
+    func testBetaPointerCanAdvanceFromPrereleaseToANewerStableAsset() async throws {
+        let earlierBeta = try GitHubFixture(build: 42)
+        let newerStable = try GitHubFixture(build: 43)
+        let betaManifest = earlierBeta.manifestBody.replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")
+        let earlier = try await AdmissionLoopbackServer(body: betaManifest)
+        let stable = try await AdmissionLoopbackServer(body: newerStable.manifestBody)
+        let github = try XCTUnwrap(NativeUpdateFeed.GitHubRelease(feedURL: earlierBeta.beta))
+        let first = try await loopbackFeed([earlierBeta.beta: earlier]).manifest(at: earlierBeta.beta)
+        let next = try await loopbackFeed([earlierBeta.beta: stable]).manifest(at: earlierBeta.beta)
+        XCTAssertEqual(github.artifactTrack(for: first), .beta)
+        XCTAssertEqual(github.artifactTrack(for: next), .stable)
+        XCTAssertTrue(next.isEligible(currentBuild: first.build,
+                                      macOSVersion: .init(majorVersion: 14, minorVersion: 0, patchVersion: 0)))
+        XCTAssertEqual(next.dmgURL, newerStable.dmg)
+    }
+
+    func testStableRejectsBetaTagAndBetaPayloadInStableManifest() async throws {
+        let routes = try GitHubFixture()
+        let betaTag = try XCTUnwrap(URL(string: routes.tagged.absoluteString
+            .replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")))
+        let betaAsset = routes.manifestBody.replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")
+        let forbidden = try await AdmissionLoopbackServer(body: betaAsset)
+        let wrongRedirect = try await AdmissionLoopbackServer(body: "", redirect: betaTag)
+        let wrongRoute = try loopbackFeed([routes.latest: wrongRedirect, betaTag: forbidden])
+        await XCTAssertThrowsErrorAsync { _ = try await wrongRoute.manifest(at: routes.latest) }
+        XCTAssertEqual(forbidden.requestCount, 0)
+
+        let taggedRedirect = try await AdmissionLoopbackServer(body: "", redirect: routes.tagged)
+        let wrongManifest = try loopbackFeed([routes.latest: taggedRedirect, routes.tagged: forbidden])
+        await XCTAssertThrowsErrorAsync { _ = try await wrongManifest.manifest(at: routes.latest) }
+        XCTAssertEqual(forbidden.requestCount, 1)
+    }
+
+    func testBetaRefusesWrongOwnerTagFilenameAndRedirectHost() async throws {
+        let routes = try GitHubFixture()
+        let betaManifest = routes.manifestBody.replacingOccurrences(of: "/download/fusion-", with: "/download/fusion-beta-")
+        for body in [
+            betaManifest.replacingOccurrences(of: "/OWNER/fusion/", with: "/OTHER/fusion/"),
+            betaManifest.replacingOccurrences(of: "fusion-beta-1.2.3-42", with: "fusion-beta-1.2.3-43"),
+            betaManifest.replacingOccurrences(of: "Fusion-1.2.3.dmg", with: "Other.dmg"),
+        ] {
+            let pointer = try await AdmissionLoopbackServer(body: body)
+            let feed = try loopbackFeed([routes.beta: pointer])
+            await XCTAssertThrowsErrorAsync { _ = try await feed.manifest(at: routes.beta) }
+            XCTAssertEqual(pointer.requestCount, 1)
+        }
+        let wrongHost = try XCTUnwrap(URL(string: "https://foreign.example.invalid/github-production-release-asset/42/meta"))
+        let outside = try await AdmissionLoopbackServer(body: betaManifest)
+        let redirected = try await AdmissionLoopbackServer(body: "", redirect: wrongHost)
+        let feed = try loopbackFeed([routes.beta: redirected, wrongHost: outside])
+        await XCTAssertThrowsErrorAsync { _ = try await feed.manifest(at: routes.beta) }
+        XCTAssertEqual(outside.requestCount, 0)
+    }
+
     func testPrivateGiteaDiscoveryNeverFollowsRedirect() async throws {
         let routes = try GitHubFixture()
         let releaseURL = try XCTUnwrap(URL(string: "https://private-gitea.example.invalid/api/v1/repos/owner/fusion/releases/latest"))
@@ -189,6 +267,7 @@ final class NativeUpdateFeedTests: XCTestCase {
 
     private struct GitHubFixture {
         let latest: URL
+        let beta: URL
         let tagged: URL
         let metadata: URL
         let dmg: URL
@@ -212,6 +291,7 @@ final class NativeUpdateFeedTests: XCTestCase {
             let base = "https://github.com/OWNER/fusion/releases"
             let release = base + "/download/fusion-\(version)-\(build)"
             latest = try XCTUnwrap(URL(string: base + "/latest/download/fusion-macos-update.json"))
+            beta = try XCTUnwrap(URL(string: base + "/download/macos-beta-latest/fusion-macos-update.json"))
             tagged = try XCTUnwrap(URL(string: release + "/fusion-macos-update.json"))
             dmg = try XCTUnwrap(URL(string: release + "/Fusion-\(version).dmg"))
             metadata = try XCTUnwrap(URL(string: "https://release-assets.githubusercontent.com/github-production-release-asset/42/meta?fixture=synthetic"))

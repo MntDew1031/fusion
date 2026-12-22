@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
 import Foundation
 import Network
 import WebKit

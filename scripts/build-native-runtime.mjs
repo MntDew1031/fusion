@@ -16,6 +16,9 @@ const result = await build({
   format: "cjs",
   target: "node22",
   sourcemap: false,
+  // Keep esbuild's module labels relative to the checkout when node_modules
+  // is a symlink to a shared dependency directory.
+  preserveSymlinks: true,
   metafile: true,
   alias: { "server-only": resolve("terminal-broker/server-only-empty.ts") },
   ...(qaOutput ? {

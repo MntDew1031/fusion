@@ -7,13 +7,13 @@ struct NativeUpdateProblemLabel: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: problem.message)
                 .accessibilityIdentifier("fusion.update.problem")
-            downloadLink
+            if let url = problem.downloadURL { downloadLink(to: url) }
         }
         .font(.callout)
     }
 
-    @ViewBuilder private var downloadLink: some View {
-        let link = Link(destination: problem.downloadURL) {
+    @ViewBuilder private func downloadLink(to url: URL) -> some View {
+        let link = Link(destination: url) {
             Text(problem.downloadTitle)
                 .underline()
                 .foregroundStyle(Color.accentColor)

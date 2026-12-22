@@ -16,7 +16,7 @@ struct WorkspaceCanvasView: View {
 
     var body: some View {
         Group {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
             if ProcessInfo.processInfo.environment["FUSION_LEGACY_PARALLEL_PANES"] == "1" {
                 if workspace.destination == .memory, let galaxy {
                     galaxy.makeView().id(galaxy.id)

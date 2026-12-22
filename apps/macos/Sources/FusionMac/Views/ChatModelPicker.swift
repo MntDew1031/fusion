@@ -26,7 +26,6 @@ struct ChatModelPicker: View {
         let chat: NativeChatModelSelectionKey
         let generation: UUID
     }
-    @State private var hovered = false
     @State private var chooserAppeared = false
     @State private var errorShakeCount = 0
     @FocusState private var triggerFocused: Bool
@@ -205,43 +204,11 @@ struct ChatModelPicker: View {
         let activityDescription = isResponding ? ", response running" : ""
         let modelDescription = "\(modelTitle), \(connectionTitle), \(routeDescription)\(presentation.destination), \(presentation.status)\(activityDescription)"
         return VStack(alignment: .leading, spacing: 2) {
-            Button { showsChooser.toggle() } label: {
-                HStack(spacing: Spectrum.Space.xs) {
-                    Text(modelTitle)
-                        .foregroundStyle(Spectrum.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if let localRouteLabel {
-                        Text(localRouteLabel)
-                            .font(.caption)
-                            .fixedSize()
-                            .foregroundStyle(Spectrum.secondary)
-                            .accessibilityIdentifier("chat.modelRoute")
-                    }
-                    if provider.isSubscription, let effort = selection.reasoningEffort(for: chatKey) {
-                        Text(effort).foregroundStyle(Spectrum.secondary).fixedSize()
-                    }
-                    Image(systemName: "chevron.down").font(.system(size: 9))
-                        .foregroundStyle(Spectrum.secondary)
-                        .rotationEffect(.degrees(showsChooser ? 180 : 0))
-                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsChooser)
-                        .accessibilityHidden(true)
-                }
-                .font(.system(size: Spectrum.TypeSize.control))
-                .padding(.horizontal, Spectrum.Space.sm)
-                .frame(maxWidth: 200)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(height: Spectrum.Metric.control)
-                .background(hovered && !disabled && selection.isLoaded ? Spectrum.composerControlHover : .clear,
-                            in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
-                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hovered)
-                .contentShape(Rectangle())
+            ChatModelPickerButton(title: modelTitle, route: localRouteLabel,
+                detail: provider.isSubscription ? selection.reasoningEffort(for: chatKey) : nil,
+                isPresented: showsChooser, isEnabled: !disabled && selection.isLoaded, focus: $triggerFocused) {
+                showsChooser.toggle()
             }
-            .buttonStyle(.plain)
-            .focused($triggerFocused)
-            .focusEffectDisabled()
-            .fusionKeyboardFocusRing(isFocused: triggerFocused, cornerRadius: Spectrum.Radius.md)
-            .onHover { hovered = $0 }
             .disabled(disabled || !selection.isLoaded)
             .accessibilityLabel("Model and connection for the next message")
             .accessibilityValue(Text(verbatim: modelDescription))
@@ -615,5 +582,59 @@ struct ChatModelPicker: View {
         }
         await selection.refreshLocalCatalog(for: captured, local: local, detailModelID: chosen,
             persistObservation: persistCatalogObservations, onlyIfUnchecked: onlyIfUnchecked)
+    }
+}
+
+
+/// The composer model selector is shared by ordinary chats and the Raven catalog.
+struct ChatModelPickerButton: View {
+    let title: String
+    var route: String?
+    var detail: String?
+    let isPresented: Bool
+    let isEnabled: Bool
+    let focus: FocusState<Bool>.Binding
+    let action: () -> Void
+
+    @Environment(\.fusionReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Spectrum.Space.xs) {
+                Text(title).foregroundStyle(Spectrum.text).lineLimit(1)
+                if let route {
+                    Text(route)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("chat.modelRoute")
+                }
+                if let detail {
+                    Text(detail).foregroundStyle(Spectrum.secondary).fixedSize()
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9))
+                    .foregroundStyle(Spectrum.secondary)
+                    .rotationEffect(.degrees(isPresented ? 180 : 0))
+                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isPresented)
+                    .accessibilityHidden(true)
+            }
+            .font(.system(size: Spectrum.TypeSize.control))
+            .padding(.horizontal, Spectrum.Space.sm)
+            .frame(maxWidth: 200)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(height: Spectrum.Metric.control)
+            .background(hovered && isEnabled ? Spectrum.composerControlHover : .clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hovered)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused(focus)
+        .focusEffectDisabled()
+        .fusionKeyboardFocusRing(isFocused: focus.wrappedValue, cornerRadius: Spectrum.Radius.md)
+        .onHover { hovered = $0 }
+        .disabled(!isEnabled)
     }
 }

@@ -333,3 +333,150 @@ private final class RavenAnchoredProtocol: URLProtocol {
         }
     }
 }
+
+extension NativeAccountRavenLoopbackTests {
+    @MainActor
+    func testOlderCloudRetainsSharedHistoryPagingAndClearWithoutUnverifiedStarts() async throws {
+        try await withSharedFixture { fixture, makeController in
+            try await fixture.control("/__fixture/reset", [:])
+            let first = makeController()
+            defer { first.bind(scope: nil, grantID: nil, client: nil) }
+            try await waitForSharedRaven("older Cloud remains readable") {
+                first.transcriptGeneration != nil && first.isPeerOnline
+            }
+            for turn in 1...7 {
+                try await fixture.control("/__fixture/turn", ["text": "From another device \(turn)", "reply": "Shared reply \(turn)"])
+            }
+            let reopened = makeController()
+            defer { reopened.bind(scope: nil, grantID: nil, client: nil) }
+            try await waitForSharedRaven("older Cloud latest page") { reopened.hasOlderMessages && reopened.messages.count == 12 }
+            reopened.loadOlderMessages()
+            try await waitForSharedRaven("older page prepended") { reopened.messages.count == 14 }
+            XCTAssertEqual(reopened.messages.first?.text, "From another device 1")
+            XCTAssertEqual(reopened.replyModelLabel(try XCTUnwrap(reopened.messages.last?.id)), "Fixture Local · Your server")
+
+            reopened.draft = "Keep the exact  unsent draft\nwhen Cloud is too old."
+            reopened.sendDraft()
+            XCTAssertFalse(reopened.canSend)
+            XCTAssertFalse(reopened.isRunActive)
+            XCTAssertEqual(reopened.draft, "Keep the exact  unsent draft\nwhen Cloud is too old.")
+            let original = try XCTUnwrap(reopened.transcriptGeneration)
+            reopened.clearConversation(generation: original)
+            try await waitForSharedRaven("shared Clear was acknowledged") {
+                reopened.transcriptGeneration != original && reopened.messages.isEmpty
+            }
+            XCTAssertEqual(reopened.draft, "Keep the exact  unsent draft\nwhen Cloud is too old.")
+            first.refreshThread()
+            try await waitForSharedRaven("other client syncs Clear") {
+                first.transcriptGeneration == reopened.transcriptGeneration && first.messages.isEmpty
+            }
+        }
+    }
+
+    @MainActor
+    func testOlderCatalogAndMissingThreadNeverAuthorizeFallback() async throws {
+        try await withSharedFixture { fixture, makeController in
+            try await fixture.control("/__fixture/reset", [:])
+            let controller = makeController()
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            try await waitForSharedRaven("older catalog visible") { controller.models.count >= 2 }
+            controller.draft = "Unsent  on an older server"
+            for model in controller.models {
+                controller.selectModel(model.id)
+                XCTAssertFalse(controller.canSend)
+                controller.sendDraft()
+                XCTAssertEqual(controller.draft, "Unsent  on an older server")
+                XCTAssertFalse(controller.isRunActive)
+            }
+            for status in [400, 404] {
+                try await fixture.control("/__fixture/old-cloud", ["enabled": true, "status": status])
+                let legacy = makeController()
+                defer { legacy.bind(scope: nil, grantID: nil, client: nil) }
+                try await waitForSharedRaven("older thread fallback keeps the surface") { legacy.showsLegacyChat }
+                legacy.draft = "Legacy draft without a disclosed destination"
+                legacy.sendDraft()
+                XCTAssertEqual(legacy.draft, "Legacy draft without a disclosed destination")
+                XCTAssertFalse(legacy.isRunActive)
+            }
+            try await fixture.control("/__fixture/old-cloud", ["enabled": false])
+        }
+    }
+
+    @MainActor
+    func testColdSharedStopUsesOriginalRunOnOlderCloud() async throws {
+        try await withSharedFixture { fixture, makeController in
+            try await fixture.control("/__fixture/reset", [:])
+            try await fixture.control("/__fixture/busy", ["text": "Other device started this reply"])
+            let controller = makeController()
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            try await waitForSharedRaven("cold client sees the active run") { controller.hasSharedRun }
+            XCTAssertFalse(controller.hasPendingApproval)
+            controller.stop()
+            try await waitForSharedRaven("Cloud confirms that the active run ended") { !controller.isRunActive }
+            XCTAssertEqual(controller.messages.map(\.text), ["Other device started this reply"])
+            XCTAssertNil(controller.chatError)
+        }
+    }
+
+    @MainActor
+    private func withSharedFixture(
+        _ work: (SharedRavenFixture, () -> NativeAccountRavenController) async throws -> Void
+    ) async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let fixturePath = environment["FUSION_ACCOUNT_RAVEN_SHARED_FIXTURE"] else {
+            throw XCTSkip("Set FUSION_ACCOUNT_RAVEN_SHARED_FIXTURE to the pinned synthetic web-r3 fixture directory")
+        }
+        let fixture = try SharedRavenFixture(path: fixturePath)
+        defer { RavenAnchoredProtocol.clear() }
+        let identity = try await fixture.control("/__fixture/session")
+        guard let bearer = identity["accessToken"] as? String,
+              let ownerID = identity["ownerId"] as? String else { throw FixtureFailure.invalid }
+        let grant = try makeGrant(origin: fixture.origin.absoluteString, bearer: bearer)
+        let scope = NativeCredentialKey(account: .init(issuer: grant.session.issuer, ownerId: ownerID), sessionId: UUID())
+        let client = NativeAccountRavenClient(grant: grant, transport: fixture.transport, streamConfiguration: fixture.configuration)
+        try await work(fixture) {
+            let controller = NativeAccountRavenController()
+            controller.bind(scope: scope, grantID: UUID(), client: client)
+            return controller
+        }
+    }
+
+    @MainActor
+    private func waitForSharedRaven(_ condition: String, until ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(12)
+        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        if !ready() {
+            XCTFail("Timed out waiting for \(condition)")
+            throw FixtureFailure.timeout
+        }
+    }
+}
+
+private struct SharedRavenFixture {
+    let origin = URL(string: "https://127.0.0.1:4412")!
+    let configuration: URLSessionConfiguration
+    let transport: CookieFreeNativeHTTPTransport
+
+    init(path: String) throws {
+        let file = URL(fileURLWithPath: path).appendingPathComponent("synthetic-cert.pem")
+        RavenAnchoredProtocol.install(origin: origin, certificate: try RavenAnchoredProtocol.certificate(at: file))
+        configuration = .ephemeral
+        configuration.protocolClasses = [RavenAnchoredProtocol.self]
+        transport = CookieFreeNativeHTTPTransport(configuration: configuration)
+    }
+
+    @discardableResult
+    func control(_ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: path, relativeTo: origin)!)
+        request.setValue("synthetic-79l-control", forHTTPHeaderField: "x-fixture-control")
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let response = try await transport.send(request, maximumResponseBytes: 65_536)
+        guard response.statusCode == 200, let value = try JSONSerialization.jsonObject(with: response.data) as? [String: Any]
+        else { throw FixtureFailure.invalid }
+        return value
+    }
+}

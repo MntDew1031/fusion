@@ -75,6 +75,7 @@ class NativeGuardRaces(unittest.TestCase):
         subprocess.run(['swiftc', '-swift-version', '5', '-D', 'FUSION_UPDATER_FIXTURES',
                         str(SCRIPT/'update_helper/GuardSupport.swift'),
                         str(SCRIPT/'update_helper/PrivateRootGuard.swift'),
+                        str(SCRIPT/'update_helper/PairedUpdateBackup.swift'),
                         str(SCRIPT/'update_helper/InstallerRetention.swift'), str(source),
                         '-o', str(cls.probe)], check=True, capture_output=True, text=True)
 

@@ -52,23 +52,15 @@ import json
 import os
 import re
 import sys
-from urllib.parse import urlsplit, urlunsplit
 
 path, version, build, feed_url, profile, owner, digest, size, minimum_macos, release_notes = sys.argv[1:]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     raise SystemExit("invalid version")
 if not re.fullmatch(r"[1-9][0-9]{0,8}", build):
     raise SystemExit("invalid build")
-feed = urlsplit(feed_url)
-if profile == "public":
-    dmg_url = f"https://github.com/{owner}/fusion/releases/download/fusion-{version}-{build}/Fusion-{version}.dmg"
-elif feed.path.endswith("/releases/latest"):
-    repository = feed.path[len("/api/v1/repos/"):-len("/releases/latest")]
-    asset_path = f"/{repository}/releases/download/fusion-{version}-{build}/Fusion-{version}.dmg"
-else:
-    asset_path = feed.path.rsplit("/", 1)[0] + f"/Fusion-{version}.dmg"
-if profile == "private":
-    dmg_url = urlunsplit((feed.scheme, feed.netloc, asset_path, "", ""))
+if profile not in ("private", "public") or feed_url != f"https://github.com/{owner}/fusion/releases/latest/download/fusion-macos-update.json":
+    raise SystemExit("feed does not match the configured GitHub owner")
+dmg_url = f"https://github.com/{owner}/fusion/releases/download/fusion-{version}-{build}/Fusion-{version}.dmg"
 if not re.fullmatch(r"[a-f0-9]{64}", digest) or not re.fullmatch(r"[1-9][0-9]{0,11}", size):
     raise SystemExit("invalid DMG metadata")
 if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", minimum_macos):

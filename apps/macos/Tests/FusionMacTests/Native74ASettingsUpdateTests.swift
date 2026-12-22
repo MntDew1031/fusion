@@ -64,6 +64,36 @@ import XCTest
         }
     }
 
+    func testUpdateProfileInLightAndDark() async throws {
+        let captures = try captureRoot()
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        for appearance: NSAppearance.Name in [.aqua, .darkAqua] {
+            let fixture = try makeFixture()
+            let dark = appearance == .darkAqua
+            var feeds: [NativeUpdateProfile: URL] = [
+                .stable: URL(string: "https://stable.example.invalid/manifest.json")!
+            ]
+            if dark {
+                feeds[.beta] = URL(string: "https://beta.example.invalid/manifest.json")
+                fixture.defaults.set("beta", forKey: "fusion.native.updates.profile")
+            }
+            let updates = fixture.controller(profileFeeds: feeds, terminate: { XCTFail("Unexpected restart") })
+            let window = try hostSettings(updates: updates, defaults: fixture.defaults,
+                appearance: appearance, height: 850)
+            defer { window.orderOut(nil); window.close() }
+            _ = try await element("fusion.update.settings.installedProfile", in: window)
+            let picker = try await element("fusion.update.settings.profile", in: window)
+            XCTAssertTrue(try enabled(picker))
+            XCTAssertEqual(updates.profile, dark ? .beta : .stable)
+            if !dark { _ = try await element("fusion.update.settings.betaUnavailable", in: window) }
+            if let captures {
+                try await capture(window, to: captures.appendingPathComponent(
+                    "settings-update-profile-\(dark ? "dark" : "light").png"), revealing: picker, scale: 1)
+            }
+        }
+    }
+
     func testRestartButtonDisablesDuringHeldDownload() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
@@ -193,7 +223,8 @@ import XCTest
         }
     }
 
-    private func capture(_ window: NSWindow, to destination: URL, revealing element: AXUIElement) async throws {
+    private func capture(_ window: NSWindow, to destination: URL, revealing element: AXUIElement,
+                         scale: CGFloat = 0.1) async throws {
         let host = try XCTUnwrap(window.contentView)
         host.layoutSubtreeIfNeeded()
         if let scroll = verticalScrollView(in: host), let document = scroll.documentView {
@@ -214,8 +245,8 @@ import XCTest
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let source = try XCTUnwrap(bitmap.cgImage)
-        let width = max(1, Int((CGFloat(source.width) * 0.1).rounded()))
-        let height = max(1, Int((CGFloat(source.height) * 0.1).rounded()))
+        let width = max(1, Int((CGFloat(source.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(source.height) * scale).rounded()))
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
             bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -243,10 +274,11 @@ private struct SettingsFixture74A {
     let defaults: UserDefaults
 
     @MainActor func controller(feed: NativeUpdateFeed = NativeUpdateFeed(), feedURL: URL? = nil,
+                               profileFeeds: [NativeUpdateProfile: URL] = [:],
                                terminate: @escaping @MainActor () -> Void) -> NativeUpdateController {
         NativeUpdateController(feed: feed, feedURL: feedURL, installedAppURL: app,
             stagingParent: root, updaterScript: script, defaults: defaults, currentBuild: 431,
-            terminate: terminate)
+            currentVersion: "1.0.0", profileFeeds: profileFeeds, terminate: terminate)
     }
 }
 

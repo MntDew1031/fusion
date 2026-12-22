@@ -1671,7 +1671,7 @@ actor NativeLocalWorkerTaskStore {
         )
     }
 
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     /// Produces the short-lived build-193 wire value so migration behavior can
     /// be regression-tested without exposing that value in release builds.
     @discardableResult

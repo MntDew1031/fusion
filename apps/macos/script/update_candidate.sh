@@ -84,6 +84,12 @@ updater_bind_native_preservation() {
   }
 }
 
+updater_verify_scoped_backup() {
+  [[ "$(/usr/bin/stat -f '%d:%i' "$1")" == "$updater_backup_identity" ]] || packaging_fail "current paired backup identity changed"
+  updater_native --guard --check-scoped --home "$HOME" --backups "$HOME/Fusion-Recovery-Backups.noindex" \
+    --build "$FUSION_EXPECTED_BUILD" --paired-backup "$1"
+}
+
 updater_target() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$2" =~ ^[1-9][0-9]{0,8}$ ]] || packaging_fail "invalid update version or build"
   FUSION_EXPECTED_VERSION="$1"
@@ -350,6 +356,7 @@ updater_relaunch() {
 updater_publish_locked() {
   local work="$1" version="$2" build="$3" backup="$4"
   local installer_expected_previous_identity="${6:-}"
+  local updater_backup_identity
   updater_attempt="${7:-${updater_attempt:-}}"
   updater_failure_reason=replacement
   updater_recovery_allowed=false
@@ -376,6 +383,7 @@ updater_publish_locked() {
   installer_after_swap() {
     # The tools stay with the old, trusted bundle across the swap.
     updater_use_bundle_tools "$installer_stage"
+    updater_with_reason profile updater_verify_scoped_backup "$backup" || packaging_fail "post-swap private-root preservation check failed"
   }
   installer_before_lock_release() {
     updater_failure_reason=profile
@@ -387,6 +395,9 @@ updater_publish_locked() {
   }
   updater_install_location
   updater_with_reason staged updater_compare_resources "$FUSION_INSTALL_PATH/Contents/Resources/Updater" "$work/Updater"
+  updater_failure_reason=profile
+  updater_backup_identity="$(/usr/bin/stat -f '%d:%i' "$backup")" || packaging_fail "current paired backup identity is unavailable"
+  updater_failure_reason=replacement
   installer_publish "$work/Fusion.app" "$installer_helper" true "$backup" equal-only
 }
 

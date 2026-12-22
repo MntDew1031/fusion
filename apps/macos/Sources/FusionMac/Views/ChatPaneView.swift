@@ -141,7 +141,7 @@ struct ChatPaneView: View {
     }
 
     private func chatContent(_ chat: NativeChatPaneStore) -> some View {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         ChatStreamingPerformance.bodyEvaluated?("pane")
         ChatStreamingPerformance.bodyEvaluated?("header")
 #endif
@@ -340,7 +340,7 @@ struct ChatPaneView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Spectrum.Space.xxl) {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
                         let _ = ChatStreamingPerformance.bodyEvaluated?("transcript")
 #endif
                         if chat.showsArchiveHistoryPaging {
@@ -849,7 +849,7 @@ struct ChatPaneView: View {
     }
 
     private func composerInput(_ chat: NativeChatPaneStore) -> some View {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         ChatStreamingPerformance.bodyEvaluated?("composer")
 #endif
         let text = draft(chat)
@@ -988,138 +988,127 @@ struct ChatPaneView: View {
         let memoryCitation = chat.memoryCitations[message.id] ?? localCitation.receipt
         let showsActions = message.role != .user || hoveredMessage == message.id ||
             focusedMessageCopy == message.id || focusedMessageActions == message.id
-        return HStack(alignment: .top, spacing: 0) {
-            if message.role == .user {
-                Spacer(minLength: 0)
-                    .containerRelativeFrame(.horizontal) { width, _ in
-                        min(Spectrum.Metric.threadWidth, max(0, width - 32)) * 0.3
-                    }
+        return ChatMessageRow(isUser: message.role == .user) {
+            if message.role == .assistant, let model = chat.answeringModel(for: message.id) {
+                Text(model)
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("chat.reply.answeringModel")
             }
-            VStack(alignment: message.role == .user ? .trailing : .leading, spacing: Spectrum.Space.sm) {
-                if message.role == .assistant, let model = chat.answeringModel(for: message.id) {
-                    Text(model)
+            if message.role == .assistant, let reasoning = message.reasoning {
+                ChatThinkingView(reasoning: reasoning, expansion: thinkingExpansion(metadata?.executionID))
+            }
+            ChatMessageContentView(source: message.content, isStreaming: false,
+                showMemoryCitations: message.role == .assistant, memoryCitation: memoryCitation,
+                verifiesPastedCitations: message.role == .user,
+                browserSources: metadata?.browserSources ?? [],
+                onOpenProjectFile: message.role == .assistant ? { reference in
+                    guard let threadID = referenceThreadID else { return }
+                    workspace.openChatFileReference(reference, chat: chat, chatPaneID: paneID,
+                        threadID: threadID, selectionGeneration: referenceGeneration)
+                } : nil, onOpenWebLink: message.role == .assistant ? { url in
+                    guard let threadID = referenceThreadID else { return }
+                    workspace.openChatWebSource(url, chat: chat, chatPaneID: paneID,
+                        threadID: threadID, selectionGeneration: referenceGeneration)
+                } : nil, prepareRun: prepareRun, run: runSnippet, reviewCode: reviewChanges)
+                .font(.system(size: proseSize))
+                .chatMessageBubble(isUser: message.role == .user)
+            if let attachments = message.localAttachments {
+                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                    ForEach(attachments.indices, id: \.self) { index in
+                        NativeSentAttachmentCard(attachment: attachments[index])
+                    }
+                }
+                .accessibilityIdentifier("chat.sentAttachments")
+            }
+            if let presentation = message.hostedPresentation {
+                if let status = presentation.status {
+                    Label(status == .failed ? "Failed" : "Incomplete", systemImage: "exclamationmark.circle")
                         .font(.caption)
-                        .foregroundStyle(Spectrum.secondary)
-                        .accessibilityIdentifier("chat.reply.answeringModel")
+                        .foregroundStyle(Spectrum.warning)
+                        .accessibilityIdentifier("chat.hostedMessageStatus")
                 }
-                if message.role == .assistant, let reasoning = message.reasoning {
-                    ChatThinkingView(reasoning: reasoning, expansion: thinkingExpansion(metadata?.executionID))
-                }
-                ChatMessageContentView(source: message.content, isStreaming: false,
-                    showMemoryCitations: message.role == .assistant, memoryCitation: memoryCitation,
-                    verifiesPastedCitations: message.role == .user,
-                    browserSources: metadata?.browserSources ?? [],
-                    onOpenProjectFile: message.role == .assistant ? { reference in
-                        guard let threadID = referenceThreadID else { return }
-                        workspace.openChatFileReference(reference, chat: chat, chatPaneID: paneID,
-                            threadID: threadID, selectionGeneration: referenceGeneration)
-                    } : nil, onOpenWebLink: message.role == .assistant ? { url in
-                        guard let threadID = referenceThreadID else { return }
-                        workspace.openChatWebSource(url, chat: chat, chatPaneID: paneID,
-                            threadID: threadID, selectionGeneration: referenceGeneration)
-                    } : nil, prepareRun: prepareRun, run: runSnippet, reviewCode: reviewChanges)
-                    .font(.system(size: proseSize))
-                    .padding(.horizontal, message.role == .user ? Spectrum.Space.lg : 0)
-                    .padding(.vertical, message.role == .user ? 10 : 0)
-                    .background(message.role == .user ? Spectrum.raised : Color.clear,
-                                in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl))
-                if let attachments = message.localAttachments {
-                    VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                if let attachments = presentation.attachments {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("On your other device", systemImage: "paperclip")
                         ForEach(attachments.indices, id: \.self) { index in
-                            NativeSentAttachmentCard(attachment: attachments[index])
+                            Text("\(attachments[index].fileName) · \(attachments[index].size) bytes")
                         }
                     }
-                    .accessibilityIdentifier("chat.sentAttachments")
-                }
-                if let presentation = message.hostedPresentation {
-                    if let status = presentation.status {
-                        Label(status == .failed ? "Failed" : "Incomplete", systemImage: "exclamationmark.circle")
-                            .font(.caption)
-                            .foregroundStyle(Spectrum.warning)
-                            .accessibilityIdentifier("chat.hostedMessageStatus")
-                    }
-                    if let attachments = presentation.attachments {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label("On your other device", systemImage: "paperclip")
-                            ForEach(attachments.indices, id: \.self) { index in
-                                Text("\(attachments[index].fileName) · \(attachments[index].size) bytes")
-                            }
-                        }
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("chat.hostedAttachments")
+                } else if presentation.attachmentDetailsUnavailable == true {
+                    Label("Attachment (details unavailable)", systemImage: "paperclip")
                         .font(.caption)
                         .foregroundStyle(Spectrum.secondary)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("chat.hostedAttachments")
-                    } else if presentation.attachmentDetailsUnavailable == true {
-                        Label("Attachment (details unavailable)", systemImage: "paperclip")
-                            .font(.caption)
-                            .foregroundStyle(Spectrum.secondary)
-                            .accessibilityIdentifier("chat.hostedAttachmentUnavailable")
-                    }
+                        .accessibilityIdentifier("chat.hostedAttachmentUnavailable")
                 }
-                if (localCitation == .removed || localCitation == .notKept), memoryCitation == nil {
-                    Text(localCitation == .notKept ? "Citation not kept" : "Source record removed")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack(spacing: Spectrum.Space.sm) {
-                    ChatCopyMessageButton(content: message.content, isIconOnly: true)
-                        .focused($focusedMessageCopy, equals: message.id)
-                    if chats.usesFolderStorage, let threadID = referenceThreadID {
-                        Button {
-                            workspace.branchFromMessage(paneID: paneID, threadID: threadID,
-                                selectionGeneration: referenceGeneration, messageID: message.id)
-                        } label: {
-                            Label("Branch from This Message", systemImage: "arrow.triangle.branch")
-                                .labelStyle(.iconOnly)
-                        }
-                        .buttonStyle(ChatAnswerActionStyle())
-                        .focusEffectDisabled()
-                        .help("Branch from this message without sending")
-                        .disabled(!workspace.canBranchFromMessage(paneID: paneID))
-                    }
-                    if message.role == .assistant, let threadID = referenceThreadID,
-                       chat.offersRetry(replyID: message.id) {
-                        Button {
-                            chat.requestRetry(replyID: message.id, threadID: threadID,
-                                generation: referenceGeneration)
-                        } label: {
-                            Label("Retry", systemImage: "arrow.clockwise")
-                                .labelStyle(.iconOnly)
-                        }
-                        .buttonStyle(ChatAnswerActionStyle())
-                        .focusEffectDisabled()
-                        .help("Retry in this chat")
-                        .disabled(workspace.isInputFrozen || !chat.canRetry(replyID: message.id))
-                    }
-                    if message.role == .user {
-                        Menu {
-                            Button(ChatBranchAccessibility.editAndBranch) {
-                                beginEdit(messageID: message.id, chat: chat)
-                            }
-                            .disabled(workspace.isInputFrozen || !chats.canMutate ||
-                                !chat.canEditAndBranch(messageID: message.id))
-                        } label: {
-                            Label(ChatBranchAccessibility.messageActions, systemImage: "ellipsis")
-                                .labelStyle(.iconOnly)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .focused($focusedMessageActions, equals: message.id)
-                        .accessibilityLabel(ChatBranchAccessibility.messageActions)
-                        .help(ChatBranchAccessibility.messageActions)
-                    } else if let metadata {
-                        ChatAssistantExecutionMetadataView(presentation: metadata, isPresented: Binding(
-                            get: { showingAnswerDetails == message.id },
-                            set: { showingAnswerDetails = $0 ? message.id : nil }
-                        ))
-                    }
-                }
-                .font(.system(size: Spectrum.TypeSize.control))
-                .foregroundStyle(Spectrum.tertiary)
-                .opacity(showsActions ? 1 : 0.01)
-                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsActions)
-                .allowsHitTesting(showsActions)
             }
+            if (localCitation == .removed || localCitation == .notKept), memoryCitation == nil {
+                Text(localCitation == .notKept ? "Citation not kept" : "Source record removed")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: Spectrum.Space.sm) {
+                ChatCopyMessageButton(content: message.content, isIconOnly: true)
+                    .focused($focusedMessageCopy, equals: message.id)
+                if chats.usesFolderStorage, let threadID = referenceThreadID {
+                    Button {
+                        workspace.branchFromMessage(paneID: paneID, threadID: threadID,
+                            selectionGeneration: referenceGeneration, messageID: message.id)
+                    } label: {
+                        Label("Branch from This Message", systemImage: "arrow.triangle.branch")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(ChatAnswerActionStyle())
+                    .focusEffectDisabled()
+                    .help("Branch from this message without sending")
+                    .disabled(!workspace.canBranchFromMessage(paneID: paneID))
+                }
+                if message.role == .assistant, let threadID = referenceThreadID,
+                   chat.offersRetry(replyID: message.id) {
+                    Button {
+                        chat.requestRetry(replyID: message.id, threadID: threadID,
+                            generation: referenceGeneration)
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(ChatAnswerActionStyle())
+                    .focusEffectDisabled()
+                    .help("Retry in this chat")
+                    .disabled(workspace.isInputFrozen || !chat.canRetry(replyID: message.id))
+                }
+                if message.role == .user {
+                    Menu {
+                        Button(ChatBranchAccessibility.editAndBranch) {
+                            beginEdit(messageID: message.id, chat: chat)
+                        }
+                        .disabled(workspace.isInputFrozen || !chats.canMutate ||
+                            !chat.canEditAndBranch(messageID: message.id))
+                    } label: {
+                        Label(ChatBranchAccessibility.messageActions, systemImage: "ellipsis")
+                            .labelStyle(.iconOnly)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .focused($focusedMessageActions, equals: message.id)
+                    .accessibilityLabel(ChatBranchAccessibility.messageActions)
+                    .help(ChatBranchAccessibility.messageActions)
+                } else if let metadata {
+                    ChatAssistantExecutionMetadataView(presentation: metadata, isPresented: Binding(
+                        get: { showingAnswerDetails == message.id },
+                        set: { showingAnswerDetails = $0 ? message.id : nil }
+                    ))
+                }
+            }
+            .font(.system(size: Spectrum.TypeSize.control))
+            .foregroundStyle(Spectrum.tertiary)
+            .opacity(showsActions ? 1 : 0.01)
+            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: showsActions)
+            .allowsHitTesting(showsActions)
         }
         .fusionMessageArrival(shouldAnimate: hasRecordedBaseline && baselineThreadID == chat.selectedThreadID && !baselineMessageIDs.contains(message.id))
         .onHover { isHovered in
@@ -1944,6 +1933,34 @@ private struct NativeSentAttachmentCard: View {
         .frame(maxWidth: 460, alignment: .leading)
         .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md))
         .accessibilityIdentifier("chat.sentAttachmentCard")
+    }
+}
+
+struct ChatMessageRow<Content: View>: View {
+    let isUser: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            if isUser {
+                Spacer(minLength: 0)
+                    .containerRelativeFrame(.horizontal) { width, _ in
+                        min(Spectrum.Metric.threadWidth, max(0, width - 32)) * 0.3
+                    }
+            }
+            VStack(alignment: isUser ? .trailing : .leading, spacing: Spectrum.Space.sm) {
+                content
+            }
+        }
+    }
+}
+
+extension View {
+    func chatMessageBubble(isUser: Bool) -> some View {
+        padding(.horizontal, isUser ? Spectrum.Space.lg : 0)
+            .padding(.vertical, isUser ? 10 : 0)
+            .background(isUser ? Spectrum.raised : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl))
     }
 }
 

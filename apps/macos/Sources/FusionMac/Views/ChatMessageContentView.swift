@@ -106,7 +106,7 @@ struct ChatMessageContentView: View {
     var permitsCodeActions: Bool { !isStreaming }
 
     var body: some View {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         ChatStreamingPerformance.bodyEvaluated?(isStreaming ? "streaming" : "finished")
 #endif
         if isStreaming { return ChatStreamingPerformance.interval("Streaming message body") { content } }

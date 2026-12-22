@@ -70,6 +70,28 @@ class PairedBackupTests(unittest.TestCase):
         with ExitStack() as released:
             backup.acquire_locks(paths, released)
 
+    def test_first_backup_creates_private_recovery_root(self):
+        recovery = self.home/'Fusion-Recovery-Backups.noindex'
+        recovery.rmdir()
+        roots, absent, paths = backup.preservation_scope(self.home)
+        with ExitStack() as held:
+            descriptors = backup.acquire_locks(paths, held)
+            result = backup.create_backup(self.home, self.app, '400', roots, absent, len(descriptors))
+        self.assertEqual(result.parent, recovery)
+        self.assertEqual(recovery.stat().st_mode & 0o777, 0o700)
+
+    def test_unsafe_existing_recovery_root_refused(self):
+        recovery = self.home/'Fusion-Recovery-Backups.noindex'
+        recovery.rmdir()
+        outside = self.home/'outside'
+        outside.mkdir()
+        recovery.symlink_to(outside, target_is_directory=True)
+        roots, absent, paths = backup.preservation_scope(self.home)
+        with ExitStack() as held:
+            descriptors = backup.acquire_locks(paths, held)
+            with self.assertRaises(OSError):
+                backup.create_backup(self.home, self.app, '400', roots, absent, len(descriptors))
+
     def test_inherited_profile_locks_are_closed_before_relaunch(self):
         scripts = Path(__file__).resolve().parent
         probe = r"""

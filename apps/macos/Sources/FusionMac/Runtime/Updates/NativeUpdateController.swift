@@ -68,18 +68,31 @@ final class NativeUpdateController {
     private static let retryCheckKey = "fusion.native.updates.retryPending"
     private static let retryAfterKey = "fusion.native.updates.retryAfter"
     private static let failureCountKey = "fusion.native.updates.failureCount"
+    private static let profileKey = "fusion.native.updates.profile"
+    private static let betaConfirmationKey = "fusion.native.updates.confirmedBeta"
+
     static func productionFeedURL(in bundle: Bundle = .main) -> URL? {
-        guard let raw = bundle.object(forInfoDictionaryKey: "FusionUpdateFeedURL") as? String,
-              raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              !raw.contains("%"), !raw.contains("/./"), !raw.contains("/../"),
-              let url = URL(string: raw), url.scheme == "https",
-              let host = url.host,
-              host.range(of: #"\A[A-Za-z0-9.-]+\z"#, options: .regularExpression) != nil,
-              url.port != 0, url.query == nil, NativeUpdateFeed.isAllowedURL(url),
-              Self.isGiteaDiscoveryURL(url) ||
-              url.path.range(of: #"\A/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.json\z"#,
-                             options: .regularExpression) != nil else { return nil }
+        productionFeedURL(for: .stable, in: bundle)
+    }
+
+    static func productionFeedURL(for profile: NativeUpdateProfile, in bundle: Bundle = .main) -> URL? {
+        let owner = bundle.object(forInfoDictionaryKey: "FusionUpdateGitHubOwner") ??
+            NativeUpdateFeed.GitHubRelease.publicRelease.owner
+        guard let expectedOwner = owner as? String, let key = profile.bundledFeedKey,
+              let raw = bundle.object(forInfoDictionaryKey: key) as? String,
+              let url = URL(string: raw), url.absoluteString == raw,
+              let release = NativeUpdateFeed.GitHubRelease(feedURL: url),
+              release.owner == expectedOwner,
+              release.track == (profile == .beta ? .beta : .stable) else { return nil }
         return url
+    }
+
+    static func productionFeedURLs(in bundle: Bundle, profileDirectory: URL) -> [NativeUpdateProfile: URL] {
+        var urls = Dictionary(uniqueKeysWithValues: NativeUpdateProfile.allCases.compactMap { profile in
+            productionFeedURL(for: profile, in: bundle).map { (profile, $0) }
+        })
+        urls[.developer] = NativeDeveloperUpdateProfile.feedURL(profileDirectory: profileDirectory)
+        return urls
     }
 
     private static func isGiteaDiscoveryURL(_ url: URL) -> Bool {
@@ -102,6 +115,23 @@ final class NativeUpdateController {
             }
         }
     }
+
+    private(set) var profile: NativeUpdateProfile
+    var profileTitle: String {
+        profile == .developer && !isProfileAvailable(.developer) ? "Unavailable" : profile.title
+    }
+    var profileSummary: String {
+        profile == .developer && !isProfileAvailable(.developer)
+            ? "The saved update profile needs its private file. Choose another profile or add the file and reopen Fusion."
+            : profile.summary
+    }
+    var offeredProfiles: [NativeUpdateProfile] {
+        NativeUpdateProfile.allCases.filter { $0 != .developer || isProfileAvailable($0) }
+    }
+    var canSwitchProfiles: Bool { !isRestartPending && !didStartHandoff }
+    var needsBetaConfirmation: Bool { !defaults.bool(forKey: Self.betaConfirmationKey) }
+
+    func isProfileAvailable(_ profile: NativeUpdateProfile) -> Bool { feedURLs[profile] != nil }
 
     private(set) var checkProgress: CheckProgress?
     var isChecking: Bool { checkProgress != nil }
@@ -128,20 +158,21 @@ final class NativeUpdateController {
             scheduleAutomaticCheck()
         }
     }
-    var installedVersion: String {
-        "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown") (\(currentBuild))"
-    }
+    var installedVersion: String { "\(currentVersion ?? "Unknown") (\(currentBuild))" }
 
     @ObservationIgnored private let clock: NativeUpdateClock
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let feed: NativeUpdateFeed
-    @ObservationIgnored private let feedURL: URL?
+    @ObservationIgnored private let feedURLs: [NativeUpdateProfile: URL]
+    @ObservationIgnored private var checkTask: Task<Void, Never>?
+    @ObservationIgnored private var checkID: UUID?
     @ObservationIgnored private let enforcesDirectFeedBinding: Bool
     @ObservationIgnored private let installedAppURL: URL
     @ObservationIgnored private let stagingParent: URL?
     @ObservationIgnored private let updaterScript: URL?
     @ObservationIgnored private let resultProfile: URL?
     @ObservationIgnored private let currentBuild: Int
+    @ObservationIgnored private let currentVersion: String?
     @ObservationIgnored private let terminate: @MainActor () -> Void
     @ObservationIgnored private var staged: Staged?
     @ObservationIgnored private var downloadTask: Task<Void, Error>?
@@ -160,13 +191,18 @@ final class NativeUpdateController {
         return installedUpdateNotice
     }
 
+    func dismissStatus() { status = nil }
+    func dismissAvailableUpdate() { availablePresentation = nil }
+
     func dismissUpdateProblem() {
         if restartFailure != nil { restartFailure = nil }
         else { manualInstall = nil }
     }
 
     private func consumeRestartTarget(profile: URL?, version: String?) {
-        switch NativeUpdateRestartResult.consume(defaults: defaults, profile: profile, version: version, build: currentBuild) {
+        let github = githubRelease(for: .stable) ?? githubRelease(for: .beta) ?? .publicRelease
+        switch NativeUpdateRestartResult.consume(defaults: defaults, profile: profile, version: version,
+                                                 build: currentBuild, github: github) {
         case .installed(let version, let build): installedUpdateNotice = "Updated to \(version) (\(build))"
         case .failed(let problem): restartFailure = problem
         case nil: break
@@ -178,8 +214,8 @@ final class NativeUpdateController {
         self.defaults = defaults
         clock = NativeUpdateClock()
         currentBuild = Self.bundleBuild
+        currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         checksAutomatically = defaults.object(forKey: Self.automaticKey) as? Bool ?? true
-        lastCheck = defaults.object(forKey: Self.lastCheckKey) as? Date
         feed = NativeUpdateFeed()
         let packagedScript = Bundle.main.resourceURL?.appendingPathComponent("Updater/script/update_candidate.sh")
 #if FUSION_RELEASE_BUILD || FUSION_QA_DEVICE_LINK
@@ -201,23 +237,30 @@ final class NativeUpdateController {
             && (qaRootAttributes?[.ownerAccountID] as? NSNumber)?.intValue == Int(getuid())
             && qaApp?.path.hasPrefix((qaRoot?.path ?? "") + "/") == true
             && qaScript?.path.hasPrefix((qaRoot?.path ?? "") + "/") == true
-        feedURL = isolated ? qaValue("FUSION_UPDATE_QA_FEED_URL").flatMap(URL.init(string:)) : nil
+        if isolated, let url = qaValue("FUSION_UPDATE_QA_FEED_URL").flatMap(URL.init(string:)) {
+            feedURLs = [.stable: url]
+        } else {
+            feedURLs = [:]
+        }
         enforcesDirectFeedBinding = false
         installedAppURL = isolated ? qaApp! : Bundle.main.bundleURL
         stagingParent = isolated ? qaRoot : temp
         updaterScript = isolated ? qaScript : selectedScript
         resultProfile = isolated ? qaRoot?.appendingPathComponent("home").appendingPathComponent(profilePath) : nil
 #else
-        feedURL = Self.productionFeedURL()
+        let localProfile = URL(filePath: NSHomeDirectory()).appendingPathComponent(profilePath)
+        feedURLs = Self.productionFeedURLs(in: .main, profileDirectory: localProfile)
         enforcesDirectFeedBinding = true
         installedAppURL = Bundle.main.bundleURL
         stagingParent = temp
         updaterScript = selectedScript
-        resultProfile = URL(filePath: NSHomeDirectory()).appendingPathComponent(profilePath)
+        resultProfile = localProfile
 #endif
+        let selectedProfile = Self.savedProfile(in: defaults)
+        profile = selectedProfile
+        lastCheck = defaults.object(forKey: selectedProfile.preferenceKey(Self.lastCheckKey)) as? Date
         terminate = { NSApp.terminate(nil) }
-        consumeRestartTarget(profile: resultProfile,
-            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+        consumeRestartTarget(profile: resultProfile, version: currentVersion)
     }
 
 #if DEBUG && !FUSION_RELEASE_BUILD
@@ -225,10 +268,14 @@ final class NativeUpdateController {
          updaterScript: URL?, defaults: UserDefaults, currentBuild: Int? = nil,
          clock: NativeUpdateClock? = nil, enforcesDirectFeedBinding: Bool = false,
          resultProfile: URL? = nil, currentVersion: String? = nil,
+         profileFeeds: [NativeUpdateProfile: URL] = [:],
          terminate: @escaping @MainActor () -> Void) {
         self.clock = clock ?? NativeUpdateClock()
         self.feed = feed
-        self.feedURL = feedURL
+        feedURLs = profileFeeds.merging(feedURL.map { [.stable: $0] } ?? [:]) { _, stable in stable }
+        let selectedProfile = Self.savedProfile(in: defaults)
+        profile = selectedProfile
+        lastCheck = defaults.object(forKey: selectedProfile.preferenceKey(Self.lastCheckKey)) as? Date
         self.enforcesDirectFeedBinding = enforcesDirectFeedBinding
         self.installedAppURL = installedAppURL
         self.stagingParent = stagingParent
@@ -236,9 +283,9 @@ final class NativeUpdateController {
         self.resultProfile = resultProfile
         self.defaults = defaults
         self.currentBuild = currentBuild ?? Self.bundleBuild
+        self.currentVersion = currentVersion
         self.terminate = terminate
         checksAutomatically = defaults.object(forKey: Self.automaticKey) as? Bool ?? true
-        lastCheck = defaults.object(forKey: Self.lastCheckKey) as? Date
         consumeRestartTarget(profile: resultProfile, version: currentVersion)
     }
 
@@ -248,6 +295,40 @@ final class NativeUpdateController {
         releaseNotes = manifest.releaseNotes
     }
 #endif
+
+    private static func savedProfile(in defaults: UserDefaults) -> NativeUpdateProfile {
+        (defaults.object(forKey: profileKey) as? String).flatMap(NativeUpdateProfile.init(rawValue:)) ?? .stable
+    }
+
+    func selectProfile(_ next: NativeUpdateProfile, confirmingBeta: Bool = false) async {
+        guard canSwitchProfiles, next != profile, isProfileAvailable(next) else { return }
+        if next == .beta && needsBetaConfirmation {
+            guard confirmingBeta else { return }
+            defaults.set(true, forKey: Self.betaConfirmationKey)
+        }
+
+        // Invalidate ownership before cancellation. The superseded task still owns
+        // its temporary files until its download or verifier has finished unwinding.
+        checkID = nil
+        checkTask?.cancel()
+        checkTask = nil
+        downloadTask?.cancel()
+        downloadTask = nil
+        checkProgress = nil
+        downloadProgress = nil
+        clearStaged()
+        availablePresentation = nil
+        manualInstall = nil
+        restartFailure = nil
+        status = nil
+
+        profile = next
+        defaults.set(next.rawValue, forKey: Self.profileKey)
+        lastCheck = defaults.object(forKey: next.preferenceKey(Self.lastCheckKey)) as? Date
+        await checkNow()
+    }
+
+    private func preferenceKey(_ key: String) -> String { profile.preferenceKey(key) }
 
     /// Once per application lifetime, even when multiple windows attach their tasks.
     /// Relaunch is a fresh check, but never bypasses a persisted outage deadline.
@@ -260,7 +341,7 @@ final class NativeUpdateController {
         scheduleAutomaticCheck()
     }
 
-    private var retryAfter: Date? { defaults.object(forKey: Self.retryAfterKey) as? Date }
+    private var retryAfter: Date? { defaults.object(forKey: preferenceKey(Self.retryAfterKey)) as? Date }
 
     private func cancelAutomaticTimer() {
         automaticTimerID = nil
@@ -276,7 +357,7 @@ final class NativeUpdateController {
         let deadline: Date
         if let retryAfter {
             deadline = retryAfter
-        } else if defaults.bool(forKey: Self.retryCheckKey) {
+        } else if defaults.bool(forKey: preferenceKey(Self.retryCheckKey)) {
             deadline = clock.now() // A legacy or interrupted check has no completed-failure deadline.
         } else {
             deadline = lastCheck?.addingTimeInterval(clock.interval) ?? clock.now()
@@ -293,7 +374,10 @@ final class NativeUpdateController {
         }
     }
 
-    deinit { automaticTask?.cancel() }
+    deinit {
+        automaticTask?.cancel()
+        checkTask?.cancel()
+    }
 
     func checkIfDue() async {
         guard checksAutomatically, !isChecking, !isRestartPending else { return }
@@ -302,27 +386,53 @@ final class NativeUpdateController {
             guard now >= retryAfter else { return }
         } else {
             let due = lastCheck.map { now.timeIntervalSince($0) >= clock.interval } ?? true
-            guard due || defaults.bool(forKey: Self.retryCheckKey) else { return }
+            guard due || defaults.bool(forKey: preferenceKey(Self.retryCheckKey)) else { return }
         }
         await checkNow()
     }
 
     func checkNow() async {
-        guard !isChecking, !isRestartPending else { return }
+        guard !isChecking, !isRestartPending, !Task.isCancelled else { return }
         didAttemptCheck = true
         cancelAutomaticTimer()
+        let id = UUID()
+        checkID = id
         checkProgress = .checking
+        let task = Task { await runCheck(id: id) }
+        checkTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func requireCurrentCheck(_ id: UUID) throws {
+        guard checkID == id else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
+    private func runCheck(id: UUID) async {
+        guard checkID == id else { return }
         var succeeded = false
         defer {
-            checkProgress = nil
-            if !succeeded { recordFailedCheck() }
-            scheduleAutomaticCheck()
+            if checkID == id {
+                checkID = nil
+                checkTask = nil
+                checkProgress = nil
+                if !succeeded { recordFailedCheck() }
+                scheduleAutomaticCheck()
+            }
         }
         status = nil
         availablePresentation = nil
-        defaults.set(true, forKey: Self.retryCheckKey)
-        guard let feedURL else {
-            status = "Updates are not available yet."
+        defaults.set(true, forKey: preferenceKey(Self.retryCheckKey))
+        guard let feedURL = feedURLs[profile] else {
+            status = switch profile {
+            case .stable: "Updates are not available yet."
+            case .beta: "Beta updates are unavailable in this build."
+            case .developer: "The saved update profile is unavailable."
+            }
             return
         }
         do {
@@ -331,7 +441,7 @@ final class NativeUpdateController {
             } else {
                 try await feed.manifest(at: feedURL)
             }
-            try Task.checkCancellation()
+            try requireCurrentCheck(id)
             if enforcesDirectFeedBinding && !Self.isGiteaDiscoveryURL(feedURL) &&
                 NativeUpdateFeed.GitHubRelease(feedURL: feedURL) == nil {
                 guard manifest.dmgURL == Self.directDMGURL(for: manifest, feedURL: feedURL) else {
@@ -342,7 +452,13 @@ final class NativeUpdateController {
                 macOSVersion: ProcessInfo.processInfo.operatingSystemVersion) else {
                 clearStaged()
                 manualInstall = nil
-                status = "Fusion is up to date."
+                if manifest.build < currentBuild {
+                    status = "You’re on a newer version than \(profile.title). You’ll get the next \(profile.title) release after this one."
+                } else if manifest.build == currentBuild {
+                    status = "Fusion is up to date."
+                } else {
+                    status = "This update requires a newer version of macOS."
+                }
                 succeeded = true
                 recordSuccessfulCheck()
                 return
@@ -375,11 +491,11 @@ final class NativeUpdateController {
                     attributes: [.posixPermissions: 0o700])
                 created = true
                 checkProgress = .downloading
-                try await download(manifest, to: workDir.appendingPathComponent("update.dmg"))
-                try Task.checkCancellation()
+                try await download(manifest, to: workDir.appendingPathComponent("update.dmg"), from: feedURL, check: id)
+                try requireCurrentCheck(id)
                 checkProgress = .verifying
                 try await Self.verify(script: updaterScript, workDir: workDir, manifest: manifest)
-                try Task.checkCancellation()
+                try requireCurrentCheck(id)
                 if let issue = restartPreflightIssue {
                     Self.discard(workDir)
                     requireManualInstall(for: manifest, because: issue)
@@ -397,6 +513,7 @@ final class NativeUpdateController {
                 if let prior { Self.discard(prior.workDir) }
             } catch {
                 if created, error as? UpdateError != .mountedStage { Self.discard(workDir) }
+                try requireCurrentCheck(id)
                 if error as? UpdateError == .verificationFailed {
                     if let issue = restartPreflightIssue { requireManualInstall(for: manifest, because: issue) }
                     else { offerDownload(for: manifest, message: "Fusion couldn't verify the update.") }
@@ -405,7 +522,7 @@ final class NativeUpdateController {
                 throw error
             }
         } catch {
-            guard !Task.isCancelled else { return }
+            guard checkID == id, !Task.isCancelled else { return }
             if error is CancellationError {
                 status = "Download cancelled."
                 return
@@ -433,17 +550,23 @@ final class NativeUpdateController {
         downloadTask?.cancel()
     }
 
-    private func download(_ manifest: NativeUpdateManifest, to destination: URL) async throws {
+    private func download(_ manifest: NativeUpdateManifest, to destination: URL, from feedURL: URL,
+                          check id: UUID) async throws {
         downloadProgress = .init(receivedBytes: 0, totalBytes: manifest.dmgSize)
         let publishProgress: @Sendable (Int64) async -> Void = { [weak self] received in
-            await self?.noteDownloadProgress(received, total: manifest.dmgSize)
+            await self?.noteDownloadProgress(received, total: manifest.dmgSize, check: id)
         }
-        let github = feedURL.flatMap(NativeUpdateFeed.GitHubRelease.init(feedURL:))
+        let github = NativeUpdateFeed.GitHubRelease(feedURL: feedURL)
         let task = Task { [feed] in
             try await feed.download(manifest, to: destination, github: github, progress: publishProgress)
         }
         downloadTask = task
-        defer { downloadTask = nil; downloadProgress = nil }
+        defer {
+            if checkID == id {
+                downloadTask = nil
+                downloadProgress = nil
+            }
+        }
         do {
             try await withTaskCancellationHandler {
                 try await task.value
@@ -457,26 +580,27 @@ final class NativeUpdateController {
         if task.isCancelled { throw CancellationError() }
     }
 
-    private func noteDownloadProgress(_ received: Int64, total: Int64) {
+    private func noteDownloadProgress(_ received: Int64, total: Int64, check id: UUID) {
+        guard checkID == id, checkProgress == .downloading else { return }
         downloadProgress = .init(receivedBytes: received, totalBytes: total)
     }
 
     private func recordSuccessfulCheck() {
         let completedAt = clock.now()
         lastCheck = completedAt
-        defaults.set(completedAt, forKey: Self.lastCheckKey)
-        defaults.removeObject(forKey: Self.retryCheckKey)
-        defaults.removeObject(forKey: Self.retryAfterKey)
-        defaults.removeObject(forKey: Self.failureCountKey)
+        defaults.set(completedAt, forKey: preferenceKey(Self.lastCheckKey))
+        defaults.removeObject(forKey: preferenceKey(Self.retryCheckKey))
+        defaults.removeObject(forKey: preferenceKey(Self.retryAfterKey))
+        defaults.removeObject(forKey: preferenceKey(Self.failureCountKey))
     }
 
     private func recordFailedCheck() {
         // Persist across relaunch/toggles; saturate before incrementing to avoid overflow.
-        let failures = min(3, max(0, defaults.integer(forKey: Self.failureCountKey))) + 1
+        let failures = min(3, max(0, defaults.integer(forKey: preferenceKey(Self.failureCountKey)))) + 1
         let multiplier: Double = [1, 2, 4, 6][failures - 1]
-        defaults.set(failures, forKey: Self.failureCountKey)
+        defaults.set(failures, forKey: preferenceKey(Self.failureCountKey))
         // Outage backoff remains hourly, independent of the successful-check cadence.
-        defaults.set(clock.now().addingTimeInterval(3_600 * multiplier), forKey: Self.retryAfterKey)
+        defaults.set(clock.now().addingTimeInterval(3_600 * multiplier), forKey: preferenceKey(Self.retryAfterKey))
     }
 
     func restartToUpdate() {
@@ -512,7 +636,8 @@ final class NativeUpdateController {
             process.environment = Self.updaterEnvironment
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
-            defaults.set(["version": staged.manifest.version, "build": staged.manifest.build, "attempt": attempt],
+            defaults.set(["version": staged.manifest.version, "build": staged.manifest.build, "attempt": attempt,
+                          "downloadTrack": githubDownloadTrack(for: staged.manifest)?.rawValue ?? NativeUpdateProfile.developer.rawValue],
                          forKey: NativeUpdateRestartResult.targetKey)
             guard defaults.synchronize() else { throw UpdateError.stagingUnavailable }
             try process.run()
@@ -547,7 +672,22 @@ final class NativeUpdateController {
         clearStaged()
         status = nil
         availablePresentation = NativeUpdateAvailablePresentation(manifest)
-        manualInstall = NativeUpdateProblem(message, version: manifest.version, build: manifest.build)
+        manualInstall = NativeUpdateProblem(message, version: manifest.version, build: manifest.build,
+                                            downloadTrack: githubDownloadTrack(for: manifest),
+                                            github: githubRelease(for: profile) ?? .publicRelease)
+    }
+
+    private func githubRelease(for profile: NativeUpdateProfile) -> NativeUpdateFeed.GitHubRelease? {
+        feedURLs[profile].flatMap(NativeUpdateFeed.GitHubRelease.init(feedURL:))
+    }
+
+    private func githubDownloadTrack(for manifest: NativeUpdateManifest) -> NativeUpdateFeed.GitHubRelease.Track? {
+        guard profile != .developer else { return nil }
+        if let source = githubRelease(for: profile) {
+            return source.artifactTrack(for: manifest)
+        }
+        // The existing isolated QA and test flows use synthetic non-GitHub URLs.
+        return profile == .stable ? .stable : nil
     }
 
     private func clearStaged() {

@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
 import AppKit
 import SwiftUI
 

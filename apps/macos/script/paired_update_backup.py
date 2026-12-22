@@ -206,6 +206,13 @@ def acquire_locks(paths, held):
 
 def create_backup(home, installed, build, roots, absent, lock_count):
     backups = home/'Fusion-Recovery-Backups.noindex'
+    with directory_descriptor(home) as home_directory:
+        require_owned(os.fstat(home_directory), directory=True)
+        try:
+            os.mkdir(backups.name, mode=0o700, dir_fd=home_directory)
+            os.fsync(home_directory)
+        except FileExistsError:
+            pass
     with directory_descriptor(backups) as directory:
         require_owned(os.fstat(directory), directory=True, private=True)
         name = f'scoped-preinstall-{build}-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -239,7 +246,7 @@ def create_backup(home, installed, build, roots, absent, lock_count):
                    privateEntryCount=count, privateRootsAbsent=absent,
                    privateValidation='scoped opaque copies and metadata inventory', locksHeld=lock_count,
                    excludedProtectedRoots=['subscriptions', 'account metadata'],
-                   separateGuardBaseline='most recent earlier full paired backup',
+                   separateGuardBaseline='earlier full paired backup when present',
                    opaquePreferenceBackup=True, preferenceValuesParsed=False)
     if active_identity is not None:
         receipt['chatV2SourceInode'] = active_identity[1]

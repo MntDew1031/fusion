@@ -23,7 +23,7 @@ actor NativeChatGPTAccountSession {
     enum Opening: Sendable, Equatable { case newRegistration, restore, reauthorize }
     private enum Persistence: Sendable {
         case protected(UUID, String, NativeChatGPTCredentialVault)
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         case fixture(@Sendable (NativeChatGPTCredentials?) throws -> Void)
         #endif
     }
@@ -97,7 +97,7 @@ actor NativeChatGPTAccountSession {
         }
     }
 
-    #if DEBUG
+    #if DEBUG && !FUSION_RELEASE_BUILD
     /// Legacy protocol fixtures only. Production owners must use the protected initializer above.
     init(fixtureClient client: NativeChatGPTProtocolClient, catalog: NativeChatGPTCatalogClient,
          persist: @escaping @Sendable (NativeChatGPTCredentials?) throws -> Void,
@@ -418,7 +418,7 @@ actor NativeChatGPTAccountSession {
             try checkCurrentOwner()
             journal = value
             unpersistedReplacement = false
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         case .fixture: break
         #endif
         }
@@ -437,7 +437,7 @@ actor NativeChatGPTAccountSession {
             try checkCurrentOwner()
             journal = value
             if phase == .revocationPending { unpersistedReplacement = false }
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         case .fixture: break
         #endif
         }
@@ -453,7 +453,7 @@ actor NativeChatGPTAccountSession {
             try checkCurrentOwner()
             journal = value; epoch = value.epoch
             unpersistedReplacement = false
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         case let .fixture(persist): try persist(credentials); epoch = UUID(); unpersistedReplacement = false
         #endif
         }
@@ -466,7 +466,7 @@ actor NativeChatGPTAccountSession {
             try vault.remove(registrationID: registrationID, expectedHostID: hostID, expectedIdentity: journal?.identity)
             try checkCurrentOwner()
             journal = nil
-        #if DEBUG
+        #if DEBUG && !FUSION_RELEASE_BUILD
         case let .fixture(persist): try persist(nil)
         #endif
         }

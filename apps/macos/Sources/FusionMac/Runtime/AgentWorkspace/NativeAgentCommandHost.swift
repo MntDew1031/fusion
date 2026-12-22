@@ -117,7 +117,7 @@ actor NativeAgentCommandHost {
     private let expectedRootIdentity: ProjectFileIdentity?
     private var pending: NativeAgentPreparedCommand?
     private var running: NativeAgentCommandCancellation?
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     private var settlementTestControl: NativeAgentCommandSettlementTestControl?
 
     /// Delays only publication of real worker settlement; never replaces launch
@@ -317,7 +317,7 @@ actor NativeAgentCommandHost {
         }
         pending = nil // A review is consumed before launch, including launch failure.
         let cancellation = NativeAgentCommandCancellation()
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         cancellation.settlementTestControl = settlementTestControl
 #endif
         running = cancellation
@@ -419,12 +419,12 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
     private var settlement: Bool?
     private var unsettledGitStage: NativeAgentGitInitStaging?
     private var waiters: [CheckedContinuation<Bool, Never>] = []
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
     fileprivate var settlementTestControl: NativeAgentCommandSettlementTestControl?
 #endif
     func cancel() {
         lock.withLock { cancelled = true }
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         settlementTestControl?.recordCancellation()
 #endif
     }
@@ -437,7 +437,7 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
     }
 
     func markSettled(_ confirmed: Bool) {
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
         if let settlementTestControl {
             settlementTestControl.receiveNativeSettlement(confirmed) { [self] value in publishSettlement(value) }
             return
@@ -465,7 +465,7 @@ final class NativeAgentCommandCancellation: @unchecked Sendable, NativeAgentComm
     }
 }
 
-#if DEBUG
+#if DEBUG && !FUSION_RELEASE_BUILD
 /// Deterministic failure/delay injection after the real worker has settled.
 /// There is no API for manufacturing confirmation before that native evidence.
 final class NativeAgentCommandSettlementTestControl: @unchecked Sendable {

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import FusionCore
+import Observation
 import XCTest
 @testable import FusionMac
 
@@ -1057,18 +1058,103 @@ final class NativeChatPaneStoreTests: XCTestCase {
     }
 
     func testCancelStopsOnlyCurrentPaneRequestAndAllowsRetry() async throws {
-        let runtime = NativeChatRuntimeStub()
+        let beforeRecord = expectation(description: "Cancel entered the stub before recording its request ID")
+        let afterRecord = expectation(description: "Cancel recorded its request ID and is still held")
+        let before = ChatPaneAsyncGate(entry: beforeRecord)
+        let after = ChatPaneAsyncGate(entry: afterRecord)
+        let arrivals = ["original", "other pane", "retry"].map { expectation(description: "Stub received the \($0) request") }
+        let runtime = NativeChatRuntimeStub(beforeCancellationRecord: before, cancellationGate: after,
+                                           requestArrivals: arrivals)
         let store = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: .developerDefault)
-        store.draft = "cancel me"; XCTAssertTrue(store.send())
-        let request = try await runtime.nextRequest()
+        let other = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: .developerDefault)
+        addTeardownBlock {
+            await before.release()
+            await after.release()
+            await store.retire().value
+            await other.retire().value
+        }
+
+        func receiveRequest(at index: Int) async throws -> NativeRuntimeGenerateRequest {
+            await fulfillment(of: [arrivals[index]], timeout: 2)
+            let requests = await runtime.receivedRequests()
+            XCTAssertEqual(requests.count, index + 1)
+            return try XCTUnwrap(requests.dropFirst(index).first)
+        }
+
+        func waitForSettlement(of pane: NativeChatPaneStore) async {
+            let settled = expectation(description: "The pane's standalone producer and cleanup have settled")
+            @MainActor @Sendable func observe(_ pane: NativeChatPaneStore) {
+                if pane.state == .idle && pane.runtimeCleanupPresentation == nil {
+                    settled.fulfill()
+                    return
+                }
+                withObservationTracking {
+                    _ = pane.state
+                    _ = pane.runtimeCleanupPresentation
+                } onChange: { [weak pane] in
+                    Task { @MainActor in
+                        if let pane { observe(pane) }
+                    }
+                }
+            }
+            observe(pane)
+            await fulfillment(of: [settled], timeout: 2)
+        }
+
+        store.draft = "cancel me"
+        guard store.send() else { return XCTFail("Expected the original request to send") }
+        let request = try await receiveRequest(at: 0)
+        other.draft = "other pane"
+        guard other.send() else { return XCTFail("Expected the other pane to send") }
+        let unrelated = try await receiveRequest(at: 1)
+        XCTAssertNotEqual(unrelated.requestID, request.requestID)
+
         store.cancel()
-        try await eventually { store.state == .idle }
+        await fulfillment(of: [beforeRecord], timeout: 2)
+        XCTAssertEqual(store.state, .idle)
+        XCTAssertEqual(store.errorMessage, "You stopped this turn.")
+        let beforeCancellation = await runtime.cancelledIDs()
+        XCTAssertTrue(beforeCancellation.isEmpty)
+
+        store.draft = "retry"
+        XCTAssertEqual(store.runtimeCleanupPresentation?.state, .pending)
+        XCTAssertFalse(store.canSend)
+        XCTAssertFalse(store.send())
+        XCTAssertEqual(store.draft, "retry")
+        XCTAssertEqual(other.state, .running(requestID: unrelated.requestID))
+
+        await before.release()
+        await fulfillment(of: [afterRecord], timeout: 2)
         let cancelled = await runtime.cancelledIDs()
         XCTAssertEqual(cancelled, [request.requestID])
-        XCTAssertEqual(store.errorMessage, "You stopped this turn.")
-        store.draft = "retry"
-        try await eventually { store.canSend }
-        XCTAssertTrue(store.send())
+        XCTAssertEqual(store.runtimeCleanupPresentation?.state, .pending)
+        XCTAssertFalse(store.canSend)
+        XCTAssertFalse(store.send())
+        XCTAssertEqual(store.draft, "retry")
+        XCTAssertEqual(other.state, .running(requestID: unrelated.requestID))
+
+        await after.release()
+        await waitForSettlement(of: store)
+        let requestsBeforeRetry = await runtime.requestCount()
+        XCTAssertEqual(requestsBeforeRetry, 2)
+        XCTAssertTrue(store.canSend)
+        guard store.send() else { return XCTFail("Expected the retry to send after cleanup") }
+        let retry = try await receiveRequest(at: 2)
+        XCTAssertNotEqual(retry.requestID, request.requestID)
+        XCTAssertNotEqual(retry.requestID, unrelated.requestID)
+        XCTAssertEqual(retry.prompt, "retry")
+
+        await runtime.emit(.completed(text: "Other pane finished", finishReason: nil, usage: nil),
+                           requestID: unrelated.requestID)
+        await runtime.emit(.completed(text: "Retry finished", finishReason: nil, usage: nil), requestID: retry.requestID)
+        await waitForSettlement(of: other)
+        await waitForSettlement(of: store)
+        XCTAssertEqual(other.messages.last?.content, "Other pane finished")
+        XCTAssertEqual(store.messages.last?.content, "Retry finished")
+        let invocations = await runtime.cancellationInvocationIDs()
+        XCTAssertEqual(invocations, [request.requestID])
+        let requestIDs = await runtime.receivedRequests().map(\.requestID)
+        XCTAssertEqual(requestIDs, [request.requestID, unrelated.requestID, retry.requestID])
     }
 
     func testRetireRejectsFurtherInputAndCancelsOwnedRun() async throws {
@@ -1715,36 +1801,138 @@ final class NativeChatPaneStoreTests: XCTestCase {
     func testAmbiguousCommittedBeginReadbackPersistsExactTerminalBeforeReleasingRun() async throws {
         let owner = LocalProfileID(), profile = ChatPaneProfile(owner), storage = ControlledChatStorage()
         let library = NativeChatLibraryService(ownerID: owner, profile: profile, storage: storage)
+        let runtime = NativeChatRuntimeStub()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        defer {
+            Task { await storage.release() }
+            _ = workspace.finishNativeClose()
+        }
         await library.load()
-        let thread = try await library.createThread(), runtime = NativeChatRuntimeStub()
-        let pane = NativeChatPaneStore(
-            paneID: UUID(), runtime: runtime, provider: .developerDefault, library: library
-        )
-        pane.select(threadID: thread.id)
+        let thread = try await library.createThread()
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let paneID = workspace.layout.focusedPaneID
+        let pane = try XCTUnwrap(workspace.chatStore(for: paneID))
+        let firstPrompt = "Committed despite unavailable"
+        let queuedDraft = " \nDraft while the first write settles e\u{301}\n "
+        let nextDraft = " \nRevised draft with  two spaces and e\u{301}\n "
+        func primaryAction() -> ChatComposerPrimaryAction {
+            ChatComposerPrimaryAction(
+                isRunning: pane.isRunning && !pane.canQueueSendAfterCleanup,
+                canContinue: pane.canContinueInterruptedResponse, draftIsEmpty: pane.draft.isEmpty,
+                canSend: workspace.canSubmitChat(from: paneID),
+                unavailableReason: workspace.chatSendUnavailableReason(from: paneID),
+                stop: { XCTFail("Send must not stop another run") },
+                continueResponse: { XCTFail("A storage failure must not continue the first prompt") },
+                send: { workspace.sendChat(from: paneID) })
+        }
+
         await storage.commitThenFailEvery(.beginExecution, with: .unavailable)
-        pane.draft = "Committed despite unavailable"
+        await storage.holdNext(.terminalExecution)
+        pane.draft = firstPrompt
+        XCTAssertTrue(workspace.canSubmitChat(from: paneID),
+            workspace.chatSendUnavailableReason(from: paneID) ?? "Expected the initial composer to be ready")
+        guard pane.send() else { return XCTFail("Initial Send never entered the storage-error fixture") }
+        // The producer awaits its terminal write before it can display the
+        // failure or return. Deliberately hold that write in the test storage.
+        try await eventually { await storage.isHeld() || pane.state == .failed }
+        guard await storage.isHeld() else {
+            let starts = await storage.attemptedIDs(for: .beginExecution)
+            return XCTFail("Terminal fixture was not reached; observed \(starts.count) begin attempts")
+        }
 
-        XCTAssertTrue(pane.send())
-        try await eventually { pane.state == .failed }
+        pane.draft = queuedDraft
+        let queuedRevision = pane.draftRevision
+        XCTAssertTrue(pane.isRunning)
+        XCTAssertFalse(workspace.canSubmitChat(from: paneID))
+        XCTAssertEqual(workspace.chatSendUnavailableReason(from: paneID),
+            "Wait for this turn to finish or press Stop.")
+        workspace.sendFocusedChat()
+        XCTAssertTrue(pane.draft.utf8.elementsEqual(queuedDraft.utf8))
+        XCTAssertEqual(pane.draftRevision, queuedRevision)
+        let heldRequests = await runtime.requestCount()
+        XCTAssertEqual(heldRequests, 0)
 
-        let durable = try XCTUnwrap(library.thread(id: thread.id))
-        XCTAssertEqual(durable.messages.map(\.content), ["Committed despite unavailable"])
+        // The failure message follows .failed in the producer. Sample the
+        // next admission invalidation synchronously, while the reservation
+        // is still held and before the cleanup gate reopens.
+        let beforeRelease = expectation(description: "Displayed failure with the original thread still reserved")
+        withObservationTracking {
+            _ = pane.errorMessage
+        } onChange: {
+            MainActor.assumeIsolated {
+                withObservationTracking {
+                    _ = library.canStartRun(threadID: thread.id)
+                } onChange: {
+                    MainActor.assumeIsolated {
+                        XCTAssertEqual(pane.state, .failed)
+                        XCTAssertNotNil(pane.errorMessage)
+                        XCTAssertEqual(library.thread(id: thread.id)?.executions.first?.failureCode, .storageFailure)
+                        XCTAssertFalse(library.canStartRun(threadID: thread.id))
+                        XCTAssertFalse(pane.canSend)
+                        pane.dismissError()
+                        XCTAssertFalse(pane.send(), "Displaying the failure does not release the first producer’s reservation.")
+                        XCTAssertEqual(pane.errorMessage, NativeChatLibraryServiceError.runtimeCleanupPending.localizedDescription)
+                        XCTAssertTrue(pane.draft.utf8.elementsEqual(queuedDraft.utf8))
+                        XCTAssertEqual(pane.draftRevision, queuedRevision)
+
+                        // The prepared-runtime UI can accept an explicit queued
+                        // Send. Editing that draft cancels the queued intention.
+                        XCTAssertTrue(pane.canQueueSendAfterCleanup)
+                        let button = primaryAction()
+                        XCTAssertEqual(button.mode, .send)
+                        XCTAssertTrue(button.isEnabled)
+                        button.activate()
+                        XCTAssertEqual(pane.queuedSendMessage,
+                            "Queued — sending once this turn finishes cleanup. Edit the draft to cancel.")
+                        XCTAssertFalse(workspace.canSubmitChat(from: paneID))
+                        XCTAssertTrue(pane.draft.utf8.elementsEqual(queuedDraft.utf8))
+                        XCTAssertEqual(pane.draftRevision, queuedRevision)
+                        pane.draft = nextDraft
+                        XCTAssertNotEqual(pane.draftRevision, queuedRevision)
+                        beforeRelease.fulfill()
+                    }
+                }
+            }
+        }
+
+        await storage.clearCommittedFailure()
+        await storage.release()
+        await fulfillment(of: [beforeRelease], timeout: 2)
+        let document = try await storage.load(ownerID: owner)
+        let durable = try XCTUnwrap(document.threads.first { $0.id == thread.id })
+        XCTAssertEqual(durable.messages.map(\.role), [.user])
+        XCTAssertEqual(durable.messages.map(\.content), [firstPrompt])
         XCTAssertEqual(durable.executions.map(\.status), [.error])
         XCTAssertEqual(durable.executions.first?.failureCode, .storageFailure)
         XCTAssertNil(durable.executions.first?.assistantMessageID)
-        let requestCount = await runtime.requestCount()
-        XCTAssertEqual(requestCount, 0)
         let starts = await storage.attemptedIDs(for: .beginExecution)
         XCTAssertEqual(starts.count, 2)
         XCTAssertEqual(starts.first, starts.last)
 
-        await storage.clearCommittedFailure()
-        pane.dismissError()
-        pane.draft = "Run after exact terminal"
-        XCTAssertTrue(pane.send())
-        _ = try await runtime.nextRequest()
+        let joined = await library.drain(threadID: thread.id)
+        XCTAssertTrue(joined)
+        XCTAssertTrue(library.canStartRun(threadID: thread.id))
+        XCTAssertTrue(pane.canSend)
+        let nextRevision = pane.draftRevision
+        try await eventually {
+            workspace.canSubmitChat(from: paneID) &&
+                pane.queuedSendMessage == "Queued Send canceled because its draft, chat, or access changed. Your draft is kept."
+        }
+        let requestsBeforeExplicitSend = await runtime.requestCount()
+        XCTAssertEqual(requestsBeforeExplicitSend, 0)
+        XCTAssertTrue(pane.draft.utf8.elementsEqual(nextDraft.utf8))
+        XCTAssertEqual(pane.draftRevision, nextRevision)
+
+        primaryAction().activate()
+        let request = try await runtime.nextRequest()
+        XCTAssertTrue(request.prompt.utf8.elementsEqual(
+            nextDraft.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
         pane.cancel()
         await pane.drain().value
+        try await eventually { await library.drain(threadID: thread.id) }
+        let finalRequests = await runtime.requestCount()
+        XCTAssertEqual(finalRequests, 1)
     }
 
     func testFullRunOwnerRejectsLateEventsAfterThreadSwitch() async throws {
@@ -3271,12 +3459,18 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     private var requests: [NativeRuntimeGenerateRequest] = []
     private var streams: [String: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation] = [:]
     private var cancellations: [String] = []
+    private var cancellationInvocations: [String] = []
+    private let requestArrivals: [XCTestExpectation]
+    private let beforeCancellationRecord: ChatPaneAsyncGate?
     private let cancellationGate: ChatPaneAsyncGate?
     private let finishesOnCancel: Bool
     private let admitsBrowserFixture: Bool
 
-    init(cancellationGate: ChatPaneAsyncGate? = nil, finishesOnCancel: Bool = true,
-         admitsBrowserFixture: Bool = false) {
+    init(beforeCancellationRecord: ChatPaneAsyncGate? = nil, cancellationGate: ChatPaneAsyncGate? = nil,
+         finishesOnCancel: Bool = true, admitsBrowserFixture: Bool = false,
+         requestArrivals: [XCTestExpectation] = []) {
+        self.requestArrivals = requestArrivals
+        self.beforeCancellationRecord = beforeCancellationRecord
         self.cancellationGate = cancellationGate
         self.finishesOnCancel = finishesOnCancel
         self.admitsBrowserFixture = admitsBrowserFixture
@@ -3297,6 +3491,8 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     }
 
     func cancel(requestID: String) async {
+        if let beforeCancellationRecord { await beforeCancellationRecord.enter() }
+        cancellationInvocations.append(requestID)
         if !cancellations.contains(requestID) { cancellations.append(requestID) }
         if let cancellationGate { await cancellationGate.enter() }
         if finishesOnCancel {
@@ -3328,6 +3524,8 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     }
 
     func cancelledIDs() -> [String] { cancellations }
+    func cancellationInvocationIDs() -> [String] { cancellationInvocations }
+    func receivedRequests() -> [NativeRuntimeGenerateRequest] { requests }
     func requestCount() -> Int { requests.count }
 
     private func register(
@@ -3336,6 +3534,9 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     ) {
         requests.append(request)
         streams[request.requestID] = continuation
+        if requestArrivals.indices.contains(requests.count - 1) {
+            requestArrivals[requests.count - 1].fulfill()
+        }
     }
 }
 
@@ -3551,7 +3752,14 @@ private actor ChatPaneAsyncGate {
     private var entered = false, released = false
     private var entryWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private let entry: XCTestExpectation?
+
+    init(entry: XCTestExpectation? = nil) {
+        self.entry = entry
+    }
+
     func enter() async {
+        if !entered { entry?.fulfill() }
         entered = true
         let waiters = entryWaiters; entryWaiters.removeAll(); waiters.forEach { $0.resume() }
         if !released { await withCheckedContinuation { releaseWaiters.append($0) } }
