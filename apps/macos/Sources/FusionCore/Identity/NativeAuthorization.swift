@@ -8,10 +8,17 @@ public struct NativeAuthAttempt: Sendable, CustomStringConvertible, CustomDebugS
     public let consentScopes: Set<NativeHostedConsentScope>
     public var consentScope: NativeHostedConsentScope? { consentScopes.count == 1 ? consentScopes.first : nil }
     public let codeChallenge: String
+    public let installationID: UUID?
     public init(issuer: NativeIssuer, state: String, codeVerifier: String, codeChallenge: String,
-                consentScope: NativeHostedConsentScope? = nil, consentScopes: Set<NativeHostedConsentScope> = []) throws {
+                consentScope: NativeHostedConsentScope? = nil, consentScopes: Set<NativeHostedConsentScope> = [], installationID: UUID? = nil) throws {
         guard NativeAuthValidation.isBase64URL(state, count: 43), NativeAuthValidation.isVerifier(codeVerifier),
               NativeAuthValidation.isBase64URL(codeChallenge, count: 43) else { throw NativeIdentityError.invalidSecret }
+        if let installationID {
+            guard installationID.uuid.6 >> 4 == 4, installationID.uuid.8 & 0xc0 == 0x80 else {
+                throw NativeIdentityError.invalidSecret
+            }
+        }
+        self.installationID = installationID
         self.issuer = issuer; self.state = state; self.codeVerifier = codeVerifier; self.codeChallenge = codeChallenge
         self.consentScopes = try NativeHostedConsentScope.validated(single: consentScope, multiple: consentScopes)
     }

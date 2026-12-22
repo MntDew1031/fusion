@@ -137,6 +137,8 @@ final class NativeRavenController {
         var selectedModelID: String?
         var approvalMode: NativeDeviceLinkMode = .askForApproval
         var receivedDigests: [Data] = []
+        var receiveIssue: NativeDeviceLinkReceiveIssue?
+        var receiveRecovery: NativeDeviceLinkReceiveRecovery?
         var outbox: [String] = []
     }
 
@@ -197,6 +199,7 @@ final class NativeRavenController {
     private var showRavenOverride: Bool?
 
     var isLinked: Bool { linkedAgent?.confirmed == true }
+    private(set) var needsPairing = false
 
     var showRaven: Bool {
         get { showRavenOverride ?? isLinked }
@@ -224,7 +227,7 @@ final class NativeRavenController {
     }
 
     var presenceStatus: PresenceStatus {
-        guard isLinked else { return .offline }
+        guard isLinked, !needsPairing else { return .offline }
         if isPaused || hasPendingApproval { return .paused }
         if isConnected && isPeerOnline { return .online }
         return .offline
@@ -241,7 +244,7 @@ final class NativeRavenController {
     }
 
     var canSend: Bool {
-        isLinked && isConnected && isPeerOnline && activeRun == nil && selectedProjectID != nil
+        isLinked && !needsPairing && isConnected && isPeerOnline && activeRun == nil && selectedProjectID != nil
     }
 
     var selectedModel: NativeDeviceLinkBody.Model? {
@@ -262,6 +265,8 @@ final class NativeRavenController {
     @ObservationIgnored private var relay: (any NativeDeviceLinkRelaying)?
     @ObservationIgnored private var grantID: UUID?
     @ObservationIgnored private var persisted: PersistedState?
+    @ObservationIgnored private var receiveFailures = NativeDeviceLinkReceiveFailures()
+    @ObservationIgnored private var receiveFailureLinkID: String?
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var listenerID = UUID()
     @ObservationIgnored private var streamID = UUID()
@@ -438,6 +443,8 @@ final class NativeRavenController {
         default:
             break
         }
+        receiveFailures = NativeDeviceLinkReceiveFailures()
+        receiveFailureLinkID = nil
         resetStream()
     }
 
@@ -488,9 +495,16 @@ final class NativeRavenController {
     }
 
     private func syncLinkedPresentation() {
+        needsPairing = persisted?.link?.receiveRecovery?.needsPairing == true
         guard let link = persisted?.link else {
             linkedAgent = nil
+            receiveFailures = NativeDeviceLinkReceiveFailures()
+            receiveFailureLinkID = nil
             return
+        }
+        if receiveFailureLinkID != link.material.linkId {
+            receiveFailures = NativeDeviceLinkReceiveFailures()
+            receiveFailureLinkID = link.material.linkId
         }
         linkedAgent = LinkedAgent(linkID: link.material.linkId, linkedAt: link.linkedAt, confirmed: link.confirmed)
         if selectedProjectID == nil { selectedProjectID = link.selectedProjectID }
@@ -885,9 +899,17 @@ final class NativeRavenController {
             if pendingPairing?.offerID == linkID {
                 try await processPairingFrame(frame, linkID: linkID, relay: relay)
                 try await relay.acknowledge(id: delivery)
-            } else if persisted?.link?.material.linkId == linkID, persisted?.link?.confirmed == true {
-                if try handleEncryptedFrame(frame) {
-                    try await relay.acknowledge(id: delivery)
+            } else if let link = persisted?.link, link.confirmed, link.material.linkId == linkID,
+                      link.attachedSessionID == relay.binding.sessionID,
+                      link.material.origin == relay.binding.issuer.rawValue,
+                      link.material.accountBinding == relay.binding.accountBinding {
+                if let discarded = try handleEncryptedFrame(frame, delivery: delivery, stream: streamID) {
+                    for id in discarded + [delivery] {
+                        guard ownsTransport(relay, listener: listenerID, stream: streamID),
+                              let link = persisted?.link, link.confirmed, link.material.linkId == linkID,
+                              link.attachedSessionID == relay.binding.sessionID else { return }
+                        try await relay.acknowledge(id: id)
+                    }
                 }
             }
         }
@@ -973,31 +995,77 @@ final class NativeRavenController {
         }
     }
 
-    private func handleEncryptedFrame(_ frame: String) throws -> Bool {
-        guard let link = persisted?.link, link.confirmed else { return false }
+    // `nil` means no authenticated progress. The relay delivery ID is opaque and
+    // must not advance the receive counter or be acknowledged on this path.
+    // Extra IDs are exact older deliveries made unusable by a durable forward
+    // advance in this same ordered stream.
+    private func handleEncryptedFrame(_ frame: String, delivery: String, stream: UUID) throws -> [String]? {
+        guard let link = persisted?.link, link.confirmed else { return nil }
         let digest = Data(SHA256.hash(data: Data(frame.utf8)))
-        if link.receivedDigests.contains(digest) { return true }
-        let timestamp = Int64(now().timeIntervalSince1970 * 1_000)
-        let opened: NativeDeviceLinkEnvelope.Opened
-        do {
-            opened = try NativeDeviceLinkEnvelope.open(frame, expectedCounter: link.receiveCounter,
-                                                       now: timestamp, material: link.material)
-        } catch {
-            return false
+        if link.receivedDigests.contains(digest) || link.receiveRecovery?.discardedIDs.contains(delivery) == true {
+            return []
         }
+        guard link.receiveCounter < .max else {
+            try recordReceiveIssue(.receiveCounterExhausted, needsPairing: true)
+            return nil
+        }
+        let timestamp = Int64(now().timeIntervalSince1970 * 1_000)
+        let passed = link.receiveRecovery?.hasPassed(digest) == true
+        if receiveFailures.previouslyFailed(delivery, digest: digest, in: stream, at: timestamp, passed: passed) {
+            try recordReceiveIssue(.frameNotAuthenticated, needsPairing: receiveFailures.needsPairing)
+            return nil
+        }
+        let forward: NativeDeviceLinkEnvelope.ForwardOpened
+        do {
+            forward = try NativeDeviceLinkEnvelope.openForward(frame, expectedCounter: link.receiveCounter,
+                                                                now: timestamp, material: link.material)
+        } catch {
+            receiveFailures.record(delivery, digest: digest, in: stream, at: timestamp, passed: passed)
+            try recordReceiveIssue(.frameNotAuthenticated, needsPairing: receiveFailures.needsPairing)
+            return nil
+        }
+        let skipped = forward.counter > link.receiveCounter
+        let olderIDs = skipped ? receiveFailures.superseded(in: stream, skipped: forward.counter - link.receiveCounter) : []
+        let failed = receiveFailures.digests
         try mutatePersisted { state in
-            guard var saved = state.link else { return }
-            saved.receiveCounter += 1
+            guard var saved = state.link, saved.material.linkId == link.material.linkId else { return }
+            saved.receiveCounter = forward.counter + 1
+            if skipped { saved.receiveIssue = .counterGapRecovered }
+            if saved.receiveRecovery != nil || !failed.isEmpty {
+                var recovery = saved.receiveRecovery ?? .init()
+                recovery.progressed(discarding: olderIDs, failed: failed)
+                saved.receiveRecovery = recovery
+            }
             saved.receivedDigests.append(digest)
             if saved.receivedDigests.count > 256 {
                 saved.receivedDigests.removeFirst(saved.receivedDigests.count - 256)
             }
             state.link = saved
         }
-        if case .message(let body) = opened, !body.originatesFromPhone {
+        receiveFailures = NativeDeviceLinkReceiveFailures()
+        if skipped, let run = activeRun {
+            markReplyFinished(runID: run.id)
+            lastStartExpiredPrompt = nil
+            finishRun(error: "Raven's reply was interrupted while reconnecting. Send a new message if needed.")
+            return olderIDs
+        }
+        if case .message(let body) = forward.opened, !body.originatesFromPhone {
             dispatch(body)
         }
-        return true
+        return olderIDs
+    }
+
+    private func recordReceiveIssue(_ issue: NativeDeviceLinkReceiveIssue, needsPairing: Bool) throws {
+        let enteringRepair = needsPairing && !self.needsPairing
+        guard persisted?.link?.receiveIssue != issue || enteringRepair else { return }
+        try mutatePersisted { state in
+            state.link?.receiveIssue = issue
+            if enteringRepair {
+                var recovery = state.link?.receiveRecovery ?? .init()
+                recovery.needsPairing = true
+                state.link?.receiveRecovery = recovery
+            }
+        }
     }
 
     // MARK: - Discovery & chat actions (Step 4)

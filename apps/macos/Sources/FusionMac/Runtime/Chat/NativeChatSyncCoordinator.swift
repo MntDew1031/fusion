@@ -96,6 +96,11 @@ actor NativeChatSyncCoordinator {
         return try await status(state)
     }
 
+    func hasEnabledIntent(for binding: Binding) throws -> Bool {
+        guard binding.profile == storage.owner else { throw NativeChatSyncError.wrongAccount }
+        return try read(binding)?.enabled == true
+    }
+
     /// An existing installation may have no available account session. Its enabled
     /// legacy journal is evidence of the old server, never authority to transfer data.
     func enrolledLegacyIssuer(profile: LocalProfileID) throws -> NativeIssuer? {

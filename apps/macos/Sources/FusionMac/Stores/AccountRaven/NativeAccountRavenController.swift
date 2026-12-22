@@ -147,6 +147,8 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     private var scope: NativeCredentialKey?
+    private var cloudNoticeDismissed = false
+    @ObservationIgnored private let noticeDefaults: UserDefaults
     @ObservationIgnored private var grantID: UUID?
     @ObservationIgnored private var bindingHasClient = false
     @ObservationIgnored private var bindingSupportsPrivacy = false
@@ -161,8 +163,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     @ObservationIgnored private var threadRefreshPending = false
     @ObservationIgnored private var actionTasks: [String: Task<Void, Never>] = [:]
 
-    init(now: @escaping @Sendable () -> Date = Date.init,
+    init(noticeDefaults: UserDefaults = .standard,
+         now: @escaping @Sendable () -> Date = { Date() },
          sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.noticeDefaults = noticeDefaults
         self.now = now
         self.sleep = sleep
     }
@@ -239,6 +243,24 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     var selectedRecipient: String? { selectedModel.map(modelProviderLabel) }
+    var showsCloudNotice: Bool {
+        guard scope != nil, selectedRecipient != nil else { return false }
+        return isExternalRecipient || (!cloudNoticeDismissed && !cloudNoticeSavedForCurrentAccount)
+    }
+    var cloudNoticeSavedForCurrentAccount: Bool {
+        guard let account = scope?.account else { return false }
+        return noticeDefaults.bool(forKey: Self.cloudNoticeKey(account))
+    }
+    func dismissCloudNotice() { cloudNoticeDismissed = true }
+    func neverShowCloudNotice() {
+        guard let account = scope?.account else { return }
+        noticeDefaults.set(true, forKey: Self.cloudNoticeKey(account))
+        cloudNoticeDismissed = true
+    }
+    private static func cloudNoticeKey(_ account: NativeAccountKey) -> String {
+        let encoded = Data("\(account.issuer.rawValue)\0\(account.ownerId)".utf8).base64EncodedString()
+        return "fusion.native.ravenCloudNoticeDismissed.v1.\(encoded)"
+    }
     var isExternalRecipient: Bool {
         guard let selectedModel else { return false }
         return selectedAgent?.localityByModelID[selectedModel.id] == "remote"
@@ -352,6 +374,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         deadlineTask?.cancel()
         cancelThreadRequest()
         cancelActions()
+        if self.scope != scope { cloudNoticeDismissed = false }
         self.scope = scope
         self.grantID = grantID
         self.client = client

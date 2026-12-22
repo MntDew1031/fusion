@@ -11,6 +11,49 @@ final class NativeAccountRavenControllerTests: XCTestCase {
                  .init(id: "default", name: "Default model", provider: "fixture")],
         defaultModelID: "default", localityByModelID: ["explicit": "local", "default": "local"])
 
+    func testCloudNoticeChoiceIsAccountScopedAndNewExternalDestinationStillShows() async throws {
+        let suite = "fusion.test.raven-notice.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let routedAgent = NativeAccountRavenAgent(id: "notice-raven", name: "Raven", status: .online,
+            models: [.init(id: "local", name: "Local", provider: "fixture"),
+                     .init(id: "remote-a", name: "Remote A", provider: "fixture"),
+                     .init(id: "remote-b", name: "Remote B", provider: "fixture")],
+            defaultModelID: "local", localityByModelID: ["local": "local", "remote-a": "remote", "remote-b": "remote"])
+        let controller = NativeAccountRavenController(noticeDefaults: defaults)
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        let activeScope = try scope()
+        controller.bind(scope: activeScope, grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
+        try await wait("notice route loads") { controller.selectedRecipient != nil }
+        XCTAssertTrue(controller.showsCloudNotice)
+        controller.dismissCloudNotice()
+        XCTAssertFalse(controller.showsCloudNotice)
+        controller.bind(scope: activeScope, grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
+        XCTAssertFalse(controller.showsCloudNotice)
+        controller.neverShowCloudNotice()
+        XCTAssertTrue(controller.cloudNoticeSavedForCurrentAccount)
+        controller.selectModel("remote-a")
+        XCTAssertTrue(controller.showsCloudNotice)
+        controller.dismissCloudNotice()
+        XCTAssertTrue(controller.showsCloudNotice)
+        controller.selectModel("remote-b")
+        XCTAssertTrue(controller.showsCloudNotice)
+        controller.selectModel("local")
+        XCTAssertFalse(controller.showsCloudNotice)
+
+        controller.bind(scope: try scope(), grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
+        try await wait("same account reloads") { controller.selectedRecipient != nil }
+        XCTAssertFalse(controller.showsCloudNotice)
+        controller.bind(scope: try scope(owner: "other-owner"), grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
+        try await wait("other account loads") { controller.selectedRecipient != nil }
+        XCTAssertTrue(controller.showsCloudNotice)
+        let otherIssuer = NativeCredentialKey(account: .init(issuer: try NativeIssuer("https://another.example.test"),
+            ownerId: "fixture-owner"), sessionId: UUID())
+        controller.bind(scope: otherIssuer, grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
+        try await wait("other server loads") { controller.selectedRecipient != nil }
+        XCTAssertTrue(controller.showsCloudNotice)
+    }
+
     func testResumeKeepsRunAndSequenceWithoutCreatingAnAdditionalRun() async throws {
         let client = ControlledAccountRaven([agent])
         let controller = makeController()

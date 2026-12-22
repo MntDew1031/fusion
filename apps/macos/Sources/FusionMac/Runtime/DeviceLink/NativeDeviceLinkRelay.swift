@@ -124,14 +124,17 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     private let transport: any NativeHTTPTransport
     private let authorize: @Sendable () throws -> Void
     private let now: @Sendable () -> Date
+    private let sessionRejected: @Sendable () async -> Void
     private var wireIssuer: NativeIssuer
 
     init(grant: NativeSessionGrant, transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
-         authorize: @escaping @Sendable () throws -> Void, now: @escaping @Sendable () -> Date = { Date() }) {
+         authorize: @escaping @Sendable () throws -> Void, now: @escaping @Sendable () -> Date = { Date() },
+         sessionRejected: @escaping @Sendable () async -> Void = {}) {
         self.grant = grant
         self.transport = transport
         self.authorize = authorize
         self.now = now
+        self.sessionRejected = sessionRejected
         let issuer = grant.session.issuer
         wireIssuer = issuer
         binding = NativeDeviceLinkBinding(issuer: issuer, sessionID: grant.session.sessionId,
@@ -139,13 +142,17 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     }
 
     static func accountBinding(for session: NativeSession) -> String {
-        let issuer = session.issuer
+        accountBinding(for: session.key)
+    }
+
+    static func accountBinding(for account: NativeAccountKey) -> String {
+        let issuer = account.issuer
 #if FUSION_QA_DEVICE_LINK
         let hashIssuer = issuer == NativeDeviceLinkQA.issuer ? NativeDeviceLinkQA.accountBindingIssuer : issuer.rawValue
-        let input = Data("fusion-device-link-account-v1\0\(hashIssuer)\0\(session.account.ownerId)".utf8)
 #else
-        let input = Data("fusion-device-link-account-v1\0\(issuer.rawValue)\0\(session.account.ownerId)".utf8)
+        let hashIssuer = issuer.rawValue
 #endif
+        let input = Data("fusion-device-link-account-v1\0\(hashIssuer)\0\(account.ownerId)".utf8)
         return "fdla1_" + DeviceLinkRelayWire.base64URL(Data(SHA256.hash(data: input)))
     }
 
@@ -185,6 +192,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         guard let response = response as? HTTPURLResponse, response.url == request.url else {
             throw NativeDeviceLinkRelayError.invalidResponse
         }
+        if response.statusCode == 401 { await sessionRejected() }
         guard response.statusCode == 200 else {
             if response.mimeType?.lowercased() == "application/json" {
                 var data = Data()
@@ -346,6 +354,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         guard response.url == request.url, response.data.count <= Self.maximumReplyBytes else {
             throw NativeDeviceLinkRelayError.invalidResponse
         }
+        if response.statusCode == 401 { await sessionRejected() }
         guard response.statusCode == status else {
             throw NativeDeviceLinkRelayError.refusal(status: response.statusCode, data: response.data)
         }

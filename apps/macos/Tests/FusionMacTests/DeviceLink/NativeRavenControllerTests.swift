@@ -376,6 +376,227 @@ final class NativeRavenControllerTests: XCTestCase {
 
     // MARK: - 5. Reconnect & visibility persistence
 
+    func testAuthenticatedCounterGapKeepsClassicLinkAndEndsInterruptedRun() async throws {
+        let storage = InMemoryStorage()
+        let (controller, relay, ravenMaterial, now) = try await makeLinkedController(storage: storage)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        try await waitUntil("project probe sent") { !relay.sentFrames.isEmpty }
+        let probe = try NativeDeviceLinkEnvelope.open(relay.sentFrames[0].frame,
+            expectedCounter: 1, now: nowMS, material: ravenMaterial)
+        guard case .message(.listProjects(let requestID)) = probe else {
+            return XCTFail("Expected project probe")
+        }
+        let projectFrame = try NativeDeviceLinkEnvelope.seal(
+            .projects(requestId: requestID, projects: [.init(id: "p1", name: "Main")], supportsModels: false),
+            counter: 1, timestamp: nowMS, material: ravenMaterial)
+        relay.emit(.frame(id: "project", linkID: ravenMaterial.linkId, frame: projectFrame))
+        try await waitUntil("project becomes available") { controller.canSend && relay.acknowledged.contains("project") }
+
+        controller.send(prompt: "Keep the link")
+        let interruptedID = try XCTUnwrap(controller.activeRun?.id)
+        try await waitUntil("one Start sent") { relay.sentFrames.count >= 2 }
+        let sentCount = relay.sentFrames.count
+        relay.emit(.frame(id: "bad", linkID: ravenMaterial.linkId, frame: "not-authenticated"))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(relay.acknowledged.contains("bad"))
+        XCTAssertTrue(controller.isLinked)
+
+        // Counter 2 was lost while this Mac was away. Counter 3 is authentic,
+        // but its reply must not be applied to the interrupted run.
+        let recovered = try NativeDeviceLinkEnvelope.seal(.reply(runId: interruptedID, text: "late reply"),
+            counter: 3, timestamp: nowMS, material: ravenMaterial)
+        relay.emit(.frame(id: "recovered", linkID: ravenMaterial.linkId, frame: recovered))
+        try await waitUntil("gap is recovered") {
+            relay.acknowledged.contains("recovered") && controller.activeRun == nil
+        }
+        XCTAssertTrue(controller.isLinked)
+        XCTAssertTrue(controller.chatError?.contains("interrupted") == true)
+        XCTAssertFalse(controller.messages.contains { $0.text.contains("late reply") })
+        XCTAssertEqual(relay.sentFrames.count, sentCount)
+        let saved = try XCTUnwrap(storage.load())
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        let link = try XCTUnwrap(state["link"] as? [String: Any])
+        XCTAssertEqual((link["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+        XCTAssertNotNil(link["receiveIssue"])
+
+        relay.emit(.frame(id: "replay", linkID: ravenMaterial.linkId, frame: recovered))
+        try await waitUntil("duplicate is acknowledged") { relay.acknowledged.contains("replay") }
+        XCTAssertNil(controller.activeRun)
+        XCTAssertEqual(relay.sentFrames.count, sentCount)
+    }
+
+    func testRetainedCorruptClassicFrameIsAcknowledgedAfterAuthenticatedGap() async throws {
+        let storage = InMemoryStorage()
+        let (controller, relay, material, now) = try await makeLinkedController(storage: storage)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        // Keep the queue order explicit: counter 1 is missing; this accepted delivery
+        // is damaged, then a genuine counter 3 frame arrives on the same stream.
+        let sealed = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "damaged"),
+            counter: 2, timestamp: nowMS, material: material)
+        let damaged = (sealed.first == "A" ? "B" : "A") + String(sealed.dropFirst())
+        for _ in 0..<6 {
+            relay.emit(.frame(id: "retained-bad", linkID: material.linkId, frame: damaged))
+        }
+        try await waitUntil("failed delivery observed") {
+            guard let data = try? storage.load(),
+                  let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let link = state["link"] as? [String: Any] else { return false }
+            return link["receiveIssue"] as? String == "frameNotAuthenticated"
+        }
+        XCTAssertNotEqual(controller.statusText, "Pair again", "redelivery of one stable payload must not consume the failure budget")
+        XCTAssertFalse(relay.acknowledged.contains("retained-bad"))
+
+        let good = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "later"),
+            counter: 3, timestamp: nowMS, material: material)
+        relay.emit(.frame(id: "later-good", linkID: material.linkId, frame: good))
+        try await waitUntil("authenticated advance releases exact older delivery") {
+            relay.acknowledged.contains("later-good") && relay.acknowledged.contains("retained-bad")
+        }
+        XCTAssertEqual(relay.acknowledged.filter { $0 == "retained-bad" }.count, 1)
+        XCTAssertNotEqual(controller.statusText, "Pair again")
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(storage.load())) as? [String: Any])
+        let link = try XCTUnwrap(state["link"] as? [String: Any])
+        XCTAssertEqual((link["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+    }
+
+    func testClassicLargeGapNeedsPairingAfterDistinctFailuresButCanRecover() async throws {
+        let storage = InMemoryStorage()
+        let (controller, relay, material, now) = try await makeLinkedController(storage: storage)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        for counter in 66...68 {
+            let frame = try NativeDeviceLinkEnvelope.seal(
+                .reply(runId: UUID().uuidString.lowercased(), text: "outside window"),
+                counter: UInt64(counter), timestamp: nowMS, material: material)
+            relay.emit(.frame(id: "far-\(counter)", linkID: material.linkId, frame: frame))
+        }
+        try await waitUntil("bounded distinct failures surface Pair again") { controller.statusText == "Pair again" }
+        XCTAssertTrue(controller.isLinked, "keys remain installed pending genuine recovery or explicit unlink")
+        XCTAssertEqual(controller.statusText, "Pair again")
+        XCTAssertFalse(controller.canSend)
+        XCTAssertFalse(relay.acknowledged.contains("far-66"))
+        XCTAssertFalse(relay.acknowledged.contains("far-67"))
+        XCTAssertFalse(relay.acknowledged.contains("far-68"))
+        let before = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(storage.load())) as? [String: Any])
+        let beforeLink = try XCTUnwrap(before["link"] as? [String: Any])
+        XCTAssertEqual((beforeLink["receiveCounter"] as? NSNumber)?.uint64Value, 1)
+        XCTAssertNotNil(beforeLink["material"])
+
+        let recovered = try NativeDeviceLinkEnvelope.seal(
+            .reply(runId: UUID().uuidString.lowercased(), text: "recovered"),
+            counter: 2, timestamp: nowMS, material: material)
+        relay.emit(.frame(id: "valid-after-warning", linkID: material.linkId, frame: recovered))
+        try await waitUntil("genuine frame recovers despite Pair again display") {
+            relay.acknowledged.contains("valid-after-warning") && controller.statusText != "Pair again"
+        }
+        let after = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(storage.load())) as? [String: Any])
+        let afterLink = try XCTUnwrap(after["link"] as? [String: Any])
+        XCTAssertEqual((afterLink["receiveCounter"] as? NSNumber)?.uint64Value, 3)
+        let beforeMaterial = try JSONSerialization.data(withJSONObject: XCTUnwrap(beforeLink["material"]), options: [.sortedKeys])
+        let afterMaterial = try JSONSerialization.data(withJSONObject: XCTUnwrap(afterLink["material"]), options: [.sortedKeys])
+        XCTAssertEqual(afterMaterial, beforeMaterial)
+    }
+
+    func testClassicFailedCleanupAckSurvivesControllerRestart() async throws {
+        let storage = InMemoryStorage()
+        let (controller, relay, material, now) = try await makeLinkedController(storage: storage)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        let sealed = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "damaged"),
+            counter: 2, timestamp: nowMS, material: material)
+        let damaged = (sealed.first == "A" ? "B" : "A") + String(sealed.dropFirst())
+        relay.failAcknowledgementOnceFor = "retained-bad"
+        relay.emit(.frame(id: "retained-bad", linkID: material.linkId, frame: damaged))
+        let good = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "later"),
+            counter: 3, timestamp: nowMS, material: material)
+        relay.emit(.frame(id: "later-good", linkID: material.linkId, frame: good))
+        try await waitUntil("authenticated counter durably advanced") {
+            guard let data = try? storage.load(),
+                  let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let link = state["link"] as? [String: Any] else { return false }
+            return (link["receiveCounter"] as? NSNumber)?.uint64Value == 4 && relay.failedAcknowledgements.contains("retained-bad")
+        }
+        XCTAssertTrue(controller.isLinked)
+        XCTAssertFalse(relay.acknowledged.contains("retained-bad"))
+
+        // Simulate the next process with the same persisted Keychain blob and the
+        // relay's exact, still unacknowledged delivery ID. No counter is reopened.
+        let resumed = NativeRavenController(storage: storage, defaults: makeDefaults(), now: { now })
+        let resumedRelay = MockRavenRelay(binding: relay.binding)
+        resumedRelay.listedLinks = [NativeDeviceLinkRelayLink(linkID: material.linkId, createdAt: now)]
+        resumed.attachRelayForTesting(resumedRelay)
+        resumedRelay.emit(.ready)
+        try await waitUntil("resumed stream ready") { resumed.isConnected }
+        resumedRelay.emit(.frame(id: "retained-bad", linkID: material.linkId, frame: damaged))
+        try await waitUntil("persisted exact refused ID is cleaned") {
+            resumedRelay.acknowledged.contains("retained-bad")
+        }
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(storage.load())) as? [String: Any])
+        let link = try XCTUnwrap(state["link"] as? [String: Any])
+        XCTAssertEqual((link["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+    }
+
+    func testClassicRepeatedDamagedBytesUseOneCounterAndNeverForcePairAgain() async throws {
+        let clock = RavenTestClock()
+        let (controller, relay, material, now) = try await makeLinkedController(fastBackoff: true, clock: clock)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        let sealed = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "damaged"),
+            counter: 1, timestamp: nowMS, material: material)
+        let damaged = (sealed.first == "A" ? "B" : "A") + String(sealed.dropFirst())
+        let good = try NativeDeviceLinkEnvelope.seal(.reply(runId: UUID().uuidString.lowercased(), text: "good"),
+            counter: 2, timestamp: nowMS, material: material)
+        // Raven lost the first send response and posted the same sealed bytes again.
+        let rows: [NativeDeviceLinkEvent] = [
+            .frame(id: "damaged-1", linkID: material.linkId, frame: damaged),
+            .frame(id: "damaged-2", linkID: material.linkId, frame: damaged)
+        ]
+        rows.forEach(relay.emit)
+        relay.emit(.frame(id: "good", linkID: material.linkId, frame: good))
+        try await waitUntil("good frame acknowledged") { relay.acknowledged.contains("good") }
+        XCTAssertEqual(Set(relay.acknowledged).intersection(["damaged-1", "damaged-2"]), ["damaged-1", "damaged-2"],
+                       "Both copies used the one skipped counter")
+        try await reconnectThreeTimes(controller, relay, clock, rows: [("damaged-1", rows[0]), ("damaged-2", rows[1])])
+        XCTAssertNotEqual(controller.statusText, "Pair again")
+        XCTAssertFalse(controller.needsPairing)
+    }
+
+    func testClassicLeftoverOutsideAnyGapStaysQueuedWithoutForcingPairAgain() async throws {
+        let clock = RavenTestClock()
+        let (controller, relay, material, now) = try await makeLinkedController(fastBackoff: true, clock: clock)
+        let nowMS = Int64(now.timeIntervalSince1970 * 1_000)
+        let unreadable = NativeDeviceLinkCrypto.base64url(Data(repeating: 9, count: 80))
+        let row = NativeDeviceLinkEvent.frame(id: "leftover", linkID: material.linkId, frame: unreadable)
+        relay.emit(row)
+        relay.emit(.frame(id: "good", linkID: material.linkId, frame: try NativeDeviceLinkEnvelope.seal(
+            .reply(runId: UUID().uuidString.lowercased(), text: "good"), counter: 1, timestamp: nowMS, material: material)))
+        try await waitUntil("good frame acknowledged") { relay.acknowledged.contains("good") }
+        try await reconnectThreeTimes(controller, relay, clock, rows: [("leftover", row)])
+        XCTAssertFalse(controller.needsPairing, "Raven authenticated a frame after this row")
+        XCTAssertFalse(relay.acknowledged.contains("leftover"), "Nothing proves this row is safe to discard")
+
+        for value in 20...22 {
+            relay.emit(.frame(id: "new-\(value)", linkID: material.linkId,
+                              frame: NativeDeviceLinkCrypto.base64url(Data(repeating: UInt8(value), count: 80))))
+        }
+        try await waitUntil("a genuinely stuck link still says so") { controller.statusText == "Pair again" }
+    }
+
+    /// Each round is long enough apart to count toward the repair advisory.
+    private func reconnectThreeTimes(_ controller: NativeRavenController, _ relay: MockRavenRelay, _ clock: RavenTestClock,
+                                     rows: [(id: String, event: NativeDeviceLinkEvent)]) async throws {
+        for round in 0..<3 {
+            clock.advance(6)
+            let opened = relay.receiveCallCount
+            relay.finishStream()
+            relay.emit(.ready)
+            for row in rows where !relay.acknowledged.contains(row.id) { relay.emit(row.event) }
+            // Events are handled in order, so this pairing notice marks the end of the round.
+            let marker = "round-\(round)"
+            relay.emit(.linked(id: marker, linkID: try XCTUnwrap(controller.linkedAgent?.linkID)))
+            try await waitUntil("round \(round) handled") {
+                relay.receiveCallCount == opened + 1 && relay.acknowledged.contains(marker)
+            }
+        }
+    }
+
     func testReconnectReattachesAndShowRavenPersists() async throws {
         let storage = InMemoryStorage()
         let defaults = makeDefaults()
@@ -651,7 +872,8 @@ final class NativeRavenControllerTests: XCTestCase {
     private func makeLinkedController(
         storage: InMemoryStorage = InMemoryStorage(),
         defaults: UserDefaults? = nil,
-        fastBackoff: Bool = false
+        fastBackoff: Bool = false,
+        clock: RavenTestClock = RavenTestClock()
     ) async throws -> (NativeRavenController, MockRavenRelay, NativeDeviceLinkMaterial, Date) {
         let binding = try makeBinding()
         let offerID = makeOfferID()
@@ -671,7 +893,7 @@ final class NativeRavenControllerTests: XCTestCase {
         let controller = NativeRavenController(
             storage: storage,
             defaults: defaults ?? makeDefaults(),
-            now: { now },
+            now: { now.addingTimeInterval(clock.offset) },
             sleep: { _ in try await Task.sleep(for: fastBackoff ? .milliseconds(25) : .seconds(60)) }
         )
         controller.attachRelayForTesting(relay)
@@ -687,6 +909,13 @@ final class NativeRavenControllerTests: XCTestCase {
         try await waitUntil("linked") { controller.isLinked }
         return (controller, relay, ravenMaterial, now)
     }
+}
+
+private final class RavenTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds: TimeInterval = 0
+    var offset: TimeInterval { lock.withLock { seconds } }
+    func advance(_ value: TimeInterval) { lock.withLock { seconds += value } }
 }
 
 private actor EventBox {
@@ -713,6 +942,9 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
 
     private var receiveCalls = 0
     private var acknowledgements: [String] = []
+    private var failedAcks: [String] = []
+    var failAcknowledgementOnceFor: String?
+    var failedAcknowledgements: [String] { lock.withLock { failedAcks } }
     var receiveCallCount: Int { lock.withLock { receiveCalls } }
     var availableOffers: [NativeDeviceLinkOffer] = []
     var offerToClaim: NativeDeviceLinkOffer?
@@ -787,7 +1019,18 @@ private final class MockRavenRelay: NativeDeviceLinkRelaying, @unchecked Sendabl
     func attach(linkID: String, identity: Curve25519.Signing.PrivateKey, role: String) async throws {
         attached.append((linkID, role))
     }
-    func acknowledge(id: String) async throws { lock.withLock { acknowledgements.append(id) } }
+    func acknowledge(id: String) async throws {
+        let shouldFail = lock.withLock { () -> Bool in
+            if failAcknowledgementOnceFor == id {
+                failAcknowledgementOnceFor = nil
+                failedAcks.append(id)
+                return true
+            }
+            acknowledgements.append(id)
+            return false
+        }
+        if shouldFail { throw NativeDeviceLinkRelayError.streamInterrupted }
+    }
     func revoke(linkID: String) async throws { revoked.append(linkID) }
 }
 

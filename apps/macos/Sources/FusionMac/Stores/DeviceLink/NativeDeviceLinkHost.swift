@@ -70,7 +70,7 @@ final class NativeDeviceLinkHost {
         var wordsConfirmed = false
     }
     enum PairingFailure: Equatable {
-        case limit, locked, expired, unreachable, phoneDidNotFinish, couldNotStart, verification
+        case limit, locked, expired, unreachable, phoneDidNotFinish, couldNotStart, verification, permissionRequired
 
         var message: String {
             switch self {
@@ -81,6 +81,7 @@ final class NativeDeviceLinkHost {
             case .phoneDidNotFinish: "Your phone didn't finish linking. Start again."
             case .couldNotStart: "Couldn't start pairing. Try again."
             case .verification: "Pairing could not be verified."
+            case .permissionRequired: "Linking needs your permission. Try again to approve linked phones in your browser."
             }
         }
     }
@@ -147,6 +148,10 @@ final class NativeDeviceLinkHost {
         var cancelled = false
     }
 
+    private enum LinkQuarantineReason: String, Codable {
+        case storageUncertain, outboundFailure
+    }
+
     private struct Link: Codable {
         let material: NativeDeviceLinkMaterial
         var session: UUID
@@ -156,6 +161,9 @@ final class NativeDeviceLinkHost {
         var localOwner: LocalProfileID?
         var attachmentPinned: Bool?
         var quarantined: Bool?
+        var quarantineReason: LinkQuarantineReason?
+        var receiveIssue: NativeDeviceLinkReceiveIssue?
+        var receiveRecovery: NativeDeviceLinkReceiveRecovery?
         var name = "Phone"
         var confirmed = false
         var proof: String?
@@ -168,6 +176,10 @@ final class NativeDeviceLinkHost {
         var outbox: [String] = []
         var admittedRuns: Set<String> = []
         var threads: [String: UUID] = [:]
+
+        var canVerifyForReceive: Bool {
+            quarantined != true || (quarantineReason == nil && sendCounter < .max)
+        }
 
         var outboxHasCapacity: Bool {
             outbox.count < 64 && outbox.reduce(0, { $0 + $1.utf8.count }) < 400_000
@@ -209,6 +221,9 @@ final class NativeDeviceLinkHost {
             localOwner = try c.decodeIfPresent(LocalProfileID.self, forKey: .localOwner)
             attachmentPinned = try c.decodeIfPresent(Bool.self, forKey: .attachmentPinned)
             quarantined = try c.decodeIfPresent(Bool.self, forKey: .quarantined)
+            quarantineReason = try c.decodeIfPresent(LinkQuarantineReason.self, forKey: .quarantineReason)
+            receiveIssue = try c.decodeIfPresent(NativeDeviceLinkReceiveIssue.self, forKey: .receiveIssue)
+            receiveRecovery = try c.decodeIfPresent(NativeDeviceLinkReceiveRecovery.self, forKey: .receiveRecovery)
             name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Phone"
             confirmed = try c.decodeIfPresent(Bool.self, forKey: .confirmed) ?? false
             proof = try c.decodeIfPresent(String.self, forKey: .proof)
@@ -250,6 +265,7 @@ final class NativeDeviceLinkHost {
         var signingIdentity: Data?
         var owner: LocalProfileID?
         var enabled = false
+        var enabledAccount: NativeAccountKey?
         var ceiling = NativeDeviceLinkMode.askForApproval
         var projects: Set<String> = []
         var links: [String: Link] = [:]
@@ -280,6 +296,7 @@ final class NativeDeviceLinkHost {
             signingIdentity = try c.decodeIfPresent(Data.self, forKey: .signingIdentity)
             owner = try c.decodeIfPresent(LocalProfileID.self, forKey: .owner)
             enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            enabledAccount = try c.decodeIfPresent(NativeAccountKey.self, forKey: .enabledAccount)
             ceiling = try c.decodeIfPresent(NativeDeviceLinkMode.self, forKey: .ceiling) ?? .askForApproval
             projects = try c.decodeIfPresent(Set<String>.self, forKey: .projects) ?? []
             links = try c.decodeIfPresent([String: Link].self, forKey: .links) ?? [:]
@@ -318,6 +335,8 @@ final class NativeDeviceLinkHost {
 
     private(set) var isEnabled = false
     private(set) var isEnabling = false
+    private(set) var isRequestingPairingConsent = false
+    private(set) var pendingUnlinkCount = 0
     var needsLinkConsent: Bool {
         isEnabled && connection?.hostedSession?.advertisesDeviceLink == true &&
             connection?.hostedSession?.canUseDeviceLinkRelay == false
@@ -363,6 +382,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var connected = false
     @ObservationIgnored private var verifiedLinks: Set<String> = []
     @ObservationIgnored private var attachingLinks: [String: UUID] = [:]
+    @ObservationIgnored private var receiveFailures: [String: NativeDeviceLinkReceiveFailures] = [:]
     @ObservationIgnored private var streamID = UUID()
     @ObservationIgnored private var offering: Task<Void, Never>?
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
@@ -418,9 +438,9 @@ final class NativeDeviceLinkHost {
         loadProjects = projects
         loadModels = models
         startRun = start
-        guard let profileID else { isEnabled = false; phones = []; return }
+        guard let profileID else { isEnabled = false; phones = []; pendingUnlinkCount = 0; return }
         guard connection.hostedSession?.advertisesDeviceLink == true else {
-            if let session = connection.connected, connection.hostedSession?.credentialKey == session.credentialKey {
+            if presentedAccount != nil {
                 do { try loadState(createIfMissing: false) }
                 catch { statusMessage = "Secure storage is unavailable." }
             }
@@ -438,6 +458,7 @@ final class NativeDeviceLinkHost {
                     }
                     state.owner = profileID
                     state.enabled = false
+                    state.enabledAccount = nil
                     state.ceiling = .askForApproval
                     state.projects.removeAll()
                     state.approvals.removeAll()
@@ -447,8 +468,42 @@ final class NativeDeviceLinkHost {
             statusMessage = "Secure storage is unavailable."
             return
         }
+        if state?.enabledAccount == nil, let account = presentedAccount, hasEnabledIntent(for: account) {
+            try? change { $0.enabledAccount = account }
+        }
         refreshPresentation()
         refreshAuthorization()
+    }
+
+    func wantsDeviceLinkConsent(for account: NativeAccountKey) -> Bool {
+        guard profileID != nil else { return false }
+        do { try loadState(createIfMissing: false) } catch { return false }
+        return hasEnabledIntent(for: account)
+    }
+
+    private var presentedAccount: NativeAccountKey? {
+        if let session = connection?.connected, connection?.hostedSession?.credentialKey == session.credentialKey {
+            return session.key
+        }
+        return connection?.serverEndedAccount
+    }
+
+    private func hasEnabledIntent(for account: NativeAccountKey) -> Bool {
+        guard let state, !secureStateLost, state.enabled,
+              profileID != nil, state.owner == profileID else { return false }
+        let binding = NativeDeviceLinkRelay.accountBinding(for: account)
+        if let saved = state.enabledAccount {
+            return NativeDeviceLinkRelay.accountBinding(for: saved) == binding
+        }
+        // Build 500 saved the switch without its account. Only a saved link
+        // or pending unlink for this owner establishes whose switch it was.
+        let origin = account.issuer.rawValue
+        return state.links.values.contains {
+            $0.confirmed && ($0.localOwner ?? state.owner) == profileID &&
+                $0.material.origin == origin && $0.material.accountBinding == binding
+        } || state.revocations.contains {
+            $0.attachForUnlink == true && $0.origin == origin && $0.account == binding
+        }
     }
 
     func refreshProjects() async {
@@ -513,16 +568,20 @@ final class NativeDeviceLinkHost {
             statusMessage = "Unlock secure storage to allow linked phones."
             return
         }
+        guard let account = connection.connected?.key else { return }
+        let owner = profileID
         isEnabling = true
         statusMessage = nil
         connection.authorizeDeviceLink { [weak self, weak connection] result in
             guard let self, self.enableRequest == request else { return }
             self.isEnabling = false
+            guard connection === self.connection, self.profileID == owner,
+                  connection?.connected?.key == account else { return }
             guard case .success = result, connection?.hostedSession?.deviceLinkRelay() != nil else {
                 self.statusMessage = "Linked phones need account approval."
                 return
             }
-            do { try self.change { $0.enabled = true } }
+            do { try self.change { $0.enabled = true; $0.enabledAccount = account } }
             catch { return }
             self.localSuppression?.removeObject(forKey: Self.suppressResumeKey)
             _ = self.localSuppression?.synchronize()
@@ -590,7 +649,12 @@ final class NativeDeviceLinkHost {
         cancelPairing()
         ceremony?.resetFailures()
         retriedOfferAfterReconnect = false
-        beginOfferPreparation()
+        if needsLinkConsent {
+            refreshAuthorization()
+            requestPairingConsent()
+        } else {
+            beginOfferPreparation()
+        }
     }
 
     func canPairAgain(_ phoneID: String) -> Bool {
@@ -639,6 +703,35 @@ final class NativeDeviceLinkHost {
               (old.localOwner ?? record.owner) == target.owner,
               let relay, authorizationIsCurrent(), hasScope(old, over: relay) else { return false }
         return true
+    }
+
+    private func requestPairingConsent() {
+        guard let connection, let account = connection.connected?.key else {
+            endPairing(as: .failed(.permissionRequired))
+            return
+        }
+        let request = pairingRequest
+        let owner = profileID
+        pairingState = .preparing
+        isRequestingPairingConsent = true
+        connection.authorizeDeviceLink { [weak self, weak connection] result in
+            guard let self, self.pairingRequest == request else { return }
+            self.isRequestingPairingConsent = false
+            guard self.isEnabled, connection === self.connection, self.profileID == owner,
+                  connection?.connected?.key == account else {
+                self.cancelPairing()
+                return
+            }
+            guard case .success = result, connection?.hostedSession?.canUseDeviceLinkRelay == true else {
+                self.endPairing(as: .failed(.permissionRequired))
+                return
+            }
+            // A new consent session can replace the transport. Start the deadline
+            // only after that replacement, which also fences the previous request.
+            self.pairingState = .idle
+            self.refreshAuthorization()
+            self.beginOfferPreparation()
+        }
     }
 
     private func beginOfferPreparation() {
@@ -690,6 +783,7 @@ final class NativeDeviceLinkHost {
 
     private func endPairing(as next: PairingState) {
         pairingRequest = UUID()
+        isRequestingPairingConsent = false
         ceremonyRequested = false
         offering?.cancel()
         offering = nil
@@ -811,6 +905,7 @@ final class NativeDeviceLinkHost {
                         }
                     } else if quarantined.contains(digest) {
                         record.links[id]?.quarantined = true
+                        record.links[id]?.quarantineReason = .storageUncertain
                     }
                 }
                 _ = Self.collapseDuplicates(in: &record)
@@ -863,10 +958,21 @@ final class NativeDeviceLinkHost {
     }
 
     private func refreshPresentation() {
-        if let state, !secureStateLost { isEnabled = state.enabled; ceiling = state.ceiling }
+        if let state, !secureStateLost {
+            isEnabled = isFixture ? state.enabled : presentedAccount.map(hasEnabledIntent(for:)) ?? false
+            ceiling = state.ceiling
+        }
         availableProjects = projectNames.map { ProjectChoice(
             id: $0.key, name: $0.value, isAllowed: state?.projects.contains($0.key) == true
         ) }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        if isFixture {
+            pendingUnlinkCount = (state?.revocations ?? []).filter { $0.attachForUnlink == true }.count
+        } else if let account = presentedAccount, state?.owner == profileID {
+            pendingUnlinkCount = (state?.revocations ?? []).filter {
+                $0.attachForUnlink == true && $0.origin == account.issuer.rawValue &&
+                    $0.account == NativeDeviceLinkRelay.accountBinding(for: account)
+            }.count
+        } else { pendingUnlinkCount = 0 }
         let presented: [(id: String, link: Link)] = (state?.links ?? [:])
             .filter { $0.value.confirmed && isPresented($0.value) }
             .map { (id: $0.key, link: $0.value) }
@@ -876,9 +982,15 @@ final class NativeDeviceLinkHost {
             let (id, link) = entry
             let status: String?
             let connectionStatus: Phone.ConnectionStatus
-            if link.quarantined == true {
+            if link.receiveRecovery?.needsPairing == true {
+                status = "Pair again"
+                connectionStatus = .needsPairing
+            } else if link.quarantined == true {
                 status = "Pairing needs repair"
                 connectionStatus = .needsPairing
+            } else if connection?.serverEndedAccount != nil && connection?.connected == nil {
+                status = "Sign in again to reconnect"
+                connectionStatus = .offline
             } else if !isEnabled {
                 status = "Paused"
                 connectionStatus = .offline
@@ -989,10 +1101,9 @@ final class NativeDeviceLinkHost {
     private func isPresented(_ link: Link) -> Bool {
         if isFixture { return relay.map { hasScope(link, over: $0) } ?? true }
         guard let profileID, (link.localOwner ?? state?.owner) == profileID,
-              let session = connection?.connected,
-              connection?.hostedSession?.credentialKey == session.credentialKey else { return false }
-        return link.material.origin == session.issuer.rawValue &&
-            link.material.accountBinding == NativeDeviceLinkRelay.accountBinding(for: session)
+              let account = presentedAccount else { return false }
+        return link.material.origin == account.issuer.rawValue &&
+            link.material.accountBinding == NativeDeviceLinkRelay.accountBinding(for: account)
     }
 
     private func hasScope(_ link: Link, over relay: any NativeDeviceLinkRelaying) -> Bool {
@@ -1107,6 +1218,7 @@ final class NativeDeviceLinkHost {
         stoppedDeliveryTimeout = nil
         listenerID = UUID()
         relay = nil
+        receiveFailures.removeAll()
         resetStream()
     }
 
@@ -1167,8 +1279,13 @@ final class NativeDeviceLinkHost {
                     return
                 }
                 try await relay.acknowledge(id: delivery)
-            } else if try await openFrame(wire, linkID: linkID) {
-                try await relay.acknowledge(id: delivery)
+            } else if let discarded = try await openFrame(wire, delivery: delivery, linkID: linkID, stream: stream) {
+                for id in discarded + [delivery] {
+                    guard ownsTransport(relay, listener: listenerID, stream: stream),
+                          let link = state?.links[linkID], hasScope(link, over: relay),
+                          link.session == relay.binding.sessionID else { return }
+                    try await relay.acknowledge(id: id)
+                }
             }
         }
     }
@@ -1212,7 +1329,7 @@ final class NativeDeviceLinkHost {
     private func reconcileLink(_ id: String, listed: Bool, relay: any NativeDeviceLinkRelaying,
                                listener: UUID, stream: UUID) async throws {
         guard ownsTransport(relay, listener: listener, stream: stream), attachingLinks[id] == nil,
-              let link = state?.links[id], link.confirmed, link.quarantined != true,
+              let link = state?.links[id], link.confirmed, link.canVerifyForReceive,
               hasScope(link, over: relay) else { return }
         let currentSession = link.session == relay.binding.sessionID
         if currentSession, listed, link.attachmentPinned == true {
@@ -1229,7 +1346,7 @@ final class NativeDeviceLinkHost {
             if Self.authoritativeRevocation(error) {
                 removeLink(id, notifyRelay: false)
             } else if currentSession, listed, link.attachmentPinned != true,
-                      link.quarantined != true, Self.legacyAttachmentUnavailable(error) {
+                      state?.links[id]?.canVerifyForReceive == true, Self.legacyAttachmentUnavailable(error) {
                 verifyLink(id)
             } else {
                 verifiedLinks.remove(id)
@@ -1249,7 +1366,7 @@ final class NativeDeviceLinkHost {
         // A move changes the relay's stream cursor. Restart even if the old
         // stream still has bytes buffered locally.
         if !currentSession { throw HostError.attachmentMoved }
-        if retained.quarantined != true { verifyLink(id) }
+        if retained.canVerifyForReceive, retained.quarantined != true || listed { verifyLink(id) }
         refreshPresentation()
         drain(id)
     }
@@ -1525,29 +1642,93 @@ final class NativeDeviceLinkHost {
         }
     }
 
-    private func openFrame(_ wire: String, linkID: String) async throws -> Bool {
-        guard connected, verifiedLinks.contains(linkID), linkCanContinue(linkID),
-              let link = state?.links[linkID] else { return false }
+    private func openFrame(_ wire: String, delivery: String, linkID: String, stream: UUID) async throws -> [String]? {
+        guard connected, verifiedLinks.contains(linkID), authorizationIsCurrent(), let relay,
+              let link = state?.links[linkID], link.confirmed, link.canVerifyForReceive,
+              link.session == relay.binding.sessionID, hasScope(link, over: relay) else { return nil }
         let digest = Data(SHA256.hash(data: Data(wire.utf8)))
-        if link.receivedDigests.contains(digest) { return true }
-        guard link.receiveCounter < .max else { quarantine(linkID); return false }
-        let opened: NativeDeviceLinkEnvelope.Opened
+        if link.receivedDigests.contains(digest) || link.receiveRecovery?.discardedIDs.contains(delivery) == true {
+            return []
+        }
+        guard link.receiveCounter < .max else {
+            try recordReceiveIssue(.receiveCounterExhausted, linkID: linkID, needsPairing: true)
+            return nil
+        }
+        let frame: NativeDeviceLinkEnvelope.ForwardOpened
+        let receivedAt = now()
+        let passed = link.receiveRecovery?.hasPassed(digest) == true
+        if receiveFailures[linkID]?.previouslyFailed(delivery, digest: digest, in: stream, at: receivedAt, passed: passed) == true {
+            try recordReceiveIssue(.frameNotAuthenticated, linkID: linkID,
+                                   needsPairing: receiveFailures[linkID]?.needsPairing == true)
+            return nil
+        }
         do {
-            opened = try NativeDeviceLinkEnvelope.open(wire, expectedCounter: link.receiveCounter,
-                                                        now: now(), material: link.material)
+            frame = try NativeDeviceLinkEnvelope.openForward(wire, expectedCounter: link.receiveCounter,
+                                                              now: receivedAt, material: link.material)
         } catch {
-            quarantine(linkID)
-            return false
+            receiveFailures[linkID, default: .init()].record(delivery, digest: digest, in: stream, at: receivedAt, passed: passed)
+            try recordReceiveIssue(.frameNotAuthenticated, linkID: linkID,
+                                   needsPairing: receiveFailures[linkID]?.needsPairing == true)
+            return nil
+        }
+        let skipped = frame.counter - link.receiveCounter
+        let recovered = skipped > 0
+        // Build 500 did not distinguish receive failures from other quarantines.
+        // Only a verified link with an authenticated forward gap can clear that mark.
+        guard recovered || link.quarantined != true else { return nil }
+        let discarded = receiveFailures[linkID]?.superseded(in: stream, skipped: skipped) ?? []
+        let failed = receiveFailures[linkID]?.digests ?? []
+        let skippedStart: String?
+        switch frame.opened {
+        case .message(.start(let id, _, _, _, _, _)), .startExpired(let id):
+            skippedStart = recovered ? id : nil
+        default:
+            skippedStart = nil
         }
         try change { state in
             guard var current = state.links[linkID] else { throw HostError.wrongScope }
-            current.receiveCounter += 1
-            current.lastSeen = Date(timeIntervalSince1970: Double(now()) / 1_000)
+            current.receiveCounter = frame.counter + 1
+            current.lastSeen = Date(timeIntervalSince1970: Double(receivedAt) / 1_000)
             current.receivedDigests.append(digest)
             current.receivedDigests = Array(current.receivedDigests.suffix(64))
+            if current.receiveRecovery != nil || !failed.isEmpty {
+                var recovery = current.receiveRecovery ?? .init()
+                recovery.progressed(discarding: discarded, failed: failed)
+                current.receiveRecovery = recovery
+            }
+            if recovered {
+                current.receiveIssue = .counterGapRecovered
+                current.quarantined = nil
+                if let skippedStart, current.admittedRuns.count < 4096 {
+                    current.admittedRuns.insert(skippedStart)
+                }
+            }
             state.links[linkID] = current
         }
-        switch opened {
+        receiveFailures[linkID] = nil
+        if recovered {
+            let interrupted = runs.values.filter { $0.linkID == linkID }
+            if interrupted.isEmpty {
+                statusMessage = "The phone reconnected after some messages were missed."
+            } else {
+                let message = "Phone requests stopped because some messages were missed. Start a new request from your phone."
+                statusMessage = message
+                runAdmissionNotice = message
+            }
+            for run in interrupted {
+                run.pendingReply = ""
+                complete(run, reason: .stopped, cancel: true)
+            }
+            publishComputerName(linkID)
+            drain(linkID)
+            if let skippedStart {
+                if !link.admittedRuns.contains(skippedStart) {
+                    enqueueRunError(runID: skippedStart, code: .startExpired, linkID: linkID)
+                }
+                return discarded
+            }
+        }
+        switch frame.opened {
         case .message(let body):
             await dispatch(body, linkID: linkID)
         case .startExpired(let runID):
@@ -1558,7 +1739,22 @@ final class NativeDeviceLinkHost {
         case .stale:
             break
         }
-        return true
+        return discarded
+    }
+
+    private func recordReceiveIssue(_ issue: NativeDeviceLinkReceiveIssue, linkID: String, needsPairing: Bool) throws {
+        let enteringRepair = needsPairing && state?.links[linkID]?.receiveRecovery?.needsPairing != true
+        guard state?.links[linkID]?.receiveIssue != issue || enteringRepair else { return }
+        try change { state in
+            guard var link = state.links[linkID] else { return }
+            link.receiveIssue = issue
+            if enteringRepair {
+                var recovery = link.receiveRecovery ?? .init()
+                recovery.needsPairing = true
+                link.receiveRecovery = recovery
+            }
+            state.links[linkID] = link
+        }
     }
 
     private func dispatch(_ body: NativeDeviceLinkBody, linkID: String) async {
@@ -1620,7 +1816,13 @@ final class NativeDeviceLinkHost {
                 if advertisesModels { link.supportsModels = true }
                 state.links[linkID] = link
             }
-        } catch { quarantine(linkID); return }
+        } catch HostError.queueFull {
+            statusMessage = "Linked phone messages are waiting for space. Try again after the phone reconnects."
+            return
+        } catch {
+            quarantine(linkID, reason: .outboundFailure)
+            return
+        }
         drain(linkID)
     }
 
@@ -1657,7 +1859,7 @@ final class NativeDeviceLinkHost {
                     }
                     guard Self.isTransient(error) else {
                         if Self.isAmbiguousAuthorizationFailure(error) { self.pauseLink(id) }
-                        else { self.quarantine(id) }
+                        else { self.quarantine(id, reason: .outboundFailure) }
                         return
                     }
                     do { try await self.sleep(backoff.nextDelay()) } catch { return }
@@ -1683,9 +1885,12 @@ final class NativeDeviceLinkHost {
         }
     }
 
-    private func quarantine(_ id: String) {
+    private func quarantine(_ id: String, reason: LinkQuarantineReason) {
         guard let link = state?.links[id], link.quarantined != true else { return }
-        try? change { $0.links[id]?.quarantined = true }
+        try? change {
+            $0.links[id]?.quarantined = true
+            $0.links[id]?.quarantineReason = reason
+        }
         pauseLink(id)
     }
 
@@ -1700,6 +1905,7 @@ final class NativeDeviceLinkHost {
 
     private func removeLink(_ id: String, notifyRelay: Bool) {
         guard let link = state?.links[id] else { return }
+        receiveFailures[id] = nil
         verifiedLinks.remove(id)
         sendTasks[id]?.cancel()
         sendTasks[id] = nil
@@ -1879,7 +2085,11 @@ private extension NativeDeviceLinkHost {
         }) else {
             enqueue(.error(runId: runID, code: .runBusy), linkID: linkID); return
         }
-        guard link.admittedRuns.count < 4096 else { quarantine(linkID); return }
+        guard link.admittedRuns.count < 4096 else {
+            statusMessage = "The linked phone reached its saved request limit."
+            enqueueRunError(runID: runID, code: .runBusy, linkID: linkID)
+            return
+        }
         guard (try? change({ $0.links[linkID]?.admittedRuns.insert(runID) })) != nil else { return }
         // A colon cannot appear in a wire identifier, so this cannot collide with a legacy key.
         let mappingKey = project + ":" + chatID

@@ -68,6 +68,12 @@ struct NativeRavenChatView<Controller: NativeRavenChatPresenting>: View {
                 .foregroundStyle(Spectrum.secondary)
                 .padding(.leading, 2)
 
+            if controller.needsPairing, let onOpenSettings {
+                Button("Open Settings", action: onOpenSettings)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
             Spacer(minLength: 0)
 
             if controller.agentChoices.count > 1 ||

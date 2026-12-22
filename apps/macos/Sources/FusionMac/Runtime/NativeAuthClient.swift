@@ -168,6 +168,7 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         var payload: [String: Any] = [
             "protocolVersion": 1, "state": attempt.state, "codeChallenge": attempt.codeChallenge, "codeChallengeMethod": "S256"
         ]
+        if let installationID = attempt.installationID { payload["installationId"] = installationID.uuidString.lowercased() }
         if attempt.consentScopes.contains(.deviceLink) { payload["client"] = "macos" }
         if let scope = attempt.consentScope { payload["scope"] = scope.rawValue }
         else if !attempt.consentScopes.isEmpty { payload["scopes"] = attempt.consentScopes.map(\.rawValue).sorted() }
@@ -237,7 +238,8 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         }
         return NativeCapabilityDescriptor(issuer: issuer, capabilities: identity, refreshSupported: refresh.boolValue,
                                           advertisesDeviceLink: raw.contains(NativeSession.deviceLinkCapability),
-                                          advertisesDeviceLinkRaven: raw.contains(NativeSession.deviceLinkRavenCapability))
+                                          advertisesDeviceLinkRaven: raw.contains(NativeSession.deviceLinkRavenCapability),
+                                          advertisesInstallationID: raw.contains("native-installation-id-v1"))
     }
 
     private func request(issuer: NativeIssuer, path: String, method: String, body: [String: Any]? = nil,

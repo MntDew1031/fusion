@@ -26,6 +26,7 @@ final class NativeConnectionStore {
     private struct ServerSelection: Codable {
         let issuer: NativeIssuer
         var needsChatSyncOptIn: Bool
+        var verifiedAccount: NativeAccountKey?
     }
 
     struct ServerSwitch: Identifiable {
@@ -59,7 +60,7 @@ final class NativeConnectionStore {
 
     func confirmChatSyncOptIn(for account: NativeAccountKey) {
         guard connected?.key == account, needsFreshChatSyncOptIn(for: account.issuer) else { return }
-        saveServerSelection(.init(issuer: account.issuer, needsChatSyncOptIn: false))
+        saveServerSelection(.init(issuer: account.issuer, needsChatSyncOptIn: false, verifiedAccount: account))
     }
 
     private func rememberServer(_ issuer: NativeIssuer, switched: Bool = false) {
@@ -81,6 +82,7 @@ final class NativeConnectionStore {
     private(set) var sessionEndsAt: Date?
     private(set) var renewsAutomatically = false
     private(set) var notice: String?
+    private(set) var serverEndedAccount: NativeAccountKey?
     private(set) var hasError = false
     private(set) var diagnostics: [NativeAuthDiagnostic] = []
     var isBusy: Bool { operationID != nil }
@@ -93,6 +95,8 @@ final class NativeConnectionStore {
     @ObservationIgnored private let vault: any NativeCredentialVault
     @ObservationIgnored private let metadata: any NativeAccountMetadataStorage
     @ObservationIgnored private let browser: any NativeBrowserAuthenticating
+    @ObservationIgnored private let installationID: any NativeInstallationIDProviding
+    @ObservationIgnored var rememberedConsent: @MainActor (NativeAccountKey) async -> Set<NativeHostedConsentScope> = { _ in [] }
     @ObservationIgnored private let serverDefaults: UserDefaults?
     @ObservationIgnored private var operationID: UUID?
     @ObservationIgnored private var operationTask: Task<Void, Never>?
@@ -111,6 +115,7 @@ final class NativeConnectionStore {
         vault: any NativeCredentialVault = KeychainNativeCredentialVault(),
         metadata: any NativeAccountMetadataStorage = NativeAccountMetadataStore(),
         browser: (any NativeBrowserAuthenticating)? = nil,
+        installationID: any NativeInstallationIDProviding = KeychainNativeInstallationIDStore(),
         serverDefaults: UserDefaults? = nil,
         diagnosticLog: @escaping (NativeAuthDiagnostic) -> Void = { $0.log() },
         now: @escaping @Sendable () -> Date = { Date() },
@@ -122,6 +127,7 @@ final class NativeConnectionStore {
         self.vault = vault
         self.metadata = metadata
         self.browser = browser ?? NativeBrowserAuthentication()
+        self.installationID = installationID
         self.serverDefaults = serverDefaults
         if let data = serverDefaults?.data(forKey: Self.serverSelectionKey) {
             serverSelection = try? JSONDecoder().decode(ServerSelection.self, from: data)
@@ -203,7 +209,20 @@ final class NativeConnectionStore {
         }
     }
 
-    func connect(to address: String) {
+    func canChooseDifferentAccount(at address: String) -> Bool {
+        guard let issuer = try? NativeIssuer(address) else { return false }
+        return returningAccount(for: issuer) != nil
+    }
+
+    private func returningAccount(for issuer: NativeIssuer) -> NativeAccountKey? {
+        if let connected { return connected.issuer == issuer ? connected.key : nil }
+        guard serverSelection?.issuer == issuer else { return nil }
+        if let verified = serverSelection?.verifiedAccount, verified.issuer == issuer { return verified }
+        let saved = accounts.filter { $0.session.issuer == issuer }
+        return saved.count == 1 ? saved[0].key : nil
+    }
+
+    func connect(to address: String, choosingDifferentAccount: Bool = false) {
         guard !isBusy else { return }
         pendingServerSwitch = nil
         guard let issuer = try? NativeIssuer(address) else {
@@ -212,7 +231,8 @@ final class NativeConnectionStore {
             return
         }
         if requestSwitch(to: issuer, action: .signIn) { return }
-        connect(to: issuer, consentScopes: [], for: nil)
+        let returning = choosingDifferentAccount ? nil : returningAccount(for: issuer)
+        connect(to: issuer, consentScopes: [], for: nil, returning: returning)
     }
 
     private func requestSwitch(to issuer: NativeIssuer, action: ServerSwitch.Action) -> Bool {
@@ -310,6 +330,7 @@ final class NativeConnectionStore {
 
     private func connect(to issuer: NativeIssuer, consentScopes: Set<NativeHostedConsentScope>, for account: NativeCredentialKey?,
                          switchFrom: NativeCredentialKey? = nil,
+                         returning: NativeAccountKey? = nil,
                          chatSyncCompletion: ((ChatSyncApproval) -> Void)? = nil,
                          deviceLinkCompletion: ((Result<Void, NativeDeviceLinkAuthorizationError>) -> Void)? = nil) {
         guard !isBusy else {
@@ -317,7 +338,7 @@ final class NativeConnectionStore {
             deviceLinkCompletion?(.failure(.sessionUnavailable))
             return
         }
-        let id = begin(.signingIn, clearConnection: account == nil && switchFrom == nil)
+        let id = begin(.signingIn, clearConnection: false)
         operationTask = Task {
             var start: NativeAuthStart?
             var attempt: NativeAuthAttempt?
@@ -334,13 +355,25 @@ final class NativeConnectionStore {
                 if deviceLinkCompletion != nil && !capabilities.advertisesDeviceLink {
                     throw NativeDeviceLinkAuthorizationError.unavailable
                 }
+                var requestedScopes = consentScopes
+                if let returning {
+                    var restorable: Set<NativeHostedConsentScope> = [.chatSync]
+                    if capabilities.advertisesDeviceLink { restorable.insert(.deviceLink) }
+                    requestedScopes = await rememberedConsent(returning).intersection(restorable)
+                    try check(id)
+                }
                 if let switchFrom {
                     try await signOutForSwitch(from: switchFrom, to: issuer)
                     phase = .signingIn
                 } else if account == nil {
                     rememberServer(issuer)
                 }
-                let challenge = try NativePKCE.makeAttempt(issuer: issuer, consentScopes: consentScopes)
+                // Sharing uses a separate temporary grant, never the installation session.
+                let identifier = capabilities.advertisesInstallationID && requestedScopes != [.share]
+                    ? await installationID.identifier() : nil
+                try check(id)
+                let challenge = try NativePKCE.makeAttempt(issuer: issuer, consentScopes: requestedScopes,
+                                                           installationID: identifier)
                 attempt = challenge
                 let transaction = try await client.start(challenge)
                 start = transaction
@@ -368,17 +401,27 @@ final class NativeConnectionStore {
                 if chatSyncCompletion != nil, grant.session.key == account?.account, !grant.session.hasChatSyncConsent {
                     throw ConnectionError.missingChatSyncConsent
                 }
+                if deviceLinkCompletion != nil, !grant.session.consentScopes.contains(.deviceLink) {
+                    throw NativeDeviceLinkAuthorizationError.consentNotGranted
+                }
+                if let returning,
+                   !grant.session.account.ownerId.utf8.elementsEqual(returning.ownerId.utf8) {
+                    throw ConnectionError.differentReturningAccount
+                }
+                let scopesMatch = returning == nil
+                    ? grant.session.consentScopes == requestedScopes
+                    : grant.session.consentScopes.isSubset(of: requestedScopes)
                 guard grant.session.issuer == issuer, grant.session.expiresAt > now(),
-                      grant.session.consentScopes == consentScopes,
+                      scopesMatch,
                       account.map({ expected in
                           connected?.credentialKey == expected &&
                               grant.session.account.ownerId.utf8.elementsEqual(expected.account.ownerId.utf8) &&
                               grant.session.sessionId != expected.sessionId
                       }) ?? true,
-                      consentScopes == [.share] || !capabilities.refreshSupported || grant.refreshCredential != nil else {
+                      requestedScopes == [.share] || !capabilities.refreshSupported || grant.refreshCredential != nil else {
                     throw ConnectionError.invalidSession
                 }
-                if consentScopes == [.share] {
+                if requestedScopes == [.share] {
                     guard let hostedSession, hostedSession.installShareConsent(grant) else {
                         throw ConnectionError.invalidSession
                     }
@@ -560,7 +603,7 @@ final class NativeConnectionStore {
                 }
                 else if error as? NativeIdentityError == .signedOut || savedCredentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true {
                     await forgetDenied(account, credentials: savedCredentials)
-                    finish(id, error: "Signed out, sign in again")
+                    finish(id, error: "Signed out on this Mac. Sign in again")
                 }
                 else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
                     clearConnection()
@@ -661,12 +704,13 @@ final class NativeConnectionStore {
     }
 
     private enum ConnectionError: Error {
-        case invalidSession, missingCredential, missingChatSyncConsent, notFusionServer, switchCleanupFailed
+        case invalidSession, missingCredential, missingChatSyncConsent, notFusionServer, switchCleanupFailed, differentReturningAccount
 
         var serverSelectionMessage: String? {
             switch self {
             case .notFusionServer: "That address isn't a Fusion server."
             case .switchCleanupFailed: "Could not remove the saved session for the previous server. The server was not switched."
+            case .differentReturningAccount: "The browser used a different account. Sign in with the saved account or choose Sign in to a different account."
             default: nil
             }
         }
@@ -726,13 +770,55 @@ final class NativeConnectionStore {
 
     private func install(_ grant: NativeSessionGrant) {
         retainAccount(grant)
+        serverEndedAccount = nil
+        let account = grant.session.key
+        if serverSelection?.verifiedAccount != account {
+            saveServerSelection(.init(issuer: account.issuer,
+                                      needsChatSyncOptIn: needsFreshChatSyncOptIn(for: account.issuer),
+                                      verifiedAccount: account))
+        }
         if let hostedSession, hostedSession.credentialKey == grant.session.credentialKey {
             hostedSession.update(grant)
         } else {
             hostedSession?.invalidate()
-            hostedSession = NativeHostedSession(grant: grant, client: handshakeClient, now: now)
+            hostedSession = NativeHostedSession(grant: grant, client: handshakeClient, now: now,
+                                                checkRejectedSession: { [weak self] key, token in
+                self?.checkRejectedSession(key: key, token: token)
+            })
         }
         schedule(grant)
+    }
+
+    private func checkRejectedSession(key: NativeCredentialKey, token: NativeAccessToken) {
+        guard !isBusy, let session = connected, session.credentialKey == key, activeToken == token else { return }
+        let id = begin(.refreshing, clearConnection: false)
+        let account = NativeStoredAccount(session: session)
+        operationTask = Task {
+            var credentials: NativeSessionCredentials?
+            do {
+                credentials = try await vault.loadCredentials(for: key)
+                try check(id)
+                guard let credentials, credentials.accessToken == token else { throw ConnectionError.invalidSession }
+                do {
+                    let verified = try await client.session(issuer: session.issuer, accessToken: token)
+                    try check(id)
+                    guard verified.credentialKey == key else { throw ConnectionError.invalidSession }
+                } catch let error as NativeIdentityError where error == .signedOut {
+                    try check(id)
+                    guard credentials.refreshCredential.map({ $0.expiresAt > now() }) == true else { throw error }
+                    let grant = try await verify(account, credentials: credentials, id: id, refresh: true)
+                    install(grant)
+                }
+                finish(id)
+            } catch {
+                if error as? NativeIdentityError == .signedOut {
+                    await forgetDenied(account, credentials: credentials)
+                    finish(id, error: "Signed out on this Mac. Sign in again")
+                } else {
+                    finish(id, error: "Could not check the saved session. Reconnect or try again.")
+                }
+            }
+        }
     }
 
     private func schedule(_ grant: NativeSessionGrant, retryAfter: TimeInterval? = nil) {
@@ -784,7 +870,7 @@ final class NativeConnectionStore {
                 if error as? NativeIdentityError == .signedOut ||
                     (credentials?.accessToken == token && credentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true) {
                     await forgetDenied(NativeStoredAccount(session: session), credentials: credentials)
-                    finish(id, error: "Signed out, sign in again")
+                    finish(id, error: "Signed out on this Mac. Sign in again")
                 } else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
                     clearConnection()
                     finish(id, error: rateLimitMessage)
@@ -858,6 +944,12 @@ final class NativeConnectionStore {
     }
 
     private func forgetDenied(_ account: NativeStoredAccount, credentials: NativeSessionCredentials?) async {
+        serverEndedAccount = account.key
+        if serverSelection?.issuer == account.key.issuer, serverSelection?.verifiedAccount == nil {
+            saveServerSelection(.init(issuer: account.key.issuer,
+                                      needsChatSyncOptIn: needsFreshChatSyncOptIn(for: account.key.issuer),
+                                      verifiedAccount: account.key))
+        }
         clearConnection()
         if let credentials {
             do { _ = try await vault.removeCredentials(credentials, for: account.session.credentialKey) }

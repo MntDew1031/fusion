@@ -1,3 +1,4 @@
+import FusionCore
 import SwiftUI
 
 struct FusionMacApp: App {
@@ -154,7 +155,25 @@ struct FusionMacApp: App {
                 .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))) { _ in
                 Task { await updates.checkIfDue() }
             }
-            .task { connection.startSessionRenewal() }
+            .task {
+#if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
+                let phones: NativeDeviceLinkHost? = linkedPhones
+#else
+                let phones: NativeDeviceLinkHost? = nil
+#endif
+                connection.rememberedConsent = { [weak chatSync, weak deviceServices, weak connection, weak phones] account in
+                    let library = deviceServices?.chats
+                    var scopes: Set<NativeHostedConsentScope> = []
+                    if connection?.needsFreshChatSyncOptIn(for: account.issuer) == false,
+                       await chatSync?.wantsChatSyncConsent(for: account, library: library) == true {
+                        scopes.insert(.chatSync)
+                    }
+                    guard deviceServices?.chats === library else { return [] }
+                    if phones?.wantsDeviceLinkConsent(for: account) == true { scopes.insert(.deviceLink) }
+                    return scopes
+                }
+                connection.startSessionRenewal()
+            }
             .onChange(of: deviceServices.localWorker.map(ObjectIdentifier.init), initial: true) { _, _ in
                 guard agentWorkerStopID == nil, let worker = deviceServices.localWorker else { return }
                 let id = UUID()

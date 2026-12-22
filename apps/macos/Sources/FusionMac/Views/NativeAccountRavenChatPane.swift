@@ -10,6 +10,7 @@ struct NativeAccountRavenChatPane: View {
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var showsModels = false
     @State private var showsSharingChoices = false
+    @State private var showsPrivacyDetails = false
     @State private var clearGeneration: String?
     @State private var nearTop = false
     @State private var followsLatest = true
@@ -55,6 +56,23 @@ struct NativeAccountRavenChatPane: View {
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("This clears the shared Raven conversation and stops the current reply. Updated devices clear it when they sync. Older apps may still show messages. Copies stored on your server or sent to a provider remain.")
+        }
+        .sheet(isPresented: $showsPrivacyDetails) {
+            VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
+                Text("How Raven uses your data").font(.title3.weight(.medium))
+                Text("Your server").font(.headline)
+                Text("Messages pass through and are stored by your Cloud. The model runs on your server.")
+                Text("Third-party models").font(.headline)
+                Text("Messages pass through your Cloud before reaching a third-party model. Each send can include this message and eligible earlier questions and replies for the same verified destination on this Node. Review optional sharing before sending. Synced message bodies are excluded.")
+                HStack {
+                    Spacer()
+                    Button("Done") { showsPrivacyDetails = false }
+                }
+            }
+            .foregroundStyle(Spectrum.text)
+            .padding(Spectrum.Space.xxl)
+            .frame(width: 480)
+            .accessibilityIdentifier("raven.chat.privacyDetails")
         }
     }
 
@@ -213,17 +231,18 @@ struct NativeAccountRavenChatPane: View {
                 if controller.agentChoices.count >= 2 {
                     nodePicker
                 }
-                if controller.canClearThread && !controller.messages.isEmpty {
-                    Menu {
+                Menu {
+                    Button("How Raven uses your data") { showsPrivacyDetails = true }
+                    if controller.canClearThread && !controller.messages.isEmpty {
                         Button("Clear conversation", role: .destructive) { requestClear() }
-                    } label: {
-                        Label("Chat actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .accessibilityIdentifier("raven.chat.actions")
+                } label: {
+                    Label("Chat actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityIdentifier("raven.chat.actions")
                 Spacer(minLength: Spectrum.Space.xs)
                 modelPicker
                 ChatComposerPrimaryAction(isRunning: controller.isRunActive, canContinue: false,
@@ -291,7 +310,27 @@ struct NativeAccountRavenChatPane: View {
         if let recipient = controller.selectedRecipient {
             VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
                 Text("To \(recipient)").fontWeight(.medium)
-                Text("Messages pass through and are stored by your Cloud.")
+                if controller.showsCloudNotice {
+                    HStack(alignment: .top, spacing: Spectrum.Space.sm) {
+                        Text("Messages pass through and are stored by your Cloud.")
+                        if !controller.isExternalRecipient {
+                            Spacer(minLength: 0)
+                            Button("Hide data notice for now", systemImage: "xmark") {
+                                controller.dismissCloudNotice()
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("raven.chat.dismissCloudNotice")
+                        }
+                    }
+                    if !controller.isExternalRecipient && !controller.cloudNoticeSavedForCurrentAccount {
+                        Button("Don't show again") {
+                            controller.neverShowCloudNotice()
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("raven.chat.neverShowCloudNotice")
+                    }
+                }
                 if controller.isExternalRecipient {
                     Text("By default, this message and eligible earlier questions and replies with this recipient on this Node may be sent.")
                     DisclosureGroup(isExpanded: $showsSharingChoices) {

@@ -206,11 +206,13 @@ public struct NativeCapabilityDescriptor: Equatable, Sendable {
     public let refreshSupported: Bool
     public let advertisesDeviceLink: Bool
     public let advertisesDeviceLinkRaven: Bool
+    public let advertisesInstallationID: Bool
     public init(issuer: NativeIssuer, capabilities: [NativeCapability], refreshSupported: Bool = false,
-                advertisesDeviceLink: Bool = false, advertisesDeviceLinkRaven: Bool = false) {
+                advertisesDeviceLink: Bool = false, advertisesDeviceLinkRaven: Bool = false, advertisesInstallationID: Bool = false) {
         self.issuer = issuer; self.capabilities = capabilities; self.refreshSupported = refreshSupported
         self.advertisesDeviceLink = advertisesDeviceLink
         self.advertisesDeviceLinkRaven = advertisesDeviceLinkRaven
+        self.advertisesInstallationID = advertisesInstallationID
     }
 }
 

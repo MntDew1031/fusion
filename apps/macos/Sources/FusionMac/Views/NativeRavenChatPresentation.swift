@@ -18,6 +18,7 @@ protocol NativeRavenChatPresenting: AnyObject, Observable {
     var messages: [NativeRavenController.Message] { get }
     var presenceStatus: NativeRavenController.PresenceStatus { get }
     var isLinked: Bool { get }
+    var needsPairing: Bool { get }
     var isPeerOnline: Bool { get }
     var isThinking: Bool { get }
     var canSend: Bool { get }
@@ -46,6 +47,7 @@ protocol NativeRavenChatPresenting: AnyObject, Observable {
 }
 
 extension NativeRavenChatPresenting {
+    var needsPairing: Bool { false }
     var agentChoices: [NativeRavenAgentChoice] { [] }
     var selectedAgentID: String? { nil }
     func selectAgent(_ id: String) {}
@@ -55,13 +57,15 @@ extension NativeRavenController: NativeRavenChatPresenting {
     var isRunActive: Bool { activeRun != nil }
     var decisionsSent: Set<String> { activeRun?.decisionsSent ?? [] }
     var statusText: String {
-        switch presenceStatus {
+        if needsPairing { return "Pair again" }
+        return switch presenceStatus {
         case .online: "Online"
         case .offline: isLinked ? "Offline" : "Not linked"
         case .paused: hasPendingApproval ? "Waiting for approval" : "Paused"
         }
     }
     var emptyStateText: String {
+        if needsPairing { return "Raven’s link needs repair. Pair again in Settings → Account → Linked agents." }
         if !isLinked { return "Link Raven in Settings → Account → Linked agents to chat from this Mac." }
         if !isPeerOnline { return "Raven is currently offline. Make sure Raven is running to start a chat." }
         return "Send a message to Raven. Replies stream here and approvals appear inline."

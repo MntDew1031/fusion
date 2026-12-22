@@ -5,6 +5,48 @@ import XCTest
 
 @MainActor
 final class NativeDeviceLinkCryptoTests: XCTestCase {
+    func testRetainedDeliveryRepairCountsOnlyDistinctFramesOrBackedOffStreams() {
+        let first = UUID(), second = UUID(), third = UUID()
+        let digest = Data([1])
+        var failures = NativeDeviceLinkReceiveFailures()
+        failures.record("original", digest: digest, in: first, at: 1_000)
+        XCTAssertTrue(failures.previouslyFailed("original", digest: digest, in: first, at: 601_000))
+        XCTAssertTrue(failures.previouslyFailed("duplicate", digest: digest, in: second, at: 1_100))
+        XCTAssertFalse(failures.needsPairing)
+        XCTAssertTrue(failures.previouslyFailed("original", digest: digest, in: second, at: 6_000))
+        XCTAssertFalse(failures.needsPairing)
+        XCTAssertTrue(failures.previouslyFailed("original", digest: digest, in: third, at: 11_000))
+        XCTAssertTrue(failures.needsPairing)
+        XCTAssertTrue(failures.superseded(in: third, skipped: 0).isEmpty)
+        XCTAssertEqual(failures.superseded(in: third, skipped: 1), ["original"])
+        XCTAssertEqual(failures.superseded(in: second, skipped: 1), ["duplicate"])
+    }
+
+    func testSupersededCountsDistinctBytesAndIgnoresPassedRows() throws {
+        let stream = UUID()
+        var failures = NativeDeviceLinkReceiveFailures()
+        failures.record("old", digest: Data([9]), in: stream, at: 1_000, passed: true)
+        failures.record("first", digest: Data([1]), in: stream, at: 1_000)
+        XCTAssertTrue(failures.previouslyFailed("first-again", digest: Data([1]), in: stream, at: 1_000))
+        XCTAssertEqual(failures.superseded(in: stream, skipped: 0), [])
+        XCTAssertEqual(failures.superseded(in: stream, skipped: 1), ["first", "first-again"])
+        failures.record("second", digest: Data([2]), in: stream, at: 1_000)
+        XCTAssertEqual(failures.superseded(in: stream, skipped: 1), [], "Two distinct frames need two counters")
+        XCTAssertEqual(failures.superseded(in: stream, skipped: 2), ["first", "first-again", "second"])
+        XCTAssertFalse(failures.needsPairing)
+
+        // Links saved by build 503 have no passed rows.
+        var recovery = try JSONDecoder().decode(NativeDeviceLinkReceiveRecovery.self,
+            from: Data(#"{"needsPairing":true,"discardedIDs":["a"]}"#.utf8))
+        XCTAssertFalse(recovery.hasPassed(Data([1])))
+        recovery.progressed(discarding: ["b"], failed: [Data([1]), Data([1]), Data([2])])
+        XCTAssertFalse(recovery.needsPairing)
+        XCTAssertEqual(recovery.discardedIDs, ["a", "b"])
+        XCTAssertEqual(recovery.passedDigests, [Data([1]), Data([2])])
+        recovery.progressed(discarding: [], failed: (0..<70).map { Data([UInt8($0)]) })
+        XCTAssertEqual(recovery.passedDigests?.count, 64)
+    }
+
     func testQRTranscriptProofAndKeysMatchNodeVector() async throws {
         let pairing = try makePairing()
         let offer = try begin(pairing, id: Vector.qrOffer)
@@ -154,6 +196,30 @@ final class NativeDeviceLinkCryptoTests: XCTestCase {
             XCTAssertEqual(try NativeDeviceLinkEnvelope.open(frame, expectedCounter: 1,
                 now: Vector.now, material: material), expected, "age: \(age)")
         }
+    }
+
+    func testForwardEnvelopeRecoveryStopsAtTheBoundAndNeverOpensBackward() throws {
+        let material = try qrMaterial()
+        let peer = NativeDeviceLinkMaterial(origin: material.origin, accountBinding: material.accountBinding,
+            linkId: material.linkId, localPublicKey: material.peerPublicKey,
+            peerPublicKey: material.localPublicKey, sendKey: material.receiveKey,
+            receiveKey: material.sendKey)
+        let body = NativeDeviceLinkBody.listProjects(requestId: "forward-fixture")
+        let expected: UInt64 = 7
+        let boundary = expected + NativeDeviceLinkEnvelope.maximumCounterGap
+        let frame = try NativeDeviceLinkEnvelope.seal(body, counter: boundary, timestamp: Vector.now, material: peer)
+        let recovered = try NativeDeviceLinkEnvelope.openForward(frame, expectedCounter: expected,
+                                                                   now: Vector.now, material: material)
+        XCTAssertEqual(recovered.counter, boundary)
+        XCTAssertEqual(recovered.opened, .message(body))
+        XCTAssertThrowsError(try NativeDeviceLinkEnvelope.open(frame, expectedCounter: expected,
+                                                               now: Vector.now, material: material))
+        XCTAssertThrowsError(try NativeDeviceLinkEnvelope.openForward(frame, expectedCounter: expected - 1,
+                                                                      now: Vector.now, material: material))
+        XCTAssertThrowsError(try NativeDeviceLinkEnvelope.openForward(frame, expectedCounter: boundary + 1,
+                                                                      now: Vector.now, material: material))
+        XCTAssertThrowsError(try NativeDeviceLinkEnvelope.openForward(frame, expectedCounter: .max,
+                                                                      now: Vector.now, material: material))
     }
 
     func testModelsBodiesMatchTheReferenceVectors() async throws {

@@ -27,8 +27,20 @@ struct NativeLinkedPhonesSettingsView: View {
                     ProgressView("Requesting consent…")
                         .controlSize(.small)
                 } else if host.needsLinkConsent {
+                    Text("Linked phones need your permission again after signing in.")
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.linkedPhones.permissionMissing")
                     Button("Reconnect linked phones") { host.setEnabled(true) }
                         .accessibilityIdentifier("settings.linkedPhones.reconnect")
+                }
+                if host.pendingUnlinkCount > 0 {
+                    Text(host.needsLinkConsent
+                         ? "Unlinking is waiting for your permission to reconnect."
+                         : "Unlinking is waiting for a connection to Fusion.")
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.linkedPhones.unlinkWaiting")
                 }
                 if let message = host.statusMessage {
                     Text(message)
@@ -41,7 +53,7 @@ struct NativeLinkedPhonesSettingsView: View {
                     host.beginPairing()
                     showsPairing = true
                 }
-                .disabled(!host.isEnabled || !canEnableLinking)
+                .disabled(!host.isEnabled || !canEnableLinking || host.isEnabling || host.isRequestingPairingConsent)
                 .accessibilityIdentifier("settings.linkedPhones.pair")
             }
             .sheet(isPresented: $showsPairing, onDismiss: {
@@ -557,7 +569,7 @@ struct NativeLinkedPhonePairingSheet: View {
     @ViewBuilder private var pairingContent: some View {
         switch host.pairingState {
         case .idle, .preparing:
-            ProgressView("Preparing an offer…")
+            ProgressView(host.isRequestingPairingConsent ? "Approve linked phones in your browser…" : "Preparing an offer…")
                 .controlSize(.small)
                 .accessibilityIdentifier("settings.linkedPhones.pairing.preparing")
         case .offer(let offer):

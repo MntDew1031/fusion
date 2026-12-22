@@ -186,12 +186,110 @@ enum NativeDeviceLinkCrypto {
     }
 }
 
+enum NativeDeviceLinkReceiveIssue: String, Codable {
+    case counterGapRecovered
+    case frameNotAuthenticated
+    case receiveCounterExhausted
+}
+
+/// An opaque failed delivery is not an authenticated receipt. Track it only
+/// long enough to avoid repeat work and recognize a stalled receive position.
+struct NativeDeviceLinkReceiveFailures {
+    private struct Delivery {
+        let id: String
+        let digest: Data
+        let stream: UUID
+        // Already unreadable before an earlier authenticated frame.
+        let passed: Bool
+    }
+
+    private static let capacity = 64
+    private static let repairThreshold = 3
+    private static let minimumRetryInterval: Int64 = 5_000
+    private var deliveries: [Delivery] = []
+    private var lastCountedStream: UUID?
+    private var lastCountedAt: Int64 = 0
+    private var failedStreamRounds = 0
+
+    var needsPairing: Bool {
+        failedStreamRounds >= Self.repairThreshold ||
+            Set(deliveries.filter { !$0.passed }.map(\.digest)).count >= Self.repairThreshold
+    }
+
+    var digests: [Data] { deliveries.map(\.digest) }
+
+    mutating func previouslyFailed(_ id: String, digest: Data, in stream: UUID, at now: Int64, passed: Bool = false) -> Bool {
+        guard deliveries.contains(where: { $0.digest == digest }) else { return false }
+        record(id, digest: digest, in: stream, at: now, passed: passed)
+        return true
+    }
+
+    mutating func record(_ id: String, digest: Data, in stream: UUID, at now: Int64, passed: Bool = false) {
+        let delivery = Delivery(id: id, digest: digest, stream: stream, passed: passed)
+        if let index = deliveries.firstIndex(where: { $0.id == id }) {
+            deliveries[index] = delivery
+        } else {
+            deliveries.append(delivery)
+            if deliveries.count > Self.capacity { deliveries.removeFirst() }
+        }
+        // The link worked after a passed row, so seeing it again is not a new failure.
+        guard !passed else { return }
+        if failedStreamRounds < Self.repairThreshold, lastCountedStream != stream,
+           lastCountedStream == nil || now - lastCountedAt >= Self.minimumRetryInterval {
+            lastCountedStream = stream
+            lastCountedAt = now
+            failedStreamRounds += 1
+        }
+    }
+
+    func superseded(in stream: UUID, skipped: UInt64) -> [String] {
+        // The relay emits each link's accepted rows in order, and the linked
+        // sender drains its sealed outbox in counter order. A forward receipt
+        // can supersede only earlier deliveries seen on this same stream, and
+        // only when its authenticated gap accounts for that entire batch. A lost
+        // send response can queue the same bytes twice, which uses one counter.
+        // Passed rows came before an earlier receipt, so this gap says nothing
+        // about them: they neither use its counters nor get discarded by it.
+        let preceding = deliveries.filter { $0.stream == stream && !$0.passed }
+        guard skipped >= UInt64(Set(preceding.map(\.digest)).count) else { return [] }
+        return preceding.map(\.id)
+    }
+}
+
+/// Persist explicit queue discards separately from authenticated receipts so
+/// an acknowledgement lost at disconnect can be retried after relaunch.
+struct NativeDeviceLinkReceiveRecovery: Codable, Equatable {
+    var needsPairing = false
+    var discardedIDs: [String] = []
+    /// Unreadable bytes an authenticated frame has moved past. This never permits
+    /// an acknowledgement; it only keeps old rows from counting as new failures.
+    var passedDigests: [Data]?
+
+    func hasPassed(_ digest: Data) -> Bool { passedDigests?.contains(digest) == true }
+
+    mutating func progressed(discarding ids: [String], failed digests: [Data]) {
+        needsPairing = false
+        discardedIDs = Array((discardedIDs + ids).suffix(64))
+        guard !digests.isEmpty else { return }
+        var passed = (passedDigests ?? []).filter { !digests.contains($0) }
+        for digest in digests where !passed.contains(digest) { passed.append(digest) }
+        passedDigests = Array(passed.suffix(64))
+    }
+}
+
 enum NativeDeviceLinkEnvelope {
     enum Opened: Equatable, Sendable {
         case message(NativeDeviceLinkBody)
         case startExpired(runId: String)
         case stale
     }
+
+    struct ForwardOpened: Sendable {
+        let counter: UInt64
+        let opened: Opened
+    }
+
+    static let maximumCounterGap: UInt64 = 64
 
     static func seal(_ body: NativeDeviceLinkBody, counter: UInt64, timestamp: Int64,
                      material: NativeDeviceLinkMaterial) throws -> String {
@@ -208,31 +306,51 @@ enum NativeDeviceLinkEnvelope {
     /// An expired Start exposes only the run ID for an encrypted rejection.
     static func open(_ frame: String, expectedCounter: UInt64, now: Int64,
                      material: NativeDeviceLinkMaterial) throws -> Opened {
+        try open(frame, counters: expectedCounter...expectedCounter, now: now, material: material).opened
+    }
+
+    /// The wire format does not expose a counter. Try only the expected nonce
+    /// and a fixed number of later nonces with the already-paired receive key.
+    static func openForward(_ frame: String, expectedCounter: UInt64, now: Int64,
+                            material: NativeDeviceLinkMaterial) throws -> ForwardOpened {
+        guard expectedCounter < UInt64.max else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        let upper = expectedCounter + min(maximumCounterGap, UInt64.max - 1 - expectedCounter)
+        return try open(frame, counters: expectedCounter...upper, now: now, material: material)
+    }
+
+    private static func open(_ frame: String, counters: ClosedRange<UInt64>, now: Int64,
+                             material: NativeDeviceLinkMaterial) throws -> ForwardOpened {
         do {
-            guard expectedCounter > 0 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            guard counters.lowerBound > 0 else { throw NativeDeviceLinkWireError.invalidEnvelope }
             try NativeDeviceLinkWire.requireTimestamp(now)
             try validate(material)
             let bytes = try NativeDeviceLinkCrypto.decodeBase64url(frame)
             guard bytes.count > 16 else { throw NativeDeviceLinkWireError.invalidEnvelope }
-            let sealed = try ChaChaPoly.SealedBox(nonce: nonce(expectedCounter),
-                                                  ciphertext: bytes.dropLast(16), tag: bytes.suffix(16))
-            let plaintext = try ChaChaPoly.open(sealed, using: SymmetricKey(data: material.receiveKey),
-                                                authenticating: associatedData(material, sending: false))
-            let object = try NativeDeviceLinkWire.parseObject(plaintext)
-            try NativeDeviceLinkWire.requireKeys(object, ["counter", "timestamp", "body"])
-            guard (object["counter"] as? String) == String(expectedCounter) else {
-                throw NativeDeviceLinkWireError.invalidEnvelope
+            let key = SymmetricKey(data: material.receiveKey)
+            let associated = associatedData(material, sending: false)
+            let ciphertext = bytes.dropLast(16), tag = bytes.suffix(16)
+            for counter in counters {
+                let sealed = try ChaChaPoly.SealedBox(nonce: nonce(counter), ciphertext: ciphertext, tag: tag)
+                guard let plaintext = try? ChaChaPoly.open(sealed, using: key, authenticating: associated) else { continue }
+                return .init(counter: counter, opened: try parse(plaintext, counter: counter, now: now))
             }
-            let timestamp = try NativeDeviceLinkWire.timestamp(object["timestamp"])
-            let body = try NativeDeviceLinkBody.parse(object["body"])
-            let age = now - timestamp
-            if case .start(let runID, _, _, _, _, _) = body, age > 30_000 || age < -5_000 {
-                return .startExpired(runId: runID)
-            }
-            return age > 120_000 || age < -30_000 ? .stale : .message(body)
+            throw NativeDeviceLinkWireError.invalidEnvelope
         } catch {
             throw NativeDeviceLinkWireError.invalidEnvelope
         }
+    }
+
+    private static func parse(_ plaintext: Data, counter: UInt64, now: Int64) throws -> Opened {
+        let object = try NativeDeviceLinkWire.parseObject(plaintext)
+        try NativeDeviceLinkWire.requireKeys(object, ["counter", "timestamp", "body"])
+        guard (object["counter"] as? String) == String(counter) else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        let timestamp = try NativeDeviceLinkWire.timestamp(object["timestamp"])
+        let body = try NativeDeviceLinkBody.parse(object["body"])
+        let age = now - timestamp
+        if case .start(let runID, _, _, _, _, _) = body, age > 30_000 || age < -5_000 {
+            return .startExpired(runId: runID)
+        }
+        return age > 120_000 || age < -30_000 ? .stale : .message(body)
     }
 
     private static func validate(_ material: NativeDeviceLinkMaterial) throws {

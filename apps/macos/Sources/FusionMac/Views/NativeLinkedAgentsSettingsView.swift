@@ -38,7 +38,8 @@ struct NativeLinkedAgentsSettingsView: View {
                                 .foregroundStyle(Spectrum.text)
                             RavenStatusIndicator(status: controller.presenceStatus)
                         }
-                        Text("Linked \(agent.linkedAt.formatted(date: .abbreviated, time: .shortened))")
+                        Text(controller.needsPairing ? "Pair again. Forget this link, then link Raven again."
+                            : "Linked \(agent.linkedAt.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption)
                             .foregroundStyle(Spectrum.secondary)
                     }

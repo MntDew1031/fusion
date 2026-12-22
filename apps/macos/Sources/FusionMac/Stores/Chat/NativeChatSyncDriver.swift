@@ -46,6 +46,19 @@ final class NativeChatSyncDriver {
     @ObservationIgnored private var nextCheck = Date.distantPast
     @ObservationIgnored private var storageID: ObjectIdentifier?
 
+    func wantsChatSyncConsent(for account: NativeAccountKey, library: NativeChatLibraryService?) async -> Bool {
+        guard let library, let storage = library.chatSyncStorage else { return false }
+        let binding = NativeChatSyncCoordinator.Binding(key: account, profile: library.ownerID)
+        let coordinator = NativeChatSyncCoordinator(storage: storage)
+        let enabled = try? await coordinator.hasEnabledIntent(for: binding)
+        return library.chatSyncStorage === storage && enabled == true
+    }
+
+    func needsChatSyncPermission(connection: NativeConnectionStore, library: NativeChatLibraryService?) -> Bool {
+        let current = input(connection: connection, library: library)
+        return key == current && enabled && current.advertised && !current.consented
+    }
+
     func input(connection: NativeConnectionStore, library: NativeChatLibraryService?) -> Input {
         let account = connection.connected
         let hosted = connection.hostedSession.flatMap { $0.credentialKey == account?.credentialKey ? $0 : nil }

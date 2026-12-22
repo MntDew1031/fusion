@@ -32,14 +32,17 @@ final class NativeHostedSession {
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var operationID: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private let checkRejectedSession: @MainActor @Sendable (NativeCredentialKey, NativeAccessToken) -> Void
 
     init(grant: NativeSessionGrant,
          client: any NativeHostedHandshaking = URLSessionNativeHostedHandshakeClient(),
          stream: any NativeHostedEventStreaming = URLSessionNativeHostedEventClient(),
-         now: @escaping @Sendable () -> Date = { Date() }) {
+         now: @escaping @Sendable () -> Date = { Date() },
+         checkRejectedSession: @escaping @MainActor @Sendable (NativeCredentialKey, NativeAccessToken) -> Void = { _, _ in }) {
         self.grant = grant
         credentialKey = grant.session.credentialKey
         self.client = client; self.stream = stream; self.now = now
+        self.checkRejectedSession = checkRejectedSession
     }
 
     func update(_ grant: NativeSessionGrant) {
@@ -160,7 +163,11 @@ final class NativeHostedSession {
         return NativeDeviceLinkRelay(grant: grant, transport: transport,
                                      authorize: { try publication.active {} }, now: now)
 #else
-        return NativeDeviceLinkRelay(grant: grant, authorize: { try publication.active {} }, now: now)
+        let verify = checkRejectedSession
+        let key = credentialKey
+        let token = grant.accessToken
+        return NativeDeviceLinkRelay(grant: grant, authorize: { try publication.active {} }, now: now,
+                                     sessionRejected: { await verify(key, token) })
 #endif
     }
 
@@ -326,6 +333,9 @@ final class NativeHostedSession {
                 notice = "Hosted protocol verified. Account access only."
             } catch {
                 guard operationID == id else { return }
+                if error as? NativeHostedError == .unauthorized {
+                    checkRejectedSession(credentialKey, grant.accessToken)
+                }
                 if (error as? NativeHostedError)?.requiresUpdate == true {
                     isBlocked = true
                     revokeAccountRavenAccess()

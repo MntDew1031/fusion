@@ -10,10 +10,10 @@ enum NativePKCE {
     }
 
     static func makeAttempt(issuer: NativeIssuer, consentScope: NativeHostedConsentScope? = nil,
-                            consentScopes: Set<NativeHostedConsentScope> = []) throws -> NativeAuthAttempt {
+                            consentScopes: Set<NativeHostedConsentScope> = [], installationID: UUID? = nil) throws -> NativeAuthAttempt {
         let verifier = try randomValue()
         return try NativeAuthAttempt(issuer: issuer, state: randomValue(), codeVerifier: verifier,
-                                     codeChallenge: challenge(for: verifier), consentScope: consentScope, consentScopes: consentScopes)
+                                     codeChallenge: challenge(for: verifier), consentScope: consentScope, consentScopes: consentScopes, installationID: installationID)
     }
 
     private static func randomValue() throws -> String {

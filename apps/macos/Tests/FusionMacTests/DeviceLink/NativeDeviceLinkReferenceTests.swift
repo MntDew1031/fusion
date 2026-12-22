@@ -7,6 +7,395 @@ import XCTest
 #if DEBUG
 @MainActor
 final class NativeDeviceLinkReferenceTests: XCTestCase {
+    func testExpiredSequentialPeerFrameRecoversWithoutPairingOrExecutingRecoveryStart() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = Int64(Date().timeIntervalSince1970 * 1_000)
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        let engine = ReferenceRunEngine()
+        try host.useFixture(relay: relay, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { try engine.begin($0, isCurrent: $1) })
+        let link = relay.firstLink
+        try relay.start("Synthetic work", runID: "before-gap", linkID: link)
+        try await waitUntil("original work starts") { engine.runCount == 1 }
+        try await waitUntil("original start reaches old peer") {
+            relay.sent[link]?.contains(.started(runId: "before-gap")) == true
+        }
+
+        // The old peer seals its ordinary next frame. Only the relay loses it;
+        // neither peer's counter nor persisted host state is edited.
+        relay.holdPhoneFrames = true
+        try relay.sendPhone(.listProjects(requestId: "expired-in-relay"), linkID: link)
+        clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
+        XCTAssertEqual(relay.expireHeldPhoneFrames(), 1)
+        relay.holdPhoneFrames = false
+        let recoveryFrame = try relay.sendPhone(.start(runId: "recovery-must-not-start", chatId: "recovery",
+            projectId: "primary", mode: .askForApproval, prompt: "Must not execute"), linkID: link)
+        try await waitUntil("gap recovery finishes interrupted work") {
+            relay.sent[link]?.contains(.finished(runId: "before-gap", reason: .stopped)) == true &&
+                relay.sent[link]?.contains(.error(runId: "recovery-must-not-start", code: .deviceOff)) == true
+        }
+        XCTAssertEqual(engine.runCount, 1)
+        XCTAssertEqual(engine.stopCount, 1)
+        XCTAssertTrue(host.visibleRuns.isEmpty)
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+        XCTAssertFalse(try persistedThreadKeys(vault, linkID: link).contains("primary:recovery"))
+        let recovered = try persistedLink(vault, linkID: link)
+        XCTAssertEqual((recovered["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+        XCTAssertEqual(recovered["receiveIssue"] as? String, "counterGapRecovered")
+        XCTAssertFalse(host.statusMessage?.isEmpty ?? true)
+        XCTAssertTrue(relay.sent[link]?.contains(.error(runId: "recovery-must-not-start", code: .deviceOff)) == true)
+
+        relay.deliverPhoneFrame(recoveryFrame, linkID: link)
+        await relay.waitForDelivery()
+        try relay.sendPhone(.start(runId: "recovery-must-not-start", chatId: "recovery",
+            projectId: "primary", mode: .askForApproval, prompt: "Re-encoded request must not execute"), linkID: link)
+        try relay.sendPhone(.listProjects(requestId: "after-gap"), linkID: link)
+        try await waitUntil("old peer's next sequential frame works without repair") {
+            relay.sent[link]?.last == .projects(requestId: "after-gap",
+                projects: [.init(id: "primary", name: "Fixture")])
+        }
+        XCTAssertEqual(engine.runCount, 1)
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 6)
+        XCTAssertFalse(relay.sent[link]?.contains(.started(runId: "recovery-must-not-start")) == true)
+
+        // Reconstruct the host and transport with the exact durable counters.
+        host.disconnectFixture()
+        let resumed = ReferenceRunRelay(replacing: relay, sessionID: relay.binding.sessionID)
+        resumed.fixtureClock = clock
+        resumed.attachmentBehavior = .available
+        let reopened = makeHost(vault, clock)
+        defer { reopened.disconnectFixture() }
+        try reopened.useFixture(relay: resumed, projects: {
+            [.init(id: "primary", name: "Fixture", isAllowed: true)]
+        }, start: { try engine.begin($0, isCurrent: $1) })
+        resumed.deliverPhoneFrame(recoveryFrame, linkID: link)
+        await resumed.waitForDelivery()
+        try resumed.sendPhone(.listProjects(requestId: "after-relaunch"), linkID: link)
+        try await waitUntil("recovered counter survives relaunch") {
+            resumed.sent[link]?.last == .projects(requestId: "after-relaunch",
+                projects: [.init(id: "primary", name: "Fixture")])
+        }
+        XCTAssertEqual(engine.runCount, 1)
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 7)
+        try resumed.start("Fresh user request", runID: "fresh-after-recovery", linkID: link)
+        try await waitUntil("fresh work is allowed on original recovered link") { engine.runCount == 2 }
+        try resumed.sendPhone(.stop(runId: "fresh-after-recovery"), linkID: link)
+        try await waitUntil("fresh synthetic work stopped") { engine.stopCount == 2 }
+    }
+
+    func testIntactLegacyGapQuarantineRecoversOriginalSavedLinkWithoutPairing() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = Int64(Date().timeIntervalSince1970 * 1_000)
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let link = relay.firstLink
+        relay.holdPhoneFrames = true
+        try relay.sendPhone(.listProjects(requestId: "lost-before-upgrade"), linkID: link)
+        clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
+        XCTAssertEqual(relay.expireHeldPhoneFrames(), 1)
+        relay.holdPhoneFrames = false
+        // Old Mac builds persisted only this boolean, without a reason field.
+        try rewritePersistedLink(vault, linkID: link) { $0["quarantined"] = true }
+        let before = try persistedLink(vault, linkID: link)
+        XCTAssertNil(before["quarantineReason"])
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        var starts = 0
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            starts += 1
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        try relay.sendPhone(.listProjects(requestId: "recover-saved-link"), linkID: link)
+        try await waitUntil("legacy quarantine recovers using intact saved material") {
+            host.phones.first(where: { $0.id == link })?.connectionStatus == .online
+        }
+        try relay.sendPhone(.listProjects(requestId: "after-legacy-recovery"), linkID: link)
+        try await waitUntil("recovered legacy peer receives fresh authenticated reply") {
+            relay.sent[link]?.last == .projects(requestId: "after-legacy-recovery", projects: [])
+        }
+        let after = try persistedLink(vault, linkID: link)
+        XCTAssertEqual(after["material"] as? NSDictionary, before["material"] as? NSDictionary)
+        XCTAssertEqual(after["session"] as? String, before["session"] as? String)
+        XCTAssertNotEqual(after["quarantined"] as? Bool, true)
+        XCTAssertEqual(after["receiveIssue"] as? String, "counterGapRecovered")
+        XCTAssertEqual(host.pairingState, .idle)
+        XCTAssertEqual((after["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+        XCTAssertEqual(starts, 0)
+    }
+
+    func testLegacyQuarantineNeverRecoversWithDifferentKeyOrAccount() async throws {
+        for mismatch in ["receiveKey", "accountBinding", "origin"] {
+            let relay = try ReferenceRunRelay()
+            relay.attachmentBehavior = .available
+            let vault = ReferenceKeyStore()
+            try relay.seed(vault)
+            let link = relay.firstLink
+            try rewritePersistedLink(vault, linkID: link) { record in
+                record["quarantined"] = true
+                var material = try XCTUnwrap(record["material"] as? [String: Any])
+                switch mismatch {
+                case "receiveKey": material[mismatch] = Data(repeating: 99, count: 32).base64EncodedString()
+                case "accountBinding":
+                    material[mismatch] = NativeDeviceLinkCrypto.accountBinding(
+                        issuer: relay.binding.issuer.rawValue, ownerID: "different-owner")
+                default: material[mismatch] = "https://different.example.test"
+                }
+                record["material"] = material
+            }
+            let before = try persistedLink(vault, linkID: link)
+            let host = makeHost(vault, ReferenceClock())
+            defer { host.disconnectFixture() }
+            var starts = 0
+            try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+                starts += 1
+                throw NativePhoneRunAdmissionError(.deviceOff)
+            })
+            try relay.sendPhone(.start(runId: "wrong-scope", chatId: "wrong", projectId: "primary",
+                mode: .askForApproval, prompt: "Must not execute"), linkID: link)
+            try relay.sendPhone(.listProjects(requestId: "wrong-scope-list"), linkID: link)
+            try await waitUntil("mismatched frames inspected") { relay.deliveredFrames == 2 }
+            let after = try persistedLink(vault, linkID: link)
+            XCTAssertEqual(starts, 0, mismatch)
+            XCTAssertTrue(relay.sent[link, default: []].isEmpty, mismatch)
+            XCTAssertEqual(after["quarantined"] as? Bool, true, mismatch)
+            XCTAssertEqual(after["material"] as? NSDictionary, before["material"] as? NSDictionary, mismatch)
+            XCTAssertEqual((after["receiveCounter"] as? NSNumber)?.uint64Value, 1, mismatch)
+            XCTAssertNotEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online, mismatch)
+            host.disconnectFixture()
+        }
+    }
+
+    func testRetainedDamagedFrameDoesNotBlockAuthenticatedSuccessors() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = clock.now
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        relay.retainPhoneDeliveries = true
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        let link = relay.firstLink
+        relay.holdPhoneFrames = true
+        let original = try relay.sendPhone(.listProjects(requestId: "damaged"), linkID: link)
+        var damaged = try NativeDeviceLinkCrypto.decodeBase64url(original)
+        damaged[damaged.startIndex] ^= 1
+        relay.holdPhoneFrames = false
+        let delivery = relay.deliverPhoneFrame(NativeDeviceLinkCrypto.base64url(damaged), linkID: link)
+        try await waitUntil("damaged delivery is seen") { relay.deliveredFrames == 1 }
+        for _ in 0..<5 { relay.redeliverRetainedPhoneFrames() }
+        try await waitUntil("same damaged delivery is seen repeatedly") { relay.deliveredFrames == 6 }
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 1)
+        XCTAssertEqual(relay.retainedPhoneIDs, [delivery])
+        XCTAssertEqual(relay.streamOpenings, 1)
+
+        clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
+        try relay.sendPhone(.listProjects(requestId: "past-damaged"), linkID: link)
+        try relay.sendPhone(.listProjects(requestId: "after-recovery"), linkID: link)
+        try await waitUntil("both authenticated successors work") {
+            relay.sent[link]?.suffix(2) == [.projects(requestId: "past-damaged", projects: []),
+                                           .projects(requestId: "after-recovery", projects: [])]
+        }
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+        XCTAssertTrue(relay.retainedPhoneIDs.isEmpty, "Superseded retained delivery still consumes relay capacity")
+    }
+
+    func testRetainedGapBeyondReceiveWindowShowsPairAgainWithoutDroppingQueue() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = clock.now
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let link = relay.firstLink
+        let original = try persistedLink(vault, linkID: link)
+        relay.holdPhoneFrames = true
+        for index in 0..<NativeDeviceLinkEnvelope.maximumCounterGap {
+            try relay.sendPhone(.listProjects(requestId: "expired-\(index)"), linkID: link)
+        }
+        clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
+        XCTAssertEqual(relay.expireHeldPhoneFrames(), 64)
+        try relay.sendPhone(.listProjects(requestId: "expired-next"), linkID: link)
+        clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
+        XCTAssertEqual(relay.expireHeldPhoneFrames(), 1)
+        relay.holdPhoneFrames = false
+        relay.retainPhoneDeliveries = true
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+
+        try relay.sendPhone(.listProjects(requestId: "beyond-window-first"), linkID: link)
+        try await waitUntil("first out-of-window frame") { relay.deliveredFrames == 1 }
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+        for index in 2...8 {
+            try relay.sendPhone(.listProjects(requestId: "beyond-window-\(index)"), linkID: link)
+        }
+        try await waitUntil("all retained deliveries are seen") { relay.deliveredFrames == 8 }
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .needsPairing)
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.status, "Pair again")
+        XCTAssertEqual(relay.retainedPhoneIDs.count, 8)
+        XCTAssertEqual(relay.streamOpenings, 1)
+        let after = try persistedLink(vault, linkID: link)
+        XCTAssertEqual((after["receiveCounter"] as? NSNumber)?.uint64Value, 1)
+        XCTAssertEqual(after["material"] as? NSDictionary, original["material"] as? NSDictionary)
+    }
+
+    func testRepeatedDamagedBytesUseOneCounterAndNeverForcePairAgain() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = clock.now
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        relay.retainPhoneDeliveries = true
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        let link = relay.firstLink
+        relay.holdPhoneFrames = true
+        let original = try relay.sendPhone(.listProjects(requestId: "damaged"), linkID: link)
+        relay.holdPhoneFrames = false
+        var bytes = try NativeDeviceLinkCrypto.decodeBase64url(original)
+        bytes[bytes.startIndex] ^= 1
+        let damaged = NativeDeviceLinkCrypto.base64url(bytes)
+        // The sender lost the first send response and posted the same sealed bytes again.
+        relay.deliverPhoneFrame(damaged, linkID: link)
+        relay.deliverPhoneFrame(damaged, linkID: link)
+        try relay.sendPhone(.listProjects(requestId: "good"), linkID: link)
+        try await waitUntil("good frame answered") {
+            relay.sent[link]?.contains(.projects(requestId: "good", projects: [])) == true
+        }
+        try await waitUntil("three deliveries handled") { relay.deliveredFrames == 3 }
+        XCTAssertTrue(relay.retainedPhoneIDs.isEmpty, "Both copies used the one skipped counter")
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 3)
+
+        try await reconnectThreeTimes(host, relay, clock)
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+    }
+
+    func testLeftoverOutsideAnyGapStaysQueuedWithoutForcingPairAgain() async throws {
+        let clock = ReferenceClock()
+        clock.fixedNow = clock.now
+        let relay = try ReferenceRunRelay()
+        relay.fixtureClock = clock
+        relay.attachmentBehavior = .available
+        relay.retainPhoneDeliveries = true
+        let vault = ReferenceKeyStore()
+        try relay.seed(vault)
+        let link = relay.firstLink
+        let host = makeHost(vault, clock)
+        try host.useFixture(relay: relay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        // No counter is missing, so nothing proves this row is safe to discard.
+        let leftover = relay.deliverPhoneFrame(NativeDeviceLinkCrypto.base64url(Data(repeating: 9, count: 80)), linkID: link)
+        try relay.sendPhone(.listProjects(requestId: "good"), linkID: link)
+        try await waitUntil("good frame answered") {
+            relay.sent[link]?.contains(.projects(requestId: "good", projects: [])) == true
+        }
+        try await reconnectThreeTimes(host, relay, clock)
+        XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online,
+                       "The link authenticated a frame after this row")
+        XCTAssertEqual(relay.retainedPhoneIDs, [leftover])
+        host.disconnectFixture()
+
+        // The leftover is still known after a relaunch.
+        let nextRelay = try ReferenceRunRelay(replacing: relay, sessionID: relay.binding.sessionID)
+        nextRelay.fixtureClock = clock
+        nextRelay.attachmentBehavior = .available
+        nextRelay.retainPhoneDeliveries = true
+        let reopened = makeHost(vault, clock)
+        defer { reopened.disconnectFixture() }
+        try reopened.useFixture(relay: nextRelay, projects: { [] }, start: { _, _ in
+            throw NativePhoneRunAdmissionError(.deviceOff)
+        })
+        let again = nextRelay.deliverPhoneFrame(NativeDeviceLinkCrypto.base64url(Data(repeating: 9, count: 80)), linkID: link)
+        try await reconnectThreeTimes(reopened, nextRelay, clock)
+        XCTAssertEqual(reopened.phones.first(where: { $0.id == link })?.connectionStatus, .online)
+
+        // It must not hide a later gap, or stop that gap from clearing its own damaged row.
+        nextRelay.holdPhoneFrames = true
+        let lost = try nextRelay.sendPhone(.listProjects(requestId: "lost"), linkID: link)
+        nextRelay.holdPhoneFrames = false
+        let damaged = (lost.first == "A" ? "B" : "A") + String(lost.dropFirst())
+        let covered = nextRelay.deliverPhoneFrame(damaged, linkID: link)
+        try nextRelay.sendPhone(.listProjects(requestId: "after"), linkID: link)
+        try await waitUntil("later gap recovers") {
+            nextRelay.sent[link]?.contains(.projects(requestId: "after", projects: [])) == true
+        }
+        try await waitUntil("only the covered row is discarded") { nextRelay.retainedPhoneIDs == [again] }
+        XCTAssertFalse(nextRelay.retainedPhoneIDs.contains(covered))
+
+        // New unreadable frames still surface a genuinely stuck link.
+        for value in 20...22 {
+            nextRelay.deliverPhoneFrame(NativeDeviceLinkCrypto.base64url(Data(repeating: UInt8(value), count: 80)), linkID: link)
+        }
+        try await waitUntil("stuck link asks for pairing") {
+            reopened.phones.first(where: { $0.id == link })?.connectionStatus == .needsPairing
+        }
+        XCTAssertEqual(nextRelay.retainedPhoneIDs.count, 4)
+    }
+
+    /// Each round is long enough apart to count toward the repair advisory.
+    private func reconnectThreeTimes(_ host: NativeDeviceLinkHost, _ relay: ReferenceRunRelay,
+                                     _ clock: ReferenceClock) async throws {
+        for _ in 0..<3 {
+            // Replacing a stream before it is read would go unnoticed by the host.
+            try await waitUntil("current stream is being read") {
+                relay.streamOpenings > 0 && relay.streamsReading == relay.streamOpenings
+            }
+            clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 6_000
+            let opened = relay.streamOpenings
+            let handled = relay.deliveredFrames + relay.retainedPhoneIDs.count
+            relay.reconnectRetainingPhoneFrames()
+            try await waitUntil("stream reopened and rows seen") {
+                relay.streamOpenings == opened + 1 && relay.streamsReading == opened + 1 &&
+                    relay.deliveredFrames >= handled
+            }
+        }
+    }
+
+    private func persistedLink(_ vault: ReferenceKeyStore, linkID: String) throws -> [String: Any] {
+        let data = try XCTUnwrap(vault.load())
+        let state = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let links = try XCTUnwrap(state["links"] as? [String: Any])
+        return try XCTUnwrap(links[linkID] as? [String: Any])
+    }
+
+    private func rewritePersistedLink(_ vault: ReferenceKeyStore, linkID: String,
+                                      update: (inout [String: Any]) throws -> Void) throws {
+        let data = try XCTUnwrap(vault.load())
+        var state = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var links = try XCTUnwrap(state["links"] as? [String: Any])
+        var link = try XCTUnwrap(links[linkID] as? [String: Any])
+        try update(&link)
+        links[linkID] = link
+        state["links"] = links
+        try vault.save(JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]))
+    }
+
     func testSessionMoveRequiresProofThenResumesCountersAcrossRelaunch() async throws {
         let original = try ReferenceRunRelay()
         original.attachmentBehavior = .available
@@ -577,6 +966,38 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         XCTAssertEqual(closed.event, "closed")
     }
 
+    func testQueuedUnlinkRevokesOriginalLinkOnLoopbackAndAllowsAnotherPair() async throws {
+        let phone = try ReferencePhone()
+        defer { phone.close() }
+        let relay = try await makeRelay(phone)
+        let vault = ReferenceKeyStore()
+        let clock = ReferenceClock()
+        let engine = ReferenceRunEngine()
+        var host = makeHost(vault, clock)
+        defer { host.disconnectFixture() }
+        try await attach(host, relay: relay, engine: engine)
+        try await pair(host, phone: phone)
+        let id = try XCTUnwrap(host.phones.first?.id)
+        // No authorized transport: unlink must remain durable until reconnect.
+        host.disconnectFixture()
+        host.unlink(id)
+        XCTAssertEqual(host.pendingUnlinkCount, 1)
+        XCTAssertTrue(host.phones.isEmpty)
+        host = makeHost(vault, clock)
+        try await attach(host, relay: relay, engine: engine)
+        let revoked = try await phone.send(.init(action: "observeRevoked"))
+        XCTAssertEqual(revoked.event, "revoked")
+        try await waitUntil("queued unlink acknowledged after relaunch") { host.pendingUnlinkCount == 0 }
+        XCTAssertTrue(host.phones.isEmpty)
+        try await pair(host, phone: phone)
+        let replacement = try XCTUnwrap(host.phones.first?.id)
+        XCTAssertNotEqual(replacement, id)
+        let links = try await relay.links()
+        XCTAssertEqual(links.map(\.linkID), [replacement])
+        let closed = try await phone.send(.init(action: "shutdown"))
+        XCTAssertEqual(closed.event, "closed")
+    }
+
     func testTypedPairingMatchesReferenceWords() async throws {
         let phone = try ReferencePhone()
         defer { phone.close() }
@@ -902,16 +1323,24 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
     nonisolated let binding: NativeDeviceLinkBinding
     var attachmentBehavior = AttachmentBehavior.unsupported
     var hideInventory = false
+    var fixtureClock: ReferenceClock?
+    var holdPhoneFrames = false
+    var retainPhoneDeliveries = false
+    private var retainedPhoneDeliveries: [(String, NativeDeviceLinkEvent)] = []
+    var retainedPhoneIDs: Set<String> { Set(retainedPhoneDeliveries.map(\.0)) }
+    private var heldPhoneFrames: [(frame: String, linkID: String, acceptedAt: Int64)] = []
     private var expectedSigningKey: Data?
     private(set) var lastSigningKey: Data?
     private(set) var attachmentAttempts = 0
     var failNextAttachment = false
     private(set) var streamOpenings = 0
+    /// Openings whose `.ready` the host has handled and whose rows are now being read.
+    private(set) var streamsReading = 0
     private(set) var deliveredFrames = 0
     let firstLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 1, count: 24))
     let secondLink = NativeDeviceLinkCrypto.base64url(Data(repeating: 2, count: 24))
     let legacyThreadID = UUID()
-    private let input = AsyncStream.makeStream(of: NativeDeviceLinkEvent.self)
+    private var input = AsyncStream.makeStream(of: NativeDeviceLinkEvent.self)
     private var linksByID: [String: SavedLink] = [:]
     private var phoneCounter: [String: UInt64] = [:]
     private var macCounter: [String: UInt64] = [:]
@@ -920,7 +1349,7 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
     private(set) var sent: [String: [NativeDeviceLinkBody]] = [:]
     private(set) var isReceiving = false
 
-    private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
+    private var now: Int64 { fixtureClock?.now ?? Int64(Date().timeIntervalSince1970 * 1_000) }
 
     init() throws {
         let issuer = try NativeIssuer("https://fixture.example.test")
@@ -957,6 +1386,7 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
         streamOpenings += 1
         defer { isReceiving = false }
         try await event(.ready)
+        streamsReading += 1
         for await frame in input.stream {
             try await event(frame)
             deliveredFrames += 1
@@ -988,7 +1418,10 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
         input.continuation.yield(.revoked(id: UUID().uuidString.lowercased(), linkID: id))
     }
     func confirm(linkID: String) async throws -> Bool { false }
-    func acknowledge(id: String) async throws { acknowledgements.insert(id) }
+    func acknowledge(id: String) async throws {
+        acknowledgements.insert(id)
+        retainedPhoneDeliveries.removeAll { $0.0 == id }
+    }
     func revoke(linkID: String) async throws { linksByID[linkID] = nil }
 
     func send(linkID: String, frame: String) async throws {
@@ -1011,14 +1444,41 @@ private final class ReferenceRunRelay: NativeDeviceLinkRelaying {
         let frame = try NativeDeviceLinkEnvelope.seal(body, counter: sequence, timestamp: timestamp ?? now,
                                                     material: peerMaterial(linkID))
         phoneCounter[linkID] = sequence + 1
-        deliverPhoneFrame(frame, linkID: linkID)
+        if holdPhoneFrames {
+            heldPhoneFrames.append((frame, linkID, now))
+        } else {
+            deliverPhoneFrame(frame, linkID: linkID)
+        }
         return frame
     }
 
-    func deliverPhoneFrame(_ frame: String, linkID: String) {
+    /// Models the old broker's retention policy; it never changes either peer's counter.
+    func expireHeldPhoneFrames() -> Int {
+        let before = heldPhoneFrames.count
+        heldPhoneFrames.removeAll { now - $0.acceptedAt > 600_000 }
+        return before - heldPhoneFrames.count
+    }
+
+    @discardableResult
+    func deliverPhoneFrame(_ frame: String, linkID: String) -> String {
         let id = UUID().uuidString
         lastDelivery = id
-        input.continuation.yield(.frame(id: id, linkID: linkID, frame: frame))
+        let event = NativeDeviceLinkEvent.frame(id: id, linkID: linkID, frame: frame)
+        if retainPhoneDeliveries { retainedPhoneDeliveries.append((id, event)) }
+        input.continuation.yield(event)
+        return id
+    }
+
+    func redeliverRetainedPhoneFrames() {
+        for (_, event) in retainedPhoneDeliveries { input.continuation.yield(event) }
+    }
+
+    /// rc.6 sends every unacknowledged row again, in order, when a stream reopens.
+    func reconnectRetainingPhoneFrames() {
+        let previous = input
+        input = AsyncStream.makeStream(of: NativeDeviceLinkEvent.self)
+        redeliverRetainedPhoneFrames()
+        previous.continuation.finish()
     }
 
     func waitForDelivery() async {

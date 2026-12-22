@@ -6,6 +6,37 @@ import XCTest
 
 @MainActor
 final class NativeDeviceLinkPairingStateTests: XCTestCase {
+    func testQueuedUnlinkSurvivesRestartAndUsesOriginalSignerOnNewSession() async throws {
+        let clock = PairingStateClock()
+        let original = try PairingStateRelay(clock: clock)
+        let savedID = NativeDeviceLinkCrypto.base64url(Data(repeating: 80, count: 24))
+        let vault = try PairingStateStorage(seededFor: original.binding, now: clock.now, savedLink: savedID)
+        original.listedLinks = [savedID]
+        let host = try makeHost(relay: original, clock: clock, storage: vault)
+        try await waitUntil("original link attachment") { original.signingKey != nil }
+        let signer = original.signingKey
+        host.disconnectFixture()
+        host.unlink(savedID)
+        XCTAssertEqual(host.pendingUnlinkCount, 1)
+        XCTAssertTrue(host.phones.isEmpty)
+        XCTAssertTrue(original.revoked.isEmpty)
+
+        let replacement = try PairingStateRelay(clock: clock, binding: .init(
+            issuer: original.binding.issuer, sessionID: UUID(), accountBinding: original.binding.accountBinding))
+        replacement.requireAttachmentForRevocation = true
+        replacement.listedLinks = [savedID]
+        replacement.offerResults = [.success(replacement.makeOffer())]
+        let reopened = try makeHost(relay: replacement, clock: clock, storage: vault)
+        defer { reopened.disconnectFixture() }
+        try await waitUntil("queued unlink attaches and revokes") { reopened.pendingUnlinkCount == 0 }
+        XCTAssertEqual(replacement.revoked, [savedID])
+        XCTAssertEqual(replacement.signingKey, signer)
+        XCTAssertTrue(try vault.snapshot().links.isEmpty)
+        reopened.beginPairing()
+        try await waitUntil("new invitation after old link revoked") { reopened.pairingState.isOffer }
+        XCTAssertNotEqual(reopened.pairing?.id, savedID)
+    }
+
     func testMissingStreamReconnectsForOneOfferRetry() async throws {
         let clock = PairingStateClock()
         let relay = try PairingStateRelay(clock: clock)
@@ -298,16 +329,18 @@ private final class PairingStateRelay: NativeDeviceLinkRelaying {
     var offerResults: [Result<NativeDeviceLinkOffer, NativeDeviceLinkRelayError>] = []
     var holdOffers = false
     var listedLinks: [String] = []
+    var requireAttachmentForRevocation = false
+    private(set) var signingKey: Data?
     private(set) var receiveCount = 0
     private(set) var offerCount = 0
     private(set) var revoked: [String] = []
     private(set) var sentLinks: [String] = []
     private var eventHandler: (@Sendable (NativeDeviceLinkEvent) async throws -> Void)?
 
-    init(clock: PairingStateClock) throws {
+    init(clock: PairingStateClock, binding suppliedBinding: NativeDeviceLinkBinding? = nil) throws {
         self.clock = clock
         let issuer = try NativeIssuer("https://fixture.example.test")
-        binding = .init(issuer: issuer, sessionID: UUID(),
+        binding = suppliedBinding ?? .init(issuer: issuer, sessionID: UUID(),
             accountBinding: NativeDeviceLinkCrypto.accountBinding(issuer: issuer.description,
                 ownerID: "pairing-state-fixture"))
     }
@@ -338,9 +371,17 @@ private final class PairingStateRelay: NativeDeviceLinkRelaying {
     func links() async throws -> [NativeDeviceLinkRelayLink] {
         listedLinks.map { .init(linkID: $0, createdAt: Date()) }
     }
-    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {}
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {
+        signingKey = identity.publicKey.rawRepresentation
+    }
     func send(linkID: String, frame: String) async throws { sentLinks.append(linkID) }
     func confirm(linkID: String) async throws -> Bool { false }
     func acknowledge(id: String) async throws {}
-    func revoke(linkID: String) async throws { revoked.append(linkID) }
+    func revoke(linkID: String) async throws {
+        if requireAttachmentForRevocation, signingKey == nil {
+            throw NativeDeviceLinkRelayError.http(status: 404, code: nil)
+        }
+        revoked.append(linkID)
+        listedLinks.removeAll { $0 == linkID }
+    }
 }

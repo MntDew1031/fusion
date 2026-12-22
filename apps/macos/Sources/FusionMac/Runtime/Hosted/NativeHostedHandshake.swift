@@ -2,7 +2,7 @@ import Foundation
 import FusionCore
 
 enum NativeHostedError: Error, LocalizedError, Equatable, Sendable {
-    case updateRequired, clientUpdateRequired, serverUpdateRequired, invalidResponse, unavailable, sessionUnavailable
+    case updateRequired, clientUpdateRequired, serverUpdateRequired, invalidResponse, unavailable, sessionUnavailable, unauthorized
 
     var requiresUpdate: Bool { [.updateRequired, .clientUpdateRequired, .serverUpdateRequired].contains(self) }
 
@@ -19,7 +19,7 @@ enum NativeHostedError: Error, LocalizedError, Equatable, Sendable {
         case .serverUpdateRequired: "This server supports an older hosted protocol. Update the Fusion server, then reconnect this account. Hosted access is blocked for this session."
         case .invalidResponse: "The server returned an invalid hosted response."
         case .unavailable: "Could not reach the Cloud server securely. Try again."
-        case .sessionUnavailable: "Reconnect this account before checking hosted access."
+        case .sessionUnavailable, .unauthorized: "Reconnect this account before checking hosted access."
         }
     }
 }
@@ -93,6 +93,7 @@ struct URLSessionNativeHostedHandshakeClient: NativeHostedHandshaking {
         let response = try await transport.send(request, maximumResponseBytes: 65_536)
         try Task.checkCancellation()
         guard response.url == url, response.data.count <= 65_536 else { throw NativeHostedError.invalidResponse }
+        if response.statusCode == 401 { throw NativeHostedError.unauthorized }
         if response.statusCode == 426 {
             throw response.mimeType?.lowercased() == "application/json" ?
                 NativeHostedHandshake.refusalError(response.data) : NativeHostedError.updateRequired

@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import ApplicationServices
 import SwiftUI
@@ -8,6 +9,122 @@ import XCTest
 
 @MainActor
 final class NativeConnectionStoreTests: XCTestCase {
+    func testReturningAccountRequestsBothEnabledScopesAndAcceptsDecliningChatSync() async throws {
+        let fixture = try ConnectionFixture()
+        await fixture.client.advertiseDeviceLink()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+
+        let replacement = try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "B", scope: .deviceLink)
+        await fixture.client.setGrant(replacement)
+        fixture.store.rememberedConsent = { account in
+            XCTAssertEqual(account, fixture.grant.session.key)
+            return [.deviceLink, .chatSync, .vaultSync]
+        }
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        let attempts = await fixture.client.starts
+        XCTAssertEqual(attempts.map(\.consentScopes), [[], [.deviceLink, .chatSync]])
+        XCTAssertEqual(fixture.store.connected?.credentialKey, replacement.session.credentialKey)
+        XCTAssertEqual(fixture.store.connected?.consentScopes, [.deviceLink])
+    }
+
+    func testRejectsDifferentBrowserOwnerThenAllowsExplicitAccountSwitchWithoutScopes() async throws {
+        let fixture = try ConnectionFixture()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        fixture.store.rememberedConsent = { _ in [.chatSync] }
+        let other = try makeGrant(issuer: fixture.issuer, owner: "owner-b", tokenLetter: "B", scope: .chatSync)
+        await fixture.client.setGrant(other)
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        let revoked = await fixture.client.revoked
+        XCTAssertEqual(revoked, [other.accessToken])
+        XCTAssertEqual(fixture.store.connected?.credentialKey, fixture.grant.session.credentialKey)
+
+        let otherWithoutConsent = try makeGrant(issuer: fixture.issuer, owner: "owner-b", tokenLetter: "C")
+        await fixture.client.setGrant(otherWithoutConsent)
+        fixture.store.connect(to: fixture.issuer.rawValue, choosingDifferentAccount: true)
+        await fixture.store.waitForCurrentOperation()
+        let scopes = await fixture.client.starts.last?.consentScopes
+        XCTAssertEqual(scopes, [])
+        XCTAssertEqual(fixture.store.connected?.credentialKey, otherWithoutConsent.session.credentialKey)
+    }
+
+    func testInstallationIdentifierIsLimitedToAdvertisingServersAndPrimarySignIn() async throws {
+        let installation = UUID()
+        let fixture = try ConnectionFixture(installationID: TestInstallationID(value: installation))
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        await fixture.client.advertiseInstallationID()
+        let replacement = try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "B")
+        await fixture.client.setGrant(replacement)
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+
+        let hosted = try XCTUnwrap(fixture.store.hostedSession)
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        let sharing = try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "C", scope: .share)
+        await fixture.client.setGrant(sharing)
+        fixture.store.authorizeSharing()
+        await fixture.store.waitForCurrentOperation()
+        let attempts = await fixture.client.starts
+        XCTAssertEqual(attempts.map(\.installationID), [nil, installation, nil])
+        XCTAssertEqual(attempts.last?.consentScopes, [.share])
+        XCTAssertEqual(fixture.store.connected?.credentialKey, replacement.session.credentialKey)
+    }
+
+    func testInstallationIdentifierSurvivesSignOutAndStorageFailureSignsInWithoutIt() async throws {
+        let mac = UUID()
+        let backend = InstallationIDFixture()
+        let provider = KeychainNativeInstallationIDStore(backend: backend, hardwareID: { mac })
+        let fixture = try ConnectionFixture(installationID: provider)
+        await fixture.client.advertiseInstallationID()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        fixture.store.signOut()
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertNil(fixture.store.connected)
+        let before = await fixture.client.starts.first?.installationID
+        let after = await KeychainNativeInstallationIDStore(backend: backend, hardwareID: { mac }).identifier()
+        XCTAssertNotNil(before)
+        XCTAssertEqual(before, after)
+        XCTAssertEqual(backend.insertCount, 2)
+
+        let broken = KeychainNativeInstallationIDStore(backend: InstallationIDFixture(failSave: true),
+                                                       hardwareID: { mac })
+        let fallback = try ConnectionFixture(installationID: broken)
+        await fallback.client.advertiseInstallationID()
+        fallback.store.connect(to: fallback.issuer.rawValue)
+        await fallback.store.waitForCurrentOperation()
+        let attempt = await fallback.client.starts.first
+        XCTAssertNotNil(attempt)
+        XCTAssertNil(attempt?.installationID)
+        XCTAssertEqual(fallback.store.connected?.credentialKey, fallback.grant.session.credentialKey)
+    }
+
+    func testRejectedHostedRequestChecksSessionBeforeReportingSignedOut() async throws {
+        let fixture = try ConnectionFixture(handshake: UnauthorizedHostedHandshake())
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        let hosted = try XCTUnwrap(fixture.store.hostedSession)
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertEqual(fixture.store.connected?.credentialKey, fixture.grant.session.credentialKey)
+        XCTAssertNil(fixture.store.serverEndedAccount)
+
+        await fixture.client.endSession()
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertNil(fixture.store.connected)
+        XCTAssertEqual(fixture.store.serverEndedAccount, fixture.grant.session.key)
+        XCTAssertEqual(fixture.store.notice, "Signed out on this Mac. Sign in again")
+        XCTAssertTrue(fixture.store.canChooseDifferentAccount(at: fixture.issuer.rawValue))
+    }
+
     func testHostRefusesToEnableWhenStorageIsUnavailable() async throws {
         struct AdvertisedDeviceLinkHandshake: NativeHostedHandshaking {
             func handshake(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeHostedHandshake {
@@ -131,6 +248,34 @@ final class NativeConnectionStoreTests: XCTestCase {
         XCTAssertEqual(fixture.driver.notice, "The server did not grant chat sync permission. Turn on the switch to try again.")
         XCTAssertFalse(fixture.driver.enabled)
         XCTAssertEqual(fixture.connection.store.connected?.credentialKey, fixture.connection.grant.session.credentialKey)
+    }
+
+    func testEnabledChatSyncReportsMissingPermissionAfterDeviceLinkOnlySignIn() async throws {
+        let fixture = try await chatSwitchFixture()
+        defer { fixture.dispose() }
+        let binding = NativeChatSyncCoordinator.Binding(key: fixture.connection.grant.session.key, profile: fixture.library.ownerID)
+        let coordinator = NativeChatSyncCoordinator(storage: fixture.storage)
+        _ = try await coordinator.setEnabled(true, binding: binding, authorize: {})
+
+        let sameAccount = try makeGrant(issuer: fixture.connection.issuer, owner: "owner-a", tokenLetter: "C", scope: .deviceLink)
+        fixture.connection.store.rememberedConsent = { _ in [.deviceLink, .chatSync] }
+        await fixture.connection.client.advertiseDeviceLink()
+        await fixture.connection.client.setGrant(sameAccount)
+        fixture.connection.store.connect(to: fixture.connection.issuer.rawValue)
+        await fixture.connection.store.waitForCurrentOperation()
+        let hosted = try XCTUnwrap(fixture.connection.store.hostedSession)
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        fixture.activate()
+        await eventually {
+            fixture.driver.needsChatSyncPermission(connection: fixture.connection.store, library: fixture.library)
+        }
+        XCTAssertTrue(fixture.driver.enabled)
+        XCTAssertTrue(fixture.driver.needsChatSyncPermission(connection: fixture.connection.store, library: fixture.library))
+        fixture.driver.setEnabled(false, connection: fixture.connection.store, library: fixture.library)
+        await eventually { !fixture.driver.enabled && !fixture.driver.isSyncing }
+        let remembered = await fixture.driver.wantsChatSyncConsent(for: sameAccount.session.key, library: fixture.library)
+        XCTAssertFalse(remembered)
     }
 
     func testChatSyncSwitchWaitsAndReportsCancellation() async throws {
@@ -987,7 +1132,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         await fixture.store.waitForCurrentOperation()
         let second = try makeGrant(issuer: fixture.issuer, owner: "owner-b", tokenLetter: "B")
         await fixture.client.setGrant(second)
-        fixture.store.connect(to: fixture.issuer.rawValue)
+        fixture.store.connect(to: fixture.issuer.rawValue, choosingDifferentAccount: true)
         await fixture.store.waitForCurrentOperation()
         XCTAssertEqual(fixture.store.accounts.count, 2)
         XCTAssertEqual(fixture.store.connected, second.session)
@@ -1176,12 +1321,25 @@ private final class ConnectionFixture {
 
     init(transactionLifetime: TimeInterval = 300, holdBrowser: Bool = false,
          now: @escaping @Sendable () -> Date = { .now },
-         handshake: any NativeHostedHandshaking = ScopedFeaturesHandshake()) throws {
+         handshake: any NativeHostedHandshaking = ScopedFeaturesHandshake(),
+         installationID: any NativeInstallationIDProviding = TestInstallationID(value: nil)) throws {
         issuer = try NativeIssuer("https://fusion.example")
         grant = try makeGrant(issuer: issuer, owner: "owner-a", tokenLetter: "A")
         client = ConnectionClient(grant: grant, transactionLifetime: transactionLifetime)
         browser = ConnectionBrowser(client: client, hold: holdBrowser)
-        store = NativeConnectionStore(client: client, handshakeClient: handshake, vault: vault, metadata: metadata, browser: browser, now: now)
+        store = NativeConnectionStore(client: client, handshakeClient: handshake, vault: vault, metadata: metadata,
+                                      browser: browser, installationID: installationID, now: now)
+    }
+}
+
+private struct TestInstallationID: NativeInstallationIDProviding {
+    let value: UUID?
+    func identifier() async -> UUID? { value }
+}
+
+private struct UnauthorizedHostedHandshake: NativeHostedHandshaking {
+    func handshake(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeHostedHandshake {
+        throw NativeHostedError.unauthorized
     }
 }
 
@@ -1224,6 +1382,9 @@ private actor ConnectionClient: NativeAuthClient {
     var revocationFailure: (any Error)?
     var exchangeFailure: (any Error)?
     var capabilitiesFail = false
+    private var deviceLinkAdvertised = false
+    private var installationIDAdvertised = false
+    private var sessionEnded = false
     var cancellationFailure: (any Error)?
     var startFailure: (any Error)?
     init(grant: NativeSessionGrant, transactionLifetime: TimeInterval) {
@@ -1243,7 +1404,10 @@ private actor ConnectionClient: NativeAuthClient {
         if let exchangeFailure { throw exchangeFailure }
         return grant
     }
-    func session(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeSession { returnedSession }
+    func session(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeSession {
+        if sessionEnded { throw NativeIdentityError.signedOut }
+        return returnedSession
+    }
     func cancel(start: NativeAuthStart, attempt: NativeAuthAttempt) async throws {
         cancelCount += 1
         if let cancellationFailure { throw cancellationFailure }
@@ -1254,8 +1418,13 @@ private actor ConnectionClient: NativeAuthClient {
     }
     func capabilities(issuer: NativeIssuer) async throws -> NativeCapabilityDescriptor {
         if capabilitiesFail { throw NativeIdentityError.nativeSignInUnsupported }
-        return NativeCapabilityDescriptor(issuer: issuer, capabilities: NativeCapability.allCases)
+        return NativeCapabilityDescriptor(issuer: issuer, capabilities: NativeCapability.allCases,
+                                          advertisesDeviceLink: deviceLinkAdvertised,
+                                          advertisesInstallationID: installationIDAdvertised)
     }
+    func advertiseDeviceLink() { deviceLinkAdvertised = true }
+    func advertiseInstallationID() { installationIDAdvertised = true }
+    func endSession() { sessionEnded = true }
     func failCapabilities() { capabilitiesFail = true }
     func failStart(_ error: any Error) { startFailure = error }
     func failCancellation(_ error: any Error = NativeIdentityError.transportUnavailable) { cancellationFailure = error }
@@ -1794,4 +1963,135 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         let png = try XCTUnwrap(thumbnail.representation(using: .png, properties: [:]))
         try png.write(to: root.appendingPathComponent(name + "-scale-0.1.png"), options: .atomic)
     }
+}
+
+@MainActor
+extension NativeConnectionStoreTests {
+    func testLinkPermissionWaitHasNoConnectionDeadlineAndApprovalContinuesToOffer() async throws {
+        let (fixture, host, timing) = try await linkPermissionFixture()
+        defer { host.disconnectFixture() }
+        fixture.browser.hold = true
+        let approved = try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "L", scope: .deviceLink)
+        await fixture.client.setGrant(approved)
+        host.beginPairing()
+        await eventually { fixture.browser.pending != nil }
+        XCTAssertTrue(host.isRequestingPairingConsent)
+        XCTAssertEqual(host.pairingState, .preparing)
+        XCTAssertEqual(timing.preparationDeadlines, 0, "Browser approval must never consume the 15 second connection deadline")
+        let callback = try await fixture.client.callback()
+        let pending = fixture.browser.pending
+        fixture.browser.pending = nil
+        pending?.resume(returning: callback)
+        await fixture.store.waitForCurrentOperation()
+        await eventually { host.pairing?.code != nil }
+        XCTAssertFalse(host.isRequestingPairingConsent)
+        XCTAssertEqual(timing.preparationDeadlines, 1)
+    }
+
+    func testLinkPermissionMissingScopeIsRetryableAndCancelledPairingIgnoresLateApproval() async throws {
+        let (fixture, host, timing) = try await linkPermissionFixture()
+        defer { host.disconnectFixture() }
+        host.beginPairing()
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertEqual(host.pairingState, .failed(.permissionRequired))
+        XCTAssertEqual(timing.preparationDeadlines, 0)
+        fixture.browser.hold = true
+        await fixture.client.setGrant(try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "L", scope: .deviceLink))
+        host.restartPairing()
+        await eventually { fixture.browser.pending != nil }
+        host.cancelPairing()
+        let callback = try await fixture.client.callback()
+        let pending = fixture.browser.pending
+        fixture.browser.pending = nil
+        pending?.resume(returning: callback)
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertEqual(host.pairingState, .idle)
+        XCTAssertFalse(host.isRequestingPairingConsent)
+        XCTAssertEqual(timing.preparationDeadlines, 0)
+    }
+
+    func testLinkPermissionProfileSwitchFencesLateApproval() async throws {
+        let (fixture, host, timing) = try await linkPermissionFixture()
+        defer { host.disconnectFixture() }
+        fixture.browser.hold = true
+        await fixture.client.setGrant(try makeGrant(issuer: fixture.issuer, owner: "owner-a", tokenLetter: "L", scope: .deviceLink))
+        host.beginPairing()
+        await eventually { fixture.browser.pending != nil }
+        host.bind(connection: fixture.store, profileID: LocalProfileID(UUID()), projects: { [] },
+                  start: { _, _ in throw NativePhoneRunAdmissionError(.deviceOff) })
+        let callback = try await fixture.client.callback()
+        let pending = fixture.browser.pending
+        fixture.browser.pending = nil
+        pending?.resume(returning: callback)
+        await fixture.store.waitForCurrentOperation()
+        XCTAssertFalse(host.isRequestingPairingConsent)
+        XCTAssertFalse(host.isEnabled)
+        XCTAssertEqual(timing.preparationDeadlines, 0)
+    }
+
+    private func linkPermissionFixture() async throws -> (ConnectionFixture, NativeDeviceLinkHost, LinkPermissionTiming) {
+        let fixture = try ConnectionFixture(handshake: LinkPermissionHandshake())
+        await fixture.client.advertiseDeviceLink()
+        fixture.store.connect(to: fixture.issuer.rawValue)
+        await fixture.store.waitForCurrentOperation()
+        let hosted = try XCTUnwrap(fixture.store.hostedSession)
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        let owner = LocalProfileID(UUID())
+        let vault = LinkPermissionStorage()
+        struct Seed: Encodable {
+            let identity = NativeDeviceLinkPairing.newIdentity()
+            let owner: LocalProfileID
+            let enabled = true
+            let enabledAccount: NativeAccountKey
+        }
+        try vault.save(JSONEncoder().encode(Seed(owner: owner, enabledAccount: fixture.grant.session.key)))
+        let timing = LinkPermissionTiming()
+        let host = NativeDeviceLinkHost(storage: vault, sleep: { duration in
+            if duration == .seconds(15) { timing.preparationDeadlines += 1 }
+            try await Task.sleep(for: .seconds(60))
+        })
+        host.relayFactory = { hosted in
+            hosted.deviceLinkRelay().map { LinkPermissionRelay(binding: $0.binding) }
+        }
+        host.bind(connection: fixture.store, profileID: owner, projects: { [] },
+                  start: { _, _ in throw NativePhoneRunAdmissionError(.deviceOff) })
+        XCTAssertTrue(host.needsLinkConsent)
+        XCTAssertTrue(host.wantsDeviceLinkConsent(for: fixture.grant.session.key))
+        XCTAssertFalse(host.wantsDeviceLinkConsent(for: NativeAccountKey(issuer: fixture.issuer, ownerId: "another-account")))
+        return (fixture, host, timing)
+    }
+}
+
+private struct LinkPermissionHandshake: NativeHostedHandshaking {
+    func handshake(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeHostedHandshake {
+        .init(serverVersion: "0.19.45", protocolVersion: 1, minClientProtocol: 1, maxClientProtocol: 1,
+              capabilities: [NativeSession.deviceLinkCapability])
+    }
+}
+@MainActor private final class LinkPermissionTiming { var preparationDeadlines = 0 }
+private final class LinkPermissionStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: Data?
+    func load() throws -> Data? { lock.withLock { data } }
+    func save(_ data: Data) throws { lock.withLock { self.data = data } }
+    func delete() throws { lock.withLock { data = nil } }
+}
+@MainActor private final class LinkPermissionRelay: NativeDeviceLinkRelaying {
+    nonisolated let binding: NativeDeviceLinkBinding
+    init(binding: NativeDeviceLinkBinding) { self.binding = binding }
+    func receive(_ handler: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
+        try await handler(.ready)
+        try await Task.sleep(for: .seconds(60))
+    }
+    func offer() async throws -> NativeDeviceLinkOffer {
+        .init(linkID: String(repeating: "A", count: 32), accountBinding: binding.accountBinding,
+              expiresAt: Date().addingTimeInterval(300))
+    }
+    func links() async throws -> [NativeDeviceLinkRelayLink] { [] }
+    func attach(linkID: String, identity: Curve25519.Signing.PrivateKey) async throws {}
+    func send(linkID: String, frame: String) async throws {}
+    func confirm(linkID: String) async throws -> Bool { false }
+    func acknowledge(id: String) async throws {}
+    func revoke(linkID: String) async throws {}
 }

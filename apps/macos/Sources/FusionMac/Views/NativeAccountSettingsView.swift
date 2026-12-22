@@ -42,6 +42,12 @@ struct NativeAccountSettingsView: View {
                         Button("Cancel") { connection.cancelSignIn() }
                     }
                 }
+                if connection.canChooseDifferentAccount(at: serverAddress.wrappedValue) {
+                    Button("Sign in to a different account") {
+                        connection.connect(to: serverAddress.wrappedValue, choosingDifferentAccount: true)
+                    }
+                    .disabled(connection.isBusy)
+                }
                 Text("Sync is optional. Connect to your own Cloud server to sync chats and memory. Local project files stay on this Mac. Set up models in Models.")
                     .font(.callout)
                     .foregroundStyle(Spectrum.secondary)
@@ -78,7 +84,7 @@ struct NativeAccountSettingsView: View {
                     } else if connection.isBusy {
                         Label(connection.phase.label, systemImage: "clock")
                             .foregroundStyle(Spectrum.secondary)
-                    } else {
+                    } else if connection.serverEndedAccount == nil {
                         Label("No verified account connection", systemImage: "person.crop.circle.badge.questionmark")
                             .foregroundStyle(Spectrum.secondary)
                     }
@@ -99,7 +105,8 @@ struct NativeAccountSettingsView: View {
                                          library: deviceServices?.chats)
             }
 
-            if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true || !linkedPhones.phones.isEmpty {
+            if let linkedPhones, connection.hostedSession?.advertisesDeviceLink == true ||
+                !linkedPhones.phones.isEmpty || linkedPhones.pendingUnlinkCount > 0 {
                 NativeLinkedPhonesSettingsView(
                     host: linkedPhones,
                     canEnableLinking: connection.hostedSession?.advertisesDeviceLink == true,
@@ -251,6 +258,15 @@ struct NativeChatSyncAccountControl: View {
         .disabled(connection.isBusy || connection.connected == nil || driver.isEnabling || driver.isSyncing ||
                   library?.usesFolderStorage != true)
 
+        if driver.needsChatSyncPermission(connection: connection, library: library) {
+            Text("Chat sync is waiting for permission from your Cloud account.")
+                .foregroundStyle(Spectrum.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Reconnect chat sync") {
+                driver.setEnabled(true, connection: connection, library: library)
+            }
+            .disabled(connection.isBusy || driver.isEnabling || driver.isSyncing)
+        }
         if let notice = driver.notice ?? disabledReason {
             Text(notice)
                 .foregroundStyle(Spectrum.secondary)
