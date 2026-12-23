@@ -53,7 +53,7 @@ struct NativeRunbookComposer: View {
                             } catch {
                                 self.error = (error as? LocalizedError)?.errorDescription ?? "The runbook could not be loaded."
                             }
-                        }.buttonStyle(.borderedProminent)
+                        }.buttonStyle(.fusionProminent)
                     }
                 }
                 .padding(20).frame(width: 460)

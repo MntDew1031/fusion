@@ -29,13 +29,13 @@ struct NativeExtensionsSettingsView: View {
                 else { Text("Open a project to enable extensions for it.").foregroundStyle(.secondary) }
                 if let message = message ?? store?.errorMessage { Text(message).foregroundStyle(.secondary) }
             }
-            Section("MCP servers") {
+            NativeSettingSection("MCP servers", .mcpServers) {
                 if let store {
                     ForEach(store.catalog.servers) { server in serverRow(server, store: store) }
                 }
                 Button("Add MCP server…") { editor = .server(nil) }.disabled(store?.isReady != true)
             }
-            Section("Skills") {
+            NativeSettingSection("Skills", .skills) {
                 if let store {
                     ForEach(store.catalog.skills) { skill in
                         VStack(alignment: .leading) {
@@ -56,7 +56,7 @@ struct NativeExtensionsSettingsView: View {
                 }
                 Button("Add skill…") { editor = .skill(nil) }.disabled(store?.isReady != true)
             }
-            Section("Runbooks") {
+            NativeSettingSection("Runbooks", .runbooks) {
                 if let store {
                     ForEach(store.catalog.runbooks) { runbook in
                         VStack(alignment: .leading) {
@@ -227,7 +227,7 @@ struct NativeMCPServerEditor: View {
             HStack {
                 Button("Cancel", action: onCancel)
                 Spacer()
-                Button("Save server") { save() }.buttonStyle(.borderedProminent)
+                Button("Save server") { save() }.buttonStyle(.fusionProminent)
             }.disabled(saving)
         }.padding(20).frame(width: 510)
     }

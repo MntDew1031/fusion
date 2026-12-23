@@ -219,11 +219,15 @@ final class NativeChatLibraryService {
 
     init(ownerID: LocalProfileID, profile: any NativeDeviceProfileProviding,
          storage: any NativeChatThreadStoring,
+         sidebarOrder: NativeSidebarOrderStore? = nil,
          now: @escaping @Sendable () -> Date = { Date() },
          uuid: @escaping @Sendable () -> UUID = { UUID() }) {
         self.ownerID = ownerID; self.profile = profile; self.storage = storage
+        self.sidebarOrder = sidebarOrder ?? NativeSidebarOrderStore()
         self.now = now; self.uuid = uuid
     }
+
+    let sidebarOrder: NativeSidebarOrderStore
 
     private var folderStorage: NativeChatFolderThreadStorage? { storage as? NativeChatFolderThreadStorage }
 
@@ -718,6 +722,8 @@ final class NativeChatLibraryService {
         )
         return try resultThread(thread.id, in: result.document)
     }
+
+    var openWorkspaces: [WorkspaceStore] { emptyChatWorkspaces.values.compactMap(\.value).filter { !$0.isClosed } }
 
     func registerEmptyChatWorkspace(_ workspace: WorkspaceStore) {
         emptyChatWorkspaces[ObjectIdentifier(workspace)] = WeakWorkspace(workspace)
@@ -3438,6 +3444,7 @@ final class NativeChatLibraryService {
                          recoveryFence: NativeWorkspacePublicationFence? = nil) {
         let previous = self.document
         self.document = document; threads = document.threads; generation = document.generation
+        sidebarOrder.update { $0.admit(recentThreads) }
         prunePanes()
         // A confirmed receipt always advances canonical history. Its originating
         // delivery can still be revoked; do not broadcast that late completion.

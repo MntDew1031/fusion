@@ -61,7 +61,8 @@ struct FusionSettingsView: View {
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
     @AppStorage(NativeAppIcon.storageKey) private var appIcon = NativeAppIcon.galaxy
     @AppStorage(NativeSettingsTab.storageKey) private var selectedTab = NativeSettingsTab.models
-    @State private var settingsFilter = ""
+    @State var settingsFilter = ""
+    @State var reveal = NativeSettingsReveal()
     @State private var approvalSettings = NativeAgentApprovalSettings.shared
     @State private var showingKeyboardShortcuts = false
     @State private var titlebarInset: CGFloat = 0
@@ -78,14 +79,27 @@ struct FusionSettingsView: View {
 
     private var settingsContent: some View {
         HStack(alignment: .top, spacing: 0) {
-            SettingsNavigation(selection: visibleTab, filter: $settingsFilter) { selectedTab = $0 }
+            SettingsNavigation(selection: visibleTab, filter: $settingsFilter) { tab, setting in
+                selectedTab = tab
+                if let setting { reveal.show(setting) } else { reveal.clear() }
+            }
             Rectangle()
                 .fill(Spectrum.separator)
                 .frame(width: 1)
                 .accessibilityHidden(true)
-            selectedContent
-                .contentMargins(.horizontal, Spectrum.Space.lg, for: .scrollContent)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            ScrollViewReader { page in
+                VStack(spacing: 0) {
+                    if let missing = reveal.missing { missingSetting(missing) }
+                    selectedContent
+                        .contentMargins(.horizontal, Spectrum.Space.lg, for: .scrollContent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
+                .environment(reveal)
+                .task(id: reveal.request) {
+                    guard let request = reveal.request else { return }
+                    await reveal.perform(request) { page.scrollTo($0, anchor: .center) }
+                }
+            }
         }
         .padding(.top, titlebarInset)
         .frame(minWidth: Self.defaultWidth, minHeight: Self.defaultHeight, alignment: .top)
@@ -103,11 +117,30 @@ struct FusionSettingsView: View {
         .onChange(of: workspaceRouter?.requestedSettingsTab, initial: true) { _, _ in
             if let tab = workspaceRouter?.consumeSettingsTab(), NativeSettingsTab.availableTabs.contains(tab) {
                 settingsFilter = ""
+                reveal.clear()
                 selectedTab = tab
             }
         }
         .onChange(of: appIcon) { _, _ in NativeAppIcon.applyCurrent() }
         .onChange(of: appearance) { _, _ in NativeAppIcon.applyCurrent() }
+    }
+
+    private func missingSetting(_ setting: NativeSetting) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spectrum.Space.sm) {
+            Text(setting.requirement ?? "“\(setting.title)” is not available right now.")
+                .font(.callout)
+                .foregroundStyle(Spectrum.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings.search.missing")
+            Spacer(minLength: Spectrum.Space.sm)
+            Button("Dismiss", systemImage: "xmark") { reveal.clear() }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .help("Dismiss")
+        }
+        .padding(.horizontal, Spectrum.Space.lg)
+        .padding(.vertical, Spectrum.Space.sm)
+        .background(Spectrum.raised)
     }
 
     @ViewBuilder private var selectedContent: some View {
@@ -138,6 +171,7 @@ struct FusionSettingsView: View {
                         guard next != .fullAccess else { return }
                         approvalSettings.setMode(next)
                     }
+                    .settingsAnchor(.approval)
                 } footer: { Text("Default for new chats.") }
             }
             .formStyle(.grouped)
@@ -150,6 +184,7 @@ struct FusionSettingsView: View {
                         .disabled(workspaceRouter?.canManageFolderAccess != true)
                         .accessibilityLabel("Manage folder access")
                         .help("Review or forget saved folder permissions in the active workspace window")
+                        .settingsAnchor(.folderAccess)
                     if workspaceRouter?.canManageFolderAccess != true {
                         Text("Open a workspace window to review saved folder permissions.")
                             .foregroundStyle(.secondary)
@@ -176,16 +211,21 @@ struct FusionSettingsView: View {
                         }
                     }
                     .help("System follows the appearance selected in macOS Settings.")
+                    .settingsAnchor(.appearance)
+                    NativeAccentColorPicker()
                     Toggle("Use monospaced composer text", isOn: $monospacedComposer)
+                        .settingsAnchor(.monospacedComposer)
                 }
                 Section("Chat") {
                     Toggle("Expand reasoning by default", isOn: $expandsChatReasoning)
+                        .settingsAnchor(.reasoning)
                 }
                 Section("Keyboard shortcuts") {
                     Button(showingKeyboardShortcuts ? "Hide keyboard shortcuts" : "Show keyboard shortcuts") {
                         showingKeyboardShortcuts.toggle()
                     }
                     .accessibilityIdentifier("settings.general.keyboardShortcuts.toggle")
+                    .settingsAnchor(.keyboardShortcuts)
                     if showingKeyboardShortcuts {
                         Text("Shortcuts act on the focused chat or workspace. Unavailable actions stay disabled.")
                             .foregroundStyle(.secondary)
@@ -208,7 +248,7 @@ struct FusionSettingsView: View {
                         shortcutGuideRow("Next node in Galaxy", keys: WorkspaceShortcut.galaxyNext.hint, id: "galaxyNext")
                     }
                 }
-                Section("App icon") {
+                NativeSettingSection("App icon", .appIcon) {
                     NativeAppIconPicker(selection: $appIcon)
                     Text("Finder always shows Galaxy; Drops changes the running Dock icon.")
                         .foregroundStyle(.secondary)
@@ -260,10 +300,11 @@ struct NativeUpdatesSettingsSection: View {
                     .foregroundStyle(Spectrum.secondary)
             }
             .accessibilityIdentifier("fusion.update.settings.installedProfile")
-            profilePicker
+            profilePicker.settingsAnchor(.updateProfile)
             Text("Last checked: \(updates.lastCheck?.formatted(date: .abbreviated, time: .shortened) ?? "Never")")
                 .foregroundStyle(.secondary)
             Toggle("Check for updates automatically", isOn: $updates.checksAutomatically)
+                .settingsAnchor(.automaticUpdates)
             HStack {
                 Button("Check now") { Task { await updates.checkNow() } }
                     .disabled(updates.isChecking || updates.isRestartPending ||
@@ -271,7 +312,7 @@ struct NativeUpdatesSettingsSection: View {
                 if updates.readyPresentation != nil {
                     Button("Update") { updates.restartToUpdate() }
                         .buttonStyle(.borderedProminent)
-                        .tint(Spectrum.wordmarkAccent)
+                        .tint(Spectrum.updateButton)
                         .disabled(!updates.canRestartToUpdate)
                         .accessibilityIdentifier("fusion.update.settings.restart")
                 }
@@ -289,6 +330,7 @@ struct NativeUpdatesSettingsSection: View {
                         .accessibilityIdentifier("fusion.update.settings.progress")
                 }
             }
+            .settingsAnchor(.checkForUpdates)
             if let status = updates.status {
                 updateNotice(dismiss: updates.dismissStatus) {
                     Text(status)
@@ -409,7 +451,7 @@ private struct NativeNotificationsSettingsView: View {
     var body: some View {
         Form {
             Section("Notification permission") {
-                Text(authorizationSummary)
+                Text(authorizationSummary).settingsAnchor(.notificationPermission)
                 if status == .notDetermined {
                     Button("Allow Notifications") {
                         Task {
@@ -426,8 +468,10 @@ private struct NativeNotificationsSettingsView: View {
             Section("Chat notifications") {
                 Toggle("Completed replies", isOn: $completedReplies)
                     .accessibilityIdentifier("settings.notifications.completedReplies")
+                    .settingsAnchor(.completedReplies)
                 Toggle("Pending approvals", isOn: $pendingApprovals)
                     .accessibilityIdentifier("settings.notifications.pendingApprovals")
+                    .settingsAnchor(.pendingApprovals)
                 Text("Fusion notifies you while the app is inactive.")
                     .foregroundStyle(.secondary)
             }
@@ -451,13 +495,15 @@ private struct NativeNotificationsSettingsView: View {
 private struct SettingsNavigation: View {
     let selection: NativeSettingsTab
     @Binding var filter: String
-    let select: (NativeSettingsTab) -> Void
+    let select: (NativeSettingsTab, NativeSetting?) -> Void
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var hoveredTab: NativeSettingsTab?
+    @State private var hoveredSetting: NativeSetting?
 
     private struct Group {
         let title: String
         let tabs: [NativeSettingsTab]
+        var matches: [NativeSettingsSearch.Match] = []
     }
 
     private static let groups = [
@@ -468,14 +514,10 @@ private struct SettingsNavigation: View {
     ]
 
     private var matchingGroups: [Group] {
-        let terms = filter.split(whereSeparator: \.isWhitespace)
-        return Self.groups.compactMap { group in
-            let tabs = group.tabs.filter { tab in
-                guard NativeSettingsTab.availableTabs.contains(tab) else { return false }
-                let keywords = "\(tab.title) \(tab.searchTerms)"
-                return terms.allSatisfy { keywords.localizedStandardContains(String($0)) }
-            }
-            return tabs.isEmpty ? nil : Group(title: group.title, tabs: tabs)
+        Self.groups.compactMap { group in
+            let matches = NativeSettingsSearch.matches(filter,
+                tabs: group.tabs.filter(NativeSettingsTab.availableTabs.contains), sectionWords: \.searchTerms)
+            return matches.isEmpty ? nil : Group(title: group.title, tabs: group.tabs, matches: matches)
         }
     }
 
@@ -483,12 +525,14 @@ private struct SettingsNavigation: View {
         let groups = matchingGroups
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Spectrum.Space.sm) {
-                TextField("Filter settings", text: $filter)
+                TextField("Search settings", text: $filter)
                     .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Filter settings")
+                    .accessibilityLabel("Search settings")
                     .accessibilityIdentifier("settings.navigation.filter")
                     .onSubmit {
-                        if !filter.isEmpty, let first = groups.first?.tabs.first { select(first) }
+                        if let best = NativeSettingsSearch.best(filter, in: groups.flatMap(\.matches)) {
+                            select(best.tab, best.setting)
+                        }
                     }
                 if !filter.isEmpty {
                     Button("Clear settings filter", systemImage: "xmark.circle.fill") { filter = "" }
@@ -519,7 +563,10 @@ private struct SettingsNavigation: View {
                                 .padding(.leading, Spectrum.Space.sm)
                                 .accessibilityAddTraits(.isHeader)
                             VStack(spacing: 0) {
-                                ForEach(group.tabs, id: \.self) { categoryRow($0) }
+                                ForEach(group.matches, id: \.tab) { match in
+                                    categoryRow(match.tab)
+                                    ForEach(match.settings) { settingRow($0) }
+                                }
                             }
                         }
                     }
@@ -537,7 +584,7 @@ private struct SettingsNavigation: View {
     private func categoryRow(_ tab: NativeSettingsTab) -> some View {
         let isSelected = tab == selection
         let isHovered = hoveredTab == tab
-        return Button { select(tab) } label: {
+        return Button { select(tab, nil) } label: {
             HStack(spacing: Spectrum.Space.sm) {
                 Image(systemName: tab.symbol)
                     .frame(width: Spectrum.Metric.actionIcon)
@@ -565,6 +612,34 @@ private struct SettingsNavigation: View {
         .accessibilityLabel(tab.title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("settings.navigation.\(tab.rawValue)")
+    }
+
+    private func settingRow(_ setting: NativeSetting) -> some View {
+        Button { select(setting.tab, setting) } label: {
+            Text(setting.title)
+                .font(.system(size: Spectrum.TypeSize.small))
+                .foregroundStyle(Spectrum.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .padding(.leading, Spectrum.Space.sm + Spectrum.Metric.actionIcon + Spectrum.Space.sm)
+                .padding(.trailing, Spectrum.Space.sm)
+                .padding(.vertical, Spectrum.Space.xs)
+                .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.control, alignment: .leading)
+                .background {
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                        .fill(hoveredSetting == setting ? Spectrum.interactive : Color.clear)
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredSetting)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if hovering { hoveredSetting = setting }
+            else if hoveredSetting == setting { hoveredSetting = nil }
+        }
+        .accessibilityLabel("\(setting.title), \(setting.tab.title)")
+        .accessibilityIdentifier("settings.navigation.setting.\(setting.rawValue)")
     }
 }
 

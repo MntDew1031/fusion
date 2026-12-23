@@ -455,7 +455,7 @@ final class NativeConnectionStore {
                 if priorRetired {
                     finish(id, notice: "Account connected.")
                 } else {
-                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until its WorkOS session ends; a saved old credential may remain in Keychain.")
+                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until that sign-in ends on the server; a saved old credential may remain in Keychain.")
                 }
                 chatSyncCompletion?(.approved)
                 if let deviceLinkCompletion {
@@ -508,9 +508,9 @@ final class NativeConnectionStore {
                 }
                 let cleanupSucceeded = cleanup.succeeded
                 if didTimeOut {
-                    finish(id, error: cleanupSucceeded ? "Sign-in timed out. Start again to get a fresh authorization request." : "Sign-in timed out. Remote cancellation was not confirmed; remote access may remain until its WorkOS session ends.")
+                    finish(id, error: cleanupSucceeded ? "Sign-in timed out. Start again to get a fresh authorization request." : "Sign-in timed out. Remote cancellation was not confirmed; remote access may remain until that sign-in ends on the server.")
                 } else if wasCancelled {
-                    finish(id, notice: cleanupSucceeded ? "Sign-in cancelled." : "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends.")
+                    finish(id, notice: cleanupSucceeded ? "Sign-in cancelled." : "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until that sign-in ends on the server.")
                 } else if let serverError = (error as? ConnectionError)?.serverSelectionMessage {
                     finish(id, error: serverError)
                 } else if cleanupSucceeded, let rateLimitMessage = Self.rateLimitMessage(for: error) {
@@ -522,7 +522,7 @@ final class NativeConnectionStore {
                 } else {
                     finish(id, error: cleanupSucceeded
                         ? "Could not connect securely. Check that this server supports Fusion native sign-in, then try again."
-                        : "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until its WorkOS session ends.")
+                        : "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until that sign-in ends on the server.")
                 }
                 if let chatSyncCompletion {
                     let message: String
@@ -627,9 +627,9 @@ final class NativeConnectionStore {
             if !localCleared {
                 finish(id, error: "Disconnected, but the saved Keychain credential could not be removed. Retry removal when Keychain is available.")
             } else if !metadataCleared {
-                finish(id, error: "Credential removed locally, but the saved account list could not be updated. Remote revocation " + (remoteRevoked ? "was confirmed." : "was not confirmed; remote access may remain until its WorkOS session ends."))
+                finish(id, error: "Credential removed locally, but the saved account list could not be updated. Remote revocation " + (remoteRevoked ? "was confirmed." : "was not confirmed; remote access may remain until that sign-in ends on the server."))
             } else if !remoteRevoked {
-                finish(id, notice: "Signed out locally. Remote revocation was not confirmed; remote access may remain until its WorkOS session ends.")
+                finish(id, notice: "Signed out locally. Remote revocation was not confirmed; remote access may remain until that sign-in ends on the server.")
             } else {
                 finish(id, notice: "Signed out of Fusion Mac. Your browser sign-in is unchanged.")
             }
@@ -691,7 +691,7 @@ final class NativeConnectionStore {
                 credentialRemoved = true
                 try await metadata.remove(key: account.key, matchingSessionId: account.session.sessionId)
                 accounts = try await metadata.load()
-                finish(id, notice: "Saved account removed from this Mac. Remote access may remain until its WorkOS session ends.")
+                finish(id, notice: "Saved account removed from this Mac. Remote access may remain until that sign-in ends on the server.")
             } catch {
                 if !credentialRemoved { record(.keychainRemove, error: error) }
                 finish(id, error: "Saved account could not be removed. No credential cleanup has been assumed.")

@@ -23,6 +23,7 @@ struct NativeLinkedPhonesSettingsView: View {
                 Toggle("Allow linked phones", isOn: Binding(get: { host.isEnabled }, set: { host.setEnabled($0) }))
                     .disabled(host.isEnabling || !canEnableLinking)
                     .accessibilityIdentifier("settings.linkedPhones.allow")
+                    .settingsAnchor(.linkedPhones)
                 if host.isEnabling {
                     ProgressView("Requesting consent…")
                         .controlSize(.small)
@@ -87,7 +88,7 @@ struct NativeLinkedPhonesSettingsView: View {
                 if host.availableProjects.isEmpty {
                     Text("Remember a project with agent access to add it here.")
                         .foregroundStyle(Spectrum.secondary)
-                    Button("Open folder…", systemImage: "folder.badge.plus") {
+                    Button("Open a Project", systemImage: "folder.badge.plus") {
                         onOpenFolder?()
                     }
                     .disabled(!canOpenFolder || onOpenFolder == nil)
@@ -480,7 +481,7 @@ private struct NativeLinkedPhoneRow: View {
                         .focused($focusedControl, equals: .cancelRename)
                         .fusionKeyboardFocusRing(isFocused: focusedControl == .cancelRename, cornerRadius: Spectrum.Radius.sm)
                     Button("Save") { saveName() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .controlSize(.small)
                         .disabled(editingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .focusEffectDisabled()
@@ -772,7 +773,7 @@ struct NativeLinkedPhoneCheckWordsView: View {
                 Button("They don’t match", role: .cancel, action: onMismatch)
                     .accessibilityIdentifier("settings.linkedPhones.wordsMismatch")
                 Button("They match", action: onMatch)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(isConfirmed)
                     .accessibilityIdentifier("settings.linkedPhones.wordsMatch")
             }

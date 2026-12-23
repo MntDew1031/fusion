@@ -146,6 +146,121 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), NativeSettingsTab.notifications.rawValue)
     }
 
+    func testEverySettingInSearchIsFoundOnItsPage() async throws {
+        let (window, defaults, reveal) = try await revealWindow()
+        defer { window.close() }
+        // Not on their pages here: nobody is signed in, and this host has no browser profile or updater.
+        let absent: Set<NativeSetting> = [.syncChats, .linkedPhones, .linkedAgents, .searchEngine, .websiteData,
+                                          .updateProfile, .automaticUpdates, .checkForUpdates, .chatGPT]
+        for setting in NativeSetting.allCases {
+            // Leave the page first, so every search starts at its top.
+            defaults.set((setting.tab == .terminal ? NativeSettingsTab.usage : .terminal).rawValue, forKey: NativeSettingsTab.storageKey)
+            try await Task.sleep(for: .milliseconds(150))
+            defaults.set(setting.tab.rawValue, forKey: NativeSettingsTab.storageKey)
+            reveal.show(setting)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while reveal.highlighted != setting, reveal.missing != setting, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(reveal.missing == setting, absent.contains(setting), setting.title)
+            XCTAssertEqual(reveal.highlighted == setting, !absent.contains(setting), setting.title)
+            if absent.contains(setting) { XCTAssertNotNil(setting.requirement, setting.title); continue }
+            let row = try XCTUnwrap(reveal.frames[setting], setting.title)
+            let page = try XCTUnwrap(window.contentView).bounds
+            XCTAssertGreaterThanOrEqual(row.minY, 0, "\(setting.title) starts above the page")
+            XCTAssertLessThanOrEqual(row.maxY, page.height, "\(setting.title) ends below the page")
+        }
+    }
+
+    func testClickingASearchResultShowsTheSetting() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let (window, defaults, reveal) = try await revealWindow()
+        defer { window.close() }
+        let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
+        let content = window.convertToScreen(window.contentLayoutRect)
+        for (query, setting, label) in [
+            ("dark mode", NativeSetting.appearance, "Appearance"), ("color", .accentColor, "Accent color"),
+            ("dock", .appIcon, "Galaxy app icon"), ("tailscale", .homeNetwork, "models.away.networkLocation"),
+        ] {
+            try await filterSettings(query, in: window)
+            let row = try await element("settings.navigation.setting.\(setting.rawValue)", role: kAXButtonRole, in: window)
+            XCTAssertEqual(AXUIElementPerformAction(row, kAXPressAction as CFString), .success)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while reveal.highlighted != setting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(reveal.highlighted, setting)
+            XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), setting.tab.rawValue)
+            let shown = try await frame(label, in: window)
+            XCTAssertGreaterThanOrEqual(shown.minY, screenTop - content.maxY, "\(query) is on screen")
+            XCTAssertLessThanOrEqual(shown.maxY, screenTop - content.minY, "\(query) is on screen")
+        }
+    }
+
+    /// Draws Settings with a found setting, in light and dark, with a few accent colors.
+    func testCaptureSettings() async throws {
+        guard let path = ProcessInfo.processInfo.environment["FUSION_SETTINGS_CAPTURES"], path.hasPrefix("/"), path != "/" else {
+            throw XCTSkip("Set FUSION_SETTINGS_CAPTURES to a private folder.")
+        }
+        defer { NativeAccentStore.shared.choose(.standard) }
+        let (window, defaults, reveal) = try await revealWindow()
+        defer { window.close() }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: name)
+            for (setting, accent) in [(NativeSetting.accentColor, NativeAccentColor.standard), (.accentColor, .preset(.violet)),
+                                      (.accentColor, .custom(0xffe600)), (.appIcon, .preset(.teal)), (.homeNetwork, .preset(.magenta)),
+                                      (.syncChats, .standard)] {
+                NativeAccentStore.shared.choose(accent)
+                defaults.set(setting.tab.rawValue, forKey: NativeSettingsTab.storageKey)
+                reveal.show(setting)
+                let deadline = ContinuousClock.now + .seconds(5)
+                while reveal.highlighted != setting, reveal.missing != setting, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                try await Task.sleep(for: .milliseconds(400))
+                let view = try XCTUnwrap(window.contentView)
+                if let row = reveal.frames[setting], reveal.missing == nil {
+                    XCTAssertLessThanOrEqual(row.maxY, view.bounds.height, setting.title)
+                }
+                try save(view, "\(setting.rawValue)-\((accent.stored ?? "standard").replacingOccurrences(of: "#", with: ""))", name, path)
+            }
+        }
+        NativeAccentStore.shared.choose(.standard)
+        for search in ["dark mode", "color", "zebra"] {
+            let (window, _, _) = try await revealWindow(search: search)
+            defer { window.close() }
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                window.appearance = NSAppearance(named: name)
+                try await Task.sleep(for: .milliseconds(400))
+                try save(XCTUnwrap(window.contentView), "search-\(search.replacingOccurrences(of: " ", with: "-"))", name, path)
+            }
+        }
+    }
+
+    private func save(_ view: NSView, _ title: String, _ appearance: NSAppearance.Name, _ folder: String) throws {
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(title)-\(appearance == .aqua ? "light" : "dark").png"))
+    }
+
+    private func revealWindow(search: String = "") async throws -> (NSWindow, UserDefaults, NativeSettingsReveal) {
+        let suite = "FusionSettingsReveal-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(NativeSettingsTab.general.rawValue, forKey: NativeSettingsTab.storageKey)
+        let directory = URL(fileURLWithPath: "/private/tmp/" + suite, isDirectory: true)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let usage = NativeModelUsageStore(rootURL: directory, ownerID: LocalProfileID())
+        await usage.load()
+        let reveal = NativeSettingsReveal()
+        let root = settingsView(router: NativeSettingsWorkspaceRouter(), defaults: defaults, directory: directory,
+                                usage: usage, sshStore: NativeSSHStore(directory: directory), reveal: reveal, search: search)
+        return (host(root, title: "Settings reveal", height: 560, width: FusionSettingsView.defaultWidth, styleMask: [.titled]),
+                defaults, reveal)
+    }
+
     func testSettingsEscapeClearsFilterEndsEditingThenClosesAndCommandWAlwaysCloses() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
@@ -318,8 +433,10 @@ final class SettingsLayoutTests: XCTestCase {
     }
 
     private func settingsView(router: NativeSettingsWorkspaceRouter, defaults: UserDefaults, directory: URL,
-                              usage: NativeModelUsageStore? = nil, sshStore: NativeSSHStore? = nil) -> some View {
-        FusionSettingsView(modelUsage: usage, sshStore: sshStore, notificationStatus: { .authorized })
+                              usage: NativeModelUsageStore? = nil, sshStore: NativeSSHStore? = nil,
+                              reveal: NativeSettingsReveal? = nil, search: String = "") -> some View {
+        FusionSettingsView(modelUsage: usage, sshStore: sshStore, notificationStatus: { .authorized }, settingsFilter: search,
+                           reveal: reveal ?? NativeSettingsReveal())
             .environment(router)
             .environment(NativeConnectionStore(metadata: NativeAccountMetadataStore(rootURL: directory)))
             .environment(modelStore())

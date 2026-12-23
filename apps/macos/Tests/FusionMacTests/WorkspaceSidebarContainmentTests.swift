@@ -323,7 +323,7 @@ import XCTest
             scroll.reflectScrolledClipView(scroll.contentView)
             host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(50))
-            let firstID = try XCTUnwrap(NativeChatProjectGroup.groups(threads: workspace.recentChats, selected: workspace.selectedChatProject).first?.id)
+            let firstID = try XCTUnwrap(NativeChatProjectGroup.groups(threads: workspace.recentChats, selected: workspace.selectedChatProject, order: library.sidebarOrder.order.projects).first?.id)
             let first = try XCTUnwrap(frames.values["project:" + firstID], "First project is unreachable")
             let list = try XCTUnwrap(frames.values["list"])
             let scrollInHost = scroll.convert(scroll.bounds, to: host)

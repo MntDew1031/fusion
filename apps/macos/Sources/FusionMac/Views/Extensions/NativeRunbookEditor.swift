@@ -83,7 +83,7 @@ struct NativeRunbookEditor: View {
                 Button("Cancel", action: onCancel).disabled(saving)
                 Spacer()
                 Button(saving ? "Saving…" : "Save runbook", action: save)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(saving || baseline == draft)
             }
         }

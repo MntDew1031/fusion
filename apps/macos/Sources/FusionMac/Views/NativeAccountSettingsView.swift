@@ -29,6 +29,7 @@ struct NativeAccountSettingsView: View {
         Form {
             Section("Cloud account") {
                 TextField("Server", text: serverAddress, prompt: Text("https://fusion.example.com"))
+                    .settingsAnchor(.cloudServer)
                     .textContentType(.URL)
                     .disabled(connection.isBusy)
                     .onSubmit { connection.connect(to: serverAddress.wrappedValue) }
@@ -79,7 +80,7 @@ struct NativeAccountSettingsView: View {
                         }
                         Button("Sign out of this account", role: .destructive) { connection.signOut() }
                             .disabled(connection.isBusy)
-                        Text("This does not sign you out of Google or WorkOS in your browser.")
+                        Text("This does not sign you out in your browser.")
                             .font(.caption).foregroundStyle(Spectrum.secondary)
                     } else if connection.isBusy {
                         Label(connection.phase.label, systemImage: "clock")
@@ -138,10 +139,10 @@ struct NativeAccountSettingsView: View {
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {
                 NativeHostedShareControls(hosted: hosted, generation: hosted.shareGrantID).id(hosted.shareGrantID)
             } else {
-                Section("Sharing and Cloud citations") { NativeShareAvailabilityView() }
+                Section("Sharing and Cloud citations") { NativeShareAvailabilityView().settingsAnchor(.sharing) }
             }
 
-            Section("Local citation receipts") {
+            NativeSettingSection("Local citation receipts", .citationReceipts) {
                 if let chats = deviceServices?.chats {
                     NativeLocalCitationStatus(chats: chats).id(chats.ownerID)
                 } else {
@@ -149,7 +150,7 @@ struct NativeAccountSettingsView: View {
                 }
             }
 
-            Section("Saved accounts on this Mac") {
+            NativeSettingSection("Saved accounts on this Mac", .savedAccounts) {
                 if connection.accounts.isEmpty {
                     Text(connection.phase == .loading ? "Reading account metadata…" : "No saved accounts.")
                         .foregroundStyle(Spectrum.secondary)
@@ -224,6 +225,7 @@ struct NativeAccountSyncSection: View {
     var body: some View {
         Section("Sync") {
             NativeChatSyncAccountControl(connection: connection, driver: chatSync, library: library)
+                .settingsAnchor(.syncChats)
             LabeledContent("Cloud chats last synced", value: syncDate(chatSync.lastSync))
             LabeledContent("Cloud vault last synced", value: syncDate(vaultSync?.lastSync))
             Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }

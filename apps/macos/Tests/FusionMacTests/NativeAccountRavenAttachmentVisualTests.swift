@@ -46,7 +46,79 @@ import XCTest
 
         let files = local.attachments(for: local.messages[0].id)
         let picture = try XCTUnwrap(NativeAccountRavenOpenedFile.read(files[0], data: VisualRaven.lake))
+        let sent = try await ready(VisualRaven(sent: ("What is this place?", [VisualRaven.pictures[0]])))
+        defer { sent.bind(scope: nil, grantID: nil, client: nil) }
+        sent.loadPreview(VisualRaven.pictures[0])
+        try await wait { sent.previews.count == 1 }
+        try await both("sent-picture", root) { NativeAccountRavenChatPane(controller: sent) }
+
         try await both("viewer", root) { NativeRavenFileViewer(file: picture) {} }
+    }
+
+    /// Reads the drawn pixels, because a message that takes only its own width still looks fine by itself.
+    func testSentMessagesEndAtTheRightEdgeOfTheColumn() async throws {
+        _ = NSApplication.shared
+        let long = Array(repeating: "Long enough to wrap onto several lines.", count: 14).joined(separator: " ")
+        // Name, text, files, and the number of separate blocks that must each reach the edge.
+        let cases: [(name: String, text: String, files: [NativeAccountRavenAttachment], blocks: Int)] = [
+            ("short text", "Hi", [], 1), ("long text", long, [], 1),
+            ("one picture", "", [VisualRaven.pictures[0]], 1), ("two pictures", "", VisualRaven.pictures, 1),
+            ("one file", "", [VisualRaven.permit], 1), ("picture and short text", "Hi", [VisualRaven.pictures[0]], 2),
+        ]
+        for item in cases {
+            let controller = try await ready(VisualRaven(sent: (item.text, item.files)))
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            item.files.forEach(controller.loadPreview)
+            try await wait { controller.previews.count == item.files.filter(\.isPicture).count }
+            for width: CGFloat in [480, 1_200] {
+                let label = "\(item.name), \(Int(width)) pt window"
+                let drawn = try await sentBlocks(NativeAccountRavenChatPane(controller: controller), width: width)
+                XCTAssertEqual(drawn.blocks.count, item.blocks, label)
+                for block in drawn.blocks { XCTAssertEqual(block.upperBound, drawn.column.upperBound, accuracy: 1, label) }
+                let gap = drawn.column.lowerBound + (drawn.column.upperBound - drawn.column.lowerBound) * 0.3
+                guard let last = drawn.blocks.last else { continue }
+                // The bubble hugs its longest line, so it stops within a word of the gap and never enters it.
+                if item.text == long { XCTAssertTrue((gap - 1...gap + 60).contains(last.lowerBound), "\(label): \(last.lowerBound)") }
+                if item.text == "Hi" { XCTAssertLessThan(last.upperBound - last.lowerBound, 80, label) }
+                if item.name == "two pictures" { XCTAssertEqual(last.upperBound - last.lowerBound, 328, accuracy: 1, label) }
+            }
+        }
+    }
+
+    /// The left and right edge of each block drawn in the transcript, and of the column it belongs to.
+    private func sentBlocks<Content: View>(_ content: Content, width: CGFloat) async throws
+        -> (blocks: [ClosedRange<CGFloat>], column: ClosedRange<CGFloat>) {
+        let (host, bitmap) = try await draw(content, size: .init(width: width, height: 1_000), scheme: .light)
+        func scrollViews(in view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+        }
+        let clip = try XCTUnwrap(scrollViews(in: host).max { $0.frame.height < $1.frame.height }).contentView
+        let area = clip.convert(clip.bounds, to: host)
+        let half = min(Spectrum.Metric.threadWidth, area.width - 2 * Spectrum.Space.lg) / 2
+        let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+        let top = host.isFlipped ? area.minY : host.bounds.height - area.maxY
+        let columns = Int(area.minX * scale)..<Int(area.maxX * scale)
+        let bytes = try XCTUnwrap(bitmap.bitmapData), stride = bitmap.bitsPerPixel / 8
+        XCTAssertEqual(bitmap.bitsPerSample, 8)
+        func pixel(_ x: Int, _ y: Int) -> UnsafeMutablePointer<UInt8> { bytes + y * bitmap.bytesPerRow + x * stride }
+        let empty = pixel(columns.lowerBound + 1, Int(top * scale) + 1)
+        func isDrawn(_ x: Int, _ y: Int) -> Bool {
+            let color = pixel(x, y)
+            return (0..<3).contains { abs(Int(color[$0]) - Int(empty[$0])) > 2 }
+        }
+        var blocks: [ClosedRange<CGFloat>] = [], open: ClosedRange<CGFloat>?
+        // The composer's shadow reaches up into the transcript.
+        for y in Int(top * scale)..<Int((top + area.height - 240) * scale) {
+            if let first = columns.first(where: { isDrawn($0, y) }), let last = columns.last(where: { isDrawn($0, y) }) {
+                let row = CGFloat(first) / scale...CGFloat(last + 1) / scale
+                open = open.map { min($0.lowerBound, row.lowerBound)...max($0.upperBound, row.upperBound) } ?? row
+            } else if let block = open {
+                blocks.append(block)
+                open = nil
+            }
+        }
+        if let open { blocks.append(open) }
+        return (blocks, area.midX - half...area.midX + half)
     }
 
     private func ready(_ raven: VisualRaven) async throws -> NativeAccountRavenController {
@@ -70,6 +142,13 @@ import XCTest
 
     private func capture<Content: View>(_ content: Content, size: CGSize, name: String,
                                         scheme: ColorScheme, root: URL) async throws {
+        let bitmap = try await draw(content, size: size, scheme: scheme).bitmap
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            .write(to: root.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png"))
+    }
+
+    private func draw<Content: View>(_ content: Content, size: CGSize,
+                                     scheme: ColorScheme) async throws -> (host: NSView, bitmap: NSBitmapImageRep) {
         let host = NSHostingView(rootView: content.frame(width: size.width, height: size.height)
             .background(Spectrum.canvas).environment(\.colorScheme, scheme))
         let window = NSWindow(contentRect: .init(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -83,16 +162,26 @@ import XCTest
         }
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         window.effectiveAppearance.performAsCurrentDrawingAppearance { host.cacheDisplay(in: host.bounds, to: bitmap) }
-        try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            .write(to: root.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png"))
+        return (host, bitmap)
     }
 }
 
 private actor VisualRaven: NativeAccountRavenServing {
     nonisolated let supportsPrivacy = true
     private let chat = UUID(), run = UUID(), remote: Bool, stallsUploads: Bool
+    /// One sent message with no reply, in place of the usual conversation.
+    private let sent: (text: String, files: [NativeAccountRavenAttachment])?
     private var uploads = 0
-    init(remote: Bool = false, stallsUploads: Bool = true) { self.remote = remote; self.stallsUploads = stallsUploads }
+    init(remote: Bool = false, stallsUploads: Bool = true, sent: (text: String, files: [NativeAccountRavenAttachment])? = nil) {
+        self.remote = remote; self.stallsUploads = stallsUploads; self.sent = sent
+    }
+
+    static let pictures: [NativeAccountRavenAttachment] = [
+        .init(id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Lake.webp", type: "image/webp", size: 412_000),
+        .init(id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "Ridge.webp", type: "image/webp", size: 380_000),
+    ]
+    static let permit = NativeAccountRavenAttachment(id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", name: "Permit and parking.pdf",
+                                                     type: "application/pdf", size: 1_240_000, truncated: true)
 
     static let lake: Data = {
         let context = CGContext(data: nil, width: 1_200, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
@@ -108,7 +197,7 @@ private actor VisualRaven: NativeAccountRavenServing {
 
     func agents() async throws -> [NativeAccountRavenAgent] { [] }
     func privacy() async throws -> NativeAccountRavenPrivacyReview {
-        .init(sessionScope: "scope", thread: .init(chatId: chat, generation: "g", headSequence: 2),
+        .init(sessionScope: "scope", thread: .init(chatId: chat, generation: "g", headSequence: sent == nil ? 2 : 1),
               context: .init(enabled: true, revision: 1),
               agents: [.init(id: "node", name: "Raven", status: .online, models: [
                 .init(agentID: "node", id: "local", label: remote ? "Large model" : "Studio model", provider: "Example Inference",
@@ -116,17 +205,17 @@ private actor VisualRaven: NativeAccountRavenServing {
                              defaultModelId: "local", acceptsAttachments: true)])
     }
     func thread(generation: String?, after: Int?, before: Int?) async throws -> NativeAccountRavenThread {
-        let rows: [NativeAccountRavenThread.Message] = [
-            .init(sequence: 1, runId: run, createdAt: 1, role: .user, text: "Plan a *short* walk from these.", model: nil, attachments: [
-                .init(id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", name: "Lake.webp", type: "image/webp", size: 412_000),
-                .init(id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "Ridge.webp", type: "image/webp", size: 380_000),
-                .init(id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", name: "Permit and parking.pdf", type: "application/pdf", size: 1_240_000, truncated: true),
-            ], attachmentRoute: .init(locality: "local", destinationId: "home")),
+        let rows: [NativeAccountRavenThread.Message] = if let sent { [
+            .init(sequence: 1, runId: run, createdAt: 1, role: .user, text: sent.text, model: nil,
+                  attachments: sent.files.isEmpty ? nil : sent.files, attachmentRoute: .init(locality: "local", destinationId: "home")),
+        ] } else { [
+            .init(sequence: 1, runId: run, createdAt: 1, role: .user, text: "Plan a *short* walk from these.", model: nil,
+                  attachments: Self.pictures + [Self.permit], attachmentRoute: .init(locality: "local", destinationId: "home")),
             .init(sequence: 2, runId: run, createdAt: 2, role: .assistant,
                   text: "Start at [the trail page](https://trails.example.test/lake) or [write to them](mailto:hello@trails.example.test).\n\n1. Pack water\n2. Leave by nine\n\n![A map of the lake](https://img.example.test/map.png) and [x](mailto:%FF@b.test)",
                   model: .init(id: "local", label: "Studio model", provider: "fixture", locality: "local", nodeName: "Raven")),
-        ]
-        return .init(chatId: chat, generation: "g", messages: rows.filter { $0.sequence > (after ?? 0) }, headSequence: 2, hasOlder: false,
+        ] }
+        return .init(chatId: chat, generation: "g", messages: rows.filter { $0.sequence > (after ?? 0) }, headSequence: rows.count, hasOlder: false,
                      hasMore: false, reset: false, activeRunId: nil)
     }
     func download(_ attachment: NativeAccountRavenAttachment) async throws -> Data { Self.lake }

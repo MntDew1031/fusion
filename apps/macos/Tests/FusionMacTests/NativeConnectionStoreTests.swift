@@ -709,7 +709,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         await fixture.client.failCancellation()
         fixture.store.connect(to: fixture.issuer.rawValue)
         await fixture.store.waitForCurrentOperation()
-        XCTAssertEqual(fixture.store.notice, "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until its WorkOS session ends. Diagnostic: [transactionCancel status unavailable].")
+        XCTAssertEqual(fixture.store.notice, "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until that sign-in ends on the server. Diagnostic: [transactionCancel status unavailable].")
         let writes = await fixture.vault.saveCount
         XCTAssertEqual(writes, 0)
     }
@@ -732,7 +732,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         fixture.store.connect(to: fixture.issuer.rawValue)
         await fixture.store.waitForCurrentOperation()
         XCTAssertEqual(fixture.store.notice,
-            "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [transactionCancel HTTP 429].")
+            "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until that sign-in ends on the server. Diagnostic: [transactionCancel HTTP 429].")
         XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .transactionCancel, status: .http(429))])
         XCTAssertNil(fixture.store.connected)
         XCTAssertTrue(fixture.store.accounts.isEmpty)
@@ -746,7 +746,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         fixture.store.signOut()
         await fixture.store.waitForCurrentOperation()
         XCTAssertEqual(fixture.store.notice,
-            "Signed out locally. Remote revocation was not confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [sessionRevoke HTTP 503].")
+            "Signed out locally. Remote revocation was not confirmed; remote access may remain until that sign-in ends on the server. Diagnostic: [sessionRevoke HTTP 503].")
         XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .sessionRevoke, status: .http(503))])
         XCTAssertNil(fixture.store.connected)
         let credential = try await fixture.vault.load(for: fixture.grant.session.credentialKey)

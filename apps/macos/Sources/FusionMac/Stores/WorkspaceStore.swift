@@ -839,7 +839,7 @@ final class WorkspaceStore {
     }
     private var queuedChatSends: [ObjectIdentifier: QueuedChatSend] = [:]
 
-    @ObservationIgnored private var chatLibrary: NativeChatLibraryService?
+    @ObservationIgnored private(set) var chatLibrary: NativeChatLibraryService?
     struct SideChat {
         let parentPaneID: UUID
         let parentThreadID: UUID?
@@ -992,6 +992,10 @@ final class WorkspaceStore {
         selectedChatProject = NativeChatProjectReference.forFolder(url, displayName: selection.displayName)
         terminalStartDirectory = url
         settledChatProject = selectedChatProject.map { (selection, $0) }
+        if let project = selectedChatProject {
+            chatLibrary?.sidebarOrder.update { $0.admit(project) }
+            bringBackRemovedChats(projectKey: project.key)
+        }
         guard let session = presentationSession, session.ownerID == selection.profileID else { return }
         if selection.persistence.isRemembered, let reference = selectedChatProject {
             let priorGrantID: ProjectGrantID?
@@ -1682,6 +1686,10 @@ final class WorkspaceStore {
         willSet { if newValue != nil { clearBrowserInputFocusRequests() } }
     }
     var isConfirmingProjectForget = false
+    private(set) var pendingProjectRemoval: ProjectRemoval? {
+        willSet { if newValue != nil { clearBrowserInputFocusRequests() } }
+    }
+    var isConfirmingProjectRemoval = false
     private(set) var keyboardFocusRequest: PaneFocusRequest?
     private(set) var browserAddressFocusRequest: PaneFocusRequest?
     private(set) var browserFindFocusRequest: PaneFocusRequest?
@@ -2214,7 +2222,7 @@ final class WorkspaceStore {
     private func hasPendingConfirmation(excludingBranchConfirmationID: UUID?) -> Bool {
         browserTransferReviews.pending != nil ||
         chatStoreStorage.values.contains { $0.hasPendingBranchConfirmation(excluding: excludingBranchConfirmationID) } ||
-        chatAccess.isBusy || isSavingUnsavedEditors || pendingChange != nil || pendingProjectForget != nil || pendingChatRename != nil ||
+        chatAccess.isBusy || isSavingUnsavedEditors || pendingChange != nil || pendingProjectForget != nil || pendingProjectRemoval != nil || pendingChatRename != nil ||
         pendingChatDelete != nil || pendingBulkChatDelete != nil ||
         pendingFullAccessConfirmation != nil || fullAccessFolderHandoff != nil ||
         concurrentChatProjects.values.contains { $0.owner.isChoosingFolder || $0.owner.isShowingConsent } ||
@@ -2239,11 +2247,12 @@ final class WorkspaceStore {
         let activeMatches = chatLibrary.search(chatSearchQuery).filter {
             chatLibrary.archivedChatIDs.contains($0.id) == showsArchivedChats
         }
-        guard archivedChatSearchKey == completedArchivedChatSearchKey else { return activeMatches }
+        let order = chatLibrary.sidebarOrder.order
+        guard archivedChatSearchKey == completedArchivedChatSearchKey else { return order.sorted(activeMatches) }
         let ids = Set(activeMatches.map(\.id)).union(archivedChatSearchMatches)
-        return chatLibrary.recentThreads.filter {
+        return order.sorted(chatLibrary.recentThreads.filter {
             ids.contains($0.id) && chatLibrary.archivedChatIDs.contains($0.id) == showsArchivedChats
-        }
+        })
     }
 
     @ObservationIgnored private var completedArchivedChatSearchKey: ArchivedChatSearchKey?
@@ -3240,7 +3249,9 @@ final class WorkspaceStore {
            let owner = projects, !owner.canChooseFolder, !owner.isRestoringProject {
             return
         }
-        if preservesRunningProject || usesConcurrentProject ||
+        // A removed Project has no folder access to restore; its archived chats stay readable.
+        let isRemovedProject = reference.map { library.sidebarOrder.order.removed[$0.key] != nil } ?? false
+        if preservesRunningProject || usesConcurrentProject || isRemovedProject ||
             (projects?.isRestoringProject != true &&
              (reference == nil || reference?.key == selectedChatProject?.key)) {
             chatSelectionIntentID = nil
@@ -4216,6 +4227,53 @@ final class WorkspaceStore {
         isConfirmingProjectForget = true
     }
 
+    func requestProjectRemoval(_ project: NativeChatProjectReference) {
+        guard canRemoveProjects else { return }
+        if let refusal = projectRemovalRefusal(project) { errorMessage = refusal; return }
+        pendingProjectRemoval = ProjectRemoval(project: project, chatCount: activeChats(in: project).count)
+        isConfirmingProjectRemoval = true
+    }
+
+    func cancelProjectRemoval(_ id: UUID) {
+        guard pendingProjectRemoval?.id == id else { return }
+        pendingProjectRemoval = nil
+        isConfirmingProjectRemoval = false
+    }
+
+    @discardableResult
+    func confirmProjectRemoval(_ id: UUID) -> Task<Void, Never>? {
+        guard let intent = pendingProjectRemoval, intent.id == id else { return nil }
+        cancelProjectRemoval(id)
+        guard canRemoveProjects else { return nil }
+        // Work may have started while the question was open.
+        if let refusal = projectRemovalRefusal(intent.project) { errorMessage = refusal; return nil }
+        return Task { await removeProject(intent.project) }
+    }
+
+    /// Every store in this window that has the Project open.
+    func projectOwners(key: String) -> [ProjectWindowStore] {
+        [selectedChatProject?.key == key ? projects : nil, concurrentChatProjects[key]?.owner].compactMap { $0 }
+    }
+
+    /// Lets go of the Project in this window without changing its folder.
+    func closeProject(key: String) async {
+        concurrentProjectRestorations.removeValue(forKey: key)?.cancel()
+        if let concurrent = concurrentChatProjects.removeValue(forKey: key) {
+            concurrent.reads.disconnect()
+            concurrent.owner.prepareForWindowClose()
+            _ = await concurrent.owner.close()
+        }
+        var isRemembered = false
+        if case let .remembered(_, reference) = sceneProjectSelection { isRemembered = reference.key == key }
+        let isOpen = selectedChatProject?.key == key
+        if isOpen { await projects?.closeSelection() }
+        guard isOpen || isRemembered else { return }
+        // A restart must not try to reopen it.
+        sceneProjectSelection = .sessionOnly
+        projectedProjectLayout = nil
+        schedulePresentationUpdate()
+    }
+
     func requestProfileRecovery(using services: NativeProjectServices) {
         guard !hasPendingConfirmation, let projects, projects.canChooseFolder else { return }
         services.requestProfileRecovery(from: projects.windowID)
@@ -4525,7 +4583,7 @@ final class WorkspaceStore {
 
     func requestClose(_ id: UUID) {
         guard !chatStoreStorage.values.contains(where: { $0.hasPendingBranchConfirmation }) else { return }
-        guard pendingChange == nil, pendingProjectForget == nil, projects?.isConfirmingProfileRecovery != true,
+        guard pendingChange == nil, pendingProjectForget == nil, pendingProjectRemoval == nil, projects?.isConfirmingProfileRecovery != true,
               quitReviewID == nil, !isInputFrozen, !isCommittingLoss, !isClosed else { return }
         guard layout.panes.count > 1 else {
             errorMessage = "Keep at least one pane open. Choose another layout or open a new window."
@@ -4538,7 +4596,7 @@ final class WorkspaceStore {
     /// not look actionable when a click would be rejected before any layout work begins.
     var canRequestLayoutPreset: Bool {
         !chatStoreStorage.values.contains(where: { $0.hasPendingBranchConfirmation }) &&
-        pendingChange == nil && pendingProjectForget == nil &&
+        pendingChange == nil && pendingProjectForget == nil && pendingProjectRemoval == nil &&
         projects?.isConfirmingProfileRecovery != true && quitReviewID == nil &&
         !isInputFrozen && !isCommittingLoss && !isClosed && compositionIsClear()
     }

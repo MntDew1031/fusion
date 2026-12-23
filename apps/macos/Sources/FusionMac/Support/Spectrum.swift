@@ -74,7 +74,10 @@ enum Spectrum {
     static let raised = adaptive(light: 0xf4f4f4, dark: 0x282828)
     static let menu = adaptive(light: 0xffffff, dark: 0x303030)
     static let interactive = adaptive(light: 0xebebeb, dark: 0x343434)
-    static let selection = adaptive(light: 0xe0e0e0, dark: 0x373737)
+    static var selection: Color {
+        let accent = NativeAccentStore.shared.color
+        return adaptive(light: accent.selection(dark: false), dark: accent.selection(dark: true))
+    }
     static let text = adaptive(light: 0x1a1c1f, dark: 0xdfdfdf)
     static let body = text
     static let secondary = adaptive(light: 0x5d5d5d, dark: 0xafafaf)
@@ -82,15 +85,30 @@ enum Spectrum {
     static let subtleText = adaptive(light: 0x686868, dark: 0x8f8f8f)
     static let workDisclosure = adaptive(light: 0x737373, dark: 0x8f8f8f)
     static let edge = adaptive(light: 0x686868, dark: 0x8f8f8f)
-    static let focus = adaptive(light: 0x0757aa, dark: 0x339cff)
-    static let accent = adaptive(light: 0x0757aa, dark: 0x4caaff)
+    static var focus: Color {
+        NativeAccentStore.shared.color == .standard ? adaptive(light: 0x0757aa, dark: 0x339cff) : accent
+    }
+    /// Follows Settings > General > Accent color. The roles below that do not read it stay fixed.
+    static var accent: Color {
+        let accent = NativeAccentStore.shared.color
+        return adaptive(light: accent.text(dark: false), dark: accent.text(dark: true))
+    }
+    /// A Project that is not open. Grey in Fusion's own colors, as it always was.
+    static var closedProject: Color { NativeAccentStore.shared.color == .standard ? secondary : accent }
+    /// Behind white labels. `nil` while Fusion's own colors are in use.
+    static var accentFill: Color? {
+        NativeAccentStore.shared.color.fill.map { adaptive(light: $0, dark: $0) }
+    }
+    static var updateButton: Color { accentFill ?? wordmarkAccent }
     static let wordmarkAccent = adaptive(light: 0x6844b0, dark: 0xa78bfa)
-    static let info = accent
+    static let info = adaptive(light: 0x0757aa, dark: 0x4caaff)
     static let success = adaptive(light: 0x166944, dark: 0x65d6a6)
     static let warning = adaptive(light: 0x8a4c09, dark: 0xf4b46b)
     static let danger = adaptive(light: 0xb32537, dark: 0xff8891)
-    static let primaryButton = adaptive(light: 0x1a1c1f, dark: 0xededed)
-    static let primaryButtonText = adaptive(light: 0xffffff, dark: 0x181818)
+    static var primaryButton: Color { accentFill ?? adaptive(light: 0x1a1c1f, dark: 0xededed) }
+    static var primaryButtonText: Color {
+        accentFill == nil ? adaptive(light: 0xffffff, dark: 0x181818) : adaptive(light: 0xffffff, dark: 0xffffff)
+    }
     static let shadow = adaptive(light: 0x000000, dark: 0x000000, lightAlpha: 0.12, darkAlpha: 0.24)
     static let composerBorder = overlay(light: 0.04, dark: 0.20)
     static let composerControlHover = overlay(light: 0.08, dark: 0.12)

@@ -540,7 +540,7 @@ struct ChatPaneView: View {
                             let request = transcriptScroll.update { $0.returnToLatest() }
                             requestLatestScroll(proxy, chat: chat, request: request, immediate: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .controlSize(.small)
                         .padding(12)
                         .accessibilityLabel("Return to latest chat message")
@@ -1253,7 +1253,7 @@ struct ChatPaneView: View {
                 Text("No project")
                     .foregroundStyle(Spectrum.subtleText)
                     .accessibilityIdentifier("chat.projectScope")
-                Button("Choose folder…") {
+                Button("Open a Project") {
                     workspace.openProjectForAgent(from: chat, threadID: threadID,
                         selectionGeneration: selectionGeneration)
                 }
@@ -1324,7 +1324,7 @@ struct ChatPaneView: View {
                                                          selectionGeneration: selectionGeneration)
                     }) {
                     if workspace.projects != nil {
-                        Button("Change Project Folder…", systemImage: "folder.badge.plus") {
+                        Button("Change Project…", systemImage: "folder.badge.plus") {
                             showsApprovalPicker = false
                             workspace.openProjectForAgent(from: chat, threadID: threadID,
                                 selectionGeneration: selectionGeneration)
@@ -1766,7 +1766,7 @@ struct ChatPaneView: View {
                         send(chat)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.fusionProminent)
                 .disabled(chat.isRunning || !chat.folderThreadIsHydrated || !chats.canMutate ||
                     !workspace.canUseChatLibrary || workspace.hasPendingConfirmation || workspace.isStoppingAgentRuns ||
                     (chat.hasComposerInput && !workspace.canSubmitChat(from: paneID)))

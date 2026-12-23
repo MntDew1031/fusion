@@ -154,7 +154,7 @@ struct NativeGitPreviewView: View {
         case .repositoryChanged: "Changes changed since selection. Refresh the list and select the file again."
         case .linkedWorktreeGitfile, .unsupportedRepository: "This file or repository is not supported for previews yet. Conflicts, symbolic links and non-UTF-8 paths are not supported."
         case .tooLarge: "The file or preview exceeds the current size limit. No partial content is shown."
-        case .accessRevoked, .leaseNotOwned: "Project access changed. Open the folder again."
+        case .accessRevoked, .leaseNotOwned: "Project access changed. Open the Project again."
         case .timedOut: "The preview did not finish within the time limit. Select the file to retry."
         case .cancelled: "The preview was cancelled."
         case .ownershipUnknown, .cleanupFailed: "The previous read has not finished closing. Finish cleanup to continue."

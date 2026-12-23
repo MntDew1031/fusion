@@ -104,7 +104,7 @@ struct ChatComposerAccessPopoverPresentation {
     let folderName: String
 
     init(projectName: String?) {
-        folderName = projectName ?? "No project folder"
+        folderName = projectName ?? "No Project"
     }
 
     var visibleLines: [String] { [folderName] }

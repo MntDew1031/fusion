@@ -322,7 +322,7 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertTrue(host.availableProjects.isEmpty)
         XCTAssertTrue(router.canManageFolderAccess)
 
-        // Run the exact action wired to the Linked phones empty-state "Open folder…" button.
+        // Run the exact action wired to the Linked phones empty-state "Open a Project" button.
         let view = NativeLinkedPhonesSettingsView(
             host: host,
             canOpenFolder: router.canManageFolderAccess,
@@ -331,7 +331,7 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertTrue(view.canOpenFolder)
         view.onOpenFolder?()
         XCTAssertTrue(projects.isChoosingFolder)
-        XCTAssertTrue(projects.rememberAccess, "Linked phones Open folder flow must default Remember this project on")
+        XCTAssertTrue(projects.rememberAccess, "Linked phones Open a Project flow must default Remember this project on")
 
         let request = try XCTUnwrap(projects.requestID)
         projects.pickerCompleted(.success([projectURL]), request: request)

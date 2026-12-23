@@ -208,20 +208,25 @@ struct NativeAccountRavenChatPane: View {
     private func chatRow(_ message: NativeRavenController.Message, isUser: Bool, isStreaming: Bool) -> some View {
         ChatMessageRow(isUser: isUser) {
             if isUser {
-                let files = controller.attachments(for: message.id)
-                if !files.isEmpty {
-                    NativeRavenSavedFilesView(files: files, controller: controller) { file in
-                        requestedFileID = file.id
-                        controller.openFile(file)
+                VStack(alignment: .trailing, spacing: Spectrum.Space.sm) {
+                    let files = controller.attachments(for: message.id)
+                    if !files.isEmpty {
+                        NativeRavenSavedFilesView(files: files, controller: controller) { file in
+                            requestedFileID = file.id
+                            controller.openFile(file)
+                        }
+                    }
+                    // The person's own words stay exactly as typed.
+                    if !message.text.isEmpty {
+                        Text(verbatim: message.text)
+                            .textSelection(.enabled)
+                            .font(.system(size: proseSize))
+                            .chatMessageBubble(isUser: true)
                     }
                 }
-                // The person's own words stay exactly as typed.
-                if !message.text.isEmpty {
-                    Text(verbatim: message.text)
-                        .textSelection(.enabled)
-                        .font(.system(size: proseSize))
-                        .chatMessageBubble(isUser: true)
-                }
+                // Files and short text are narrower than the row. Two pictures can be wider than a small
+                // window's row; with no minimum they use the left gap instead of passing the right edge.
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
             } else {
                 ChatMessageContentView(source: message.text, isStreaming: isStreaming, showMemoryCitations: false,
                                        isRavenReply: true, onOpenWebLink: { NSWorkspace.shared.open($0) })
