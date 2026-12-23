@@ -100,6 +100,10 @@ enum ChatStreamingTail {
 }
 
 enum ChatMarkdownParser {
+    /// Which links a message may carry. `ravenReply` is for text a synced Raven model wrote, which an
+    /// attached file can steer: pictures become their description and mail links join web links.
+    enum Links { case web, projectFiles, ravenReply }
+
     static let textualToolWarning = "This looked like a tool call, so Fusion didn't run it."
     private static let referenceDefinition = try! NSRegularExpression(
         pattern: #"^[ \t]{0,3}\[([^\]\r\n]{1,120})\]:[ \t]*(\S+)[ \t]*$"#)
@@ -174,7 +178,7 @@ enum ChatMarkdownParser {
             let lines = sourceLines.map(String.init)
             var tableEnd: Int?
             for index in lines.indices {
-                if let table = table(at: index, lines: lines, allowProjectFileLinks: false) {
+                if let table = table(at: index, lines: lines, links: .web) {
                     tableEnd = table.nextIndex
                 }
             }
@@ -187,7 +191,11 @@ enum ChatMarkdownParser {
     }
 
     static func parse(_ rawSource: String, allowProjectFileLinks: Bool = false) -> ChatMarkdownDocument {
-        let prepared = prepareReferences(rawSource)
+        parse(rawSource, links: allowProjectFileLinks ? .projectFiles : .web)
+    }
+
+    static func parse(_ rawSource: String, links: Links) -> ChatMarkdownDocument {
+        let prepared = prepareReferences(rawSource, links: links)
         let source = prepared.body
         let sourceLines = source.split(omittingEmptySubsequences: false, whereSeparator: isLineBreak)
         let lines = sourceLines.map(String.init)
@@ -224,7 +232,7 @@ enum ChatMarkdownParser {
                 continue
             }
 
-            if let parsedQuote = blockQuote(at: index, lines: lines, allowProjectFileLinks: allowProjectFileLinks) {
+            if let parsedQuote = blockQuote(at: index, lines: lines, links: links) {
                 if case .plain = parsedQuote.block {
                     let content = String(source[sourceLines[index].startIndex..<sourceLines[parsedQuote.nextIndex - 1].endIndex])
                     blocks.append(isLikelyTextualToolCall(content) ? .inertToolCall(content) : .plain(content))
@@ -235,7 +243,7 @@ enum ChatMarkdownParser {
                 continue
             }
 
-            if let parsedTable = table(at: index, lines: lines, allowProjectFileLinks: allowProjectFileLinks) {
+            if let parsedTable = table(at: index, lines: lines, links: links) {
                 let content = String(source[sourceLines[index].startIndex..<sourceLines[parsedTable.nextIndex - 1].endIndex])
                 blocks.append(isLikelyTextualToolCall(content) ? .inertToolCall(content) : .table(parsedTable.table))
                 index = parsedTable.nextIndex
@@ -244,7 +252,7 @@ enum ChatMarkdownParser {
 
             if let heading = heading(lines[index]) {
                 blocks.append(isLikelyTextualToolCall(heading.content) ? .inertToolCall(lines[index]) :
-                    .heading(level: heading.level, content: inline(heading.content, allowProjectFileLinks: allowProjectFileLinks)))
+                    .heading(level: heading.level, content: inline(heading.content, links: links)))
                 index += 1
                 continue
             }
@@ -253,7 +261,7 @@ enum ChatMarkdownParser {
                 let start = index
                 var items: [ChatMarkdownDocument.ListItem] = []
                 while index < lines.count, let item = listItem(lines[index]) {
-                    items.append(.init(marker: item.marker, content: inline(item.content, allowProjectFileLinks: allowProjectFileLinks)))
+                    items.append(.init(marker: item.marker, content: inline(item.content, links: links)))
                     index += 1
                 }
                 let content = String(source[sourceLines[start].startIndex..<sourceLines[index - 1].endIndex])
@@ -282,7 +290,7 @@ enum ChatMarkdownParser {
             if !paragraph.isEmpty {
                 let content = paragraph.joined(separator: "\n")
                 blocks.append(isLikelyTextualToolCall(content) ? .inertToolCall(content) :
-                    .paragraph(inline(content, allowProjectFileLinks: allowProjectFileLinks)))
+                    .paragraph(inline(content, links: links)))
             }
         }
 
@@ -301,11 +309,11 @@ enum ChatMarkdownParser {
 
     static func completedStreamingLinks(in source: String) -> AttributedString {
         guard source.contains("](") else { return AttributedString(source) }
-        let parsed = inline(source, allowProjectFileLinks: false, onlyExplicitLinks: true)
+        let parsed = inline(source, links: .web, onlyExplicitLinks: true)
         return parsed.runs.contains(where: { $0.link != nil }) ? parsed : AttributedString(source)
     }
 
-    private static func prepareReferences(_ source: String) -> (body: String, sources: [ChatMarkdownDocument.Source]) {
+    private static func prepareReferences(_ source: String, links: Links) -> (body: String, sources: [ChatMarkdownDocument.Source]) {
         guard source.contains("][") && source.contains("]:") else { return (source, []) }
         let lines = source.components(separatedBy: .newlines)
         var definitions: [String: URL] = [:]
@@ -331,6 +339,7 @@ enum ChatMarkdownParser {
         guard !definitions.isEmpty else { return (source, []) }
         var rendered: [String] = []
         var sources: [ChatMarkdownDocument.Source] = []
+        var describedImage = false
         inFence = false
         for line in body {
             if inFence {
@@ -346,6 +355,7 @@ enum ChatMarkdownParser {
                       let idRange = Range(match.range(at: 2), in: line),
                       let destination = definitions[String(line[idRange]).lowercased()] else { continue }
                 let title = String(line[titleRange])
+                if links == .ravenReply, isImage(titleRange, in: line) { describedImage = true; continue }
                 if !sources.contains(where: { $0.destination == destination }) {
                     sources.append(.init(number: sources.count + 1, title: title, destination: destination))
                 }
@@ -359,13 +369,19 @@ enum ChatMarkdownParser {
             }
             rendered.append(rewritten)
         }
-        return sources.isEmpty ? (source, []) : (rendered.joined(separator: "\n"), sources)
+        return sources.isEmpty && !describedImage ? (source, []) : (rendered.joined(separator: "\n"), sources)
+    }
+
+    /// `titleRange` starts just inside the opening bracket.
+    private static func isImage(_ titleRange: Range<String.Index>, in line: String) -> Bool {
+        let bracket = line.index(before: titleRange.lowerBound)
+        return bracket > line.startIndex && line[line.index(before: bracket)] == "!"
     }
 
     private static func blockQuote(
         at index: Int,
         lines: [String],
-        allowProjectFileLinks: Bool
+        links: Links
     ) -> (block: ChatMarkdownDocument.Block, nextIndex: Int)? {
         guard isBlockQuoteCandidate(lines[index]) else { return nil }
 
@@ -387,7 +403,7 @@ enum ChatMarkdownParser {
                 // supported surface. Its original Markdown remains visible.
                 return (.plain(source), nextIndex)
             }
-            quoteLines.append(.init(depth: parsed.depth, content: inline(parsed.content, allowProjectFileLinks: allowProjectFileLinks)))
+            quoteLines.append(.init(depth: parsed.depth, content: inline(parsed.content, links: links)))
         }
         return (.blockQuote(.init(lines: quoteLines)), nextIndex)
     }
@@ -418,7 +434,7 @@ enum ChatMarkdownParser {
     private static func table(
         at index: Int,
         lines: [String],
-        allowProjectFileLinks: Bool
+        links: Links
     ) -> (table: ChatMarkdownDocument.Table, nextIndex: Int)? {
         guard let header = tableHeader(at: index, lines: lines) else { return nil }
 
@@ -442,13 +458,13 @@ enum ChatMarkdownParser {
                 return nil
             }
             let padded = body.cells + Array(repeating: "", count: columnCount - body.cells.count)
-            rows.append(padded.map { inline($0, allowProjectFileLinks: allowProjectFileLinks) })
+            rows.append(padded.map { inline($0, links: links) })
             nextIndex += 1
         }
 
         return (
             .init(
-                headers: header.row.cells.map { inline($0, allowProjectFileLinks: allowProjectFileLinks) },
+                headers: header.row.cells.map { inline($0, links: links) },
                 alignments: header.alignments,
                 rows: rows
             ),
@@ -549,9 +565,10 @@ enum ChatMarkdownParser {
     }
 
     private static func inline(
-        _ source: String, allowProjectFileLinks: Bool, onlyExplicitLinks: Bool = false
+        _ source: String, links: Links, onlyExplicitLinks: Bool = false
     ) -> AttributedString {
-        let safeSource = source.contains("![") ? image.stringByReplacingMatches(in: source,
+        let source = links == .ravenReply ? withoutDirectionControls(source) : source
+        let safeSource = links != .ravenReply && source.contains("![") ? image.stringByReplacingMatches(in: source,
             range: NSRange(source.startIndex..<source.endIndex, in: source), withTemplate: "[$1]($2)") : source
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
@@ -562,11 +579,12 @@ enum ChatMarkdownParser {
         guard var result = try? AttributedString(markdown: safeSource, options: options) else {
             return AttributedString(safeSource)
         }
+        if links == .ravenReply { describeImages(&result) }
 
         // Text only follows a link after an explicit click. Restrict even that
         // path to credential-free web URLs or opt-in project-relative intents.
         // Absolute paths and model-supplied custom schemes remain inert.
-        let links = result.runs.compactMap { run -> (Range<AttributedString.Index>, URL?)? in
+        let found = result.runs.compactMap { run -> (Range<AttributedString.Index>, URL?)? in
             guard let link = run.link else { return nil }
             if onlyExplicitLinks {
                 // Foundation can autolink a still-incomplete Markdown destination.
@@ -577,11 +595,56 @@ enum ChatMarkdownParser {
             }
             return (run.range, link)
         }
-        for (range, link) in links {
-            if let link, isAllowedWebLink(link) { continue }
-            result[range].link = allowProjectFileLinks ? link.flatMap { ChatFileReference.parse($0)?.internalURL } : nil
+        for (range, link) in found {
+            if let link, links == .ravenReply ? isAllowedRavenLink(link) : isAllowedWebLink(link) { continue }
+            result[range].link = links == .projectFiles ? link.flatMap { ChatFileReference.parse($0)?.internalURL } : nil
         }
         return result
+    }
+
+    /// Leaves only a picture's description. Its address is dropped, so nothing can load it.
+    private static func describeImages(_ text: inout AttributedString) {
+        let images = text.runs.filter { $0.imageURL != nil }.map(\.range)
+        for range in images.reversed() {
+            let isBlank = text[range].characters.allSatisfy { $0 == "\u{FFFC}" || $0.isWhitespace }
+            text[range].imageURL = nil
+            if isBlank { text.characters.replaceSubrange(range, with: "Image") }
+        }
+    }
+
+    /// Characters that reorder text could disguise the address shown after a link.
+    private static func withoutDirectionControls(_ source: String) -> String {
+        guard source.unicodeScalars.contains(where: isDirectionControl) else { return source }
+        return String(String.UnicodeScalarView(source.unicodeScalars.filter { !isDirectionControl($0) }))
+    }
+
+    private static func isDirectionControl(_ scalar: Unicode.Scalar) -> Bool {
+        (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
+    }
+
+    static func isAllowedRavenLink(_ link: URL) -> Bool {
+        if link.scheme?.lowercased() == "mailto" { return mailAddress(link) != nil }
+        guard isAllowedWebLink(link), let host = link.host(percentEncoded: false), isPlain(host),
+              !host.contains(where: \.isWhitespace) else { return false }
+        return link.port.map { (1...65_535).contains($0) } ?? true
+    }
+
+    /// The readable address of a mail link. One that is not valid UTF-8 has none, so it stays plain text.
+    static func mailAddress(_ link: URL) -> String? {
+        guard link.scheme?.lowercased() == "mailto" else { return nil }
+        let raw = link.absoluteString.dropFirst("mailto:".count).prefix { $0 != "?" && $0 != "#" }
+        guard let address = String(raw).removingPercentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines),
+              address.contains("@"), !address.contains("%"), isPlain(address) else { return nil }
+        return address
+    }
+
+    private static func isPlain(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: false
+            default: true
+            }
+        }
     }
 
     static func isAllowedWebLink(_ link: URL) -> Bool {
@@ -627,5 +690,126 @@ enum ChatMarkdownParser {
         guard let punctuation = suffix.first, punctuation == "." || punctuation == ")",
               suffix.dropFirst().first == " " else { return nil }
         return ("\(digits)\(punctuation)", String(suffix.dropFirst(2)))
+    }
+
+    // MARK: Raven replies still arriving
+
+    /// Hides or completes the unfinished end of a reply, so markers do not show and then vanish.
+    static func settledStreamingTail(_ text: String) -> String {
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: isLineBreak).map(String.init)
+        var insideFence = false
+        var start = 0
+        for (index, line) in lines.enumerated() {
+            if insideFence {
+                if isClosingFence(line) { insideFence = false; start = index + 1 }
+            } else if fenceOpening(line) != nil {
+                insideFence = true
+            } else if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                start = index + 1
+            }
+        }
+        if insideFence {
+            // A closing fence that is still arriving is not code.
+            if let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty, last.count < 3,
+               last.allSatisfy({ $0 == "`" }) { lines.removeLast() }
+            return (lines + ["```"]).joined(separator: "\n")
+        }
+        if let last = lines.last, start < lines.count,
+           last.range(of: #"^\s*(?:[-=*+>#|`~:\s]|\d+[.)]?)+$"#, options: .regularExpression) != nil,
+           last.range(of: #"^\s*\|.*\|\s*$"#, options: .regularExpression) == nil {
+            lines.removeLast()
+        }
+        guard start < lines.count else { return lines.joined(separator: "\n") }
+        // A table is only a table once its second line is complete.
+        if lines[start].trimmingCharacters(in: .whitespaces).hasPrefix("|"), lines.count - start < 3 {
+            return lines[..<start].joined(separator: "\n")
+        }
+        let tail = closingInline(lines[start...].joined(separator: "\n"))
+        return (lines[..<start] + [tail]).joined(separator: "\n")
+    }
+
+    private static func closingInline(_ text: String) -> String {
+        var characters = Array(text)
+        var open: [(marker: String, at: Int)] = []
+        var bracket: Int?
+        var index = 0
+        func run(_ character: Character, at index: Int) -> Int {
+            var end = index
+            while end < characters.count, characters[end] == character { end += 1 }
+            return end - index
+        }
+        while index < characters.count {
+            let character = characters[index]
+            switch character {
+            case "\\":
+                index += 2
+                continue
+            case "`":
+                let length = run("`", at: index)
+                var cursor = index + length, closed = false
+                while cursor < characters.count {
+                    if characters[cursor] == "`" {
+                        let next = run("`", at: cursor)
+                        cursor += next
+                        if next == length { closed = true; break }
+                    } else { cursor += 1 }
+                }
+                if closed { index = cursor; continue }
+                if cursor == index + length { characters.removeSubrange(index...) }
+                else { open.append((String(repeating: "`", count: length), index)) }
+                index = characters.count
+                continue
+            case "*", "_", "~":
+                let length = run(character, at: index)
+                let before = index > 0 ? characters[index - 1] : " "
+                let after = index + length < characters.count ? characters[index + length] : nil
+                let marker = String(repeating: character, count: min(length, 3))
+                let usable = character != "~" || length == 2
+                if usable, let match = open.lastIndex(where: { $0.marker == marker }), !before.isWhitespace {
+                    open.removeSubrange(match...)
+                } else if usable, after == nil, !before.isLetter, !before.isNumber {
+                    characters.removeSubrange(index...)
+                } else if usable, let after, !after.isWhitespace,
+                          character != "_" || !(before.isLetter || before.isNumber) {
+                    open.append((marker, index))
+                }
+                index += length
+                continue
+            case "[":
+                if bracket == nil { bracket = index }
+            case "]":
+                if let from = bracket {
+                    let next = index + 1 < characters.count ? characters[index + 1] : nil
+                    if next == "(" {
+                        guard let close = characters[(index + 1)...].firstIndex(of: ")") else {
+                            // The address is still arriving. Show the label alone.
+                            characters.removeSubrange(index...)
+                            characters.remove(at: from)
+                            if from > 0, characters[from - 1] == "!" { characters.remove(at: from - 1) }
+                            bracket = nil
+                            index = characters.count
+                            continue
+                        }
+                        index = close
+                    } else if next == nil {
+                        characters.remove(at: index)
+                        characters.remove(at: from)
+                        if from > 0, characters[from - 1] == "!" { characters.remove(at: from - 1) }
+                        bracket = nil
+                        continue
+                    }
+                    bracket = nil
+                }
+            default: break
+            }
+            index += 1
+        }
+        if let from = bracket, from < characters.count {
+            characters.remove(at: from)
+            if from > 0, characters[from - 1] == "!" { characters.remove(at: from - 1) }
+        }
+        guard !open.isEmpty else { return String(characters) }
+        while characters.last?.isWhitespace == true { characters.removeLast() }
+        return String(characters) + open.reversed().map(\.marker).joined()
     }
 }

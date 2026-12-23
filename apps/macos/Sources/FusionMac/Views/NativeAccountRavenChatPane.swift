@@ -9,18 +9,24 @@ struct NativeAccountRavenChatPane: View {
     @ScaledMetric(relativeTo: .body) private var proseSize: CGFloat = 14
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var showsModels = false
-    @State private var showsSharingChoices = false
+    @State private var showsSharingChoices: Bool
     @State private var showsPrivacyDetails = false
     @State private var clearGeneration: String?
     @State private var nearTop = false
     @State private var followsLatest = true
     @State private var userIsScrolling = false
     @State private var olderAnchor: String?
+    @State private var isDropTarget = false
+    /// The file this window asked for, so another window does not show it too.
+    @State private var requestedFileID: String?
+
+    init(controller: NativeAccountRavenController, showsSharingChoices: Bool = false) {
+        self.controller = controller
+        _showsSharingChoices = State(initialValue: showsSharingChoices)
+    }
 
     private let latestAnchor = "raven-latest"
-    private var canSend: Bool {
-        controller.canSend && !controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    private var canSend: Bool { controller.canSendDraft }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -57,13 +63,19 @@ struct NativeAccountRavenChatPane: View {
         } message: { _ in
             Text("This clears the shared Raven conversation and stops the current reply. Updated devices clear it when they sync. Older apps may still show messages. Copies stored on your server or sent to a provider remain.")
         }
+        .sheet(item: Binding(
+            get: { controller.openedFile.flatMap { $0.id == requestedFileID ? $0 : nil } },
+            set: { if $0 == nil { requestedFileID = nil; controller.closeOpenedFile() } }
+        )) { file in
+            NativeRavenFileViewer(file: file) { requestedFileID = nil; controller.closeOpenedFile() }
+        }
         .sheet(isPresented: $showsPrivacyDetails) {
             VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
                 Text("How Raven uses your data").font(.title3.weight(.medium))
                 Text("Your server").font(.headline)
                 Text("Messages pass through and are stored by your Cloud. The model runs on your server.")
                 Text("Third-party models").font(.headline)
-                Text("Messages pass through your Cloud before reaching a third-party model. Each send can include this message and eligible earlier questions and replies for the same verified destination on this Node. Review optional sharing before sending. Synced message bodies are excluded.")
+                Text("Messages pass through your Cloud before reaching a third-party model. Each send can include this message and eligible earlier questions and replies for the same verified destination on this Node. Review optional sharing before sending. Synced message bodies are excluded. Files you attach go with their message. Files from earlier messages are left out unless you choose them.")
                 HStack {
                     Spacer()
                     Button("Done") { showsPrivacyDetails = false }
@@ -195,10 +207,32 @@ struct NativeAccountRavenChatPane: View {
 
     private func chatRow(_ message: NativeRavenController.Message, isUser: Bool, isStreaming: Bool) -> some View {
         ChatMessageRow(isUser: isUser) {
-            ChatMessageContentView(source: message.text, isStreaming: isStreaming, showMemoryCitations: false)
-                .font(.system(size: proseSize))
-                .chatMessageBubble(isUser: isUser)
-            if !isUser {
+            if isUser {
+                let files = controller.attachments(for: message.id)
+                if !files.isEmpty {
+                    NativeRavenSavedFilesView(files: files, controller: controller) { file in
+                        requestedFileID = file.id
+                        controller.openFile(file)
+                    }
+                }
+                // The person's own words stay exactly as typed.
+                if !message.text.isEmpty {
+                    Text(verbatim: message.text)
+                        .textSelection(.enabled)
+                        .font(.system(size: proseSize))
+                        .chatMessageBubble(isUser: true)
+                }
+            } else {
+                ChatMessageContentView(source: message.text, isStreaming: isStreaming, showMemoryCitations: false,
+                                       isRavenReply: true, onOpenWebLink: { NSWorkspace.shared.open($0) })
+                    .font(.system(size: proseSize))
+                    .chatMessageBubble(isUser: false)
+                if let notice = controller.omittedNotice(for: message.id) {
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("raven.message.omittedFiles")
+                }
                 if let label = controller.replyModelLabel(message.id) {
                     Text(label)
                         .font(.caption)
@@ -217,6 +251,9 @@ struct NativeAccountRavenChatPane: View {
         let editorFont = Font.system(size: proseSize, design: monospacedComposer ? .monospaced : .default)
         return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             composerNotice
+            if !controller.tray.isEmpty || controller.tray.notice != nil {
+                NativeRavenAttachmentTrayView(tray: controller.tray, notice: controller.attachmentNotice)
+            }
             ChatComposerEditor(text: $controller.draft, font: editorFont, placeholder: "Message Raven…",
                                placeholderFont: .system(size: proseSize)) { editor in
                 editor
@@ -225,9 +262,14 @@ struct NativeAccountRavenChatPane: View {
                     .accessibilityIdentifier("raven.chat.composer")
                     .background {
                         ChatComposerReturnMonitor(isActive: { composerFocused }, onFocus: {}, send: send)
+                        NativeRavenPasteMonitor(isEnabled: controller.offersAttachments, paste: controller.addFiles)
                     }
             }
             HStack(spacing: Spectrum.Space.xs) {
+                if controller.offersAttachments {
+                    NativeRavenAttachButton(obstacle: controller.attachmentObstacle, add: controller.addFiles,
+                                            fail: controller.tray.explain)
+                }
                 if controller.agentChoices.count >= 2 {
                     nodePicker
                 }
@@ -246,12 +288,36 @@ struct NativeAccountRavenChatPane: View {
                 Spacer(minLength: Spectrum.Space.xs)
                 modelPicker
                 ChatComposerPrimaryAction(isRunning: controller.isRunActive, canContinue: false,
-                    draftIsEmpty: controller.draft.isEmpty, canSend: canSend,
+                    draftIsEmpty: controller.draft.isEmpty && controller.tray.isEmpty, canSend: canSend,
                     accessibilityID: controller.isRunActive ? "raven.chat.stop" : "raven.chat.send",
                     stop: controller.stop, continueResponse: {}, send: send)
             }
         }
         .chatComposerSurface(isFocused: composerFocused)
+        .overlay { dropHighlight }
+        .overlay {
+            NativeRavenDropTarget(isEnabled: controller.offersAttachments, accepts: controller.attachmentObstacle == nil,
+                                  isTargeted: $isDropTarget, drop: controller.addFiles)
+        }
+    }
+
+    private var dropHighlight: some View {
+        ZStack {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: Spectrum.Radius.composer, style: .continuous)
+                    .fill(Spectrum.composer.opacity(0.94))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: Spectrum.Radius.composer, style: .continuous)
+                            .strokeBorder(controller.attachmentObstacle == nil ? Spectrum.accent : Spectrum.composerBorder, lineWidth: 1.5)
+                    }
+                Text(controller.attachmentObstacle ?? "Drop to attach")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(controller.attachmentObstacle == nil ? Spectrum.text : Spectrum.secondary)
+                    .padding(Spectrum.Space.lg)
+            }
+        }
+        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isDropTarget)
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -334,18 +400,23 @@ struct NativeAccountRavenChatPane: View {
                 if controller.isExternalRecipient {
                     Text("By default, this message and eligible earlier questions and replies with this recipient on this Node may be sent.")
                     DisclosureGroup(isExpanded: $showsSharingChoices) {
-                        Toggle("Include earlier questions and replies from Your server", isOn: privacyChoice(\.priorLocal))
-                            .accessibilityIdentifier("raven.chat.priorLocal")
-                            .disabled(!controller.canSend)
-                        Toggle("Include earlier questions and replies from other verified providers", isOn: privacyChoice(\.priorOtherProviders))
-                            .accessibilityIdentifier("raven.chat.priorOtherProviders")
-                            .disabled(!controller.canSend)
-                        Toggle("Include synced chat titles, project names and descriptions", isOn: privacyChoice(\.syncedContext))
-                            .accessibilityIdentifier("raven.chat.syncedContext")
-                            .disabled(!controller.canSend || !controller.accountAllowsSyncedContext)
-                        Text(controller.accountAllowsSyncedContext
-                             ? "Choices apply to this send. Synced message bodies are excluded."
-                             : "Synced context is off for this account. Other choices apply to this send.")
+                        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                            Toggle("Include earlier questions and replies from Your server", isOn: privacyChoice(\.priorLocal))
+                                .accessibilityIdentifier("raven.chat.priorLocal")
+                                .disabled(!controller.canSend)
+                            Toggle("Include earlier questions and replies from other verified providers", isOn: privacyChoice(\.priorOtherProviders))
+                                .accessibilityIdentifier("raven.chat.priorOtherProviders")
+                                .disabled(!controller.canSend)
+                            Toggle("Include synced chat titles, project names and descriptions", isOn: privacyChoice(\.syncedContext))
+                                .accessibilityIdentifier("raven.chat.syncedContext")
+                                .disabled(!controller.canSend || !controller.accountAllowsSyncedContext)
+                            earlierFiles
+                            Text(controller.accountAllowsSyncedContext
+                                 ? "Choices apply to this send. Synced message bodies are excluded."
+                                 : "Synced context is off for this account. Other choices apply to this send.")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, Spectrum.Space.xs)
                     } label: {
                         Text(extraSharingLabel)
                     }
@@ -359,9 +430,40 @@ struct NativeAccountRavenChatPane: View {
         }
     }
 
+    @ViewBuilder
+    private var earlierFiles: some View {
+        let files = controller.earlierFiles
+        if !files.isEmpty {
+            Text("Earlier files").fontWeight(.medium).padding(.top, Spectrum.Space.xs)
+            ViewThatFits(in: .vertical) {
+                earlierFileList(files)
+                ScrollView { earlierFileList(files) }
+            }
+            .frame(maxHeight: 180)
+        }
+    }
+
+    private func earlierFileList(_ files: [NativeAccountRavenEarlierFile]) -> some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+            ForEach(files) { file in
+                let obstacle = controller.obstacle(file)
+                Toggle(isOn: Binding(get: { controller.privacyChoices.earlierFiles.contains(file.id) },
+                                     set: { controller.chooseEarlierFile(file, include: $0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(file.attachment.name) · \(file.attachment.sizeLabel)").lineLimit(1).truncationMode(.middle)
+                        if let obstacle { Text(obstacle) }
+                    }
+                }
+                .disabled(!controller.canSend || obstacle != nil)
+                .accessibilityIdentifier("raven.chat.earlierFile")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var extraSharingLabel: String {
         let choices = controller.privacyChoices
-        let count = [choices.priorLocal, choices.priorOtherProviders, choices.syncedContext].filter { $0 }.count
+        let count = [choices.priorLocal, choices.priorOtherProviders, choices.syncedContext].filter { $0 }.count + choices.earlierFiles.count
         return count == 0 ? "Choose what else to share" : "Additional sources for this send (\(count))"
     }
 

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import FusionCore
 
@@ -27,11 +28,13 @@ struct NativeAccountRavenStart: Sendable {
     let threadGeneration: String?
     let shareLocalHistory: Bool?
     let privacyReview: NativeAccountRavenPrivacyStartReview?
+    let attachmentIDs: [String]
     var wireRunID: String { privacyReview == nil ? runID.uuidString : runID.uuidString.lowercased() }
 
     init(agentID: String, runID: UUID, chatID: UUID, text: String, modelID: String?, sentAt: Int64,
          threadGeneration: String? = nil, shareLocalHistory: Bool? = nil,
-         privacyReview: NativeAccountRavenPrivacyStartReview? = nil) {
+         privacyReview: NativeAccountRavenPrivacyStartReview? = nil, attachmentIDs: [String] = []) {
+        self.attachmentIDs = attachmentIDs
         self.agentID = agentID; self.runID = runID; self.chatID = chatID; self.text = text
         self.modelID = modelID; self.sentAt = sentAt; self.threadGeneration = threadGeneration
         self.shareLocalHistory = shareLocalHistory
@@ -55,6 +58,8 @@ struct NativeAccountRavenThread: Decodable, Equatable, Sendable {
         let role: Role
         let text: String
         let model: Model?
+        var attachments: [NativeAccountRavenAttachment]? = nil
+        var attachmentRoute: NativeAccountRavenAttachmentRoute? = nil
     }
     let chatId: UUID
     let generation: String
@@ -141,6 +146,16 @@ protocol NativeAccountRavenServing: Sendable {
     func resume(runID: UUID, after: Int, wireID: String?) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
     func decide(runID: UUID, approvalID: String, allow: Bool, wireID: String?) async throws -> Bool
     func stop(runID: UUID, wireID: String?) async throws
+    func start(_ request: NativeAccountRavenStart, onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
+    func resume(runID: UUID, after: Int, wireID: String?,
+                onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error>
+    func upload(_ description: NativeAccountRavenUpload, data: Data,
+                progress: @escaping @Sendable (Double) -> Void) async throws -> NativeAccountRavenAttachment
+    func removeUpload(_ id: String, generation: String) async throws
+    /// Returns bytes only when their digest matches what Cloud says it stored.
+    func download(_ attachment: NativeAccountRavenAttachment) async throws -> Data
 }
 
 extension NativeAccountRavenServing {
@@ -156,6 +171,24 @@ extension NativeAccountRavenServing {
     func clearThread(generation: String) async throws -> NativeAccountRavenThread {
         throw NativeAccountRavenError.server(status: 404, code: "request_failed")
     }
+
+    func start(_ request: NativeAccountRavenStart, onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> { try await start(request) }
+    func resume(runID: UUID, after: Int, wireID: String?,
+                onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+        try await resume(runID: runID, after: after, wireID: wireID)
+    }
+    func upload(_ description: NativeAccountRavenUpload, data: Data,
+                progress: @escaping @Sendable (Double) -> Void) async throws -> NativeAccountRavenAttachment {
+        throw NativeAccountRavenError.server(status: 409, code: "attachments_unavailable")
+    }
+    func removeUpload(_ id: String, generation: String) async throws {
+        throw NativeAccountRavenError.server(status: 409, code: "attachments_unavailable")
+    }
+    func download(_ attachment: NativeAccountRavenAttachment) async throws -> Data {
+        throw NativeAccountRavenError.server(status: 409, code: "attachments_unavailable")
+    }
 }
 
 /// One grant and one issuer for its entire lifetime. Configuration injection permits
@@ -164,6 +197,7 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
     private let grant: NativeSessionGrant
     private let transport: any NativeHTTPTransport
     private let configuration: URLSessionConfiguration
+    private let transferConfiguration: URLSessionConfiguration
     private let publication: NativeMemoryVault.ImportPublication
     let supportsPrivacy: Bool
 
@@ -177,6 +211,8 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         self.transport = transport
         configuration = CookieFreeNativeHTTPTransport.makeConfiguration(from: streamConfiguration,
             requestTimeout: 65, resourceTimeout: 70)
+        transferConfiguration = CookieFreeNativeHTTPTransport.makeConfiguration(from: streamConfiguration,
+            requestTimeout: NativeRavenFileTransfer.idleTimeout, resourceTimeout: NativeRavenFileTransfer.totalTimeout)
         self.publication = publication ?? .init(lease: .init(), deadline: grant.session.expiresAt, now: now)
         self.supportsPrivacy = supportsPrivacy
     }
@@ -191,10 +227,11 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
             struct Agent: Decodable {
                 struct Model: Decodable {
                     let id: String; let label: String; let provider: String; let locality: String
-                    let destinationId: String; let routeRevision: String
+                    let destinationId: String; let routeRevision: String; let vision: Bool?
                 }
                 let id: String; let name: String; let status: String
                 let models: [Model]; let defaultModelId: String?
+                let capabilities: [String]?
             }
             let `protocol`: String; let sessionScope: String
             let thread: Thread; let context: Context; let agents: [Agent]
@@ -225,10 +262,11 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
                 }
                 return NativeAccountRavenPrivacyRoute(agentID: agent.id, id: model.id, label: model.label,
                     provider: model.provider, locality: locality, destinationId: model.destinationId,
-                    routeRevision: model.routeRevision)
+                    routeRevision: model.routeRevision, readsPictures: model.vision == true)
             }
             return NativeAccountRavenPrivacyAgent(id: agent.id, name: agent.name, status: status,
-                models: models, defaultModelId: agent.defaultModelId)
+                models: models, defaultModelId: agent.defaultModelId,
+                acceptsAttachments: agent.capabilities?.contains(NativeAccountRavenAttachment.capability) == true)
         }
         return .init(sessionScope: decoded.sessionScope,
             thread: .init(chatId: decoded.thread.chatId, generation: decoded.thread.generation,
@@ -311,6 +349,18 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
             guard message.sequence > previous, message.sequence <= page.headSequence,
                   message.createdAt > 0, message.createdAt <= 253_402_300_799_000,
                   message.text.utf8.count <= (message.role == .user ? 16_384 : 256 * 1024) else { throw NativeAccountRavenError.invalidResponse }
+            if let files = message.attachments {
+                guard message.role == .user, files.count <= NativeAccountRavenAttachment.maximumCount,
+                      files.allSatisfy(\.isValid), Set(files.map(\.id)).count == files.count else {
+                    throw NativeAccountRavenError.invalidResponse
+                }
+            }
+            if let route = message.attachmentRoute {
+                guard message.role == .user, route.locality == "local" || route.locality == "remote" else {
+                    throw NativeAccountRavenError.invalidResponse
+                }
+                try text(route.destinationId, limit: 256)
+            }
             if let model = message.model {
                 guard message.role == .assistant,
                       model.locality == "local" || model.locality == "remote" else {
@@ -325,7 +375,14 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
     }
 
     func start(_ value: NativeAccountRavenStart) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
-        try Self.text(value.agentID, limit: 256); try Self.text(value.text, limit: 16_384)
+        try await start(value) { _ in }
+    }
+
+    func start(_ value: NativeAccountRavenStart, onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+        try Self.text(value.agentID, limit: 256)
+        // Files can go without any words.
+        if !value.text.isEmpty || value.attachmentIDs.isEmpty { try Self.text(value.text, limit: 16_384) }
         if let model = value.modelID { try Self.text(model, limit: 512) }
         guard value.sentAt > 0 else { throw NativeAccountRavenError.invalidResponse }
         if let reviewed = value.privacyReview {
@@ -333,6 +390,11 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
                 throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
             }
             let review = reviewed.review, route = reviewed.route, choices = reviewed.choices
+            let acceptsAttachments = review.agents.first { $0.id == route.agentID }?.acceptsAttachments == true
+            let files = value.attachmentIDs, earlier = choices.earlierFiles, all = files + earlier
+            guard all.count <= NativeAccountRavenAttachment.maximumCount, Set(all).count == all.count,
+                  all.allSatisfy({ UUID(uuidString: $0) != nil }), all.isEmpty || acceptsAttachments,
+                  earlier.isEmpty || route.locality == .remote else { throw NativeAccountRavenError.invalidResponse }
             guard value.chatID == review.thread.chatId,
                   value.threadGeneration == review.thread.generation,
                   value.agentID == route.agentID, value.modelID == route.id,
@@ -341,25 +403,31 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
                   route.locality == .remote || (!choices.priorLocal && !choices.priorOtherProviders) else {
                 throw NativeAccountRavenError.invalidResponse
             }
-            let body: [String: Any] = [
+            var wireReview: [String: Any] = [
+                "sessionScope": review.sessionScope,
+                "headSequence": review.thread.headSequence,
+                "contextRevision": review.context.revision,
+                "destinationId": route.destinationId,
+                "routeRevision": route.routeRevision,
+                "locality": route.locality.rawValue,
+                "choices": ["syncedContext": choices.syncedContext,
+                            "priorLocal": choices.priorLocal,
+                            "priorOtherProviders": choices.priorOtherProviders]
+            ]
+            // Left out entirely for a Node without files, so an older one sees the same request as before.
+            if acceptsAttachments { wireReview["attachmentContext"] = true }
+            if !files.isEmpty { wireReview["attachmentIds"] = files }
+            if !earlier.isEmpty { wireReview["priorAttachmentIds"] = earlier }
+            var body: [String: Any] = [
                 "agentId": value.agentID, "runId": value.wireRunID,
                 "chatId": value.chatID.uuidString.lowercased(),
                 "threadGeneration": review.thread.generation,
                 "text": value.text, "modelId": route.id, "sentAt": value.sentAt,
-                "review": [
-                    "sessionScope": review.sessionScope,
-                    "headSequence": review.thread.headSequence,
-                    "contextRevision": review.context.revision,
-                    "destinationId": route.destinationId,
-                    "routeRevision": route.routeRevision,
-                    "locality": route.locality.rawValue,
-                    "choices": ["syncedContext": choices.syncedContext,
-                                "priorLocal": choices.priorLocal,
-                                "priorOtherProviders": choices.priorOtherProviders]
-                ]
+                "review": wireReview
             ]
+            if !files.isEmpty { body["attachmentIds"] = files }
             let request = try request(path: "private-start", body: body, streaming: true)
-            return stream(request, runID: value.runID, after: 0, acceptsStartRefusal: true)
+            return stream(request, runID: value.runID, after: 0, acceptsStartRefusal: true, onOmitted: onOmitted)
         }
         guard !supportsPrivacy else {
             throw NativeAccountRavenError.server(status: 409, code: "privacy_upgrade_required")
@@ -379,10 +447,16 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
     }
 
     func resume(runID: UUID, after: Int, wireID: String? = nil) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+        try await resume(runID: runID, after: after, wireID: wireID) { _ in }
+    }
+
+    func resume(runID: UUID, after: Int, wireID: String?,
+                onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void)
+        async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         guard (0...4_096).contains(after) else { throw NativeAccountRavenError.invalidResponse }
         let literal = try runIdentifier(runID, wireID: wireID)
         let request = try request(path: "runs?runId=\(literal)&after=\(after)", streaming: true)
-        return stream(request, runID: runID, after: after)
+        return stream(request, runID: runID, after: after, onOmitted: onOmitted)
     }
 
     func decide(runID: UUID, approvalID: String, allow: Bool, wireID: String? = nil) async throws -> Bool {
@@ -401,6 +475,76 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         guard try Self.decode(Result.self, data).ok else { throw NativeAccountRavenError.invalidResponse }
     }
 
+    func upload(_ description: NativeAccountRavenUpload, data: Data,
+                progress: @escaping @Sendable (Double) -> Void) async throws -> NativeAccountRavenAttachment {
+        guard (1...NativeAccountRavenAttachment.maximumBytes).contains(data.count) else {
+            throw NativeAccountRavenError.server(status: 413, code: "file_size_limit")
+        }
+        let json = String(decoding: try JSONEncoder().encode(description), as: UTF8.self)
+        let plain = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let header = json.addingPercentEncoding(withAllowedCharacters: plain), header.utf8.count <= 8_192 else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        var request = try request(path: "attachments")
+        request.httpMethod = "POST"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(header, forHTTPHeaderField: "X-Fusion-Raven-Upload")
+        let started = ContinuousClock.now
+        let (response, body): (HTTPURLResponse, Data)
+        do {
+            (response, body) = try await transfer(request, body: data, limit: 65_536, progress: progress)
+        } catch let error as URLError {
+            // Cloud drops the connection when it stops reading at 20 seconds, which can hide its own answer.
+            guard ContinuousClock.now - started >= .seconds(19) else { throw error }
+            throw NativeAccountRavenError.server(status: 408, code: "upload_size_mismatch")
+        }
+        try Self.fileStatus(response, body)
+        struct Receipt: Decodable { let attachment: NativeAccountRavenAttachment }
+        guard response.mimeType == "application/json" else { throw NativeAccountRavenError.invalidResponse }
+        let attachment = try Self.decode(Receipt.self, body).attachment
+        guard attachment.isValid, !attachment.isUnavailable else { throw NativeAccountRavenError.invalidResponse }
+        return attachment
+    }
+
+    func removeUpload(_ id: String, generation: String) async throws {
+        _ = try await json(path: "attachment-remove", body: ["attachmentId": id, "threadGeneration": generation])
+    }
+
+    func download(_ attachment: NativeAccountRavenAttachment) async throws -> Data {
+        let request = try request(path: "attachment-download", body: ["attachmentId": attachment.id])
+        let (response, body) = try await transfer(request, body: nil, limit: NativeAccountRavenAttachment.maximumBytes)
+        try Self.fileStatus(response, body)
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        guard !body.isEmpty, response.mimeType == attachment.type,
+              response.value(forHTTPHeaderField: "X-Fusion-Raven-Attachment-SHA256") == digest else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        return body
+    }
+
+    private func transfer(_ request: URLRequest, body: Data?, limit: Int,
+                          progress: (@Sendable (Double) -> Void)? = nil) async throws -> (HTTPURLResponse, Data) {
+        let publication = publication
+        var request = request
+        request.timeoutInterval = NativeRavenFileTransfer.idleTimeout
+        let (response, data) = try await NativeRavenFileTransfer.run(request, body: body,
+            configuration: transferConfiguration, limit: limit, progress: progress) { try publication.active {} }
+        return try publication.active {
+            guard response.url == request.url else { throw NativeAccountRavenError.invalidResponse }
+            return (response, data)
+        }
+    }
+
+    /// File refusals keep their own code, so each one can say what to do about it.
+    private static func fileStatus(_ response: HTTPURLResponse, _ data: Data) throws {
+        guard response.statusCode != 200 else { return }
+        guard let code = refusalCode(in: data) else {
+            try status(response.statusCode, data: data, retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+            return
+        }
+        throw NativeAccountRavenError.server(status: response.statusCode, code: NativeAccountRavenError.safeCode(code))
+    }
+
     private func runIdentifier(_ id: UUID, wireID: String?) throws -> String {
         guard let wireID else { return supportsPrivacy ? id.uuidString.lowercased() : id.uuidString }
         guard wireID.utf8.count == 36, UUID(uuidString: wireID) == id else {
@@ -416,6 +560,8 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         request.httpMethod = body == nil ? "GET" : "POST"
         request.httpShouldHandleCookies = false
         request.setValue("Bearer " + grant.accessToken.rawValue, forHTTPHeaderField: "Authorization")
+        // Tells Cloud this app understands files. A Cloud without them ignores it.
+        request.setValue(NativeAccountRavenAttachment.capability, forHTTPHeaderField: "X-Fusion-Raven-Attachments")
         request.setValue(streaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -438,7 +584,8 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
     }
 
     private func stream(_ request: URLRequest, runID: UUID, after: Int,
-                        acceptsStartRefusal: Bool = false) -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
+                        acceptsStartRefusal: Bool = false,
+                        onOmitted: @escaping @Sendable (NativeAccountRavenOmittedFiles) -> Void = { _ in }) -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingOldest(64)) { continuation in
             let session = URLSession(configuration: configuration, delegate: AccountRavenRedirectDelegate(), delegateQueue: nil)
             let task = Task {
@@ -485,6 +632,12 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
                         guard response.value(forHTTPHeaderField: "X-Fusion-Run-Id").flatMap(UUID.init(uuidString:)) == runID else {
                             throw NativeAccountRavenError.invalidResponse
                         }
+                    }
+                    if let count = response.value(forHTTPHeaderField: "X-Fusion-Raven-Attachments-Omitted").flatMap(Int.init),
+                       (1...1_000).contains(count) {
+                        let ids = response.value(forHTTPHeaderField: "X-Fusion-Raven-Omitted-Attachment-Ids")?
+                            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+                        onOmitted(.init(count: count, ids: ids.filter { UUID(uuidString: $0) != nil }))
                     }
                     var parser = NativeAccountRavenSSEParser(runID: runID, after: after)
                     for try await byte in bytes {
@@ -538,7 +691,9 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
         "session_revoked", "session_expired", "invalid_session", "invalid_request",
         "model_unavailable", "start_expired", "rate_limited", "forbidden", "unauthorized",
         "run_not_found", "run_conflict", "run_expired", "run_failed", "reply_too_large", "account_raven_disabled",
-        "route_changed", "context_changed", "privacy_upgrade_required"
+        "route_changed", "context_changed", "privacy_upgrade_required",
+        "vision_required", "attachments_unavailable", "attachment_unavailable", "attachment_history_changed",
+        "attachment_turn_size_limit"
     ]
 
     private static func retryDelay(_ header: String?) -> TimeInterval? {

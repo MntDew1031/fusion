@@ -202,6 +202,7 @@ final class NativeApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NativeSwiftFormatAvailability.shared.startIfNeeded()
+        Task.detached(priority: .utility) { NativeRavenAttachmentFolder.removeLeftovers() }
         NativeAppIcon.applyCurrent()
         systemAppearanceObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),

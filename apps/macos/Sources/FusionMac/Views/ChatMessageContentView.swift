@@ -7,6 +7,14 @@ func inlineLinkPresentation(_ content: AttributedString) -> AttributedString {
     for run in content.runs {
         let label = content[run.range]
         display += AttributedString(label)
+        if let url = run.link, let address = ChatMarkdownParser.mailAddress(url) {
+            let shown = String(label.characters).lowercased()
+            guard shown != address.lowercased(), shown != "mailto:" + address.lowercased() else { continue }
+            var suffix = AttributedString(" (\(address))")
+            suffix.swiftUI.foregroundColor = .secondary
+            display += suffix
+            continue
+        }
         guard let url = run.link, ChatMarkdownParser.isAllowedWebLink(url),
               !String(label.characters).utf8.elementsEqual(url.absoluteString.utf8),
               let host = inlineDestinationHost(url) else { continue }
@@ -44,6 +52,8 @@ struct ChatMessageContentView: View {
     var showMemoryCitations = false
     var memoryCitation: NativeMemoryCitationReceipt?
     var verifiesPastedCitations = false
+    /// Text a synced Raven model wrote. An attached file can steer it, so it follows the stricter rules.
+    var isRavenReply = false
     @Environment(\.memoryCitationOwner) private var memoryCitationOwner
     @State private var verifiedCitation: NativeMemoryCitationReceipt?
     @State private var verifiedCitationSource: String?
@@ -114,7 +124,7 @@ struct ChatMessageContentView: View {
     }
 
     var usesPages: Bool {
-        source.utf8.count > (isStreaming ? ChatMarkdownParser.maximumStreamingBytes : ChatMessagePages.pageBytes)
+        source.utf8.count > (isStreaming || isRavenReply ? ChatMarkdownParser.maximumStreamingBytes : ChatMessagePages.pageBytes)
     }
 
     private var content: some View {
@@ -129,7 +139,11 @@ struct ChatMessageContentView: View {
                     if !stableSource.isEmpty, let document {
                         ChatMarkdownDocumentView(document: document)
                     }
-                    if preparedStreamingSource.map({ source.utf8.elementsEqual($0.utf8) }) == true,
+                    if isRavenReply {
+                        // Drawn the way it will look when finished, so nothing changes shape as it settles.
+                        ChatMarkdownDocumentView(document: ChatMarkdownParser.parse(
+                            ChatMarkdownParser.settledStreamingTail(String(source.dropFirst(stableSource.count))), links: .ravenReply))
+                    } else if preparedStreamingSource.map({ source.utf8.elementsEqual($0.utf8) }) == true,
                        preparedStableSource == stableSource, let streamingTail {
                         streamingTailView(streamingTail)
                     } else {
@@ -153,7 +167,7 @@ struct ChatMessageContentView: View {
                 }
             } else if document == nil || parsedSource.map({ source.utf8.elementsEqual($0.utf8) }) != true ||
                         parsedAllowsProjectFiles != (onOpenProjectFile != nil) || parsedMemoryCitation != visibleMemoryCitation {
-                if visibleMemoryCitation != nil || source.contains("](") || (source.contains("][") && source.contains("]:")) {
+                if isRavenReply || visibleMemoryCitation != nil || source.contains("](") || (source.contains("][") && source.contains("]:")) {
                     finishedView(finishedDocument())
                 } else {
                     Text(source)
@@ -178,7 +192,8 @@ struct ChatMessageContentView: View {
                 onOpenProjectFile(reference)
                 return .handled
             }
-            if ChatMarkdownParser.isAllowedWebLink(url), let onOpenWebLink {
+            if isRavenReply ? ChatMarkdownParser.isAllowedRavenLink(url) : ChatMarkdownParser.isAllowedWebLink(url),
+               let onOpenWebLink {
                 onOpenWebLink(url)
                 return .handled
             }
@@ -198,7 +213,7 @@ struct ChatMessageContentView: View {
                 let prefix = String(ChatMarkdownParser.stableStreamingPrefix(source))
                 let parsed = prefix.isEmpty ? nil :
                     (parsedSource.map({ prefix.utf8.elementsEqual($0.utf8) }) == true && parsedStreaming ?
-                     document : ChatMarkdownParser.parse(prefix))
+                     document : ChatMarkdownParser.parse(prefix, links: isRavenReply ? .ravenReply : .web))
                 let tail = ChatMarkdownParser.provisionalStreamingTail(String(source.dropFirst(prefix.count)))
                 guard !Task.isCancelled else { return }
                 document = parsed
@@ -222,6 +237,7 @@ struct ChatMessageContentView: View {
     }
 
     private func finishedDocument() -> ChatMarkdownDocument {
+        if isRavenReply { return ChatMarkdownParser.parse(source, links: .ravenReply) }
         let parsed = ChatMarkdownParser.parse(source, allowProjectFileLinks: onOpenProjectFile != nil)
         return (showMemoryCitations || verifiesPastedCitations) && source.contains("[Memory: ")
             ? parsed.presentingMemoryCitations(visibleMemoryCitation) : parsed
@@ -253,6 +269,12 @@ struct ChatMessageContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func sourceLabel(_ item: ChatMarkdownDocument.Source, number: Int) -> String {
+        let label = "[\(number)] \(item.title)"
+        guard isRavenReply, let host = inlineDestinationHost(item.destination) else { return label }
+        return label + " (\(host))"
+    }
+
     @ViewBuilder
     private func sourcesView(_ sources: [ChatMarkdownDocument.Source]) -> some View {
         let memoryPaths = visibleMemoryCitation?.paths ?? []
@@ -261,7 +283,7 @@ struct ChatMessageContentView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Sources").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(Array(webSources.enumerated()), id: \.offset) { index, item in
-                    Button("[\(index + 1)] \(item.title)") { onOpenWebLink?(item.destination) }
+                    Button(sourceLabel(item, number: index + 1)) { onOpenWebLink?(item.destination) }
                         .buttonStyle(.link)
                         .disabled(onOpenWebLink == nil)
                         .help(item.destination.absoluteString)

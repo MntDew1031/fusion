@@ -12,6 +12,8 @@ struct NativeAccountRavenPrivacyRoute: Sendable, Equatable {
     let locality: NativeAccountRavenPrivacyLocality
     let destinationId: String
     let routeRevision: String
+    /// Says nothing about where a message goes, so a change is not a new route.
+    var readsPictures = false
 }
 
 struct NativeAccountRavenPrivacyAgent: Sendable, Equatable {
@@ -20,6 +22,7 @@ struct NativeAccountRavenPrivacyAgent: Sendable, Equatable {
     let status: NativeAccountRavenAgent.Status
     let models: [NativeAccountRavenPrivacyRoute]
     let defaultModelId: String?
+    var acceptsAttachments = false
 }
 
 struct NativeAccountRavenPrivacyReview: Sendable, Equatable {
@@ -51,6 +54,8 @@ struct NativeAccountRavenPrivacyChoices: Sendable, Equatable {
     var syncedContext = false
     var priorLocal = false
     var priorOtherProviders = false
+    /// Files from earlier messages to include in this send, by ID.
+    var earlierFiles: [String] = []
 }
 
 struct NativeAccountRavenPrivacyStartReview: Sendable {

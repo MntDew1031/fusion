@@ -292,6 +292,122 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertEqual(controller.draft, "")
     }
 
+    /// The old conversation and the old review still match each other when a run ends.
+    func testSendStaysOffAfterEveryKindOfRunEndUntilTheConversationIsCurrent() async throws {
+        enum End: CaseIterable { case complete, stopped, failed, refused, streamClosed }
+        for end in End.allCases {
+            let client = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID()
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            await client.setSharedPage(thread(chat, generation: "g", runID: nil))
+            controller.bind(scope: try scope(), grantID: UUID(), client: client)
+            if end == .refused { await client.refuseNextStart(code: "run_busy") }
+            if end == .streamClosed { await client.setReplayFailures([.server(status: 404, code: "run_not_found")]) }
+            try await wait("ready") { controller.canSend }
+            // A read that began before the run ended cannot show how it ended.
+            await client.holdThreads()
+            controller.refreshThread()
+            try await wait("\(end): early read held") { await client.heldThreads == 1 }
+            controller.draft = "First."
+            controller.sendDraft()
+            try await wait("\(end): started") { await client.starts.count == 1 }
+            let run = await client.starts[0].runID
+            // Cloud already has the finished conversation. This Mac has read neither it nor a new review.
+            await client.holdPrivacy()
+            await client.setSharedPage(finished(chat, run: run))
+            switch end {
+            case .complete, .stopped, .failed:
+                await client.event(run, 1, .started)
+                controller.draft = "Typed during the reply."
+                await client.event(run, 2, .finished(end == .complete ? .complete : end == .stopped ? .stopped : .failed))
+            case .refused: break
+            case .streamClosed: await client.closeStream(run)
+            }
+            try await wait("\(end): run ended") { !controller.isRunActive }
+            XCTAssertFalse(controller.canSend, "\(end)")
+            controller.draft = "Next."
+            controller.sendDraft()
+            XCTAssertEqual(controller.draft, "Next.", "\(end): typing still works and nothing is sent.")
+            await client.releaseThread()
+            try await wait("\(end): second read held") { await client.heldThreads == 1 }
+            XCTAssertFalse(controller.canSend, "\(end): the early read does not count.")
+            await client.releasePrivacy()
+            await client.releaseThreads()
+            try await wait("\(end): current again") { controller.canSend }
+            let before = await client.starts.count
+            XCTAssertEqual(before, 1, "\(end): nothing was sent by itself.")
+            controller.sendDraft()
+            try await wait("\(end): next message") { await client.starts.count == 2 }
+            let next = await client.starts[1]
+            XCTAssertEqual(next.text, "Next.")
+            XCTAssertEqual(next.privacyReview?.review.thread.headSequence, 2)
+        }
+    }
+
+    /// No window is open here, so nothing but the controller itself can ask again.
+    func testSendRecoversByItselfAfterAFailedOrCancelledRefresh() async throws {
+        let failures: [any Error] = [URLError(.timedOut), CancellationError(),
+                                     NativeAccountRavenError.temporary(status: 429, retryAfter: 1),
+                                     NativeAccountRavenError.server(status: 409, code: "thread_changed")]
+        for failure in failures {
+            let client = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID()
+            defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+            await client.setSharedPage(thread(chat, generation: "g", runID: nil))
+            controller.bind(scope: try scope(), grantID: UUID(), client: client)
+            let run = try await send("First.", through: controller, client: client).runID
+            await client.setSharedPage(finished(chat, run: run))
+            await client.holdPrivacy()
+            await client.failThreads([failure, failure])
+            await client.event(run, 1, .started)
+            await client.event(run, 2, .finished(.complete))
+            try await wait("ended") { !controller.isRunActive }
+            XCTAssertFalse(controller.canSend)
+            await client.releasePrivacy()
+            try await wait("recovered from \(failure)") { controller.canSend }
+            let left = await client.threadFailures.count
+            XCTAssertEqual(left, 0)
+        }
+    }
+
+    func testARenewedSignInDuringTheRefreshStillWaitsForIt() async throws {
+        let first = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID(), scope = try scope()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        await first.setSharedPage(thread(chat, generation: "g", runID: nil))
+        controller.bind(scope: scope, grantID: UUID(), client: first)
+        let run = try await send("First.", through: controller, client: first).runID
+        await first.holdThreads()
+        await first.event(run, 1, .started)
+        await first.event(run, 2, .finished(.complete))
+        try await wait("held") { await first.heldThreads == 1 }
+        let second = ControlledAccountRaven([agent])
+        await second.setSharedPage(finished(chat, run: run))
+        controller.bind(scope: scope, grantID: UUID(), client: second)
+        await first.releaseThreads()
+        try await wait("current on the new sign-in") { controller.canSend }
+        XCTAssertEqual(controller.messages.count, 2)
+    }
+
+    func testAnotherDevicesRunEndingWaitsForItsReplyAndReview() async throws {
+        let client = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID(), run = UUID()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        await client.setSharedPage(thread(chat, generation: "g", runID: run))
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("their run is shown") { controller.isRunActive && controller.isPeerOnline }
+        await client.holdPrivacy()
+        await client.setSharedPage(finished(chat, run: run))
+        controller.refreshThread()
+        try await wait("their reply is shown") { controller.messages.count == 2 && !controller.isRunActive }
+        XCTAssertFalse(controller.canSend)
+        await client.releasePrivacy()
+        try await wait("reviewed") { controller.canSend }
+    }
+
+    private func finished(_ chat: UUID, run: UUID) -> NativeAccountRavenThread {
+        .init(chatId: chat, generation: "g", messages: [
+            .init(sequence: 1, runId: run, createdAt: 1, role: .user, text: "First.", model: nil),
+            .init(sequence: 2, runId: run, createdAt: 2, role: .assistant, text: "Reply.", model: nil)
+        ], headSequence: 2, hasOlder: false, hasMore: false, reset: false, activeRunId: nil)
+    }
+
     private func thread(_ chat: UUID, generation: String, runID: UUID?) -> NativeAccountRavenThread {
         .init(chatId: chat, generation: generation, messages: [], headSequence: 0, hasOlder: false,
               hasMore: false, reset: false, activeRunId: runID)
@@ -406,7 +522,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertEqual(controller.draft, "Newer synthetic private draft")
         XCTAssertEqual(controller.selectedModel?.id, "default")
 
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = NSPasteboard.forOneTest()
         defer { pasteboard.releaseGlobally() }
         NativeLinkedAgentsSettingsView.copyRavenError(record.details, to: pasteboard)
         let copied = try XCTUnwrap(pasteboard.string(forType: .string))
@@ -670,6 +786,12 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     private var context = NativeAccountRavenPrivacyReview.Context(enabled: true, revision: 1)
     private var revisionByModel: [String: String] = [:]
     private var replayFailures: [NativeAccountRavenError] = []
+    private var holdsThreads = false
+    private var threadsToRelease = 0
+    private(set) var heldThreads = 0
+    private(set) var threadFailures: [any Error] = []
+    private var holdsPrivacy = false
+    private var startRefusal: String?
     private let privacyScope: String
     nonisolated let supportsPrivacy: Bool
     private static let sharedID = UUID()
@@ -698,7 +820,17 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     func changeRoute(_ model: String, revision: String) { revisionByModel[model] = revision }
     func setReplayFailures(_ failures: [NativeAccountRavenError]) { replayFailures = failures }
 
+    func holdThreads() { holdsThreads = true }
+    /// Lets the reads held now go, and still holds later ones.
+    func releaseThread() { threadsToRelease = heldThreads }
+    func releaseThreads() { holdsThreads = false }
+    func failThreads(_ failures: [any Error]) { threadFailures = failures }
+    func holdPrivacy() { holdsPrivacy = true }
+    func releasePrivacy() { holdsPrivacy = false }
+    func refuseNextStart(code: String) { startRefusal = code }
+
     func privacy() async throws -> NativeAccountRavenPrivacyReview {
+        while holdsPrivacy { try await Task.sleep(for: .milliseconds(5)) }
         let catalog = try await agents()
         let rows = catalog.map { agent in
             let routes = agent.models.compactMap { model -> NativeAccountRavenPrivacyRoute? in
@@ -711,13 +843,27 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
             return NativeAccountRavenPrivacyAgent(id: agent.id, name: agent.name, status: agent.status,
                                                   models: routes, defaultModelId: agent.defaultModelID)
         }
-        let page = try await thread(generation: nil, after: nil, before: nil)
+        let page = currentPage
         return .init(sessionScope: privacyScope, thread: .init(chatId: page.chatId, generation: page.generation,
                                                               headSequence: page.headSequence),
                      context: context, agents: rows)
     }
 
     func thread(generation: String?, after: Int?, before: Int?) async throws -> NativeAccountRavenThread {
+        if !threadFailures.isEmpty { throw threadFailures.removeFirst() }
+        let page = currentPage
+        if holdsThreads {
+            heldThreads += 1
+            defer { heldThreads -= 1 }
+            while holdsThreads {
+                if threadsToRelease > 0 { threadsToRelease -= 1; break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        return page
+    }
+
+    private var currentPage: NativeAccountRavenThread {
         sharedPage ?? .init(chatId: Self.sharedID, generation: "original",
                             messages: [], headSequence: 0, hasOlder: false, hasMore: false,
                             reset: false, activeRunId: nil)
@@ -725,6 +871,7 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
 
     func start(_ request: NativeAccountRavenStart) async throws -> AsyncThrowingStream<NativeAccountRavenEvent, Error> {
         starts.append(request)
+        if let code = startRefusal { startRefusal = nil; throw NativeAccountRavenError.server(status: 409, code: code) }
         if failFirstStart && starts.count == 1 { throw URLError(.networkConnectionLost) }
         return stream(request.runID)
     }
@@ -765,4 +912,9 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
                                reset: page.reset, activeRunId: nil)
         }
     }
+}
+
+extension NSPasteboard {
+    /// `withUniqueName` builds its name from the clock, so test processes side by side can share one.
+    static func forOneTest() -> NSPasteboard { .init(name: .init("fusion-test-" + UUID().uuidString)) }
 }

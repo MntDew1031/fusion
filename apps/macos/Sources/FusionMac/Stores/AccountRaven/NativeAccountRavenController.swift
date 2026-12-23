@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FusionCore
 import Observation
@@ -95,6 +96,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         let start: NativeAccountRavenStart
         let agentName: String
         let modelID: String?
+        var files: [NativeRavenAttachmentTray.Item] = []
         var sequence = 0
         var lastFrameType: String?
         var admitted = false
@@ -134,11 +136,27 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private var sharedConversation = Conversation()
     private var usesLegacyThread = false
     private var needsLatestPage = false
+    /// Set when a run ends. Until a read that began afterwards finishes, the old conversation and the old
+    /// review still match each other, and a message sent from them would be refused.
+    private var unreadRunEnd: UUID?
     private(set) var isLoadingOlder = false
     private(set) var isClearingThread = false
     private(set) var isThreadFull = false
     private(set) var historyError: String?
-    private var privacyReview: NativeAccountRavenPrivacyReview?
+    /// Files beside the draft. They stay with the conversation, not with one window.
+    let tray = NativeRavenAttachmentTray()
+    private(set) var attachmentsOffered = false
+    private(set) var sentFiles: [String: [NativeAccountRavenAttachment]] = [:]
+    private(set) var omittedFiles: (messageID: String, files: NativeAccountRavenOmittedFiles)?
+    private(set) var previews: [String: CGImage] = [:]
+    private(set) var openedFile: NativeAccountRavenOpenedFile?
+    private(set) var openingFileID: String?
+    @ObservationIgnored private var failedPreviews: Set<String> = []
+    @ObservationIgnored private var previewQueue: [NativeAccountRavenAttachment] = []
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var quitObserver: NSObjectProtocol?
+    private(set) var privacyReview: NativeAccountRavenPrivacyReview?
     private var lastSelectedRoute: NativeAccountRavenPrivacyRoute?
     private(set) var routeRequiresSelection = false
     private(set) var privacyChoices = NativeAccountRavenPrivacyChoices()
@@ -169,7 +187,23 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         self.noticeDefaults = noticeDefaults
         self.now = now
         self.sleep = sleep
+        tray.upload = { [weak self] id, name, data, progress in
+            guard let self else { throw CancellationError() }
+            return try await self.uploadFile(id: id, name: name, data: data, progress: progress)
+        }
+        tray.discard = { [weak self] in self?.discardUpload($0) }
+        tray.allowsPictures = { [weak self] in self?.readsPictures == true }
+        quitObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.endFileWork()
+                NativeRavenAttachmentFolder.removeOwn()
+            }
+        }
     }
+
+    deinit { if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) } }
 
     var shouldShowInSidebar: Bool { availability != .hidden }
     var prefersAccountChat: Bool {
@@ -237,7 +271,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     var hasSharedRun: Bool { activeRun == nil && !usesLegacyThread && history?.activeRunID != nil }
     var recoverableDraft: String? { currentConversation?.recoverableDraft }
 
-    private var selectedRoute: NativeAccountRavenPrivacyRoute? {
+    var historyRows: [NativeAccountRavenThread.Message] { usesLegacyThread ? [] : history?.rows ?? [] }
+
+    var selectedRoute: NativeAccountRavenPrivacyRoute? {
         guard let selectedAgentID, let selectedModel else { return nil }
         return privacyReview?.agents.first { $0.id == selectedAgentID }?.models.first { $0.id == selectedModel.id }
     }
@@ -273,7 +309,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
         if routeRequiresSelection { return "The model's route changed. Choose the model again to review its destination." }
         if privacyReview == nil { return "Cloud couldn't verify what this message can share yet." }
-        if selectedModel != nil && !hasCurrentPrivacyReview { return "Syncing the conversation before you can send." }
+        if selectedModel != nil && (unreadRunEnd != nil || !hasCurrentPrivacyReview) { return "Syncing the conversation before you can send." }
         return nil
     }
     private var hasCurrentPrivacyReview: Bool {
@@ -304,7 +340,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
-    private static func messageID(_ row: NativeAccountRavenThread.Message) -> String {
+    static func messageID(_ row: NativeAccountRavenThread.Message) -> String {
         (row.role == .user ? "user:" : "reply:") + row.runId.uuidString
     }
     var chatError: String? { currentConversation?.error }
@@ -333,7 +369,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
     var canSend: Bool {
         client != nil && isPeerOnline && !isRunActive && !isClearingThread &&
-            !needsLatestPage && !isThreadFull && !routeRequiresSelection &&
+            !needsLatestPage && unreadRunEnd == nil && !isThreadFull && !routeRequiresSelection &&
             hasCurrentPrivacyReview && selectedRoute != nil
     }
 
@@ -384,6 +420,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         privacyChoices = .init()
         advertisesAccount = client != nil
         if !preserve {
+            endFileWork()
             lastFailedRun = nil
             activeRun = nil
             resetThreadState()
@@ -403,7 +440,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         directoryTask = Task { [weak self] in
             while self?.isCurrent(generation) == true {
                 await self?.refreshDirectory(client, generation: generation)
-                if self?.usesLegacyThread == true { self?.refreshThread() }
+                self?.recoverThread()
                 guard self?.isCurrent(generation) == true else { return }
                 do { try await sleep(.seconds(12)) } catch { return }
             }
@@ -451,6 +488,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                 routeRequiresSelection = true
             }
             if let selectedRoute { lastSelectedRoute = selectedRoute }
+            updateAttachmentOffer()
             if activeRun != nil && (availability == .unavailable || (!isPeerOnline && usesLegacyThread)) {
                 handleRunError(availability == .offline ? "agent_offline" : "agent_unavailable")
             }
@@ -484,6 +522,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         cancelThreadRequest()
         cancelActions()
         client = nil
+        endFileWork()
         lastFailedRun = nil
         activeRun = nil
         resetThreadState()
@@ -530,11 +569,144 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         privacyChoices = .init()
         routeRequiresSelection = false
         lastSelectedRoute = selectedRoute
+        updateAttachmentOffer()
     }
+
+    /// A failed refresh leaves the last answer in place, so the + button does not blink.
+    private func updateAttachmentOffer() {
+        guard let privacyReview else { return }
+        attachmentsOffered = !usesLegacyThread &&
+            privacyReview.agents.first { $0.id == selectedAgentID }?.acceptsAttachments == true
+    }
+
+    func resetPrivacyChoices() { privacyChoices = .init() }
 
     func choosePrivacy(_ choice: WritableKeyPath<NativeAccountRavenPrivacyChoices, Bool>, include: Bool) {
         guard canSend, isExternalRecipient, choice != \.syncedContext || accountAllowsSyncedContext else { return }
         privacyChoices[keyPath: choice] = include
+        let allowed = Set(earlierFiles.filter { obstacle($0) == nil }.map(\.id))
+        privacyChoices.earlierFiles.removeAll { !allowed.contains($0) }
+    }
+
+    func chooseEarlierFile(_ file: NativeAccountRavenEarlierFile, include: Bool) {
+        guard canSend, isExternalRecipient else { return }
+        if !include { privacyChoices.earlierFiles.removeAll { $0 == file.id } }
+        else if !privacyChoices.earlierFiles.contains(file.id), obstacle(file) == nil {
+            privacyChoices.earlierFiles.append(file.id)
+        }
+    }
+
+    // MARK: Files
+
+    /// What an upload belongs to. Cloud checks all of it.
+    var uploadTarget: (agent: String, model: String, chat: UUID, generation: String)? {
+        guard client != nil, attachmentsOffered, let agent = selectedAgentID, let route = selectedRoute,
+              let history, !usesLegacyThread, !needsLatestPage else { return nil }
+        return (agent, route.id, history.chatID, history.generation)
+    }
+
+    private func uploadFile(id: String, name: String, data: Data,
+                            progress: @escaping @Sendable (Double) -> Void) async throws -> NativeAccountRavenAttachment {
+        var renewals = 0
+        while true {
+            guard let client, let target = uploadTarget else {
+                throw NativeAccountRavenError.server(status: 409, code: "attachments_unavailable")
+            }
+            let binding = generation
+            do {
+                return try await client.upload(.init(agentId: target.agent, modelId: target.model,
+                    chatId: target.chat.uuidString.lowercased(), threadGeneration: target.generation,
+                    uploadId: id, name: name), data: data, progress: progress)
+            } catch {
+                try Task.checkCancellation()
+                if binding == generation, let status = authorizationFailure(error) {
+                    revokeForFailure(status)
+                    throw CancellationError()
+                }
+                // A renewed sign-in closes the old connection. Send the same upload again on the new one.
+                guard error is CancellationError || binding != generation, renewals < 3 else { throw error }
+                renewals += 1
+                for _ in 0..<20 where binding == generation || uploadTarget == nil { try await sleep(.milliseconds(250)) }
+                guard binding != generation else { throw error }
+            }
+        }
+    }
+
+    private func discardUpload(_ attachment: NativeAccountRavenAttachment) {
+        guard let client, let thread = history?.generation else { return }
+        // Cloud deletes an unsent file by itself later, so a failure here needs no message.
+        Task { try? await client.removeUpload(attachment.id, generation: thread) }
+    }
+
+    /// Loads a saved picture's preview, one at a time.
+    func loadPreview(_ attachment: NativeAccountRavenAttachment) {
+        guard attachment.isPicture, !attachment.isUnavailable, previews[attachment.id] == nil,
+              !failedPreviews.contains(attachment.id), !previewQueue.contains(attachment) else { return }
+        previewQueue.append(attachment)
+        guard previewTask == nil else { return }
+        previewTask = Task { [weak self] in
+            while !Task.isCancelled, let next = self?.previewQueue.first {
+                let image: CGImage?
+                if let client = self?.client, let data = try? await client.download(next) {
+                    image = await Task.detached { NativeRavenAttachmentPreparation.image(from: data, longest: 480) }.value
+                } else { image = nil }
+                guard !Task.isCancelled, let self else { return }
+                if let image { self.previews[next.id] = image } else { self.failedPreviews.insert(next.id) }
+                self.previewQueue.removeAll { $0 == next }
+            }
+            if !Task.isCancelled { self?.previewTask = nil }
+        }
+    }
+
+    /// Opens a saved file inside Fusion once its bytes match. Nothing is written to disk or handed to another app.
+    func openFile(_ attachment: NativeAccountRavenAttachment) {
+        guard let client, !attachment.isUnavailable, openingFileID == nil else { return }
+        let generation = generation
+        openingFileID = attachment.id
+        openTask = Task { [weak self] in
+            var opened: NativeAccountRavenOpenedFile?
+            var failure: Error?
+            do {
+                let data = try await client.download(attachment)
+                opened = await Task.detached { NativeAccountRavenOpenedFile.read(attachment, data: data) }.value
+            } catch { failure = error }
+            guard !Task.isCancelled, let self else { return }
+            self.openingFileID = nil
+            if let opened { self.openedFile = opened }
+            else if generation == self.generation, let failure, let status = self.authorizationFailure(failure) {
+                self.revokeForFailure(status)
+            } else {
+                self.editConversation { $0.error = "Couldn't open \(attachment.name). Try again." }
+            }
+        }
+    }
+
+    func closeOpenedFile() { openedFile = nil }
+
+    /// Ends every transfer and drops every copy: signing out, another account or server, and quitting.
+    func endFileWork() {
+        tray.removeAll()
+        attachmentsOffered = false
+        endSavedFileWork()
+    }
+
+    private func endSavedFileWork() {
+        previewTask?.cancel()
+        previewTask = nil
+        openTask?.cancel()
+        openTask = nil
+        previewQueue = []
+        failedPreviews = []
+        previews = [:]
+        sentFiles = [:]
+        omittedFiles = nil
+        openedFile = nil
+        openingFileID = nil
+    }
+
+    private func noteOmitted(_ files: NativeAccountRavenOmittedFiles, runID: UUID) {
+        guard let run = activeRun, run.start.runID == runID else { return }
+        omittedFiles = (run.replyMessageID, files)
     }
 
     func dismissChatError() { editConversation { $0.error = nil } }
@@ -555,17 +727,23 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     private func send(_ text: String) {
         guard canSend, let agent = selectedAgent, let review = privacyReview, let route = selectedRoute else { return }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard canSendDraft else { return }
+        let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !isBlank || !tray.isEmpty else { return }
         guard text.utf8.count <= 16_384 else {
             editConversation { $0.error = "This message is too long for Raven." }
             return
         }
-        let choices = route.locality == .local
+        var choices = route.locality == .local
             ? NativeAccountRavenPrivacyChoices(syncedContext: review.context.enabled) : privacyChoices
+        let allowed = Set(earlierFiles.filter { obstacle($0) == nil }.map(\.id))
+        choices.earlierFiles.removeAll { !allowed.contains($0) }
+        let files = tray.take()
         let start = NativeAccountRavenStart(agentID: agent.id, runID: UUID(), chatID: review.thread.chatId,
-            text: text, modelID: route.id, sentAt: Int64(now().timeIntervalSince1970 * 1_000),
+            text: isBlank ? "" : text, modelID: route.id, sentAt: Int64(now().timeIntervalSince1970 * 1_000),
             threadGeneration: review.thread.generation,
-            privacyReview: .init(review: review, route: route, choices: choices))
+            privacyReview: .init(review: review, route: route, choices: choices),
+            attachmentIDs: files.compactMap(\.attachment?.id))
         privacyChoices = .init()
         editConversation {
             $0.error = nil
@@ -573,7 +751,14 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             if $0.draft == text { $0.draft = "" }
         }
         activeRun = ActiveRun(start: start, agentName: agent.name,
-                              modelID: route.id)
+                              modelID: route.id, files: files)
+        omittedFiles = nil
+        if !files.isEmpty, let userMessageID = activeRun?.userMessageID {
+            sentFiles[userMessageID] = files.compactMap(\.attachment)
+            for file in files {
+                if let id = file.attachment?.id, let thumbnail = file.thumbnail { previews[id] = thumbnail }
+            }
+        }
         startStream(runID: start.runID, initial: start)
     }
 
@@ -586,6 +771,12 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         performThreadRequest { controller, request in
             try await controller.readThread(client, before: nil, request: request)
         }
+    }
+
+    /// Asks again after a refresh that failed, so Send cannot stay off when no window is polling.
+    private func recoverThread() {
+        guard usesLegacyThread || (threadTask == nil && (unreadRunEnd != nil || needsLatestPage)) else { return }
+        refreshThread()
     }
 
     func loadOlderMessages() {
@@ -609,6 +800,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             let page = try await client.clearThread(generation: reviewedGeneration)
             guard controller.isCurrentThreadRequest(request) else { return }
             controller.installThread(page, replacing: true, older: false)
+            controller.unreadRunEnd = nil
             controller.editConversation { $0.error = nil }
         }
     }
@@ -653,6 +845,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private func readThread(_ client: any NativeAccountRavenServing, before: Int?, request: UUID) async throws {
         var cursor = (needsLatestPage || usesLegacyThread) ? nil : history
         let older = before != nil && cursor != nil
+        let runEnd = unreadRunEnd
         while isCurrentThreadRequest(request) {
             let prior = cursor
             let after = older ? nil : cursor.map { $0.rows.last?.sequence ?? 0 }
@@ -673,7 +866,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             guard isCurrentThreadRequest(request) else { return }
             installThread(page, replacing: false, older: older)
             needsLatestPage = false
-            guard !older, !page.reset, page.hasMore else { return }
+            guard !older, !page.reset, page.hasMore else {
+                if !older { markRunEndRead(runEnd) }
+                return
+            }
             cursor = history
             guard let next = cursor?.rows.last?.sequence, next > (after ?? 0) else {
                 throw NativeAccountRavenError.invalidResponse
@@ -681,12 +877,19 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
+    /// A run that ended during the read needs another one.
+    private func markRunEndRead(_ end: UUID?) {
+        if unreadRunEnd == end { unreadRunEnd = nil }
+    }
+
     private func probeThread(_ client: any NativeAccountRavenServing, request: UUID) async throws {
+        let runEnd = unreadRunEnd
         do {
             let page = try await client.thread(generation: nil, after: nil, before: nil)
             guard isCurrentThreadRequest(request) else { return }
             installThread(page, replacing: false, older: false)
             needsLatestPage = false
+            markRunEndRead(runEnd)
         } catch {
             guard isCurrentThreadRequest(request) else { return }
             if case .server(let status, _)? = error as? NativeAccountRavenError, status == 400 || status == 404 {
@@ -703,6 +906,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         legacyRetryAt = now().addingTimeInterval(60)
         guard !usesLegacyThread else { return }
         usesLegacyThread = true
+        updateAttachmentOffer()
         needsLatestPage = false
         if let selectedAgentID {
             var legacy = conversations[selectedAgentID] ?? Conversation()
@@ -725,6 +929,11 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             }
         }
         if replacing || page.reset || history?.generation != page.generation || history?.chatID != page.chatId {
+            if history != nil {
+                if !replacing, let run = activeRun, !run.attemptedStart { tray.restore(run.files) }
+                if replacing { tray.removeAll() } else { tray.conversationChanged() }
+                endSavedFileWork()
+            }
             if let run = activeRun {
                 activeRun = nil
                 streamTask?.cancel()
@@ -750,6 +959,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         usesLegacyThread = false
         legacyRetryAt = nil
         needsLatestPage = false
+        updateAttachmentOffer()
         if headChanged {
             privacyChoices = .init()
         }
@@ -787,6 +997,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         usesLegacyThread = false
         legacyRetryAt = nil
         needsLatestPage = false
+        unreadRunEnd = nil
         historyError = nil
         privacyReview = nil
         reviewSelectedRoute()
@@ -854,11 +1065,14 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             var retryAfter: TimeInterval?
             do {
                 let events: AsyncThrowingStream<NativeAccountRavenEvent, Error>
+                let onOmitted: @Sendable (NativeAccountRavenOmittedFiles) -> Void = { [weak self] files in
+                    Task { @MainActor in self?.noteOmitted(files, runID: runID) }
+                }
                 if let start {
                     activeRun?.attemptedStart = true
-                    events = try await client.start(start)
+                    events = try await client.start(start, onOmitted: onOmitted)
                 } else {
-                    events = try await client.resume(runID: runID, after: run.sequence, wireID: run.start.wireRunID)
+                    events = try await client.resume(runID: runID, after: run.sequence, wireID: run.start.wireRunID, onOmitted: onOmitted)
                 }
                 for try await event in events {
                     guard let current = currentRun(runID, generation: generation) else { return }
@@ -959,7 +1173,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private static let explicitStartRefusals: Set<String> = [
         "agent_unavailable", "agent_offline", "model_unavailable", "start_expired", "run_busy",
         "thread_changed", "thread_limit", "route_changed", "context_changed", "privacy_upgrade_required",
-        "account_raven_disabled", "invalid_request"
+        "account_raven_disabled", "invalid_request",
+        "vision_required", "attachments_unavailable", "attachment_unavailable", "attachment_not_ready",
+        "stale_generation", "attachment_history_changed", "attachment_count_limit", "attachment_turn_size_limit"
     ]
 
     private func handleRunError(_ suppliedCode: String, httpStatus: Int? = nil, refusal: StartRefusal? = nil) {
@@ -983,6 +1199,13 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         case "run_conflict": "This Raven run changed on Cloud. Send your message again."
         case "rate_limited" where refusal != nil: "Fusion Cloud is busy. Your message wasn’t sent to Raven. Try again in a moment."
         case "rate_limited": "Raven is busy. Try again in a moment."
+        case "vision_required": NativeRavenAttachmentProblem.vision
+        case "attachments_unavailable", "attachment_processor_unavailable":
+            "Attachments are unavailable for this route. Your draft is still here."
+        case "attachment_unavailable", "attachment_not_ready", "stale_generation":
+            "A file is no longer available. Remove it and add it again."
+        case "attachment_history_changed": "The earlier files changed. Review your message and send again."
+        case "attachment_count_limit", "attachment_turn_size_limit": NativeRavenAttachmentProblem.limits
         case "account_raven_disabled": "Account Raven is turned off on this Cloud server."
         default:
             if case .confirmed? = refusal { "Cloud refused the request. Your message wasn’t sent to Raven. Try again." }
@@ -996,13 +1219,15 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             cancelThreadRequest()
         }
         if code == "thread_limit" { isThreadFull = true }
-        if ["route_changed", "context_changed", "privacy_upgrade_required"].contains(code) {
+        if ["route_changed", "context_changed", "privacy_upgrade_required", "vision_required",
+            "attachments_unavailable", "attachment_history_changed"].contains(code) {
             privacyReview = nil
             privacyChoices = .init()
             if code == "route_changed" { routeRequiresSelection = true }
             reloadDirectory()
         }
         failRun(message, code: code, httpStatus: httpStatus, refusal: refusal)
+        if ["attachment_unavailable", "attachment_not_ready", "stale_generation"].contains(code) { tray.filesUnavailable() }
         if let expiredPrompt { editConversation { $0.expiredPrompt = expiredPrompt } }
         if code == "model_unavailable" { reloadDirectory() }
     }
@@ -1012,10 +1237,13 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         lastFailedRun = FailedRun(time: now(), runSuffix: String(run.start.runID.uuidString.suffix(4)),
             modelID: Self.diagnosticModelID(run.modelID), lastFrameType: run.lastFrameType,
             lastSequence: run.sequence, httpStatus: httpStatus, code: NativeAccountRavenError.safeCode(code))
+        var message = message
         if refusal == nil && !run.admitted && !run.confirmedInThread && run.lastFrameType == nil {
-            editConversation { $0.recoverableDraft = run.start.text }
+            if !run.start.text.isEmpty { editConversation { $0.recoverableDraft = run.start.text } }
+            // Cloud may hold these files in a message already, so they cannot go again as they are.
+            if !run.files.isEmpty { message += " Add its files again before resending." }
         }
-        finish(error: message, restoreDraft: refusal?.restoresDraft == true)
+        finish(error: message, restoreDraft: refusal?.restoresDraft == true, returnFiles: refusal != nil)
     }
 
     // Only copy a catalog model identifier that fits the Cloud contract.
@@ -1034,19 +1262,25 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         Task { [weak self] in await self?.refreshDirectory(client, generation: generation) }
     }
 
-    private func finish(error: String? = nil, stopped: Bool = false, restoreDraft: Bool = false) {
+    private func finish(error: String? = nil, stopped: Bool = false, restoreDraft: Bool = false,
+                        returnFiles: Bool = false) {
         guard let run = activeRun else { return }
         activeRun = nil
+        unreadRunEnd = UUID()
         streamTask?.cancel()
         streamTask = nil
         deadlineTask?.cancel()
         deadlineTask = nil
         cancelActions()
+        if returnFiles && !run.admitted && !run.confirmedInThread {
+            sentFiles[run.userMessageID] = nil
+            tray.restore(run.files)
+        }
         let approvalPrefix = "approval:" + run.start.runID.uuidString + ":"
         editConversation {
             if restoreDraft && (usesLegacyThread || (!run.admitted && !run.confirmedInThread)) {
                 if $0.draft.isEmpty { $0.draft = run.start.text }
-                else if $0.draft != run.start.text { $0.recoverableDraft = run.start.text }
+                else if $0.draft != run.start.text, !run.start.text.isEmpty { $0.recoverableDraft = run.start.text }
             }
             $0.error = error
             if !usesLegacyThread && (error != nil || stopped) {
@@ -1079,7 +1313,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
         guard !run.stopping else { return }
         if !run.attemptedStart {
-            finish(stopped: true, restoreDraft: true)
+            finish(stopped: true, restoreDraft: true, returnFiles: true)
             return
         }
         activeRun?.stopping = true
