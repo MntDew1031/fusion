@@ -233,6 +233,53 @@ import XCTest
         XCTAssertEqual(f.library.archivedChatIDs, [chat.id])
     }
 
+    func testRemovalLeavesTheOpenChatAndKeepsItsDraft() async throws {
+        let f = try await Fixture(); defer { f.remove() }
+        let project = try await f.open()
+        let chat = try await f.library.createThread(project: project)
+        let other = f.makeWindow()
+        var panes: [(WorkspaceStore, UUID)] = []
+        for window: WorkspaceStore in [f.workspace, other] {
+            window.selectChat(threadID: chat.id)
+            let paneID = try XCTUnwrap(window.layout.panes.first { $0.kind == .chat }?.id)
+            try await f.wait { window.chatStore(for: paneID)?.selectedThreadID == chat.id && window.projects?.canChooseFolder == true }
+            panes.append((window, paneID))
+        }
+        f.workspace.chatStore(for: panes[0].1)?.draft = "Not sent yet"
+        let focus = f.workspace.layout.focusedPaneID
+
+        try await f.removeProject(project)
+        XCTAssertNil(f.workspace.errorMessage)
+        for (window, paneID) in panes {
+            let shown = try XCTUnwrap(window.chatStore(for: paneID)?.selectedThreadID)
+            XCTAssertNotEqual(shown, chat.id, "The removed Project's chat must not stay on screen")
+            XCTAssertNil(f.library.thread(id: shown)?.project)
+            XCTAssertFalse(f.library.archivedChatIDs.contains(shown))
+            XCTAssertEqual(window.chatStore(for: paneID)?.draft, "", "The draft belongs to the old chat")
+            XCTAssertNil(window.lostChatProjectAccess(for: try XCTUnwrap(window.chatStore(for: paneID))))
+        }
+        XCTAssertEqual(f.workspace.layout.focusedPaneID, focus)
+        XCTAssertEqual(f.library.archivedChatIDs, [chat.id], "An empty chat with a draft is kept too")
+
+        _ = try await f.open()
+        try await f.wait { f.library.archivedChatIDs.isEmpty && f.library.sidebarOrder.order.removed.isEmpty }
+        f.workspace.selectChat(threadID: chat.id)
+        try await f.wait { f.workspace.chatStore(for: panes[0].1)?.selectedThreadID == chat.id }
+        XCTAssertEqual(f.workspace.chatStore(for: panes[0].1)?.draft, "Not sent yet")
+    }
+
+    func testRemovalLeavesOtherChatsOnScreen() async throws {
+        let f = try await Fixture(); defer { f.remove() }
+        let project = try await f.open()
+        _ = try await f.library.createThread(project: project)
+        let loose = try await f.library.createThread()
+        f.workspace.selectChat(threadID: loose.id)
+        try await f.wait { f.workspace.focusedChatThreadID == loose.id }
+        try await f.removeProject(project)
+        XCTAssertEqual(f.workspace.focusedChatThreadID, loose.id)
+        XCTAssertEqual(f.workspace.recentChats.map(\.id), [loose.id])
+    }
+
     func testRemovalIsRefusedForAnUnsavedFileInAnyWindow() async throws {
         let f = try await Fixture(); defer { f.remove() }
         let project = try await f.open()

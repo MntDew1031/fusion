@@ -1,10 +1,11 @@
 import AppKit
+import FusionCore
 import SwiftUI
 import UserNotifications
 
 enum NativeSettingsTab: String, CaseIterable {
     static let storageKey = "fusion.native.settingsTab"
-    case models, usage, account, agentAccess, extensions, folderAccess, terminal, connectedServers, notifications, diagnostics, general
+    case models, usage, account, agentAccess, skills, extensions, folderAccess, terminal, connectedServers, notifications, diagnostics, general
 
     static var availableTabs: [Self] {
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
@@ -21,6 +22,7 @@ enum NativeSettingsTab: String, CaseIterable {
         case .account: "Account"
         case .agentAccess: "Agent Access"
         case .general: "General"
+        case .skills: "Skills"
         case .extensions: "Extensions"
         case .folderAccess: "Folder Access"
         case .terminal: "Terminal"
@@ -39,6 +41,7 @@ struct FusionSettingsView: View {
     var browserProfileID: String? = nil
     var modelUsage: NativeModelUsageStore? = nil
     var extensions: NativeExtensionsStore? = nil
+    var chats: NativeChatLibraryService? = nil
     var sshStore: NativeSSHStore? = nil
     var rejectionDiagnostics: NativeClaudeWorkspaceRejectionStore = .shared
     var notificationStatus: @MainActor () async -> UNAuthorizationStatus? = {
@@ -73,6 +76,12 @@ struct FusionSettingsView: View {
         settingsContent.background { SettingsWindowBackground(filter: $settingsFilter).frame(width: 0, height: 0) }
     }
 
+    /// Projects that have a chat, and the open one.
+    private var skillProjects: [NativeChatProjectReference] {
+        let open = [workspaceRouter?.extensionProject].compactMap { $0 }
+        return chats?.skillProjects(including: open) ?? open
+    }
+
     private var visibleTab: NativeSettingsTab {
         NativeSettingsTab.availableTabs.contains(selectedTab) ? selectedTab : .models
     }
@@ -97,7 +106,9 @@ struct FusionSettingsView: View {
                 .environment(reveal)
                 .task(id: reveal.request) {
                     guard let request = reveal.request else { return }
-                    await reveal.perform(request) { page.scrollTo($0, anchor: .center) }
+                    await reveal.perform(request) { setting in
+                        page.scrollTo(setting, anchor: setting.tab == .diagnostics ? .top : .center)
+                    }
                 }
             }
         }
@@ -155,7 +166,7 @@ struct FusionSettingsView: View {
 #endif
 #endif
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
-        case .usage, .account, .agentAccess, .extensions, .folderAccess, .terminal, .connectedServers, .notifications, .diagnostics:
+        case .usage, .account, .agentAccess, .skills, .extensions, .folderAccess, .terminal, .connectedServers, .notifications, .diagnostics:
             EmptyView()
 #else
         case .usage:
@@ -175,6 +186,9 @@ struct FusionSettingsView: View {
                 } footer: { Text("Default for new chats.") }
             }
             .formStyle(.grouped)
+        case .skills:
+            NativeSkillsSettingsView(store: extensions, projects: skillProjects,
+                createInChat: workspaceRouter?.canCreateSkillInChat == true ? { workspaceRouter?.createSkillInChat($0) } : nil)
         case .extensions:
             NativeExtensionsSettingsView(store: extensions, project: workspaceRouter?.extensionProject)
         case .folderAccess:
@@ -499,6 +513,7 @@ private struct SettingsNavigation: View {
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var hoveredTab: NativeSettingsTab?
     @State private var hoveredSetting: NativeSetting?
+    @FocusState private var searchFocused: Bool
 
     private struct Group {
         let title: String
@@ -508,7 +523,7 @@ private struct SettingsNavigation: View {
 
     private static let groups = [
         Group(title: "Model connections and usage", tabs: [.models, .usage]),
-        Group(title: "Workspace and tools", tabs: [.agentAccess, .extensions, .folderAccess, .terminal, .connectedServers]),
+        Group(title: "Workspace and tools", tabs: [.agentAccess, .skills, .extensions, .folderAccess, .terminal, .connectedServers]),
         Group(title: "Account and sync", tabs: [.account]),
         Group(title: "App preferences", tabs: [.general, .notifications, .diagnostics]),
     ]
@@ -526,7 +541,9 @@ private struct SettingsNavigation: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Spectrum.Space.sm) {
                 TextField("Search settings", text: $filter)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .focusEffectDisabled()
                     .accessibilityLabel("Search settings")
                     .accessibilityIdentifier("settings.navigation.filter")
                     .onSubmit {
@@ -542,6 +559,16 @@ private struct SettingsNavigation: View {
                         .accessibilityLabel("Clear settings filter")
                         .accessibilityIdentifier("settings.navigation.clearFilter")
                 }
+            }
+            .padding(.horizontal, Spectrum.Space.md)
+            .frame(minHeight: 32)
+            .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
+            .overlay {
+                // The system field draws its ring in the macOS accent, not Fusion's.
+                RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
+                    .strokeBorder(searchFocused ? Spectrum.accent : Spectrum.subtleSeparator,
+                                  lineWidth: searchFocused ? 2 : 1)
+                    .allowsHitTesting(false)
             }
             .padding(.horizontal, Spectrum.Space.lg)
             .padding(.top, Spectrum.Space.md)
@@ -650,7 +677,8 @@ private extension NativeSettingsTab {
         case .usage: "limits requests tokens credits"
         case .account: "sync sign in server sharing hosted citations"
         case .agentAccess: "approval permissions"
-        case .extensions: "skills tools workflows"
+        case .skills: "instructions prompts guidance slash command"
+        case .extensions: "MCP tools workflows runbooks"
         case .folderAccess: "folders directory project permissions"
         case .terminal: "shell command setup"
         case .connectedServers: "server remote SSH hosts"
@@ -666,6 +694,7 @@ private extension NativeSettingsTab {
         case .usage: "chart.bar"
         case .account: "person.crop.circle"
         case .agentAccess: "hand.raised"
+        case .skills: "text.book.closed"
         case .extensions: "puzzlepiece.extension"
         case .folderAccess: "folder"
         case .terminal: "terminal"

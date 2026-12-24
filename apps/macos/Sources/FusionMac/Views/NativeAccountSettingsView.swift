@@ -123,6 +123,13 @@ struct NativeAccountSettingsView: View {
                         .accessibilityIdentifier("settings.accountRaven.status")
                 }
             }
+            if let credential = connection.connected?.credentialKey, connection.ravenIdentity.supportsEditing,
+               connection.ravenIdentity.matches(credential) {
+                Section("Raven’s name and picture") {
+                    NativeRavenIdentitySettings(store: connection.ravenIdentity, credential: credential)
+                        .id(credential)
+                }
+            }
 
             if let ravenController,
                ravenController.isLinked || currentAccountRaven?.advertisesAccount == true ||

@@ -75,6 +75,7 @@ extension WorkspaceStore {
         library.sidebarOrder.update { $0.finishRemoval(projectKey: project.key) }
         for window in library.openWorkspaces { await window.closeProject(key: project.key) }
         await projects?.forgetAccess(to: project)
+        for window in library.openWorkspaces { await window.leaveChats(of: project) }
         for window in library.openWorkspaces {
             window.reconcileChatSelection()
             if window !== self { await window.projects?.loadRecents() }

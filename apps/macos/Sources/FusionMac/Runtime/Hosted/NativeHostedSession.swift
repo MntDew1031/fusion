@@ -111,12 +111,24 @@ final class NativeHostedSession {
         advertisesAccountRaven && handshake?.capabilities.contains("account-raven-privacy-v1") == true
     }
 
-    func accountRavenClient() -> NativeAccountRavenClient? {
+    /// Nil means discovery has not answered, so an offline cache can still be shown.
+    var accountRavenIdentityCapability: Bool? {
+        guard let handshake else { return nil }
+        return !isBlocked && handshake.isCompatible && handshake.capabilities.contains("account-raven-v1") &&
+            handshake.capabilities.contains(NativeAccountRavenIdentity.capability)
+    }
+
+    func accountRavenClient(onIdentityVersion: @escaping @Sendable (String) -> Void = { _ in }) -> NativeAccountRavenClient? {
         guard advertisesAccountRaven, let grant else { return nil }
         let publication = NativeMemoryVault.ImportPublication(
             lease: accountRavenLease, deadline: grant.session.expiresAt, now: now)
+        let check = checkRejectedSession
         return NativeAccountRavenClient(grant: grant, publication: publication,
-                                        supportsPrivacy: advertisesAccountRavenPrivacy, now: now)
+                                        supportsPrivacy: advertisesAccountRavenPrivacy,
+                                        supportsIdentity: accountRavenIdentityCapability == true,
+                                        onIdentityVersion: onIdentityVersion, onIdentityAuthorizationDenied: {
+            Task { @MainActor in check(grant.session.credentialKey, grant.accessToken) }
+        }, now: now)
     }
 
     private func revokeAccountRavenAccess() {

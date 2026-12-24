@@ -385,11 +385,15 @@ struct SidebarView: View {
             .disabled(!workspace.canCreateChat)
             .help("New chat outside any project (Command-N)")
 
-            if let accountRavenController, accountRavenController.shouldShowInSidebar,
-               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
-                let current = accountRavenController.presentationMatches(connection.connected?.credentialKey)
+            let credential = connection.connected?.credentialKey
+            let hasCachedRaven = connection.ravenIdentity.showsCachedIdentity(for: credential)
+            if let accountRavenController, accountRavenController.offersAccountChat(
+                pairedRavenIsLinked: ravenController?.isLinked == true, hasCachedIdentity: hasCachedRaven) {
+                let current = accountRavenController.presentationMatches(credential)
                 ravenRow(
-                    status: current ? accountRavenController.statusText : "Checking Cloud account",
+                    identity: connection.ravenIdentity.presentation(for: credential),
+                    status: hasCachedRaven && !accountRavenController.shouldShowInSidebar ? "Offline"
+                        : (current ? accountRavenController.statusText : "Checking Cloud account"),
                     presence: current ? accountRavenController.presenceStatus : .offline,
                     selected: workspace.isRavenSelected && !workspace.isPairedRavenSelected,
                     action: { workspace.selectRaven() }
@@ -412,15 +416,17 @@ struct SidebarView: View {
         .padding(.bottom, 1)
     }
 
-    private func ravenRow(status: String, presence: NativeRavenController.PresenceStatus,
+    private func ravenRow(identity: NativeRavenIdentityPresentation = .standard,
+                          status: String, presence: NativeRavenController.PresenceStatus,
                           selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: Spectrum.Space.sm) {
-                RavenMark(size: 15)
+                NativeRavenIdentityAvatar(identity: identity, size: 15)
                     .frame(width: 16, height: 16)
-                Text("Raven")
+                Text(verbatim: identity.name)
                     .font(.system(size: Spectrum.TypeSize.control, weight: selected ? .medium : .regular))
                     .foregroundStyle(Spectrum.text)
+                    .lineLimit(1)
                 Spacer(minLength: 0)
                 Text(status)
                     .font(.caption)
@@ -437,8 +443,8 @@ struct SidebarView: View {
         }
         .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
         .padding(.horizontal, Spectrum.Space.sm)
-        .help("Open Raven (\(status))")
-        .accessibilityLabel("Raven, \(status)")
+        .help("Open \(identity.isolatedName) (\(status))")
+        .accessibilityLabel("\(identity.isolatedName), \(status)")
         .accessibilityIdentifier("sidebar.raven")
     }
 

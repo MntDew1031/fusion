@@ -71,6 +71,21 @@ final class NativeSettingsWorkspaceRouter {
         return workspace.selectedChatProject
     }
 
+    private var skillChatRegistration: Registration? {
+        guard let activeWorkspaceID, let registration = registrations[activeWorkspaceID],
+              registration.window?.isVisible == true, let workspace = registration.workspace,
+              !workspace.isClosed, workspace.canCreateChat else { return nil }
+        return registration
+    }
+    var canCreateSkillInChat: Bool { skillChatRegistration != nil }
+
+    /// Opens a new chat with "Create a skill" picked. The user still writes and sends the message.
+    func createSkillInChat(_ creator: NativeSkill) {
+        guard let registration = skillChatRegistration else { return }
+        registration.workspace?.createChat(picking: creator)
+        registration.window?.makeKeyAndOrderFront(nil)
+    }
+
     var canManageFolderAccess: Bool {
         guard pendingFolderAccessWorkspaceID == nil,
               let activeWorkspaceID,

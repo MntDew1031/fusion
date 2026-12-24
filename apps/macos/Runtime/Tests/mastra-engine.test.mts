@@ -261,6 +261,46 @@ test("synthetic provider extension call reaches only the supplied host callback"
   assert.match((calls[0] as { callId: string }).callId, /^[0-9a-f-]{36}$/);
 });
 
+test("a model with no other tools can load a skill and gets its text", async context => {
+  const extensions = nativeExtensionsSchema.parse({ version: 1, grantId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", skills: [], tools: [],
+    loadable: [{ id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", name: "house-tone", description: "Any text a customer reads" }] });
+  const bodies: WireBody[] = [];
+  const calls: unknown[] = [];
+  const server = createServer((request, response) => {
+    let raw = "";
+    request.setEncoding("utf8");
+    request.on("data", chunk => { raw += chunk; });
+    request.on("end", () => {
+      bodies.push(parseWireBody(raw));
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write(fixtureChunk(bodies.length === 1
+        ? { role: "assistant", tool_calls: [{ index: 0, id: "provider-id", type: "function",
+          function: { name: "useSkill", arguments: JSON.stringify({ name: "house-tone" }) } }] }
+        : { role: "assistant", content: "Plain text" }, null));
+      response.write(fixtureChunk({}, bodies.length === 1 ? "tool_calls" : "stop"));
+      response.end("data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const address = server.address(); assert(address && typeof address === "object");
+  const request: GenerateRequest = { type: "generate", requestId: "synthetic-skill-call", prompt: "Write to a customer", history: [],
+    provider: { kind: "custom", providerId: "fixture", modelId: "fixture-model", baseUrl: `http://127.0.0.1:${address.port}/v1` },
+    timeoutMs: 5_000, maxOutputTokens: 256, extensions };
+  const result = await generateNativeLocalResponse(request, AbortSignal.timeout(5_000), async () => {},
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    async call => { calls.push(call); return { success: true, output: "Write plainly." }; });
+  assert.equal(result.text, "Plain text");
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0].tools?.map(tool => tool.function.name), ["useSkill"]);
+  assert.match(JSON.stringify(bodies[0].messages), /Any text a customer reads/);
+  assert.doesNotMatch(JSON.stringify(bodies[0].messages), /Write plainly/);
+  assert.match(JSON.stringify(bodies[1].messages.find(message => message.role === "tool")), /Write plainly\./);
+  assert.deepEqual(calls, [{ callId: (calls[0] as { callId: string }).callId, grantId: extensions.grantId,
+    serverId: extensions.grantId, toolName: "useSkill", arguments: { name: "house-tone" } }]);
+  assert.match((calls[0] as { callId: string }).callId, /^[0-9a-f-]{36}$/);
+});
+
 test("Only internal summaries request reasoning controls and retain their smaller budget", async (context) => {
   const bodies: WireBody[] = [];
   const server = createServer((request, response) => {
@@ -1091,8 +1131,8 @@ test("real Mastra keeps typed HTTP 200 SSE failures and incomplete endings disti
     { name: "length-truncated", expected: all("provider-output-incomplete"), write: r => { r.write(start); r.write(fixtureChunk({}, "length")); r.end("data: [DONE]\n\n"); } },
     { name: "no-finish-reason", expected: all("provider-stream-disconnected"), write: r => { r.write(start); r.end(); } },
     { name: "empty-body", expected: all("provider-response-invalid"), write: r => r.end() },
-    // Tool paths are unchanged: an empty stop there is a valid text-only turn.
-    { name: "empty-stop", expected: { text: "provider-response-invalid", tool: "ok" }, write: r => { r.write(fixtureChunk({ role: "assistant" }, "stop")); r.end("data: [DONE]\n\n"); } },
+    // A clean stop without an answer or completed tool call has its own diagnostic.
+    { name: "empty-stop", expected: all("provider-empty-reply"), write: r => { r.write(fixtureChunk({ role: "assistant" }, "stop")); r.end("data: [DONE]\n\n"); } },
   ];
   for (const profile of ["ordinary", "context-summary", "workspace"] as const) {
     for (const fixture of cases) {

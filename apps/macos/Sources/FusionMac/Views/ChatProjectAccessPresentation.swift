@@ -64,6 +64,15 @@ struct ChatComposerAccessButtonLabel: View {
     }
 
     var body: some View {
+        // In a narrow pane the words go and the icon stays, so Send keeps its place.
+        // The button's help and accessibility value always say the full state.
+        ViewThatFits(in: .horizontal) {
+            row(showsTitle: true)
+            row(showsTitle: false)
+        }
+    }
+
+    private func row(showsTitle: Bool) -> some View {
         HStack(spacing: Spectrum.Space.xs) {
             Group {
                 if effectiveAccessTitle != nil {
@@ -74,15 +83,19 @@ struct ChatComposerAccessButtonLabel: View {
             }
             .font(.system(size: 14))
             .accessibilityHidden(true)
-            Text(Self.displayedTitle(mode: mode, effectiveAccessTitle: effectiveAccessTitle))
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityIdentifier("chat.approvalMode")
-            if let connectedProjectName {
+            if showsTitle {
+                Text(Self.displayedTitle(mode: mode, effectiveAccessTitle: effectiveAccessTitle))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("chat.approvalMode")
+            }
+            if showsTitle, let connectedProjectName {
                 Text("·").fixedSize(horizontal: true, vertical: false)
                     .accessibilityHidden(true)
                 Text(connectedProjectName)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    // A long name shortens before the title gives way.
+                    .frame(idealWidth: 0)
                     .layoutPriority(-1)
             }
             Image(systemName: "chevron.down")

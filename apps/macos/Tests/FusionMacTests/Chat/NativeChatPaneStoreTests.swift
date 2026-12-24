@@ -1030,6 +1030,8 @@ final class NativeChatPaneStoreTests: XCTestCase {
                 rows.map(\.accessibilityLabel).joined(separator: " ")
             case .terminal(_, let presentation):
                 presentation.title + presentation.accessibilityLabel
+            case .skills(_, let uses):
+                uses.map(\.name).joined(separator: " ")
             case .unfinished(_, let presentation):
                 presentation.title + presentation.content + presentation.detail + presentation.providerText + presentation.modelText
             case .previousAttempts(_, let attempts):
@@ -1395,6 +1397,8 @@ final class NativeChatPaneStoreTests: XCTestCase {
                     return rows.map(\.accessibilityLabel).joined(separator: " ")
                 case .terminal(_, let presentation):
                     return presentation.title + presentation.accessibilityLabel
+                case .skills(_, let uses):
+                    return uses.map(\.name).joined(separator: " ")
                 case .unfinished(_, let presentation):
                     return presentation.title + presentation.content + presentation.detail + presentation.providerText + presentation.modelText
                 case .previousAttempts(_, let attempts):

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import FusionCore
 import SwiftUI
 import XCTest
@@ -12,6 +13,39 @@ import XCTest
             throw XCTSkip("Set FUSION_RAVEN_FILES_CAPTURES to a private folder.")
         }
         return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    func testIdentityAppearsOnAlreadyLoadedReplies() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let controller = try await ready(VisualRaven())
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        let picture = try RavenIdentityFixture.image(width: 24, height: 24)
+        let identity = NativeRavenIdentityPresentation(name: "Juniper", picture: picture)
+        let view = NativeAccountRavenChatPane(controller: controller, identity: identity)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: .init(x: 80, y: 80, width: 700, height: 650),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Account Raven identity messages " + UUID().uuidString
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        var author: AXUIElement?
+        let deadline = ContinuousClock.now + .seconds(4)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            _ = window.accessibilityChildren()
+            author = try sidebarCleanupFindAX(windowTitle: window.title, label: "Juniper")
+            if author != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        XCTAssertNotNil(author)
+        if let path = ProcessInfo.processInfo.environment["FUSION_RAVEN_IDENTITY_CAPTURES"], path.hasPrefix("/"), path != "/" {
+            let output = URL(fileURLWithPath: path, isDirectory: true)
+            try await both("chat-default", output) { NativeAccountRavenChatPane(controller: controller) }
+            try await both("chat-renamed", output) { NativeAccountRavenChatPane(controller: controller, identity: identity) }
+        }
     }
 
     func testConversationTrayAndViewer() async throws {

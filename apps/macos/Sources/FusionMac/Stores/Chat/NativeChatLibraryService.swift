@@ -116,6 +116,9 @@ enum NativeChatLibraryServiceError: Error, Equatable, LocalizedError, Sendable {
     }
 }
 
+/// Lets the task that saves skill records pass the wait it imposes on other tool records.
+private enum NativeSkillRecording { @TaskLocal static var isActive = false }
+
 /// Process-wide durable chat authority. Pane-local drafts stay in the pane;
 /// funded response buffers and their retention work stay in this service.
 /// Every provider execution lifecycle crosses this
@@ -146,6 +149,10 @@ final class NativeChatLibraryService {
     var modelUsage: NativeModelUsageStore?
     var agentRunHistory: NativeAgentRunHistoryLedger?
     var extensions: NativeExtensionsStore?
+    /// Skills picked for the next message of a chat, kept while Fusion is open.
+    var skillPicks: [UUID: [NativeSkillPick]] = [:]
+    /// What a sent message was given, for a Retry after a failure that left no record.
+    @ObservationIgnored var sentSkillPicks: [UUID: [NativeSkillPick]] = [:]
 
     @ObservationIgnored private let profile: any NativeDeviceProfileProviding
     @ObservationIgnored private let storage: any NativeChatThreadStoring
@@ -210,6 +217,7 @@ final class NativeChatLibraryService {
     @ObservationIgnored private var recoveryLoadTask: Task<Void, Never>?
     @ObservationIgnored private var terminalPreparationTasks: [NativeChatRunOwner: Task<NativeChatThreadRecord, Error>] = [:]
     @ObservationIgnored private var responseClosedOwners: Set<NativeChatRunOwner> = []
+    @ObservationIgnored private var skillRecordings: [NativeChatRunOwner: (UUID, Task<Void, Never>)] = [:]
     @ObservationIgnored private var toolHistoryOperations: [NativeChatRunOwner: RecoveryOperation] = [:]
     @ObservationIgnored private var browserRendererObservations: [NativeChatRunOwner: (UUID, Task<Void, Never>)] = [:]
     @ObservationIgnored private var toolPublications: [NativeChatRunOwner: NativeChatToolPublicationEvidence] = [:]
@@ -1799,6 +1807,34 @@ final class NativeChatLibraryService {
             requestedAtMilliseconds: max(try NativeChatMessageRecord.milliseconds(now()),
                 runContexts[owner]?.runningExecution.startedAtMilliseconds ?? 0))
         return try await commitToolRecord(record, owner: owner, current: current, thread: thread)
+    }
+
+    /// Saves which skills a reply was given. Tool calls of the same reply wait for it.
+    func recordSkillUse(_ entries: [NativeSkillUse.Entry], owner: NativeChatRunOwner) async {
+        let id = UUID()
+        let recording = Task { [self] in
+            await NativeSkillRecording.$isActive.withValue(true) {
+                do {
+                    for entry in entries {
+                        let record = try await beginToolCall(owner: owner, callID: entry.callID,
+                            toolName: NativeSkillUse.toolName, relativePath: entry.label)
+                        guard record.outcome == nil else { continue }
+                        try await settleResponseCheckpoint(owner: owner)
+                        let (current, thread) = try toolHistorySource(owner: owner)
+                        let outcome = try NativeChatToolOutcome(status: .completed,
+                            observedAtMilliseconds: max(record.requestedAtMilliseconds, NativeChatMessageRecord.milliseconds(now())),
+                            detail: entry.detail)
+                        _ = try await commitToolRecord(record.recording(outcome: outcome).resolving(delivery: .delivered),
+                                                       owner: owner, current: current, thread: thread)
+                    }
+                } catch {
+                    // The reply matters more than the line that names its skills.
+                }
+            }
+        }
+        skillRecordings[owner] = (id, recording)
+        await recording.value
+        if skillRecordings[owner]?.0 == id { skillRecordings.removeValue(forKey: owner) }
     }
 
     func recordBrowserRendererTermination(owner: NativeChatRunOwner, id: UUID, retrying: Bool) {
@@ -3782,6 +3818,7 @@ final class NativeChatLibraryService {
     }
 
     private func settleResponseCheckpoint(owner: NativeChatRunOwner, joinRendererObservations: Bool = true) async throws {
+        if !NativeSkillRecording.isActive { await skillRecordings[owner]?.1.value }
         if joinRendererObservations {
             while let observation = browserRendererObservations[owner] { await observation.1.value }
         }

@@ -1,3 +1,4 @@
+import FusionCore
 import SwiftUI
 
 struct NativeSideChatView: View {
@@ -11,6 +12,8 @@ struct NativeSideChatView: View {
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
     @ScaledMetric(relativeTo: .body) private var proseSize = Spectrum.TypeSize.body
     @FocusState private var composerFocused: Bool
+    @State private var skillList = NativeSkillSlashList()
+    @State private var skillDraftReviewer = NativeSkillDraftReviewer()
 #if DEBUG && !FUSION_RELEASE_BUILD
     @MainActor static var messageFrameDidChange: ((UUID, CGRect) -> Void)?
 #endif
@@ -79,6 +82,9 @@ struct NativeSideChatView: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Side Chat")
         .reviewingExtensionCalls(chat.extensionApproval)
+        .modifier(NativeSkillDraftReview(reviewer: skillDraftReviewer, store: chat.extensions) {
+            [chat.sideExtensionProject].compactMap { $0 }
+        })
     }
 
     private func messageRow(_ message: NativeChatPaneMessage) -> some View {
@@ -107,6 +113,8 @@ struct NativeSideChatView: View {
                         ChatThinkingView(reasoning: reasoning, defaultExpansion: false)
                     }
                     messageContent(message)
+                        .environment(\.skillDraftReviewer, chat.sideChatMayHoldSkillDraft(message.id) ? skillDraftReviewer : nil)
+                    if let uses = chat.sideChatSkillUses[message.id] { NativeSkillUseLine(uses: uses) }
                 }
             }
         }
@@ -139,6 +147,7 @@ struct NativeSideChatView: View {
                         .accessibilityIdentifier("chat.sideChatConnectionNotice")
                 }
             }
+            NativeSkillChips(chat: chat, provider: chatModels?.provider(for: modelKey) ?? .custom)
             ChatComposerEditor(text: $chat.draft, font: font, placeholder: "Ask in Side Chat…",
                 placeholderFont: .system(size: proseSize)) { editor in
                 editor
@@ -149,6 +158,7 @@ struct NativeSideChatView: View {
                     .background {
                         ChatComposerReturnMonitor(
                             isActive: { isPresented && !workspace.quickOpen.isPresented },
+                            listKey: { skillList.handle($0, draft: chat.draft, pick: pick) },
                             send: send
                         )
                     }
@@ -168,9 +178,18 @@ struct NativeSideChatView: View {
             }
         }
         .chatComposerSurface(isFocused: composerFocused)
+        .modifier(NativeSkillListModifier(list: skillList, chat: chat, pick: pick))
         .frame(maxWidth: Spectrum.Metric.threadWidth)
         .padding(.horizontal, Spectrum.Space.md)
         .padding(.bottom, Spectrum.Space.lg)
+    }
+
+    /// The slash text only searched the list, so picking replaces it.
+    private func pick(_ skill: NativeSkill) {
+        guard !inputDisabled, chat.canPickSkill else { return }
+        chat.draft = ""
+        chat.pick(skill)
+        composerFocused = true
     }
 
     private func send() {

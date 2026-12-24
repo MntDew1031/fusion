@@ -5,7 +5,8 @@ enum NativeSetting: String, CaseIterable, Identifiable {
     case provider, apiKey, modelID, modelLimits, homeNetwork, chatGPT, claudeCode
     case monthlyRequests, monthlyTokens, dailyRequests, dailyTokens
     case approval
-    case mcpServers, skills, runbooks
+    case mcpServers, runbooks
+    case skills, newSkill
     case folderAccess
     case shellSetup
     case sshHosts
@@ -22,7 +23,8 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .provider, .apiKey, .modelID, .modelLimits, .homeNetwork, .chatGPT, .claudeCode: .models
         case .monthlyRequests, .monthlyTokens, .dailyRequests, .dailyTokens: .usage
         case .approval: .agentAccess
-        case .mcpServers, .skills, .runbooks: .extensions
+        case .mcpServers, .runbooks: .extensions
+        case .skills, .newSkill: .skills
         case .folderAccess: .folderAccess
         case .shellSetup: .terminal
         case .sshHosts: .connectedServers
@@ -51,6 +53,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .approval: "Approval mode"
         case .mcpServers: "MCP servers"
         case .skills: "Skills"
+        case .newSkill: "New skill"
         case .runbooks: "Runbooks"
         case .folderAccess: "Manage folder access"
         case .shellSetup: "Shell setup"
@@ -96,7 +99,8 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .monthlyTokens, .dailyTokens: "usage limit cap maximum budget"
         case .approval: "permission ask first safety allow agent access automatic"
         case .mcpServers: "tools connector plugin"
-        case .skills: "instructions plugin"
+        case .skills: "instructions plugin slash command"
+        case .newSkill: "create a skill import a skill add write instructions"
         case .runbooks: "workflow automation steps"
         case .folderAccess: "project permission forget directory files"
         case .shellSetup: "terminal zsh prompt profile command line"

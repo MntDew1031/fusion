@@ -535,10 +535,24 @@ struct WorkspaceRootView: View {
         }
     }
 
+    private var ravenIdentity: NativeRavenIdentityPresentation {
+        ravenConnection?.ravenIdentity.presentation(for: ravenConnection?.connected?.credentialKey) ?? .standard
+    }
+
+    private var hasCachedRaven: Bool {
+        ravenConnection?.ravenIdentity.showsCachedIdentity(for: ravenConnection?.connected?.credentialKey) == true
+    }
+
+    private var showsAccountRaven: Bool {
+        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController else { return false }
+        return accountRavenController.offersAccountChat(pairedRavenIsLinked: ravenController?.isLinked == true,
+                                                        hasCachedIdentity: hasCachedRaven)
+    }
+
     private var showsSharedRaven: Bool {
-        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController,
-              accountRavenController.shouldShowInSidebar, !accountRavenController.showsLegacyChat,
-              accountRavenController.prefersAccountChat || ravenController?.isLinked != true else { return false }
+        guard showsAccountRaven, let accountRavenController,
+              !accountRavenController.showsLegacyChat ||
+                (hasCachedRaven && !accountRavenController.shouldShowInSidebar) else { return false }
         return accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey)
     }
 
@@ -548,7 +562,7 @@ struct WorkspaceRootView: View {
     }
 
     private var workspaceContextTitle: String {
-        if showsSharedRaven { return "Raven" }
+        if showsSharedRaven { return ravenIdentity.name }
         return toolbarChatPaneID.flatMap { workspace.chatStore(for: $0)?.selectedThreadID }
             .flatMap { chatServices.thread(id: $0)?.title }
             ?? workspace.projects?.selection?.displayName
@@ -565,10 +579,14 @@ struct WorkspaceRootView: View {
     private var workspaceNavigationTitle: some View {
         let title = workspaceContextTitle
         return HStack(spacing: 8) {
-            Image(systemName: "folder")
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .help(workspaceFolderName)
+            if showsSharedRaven {
+                NativeRavenIdentityAvatar(identity: ravenIdentity, size: 15)
+            } else {
+                Image(systemName: "folder")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .help(workspaceFolderName)
+            }
             Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
@@ -767,14 +785,12 @@ struct WorkspaceRootView: View {
 
     private var destinationContent: some View {
         Group {
-            if workspace.isRavenSelected && !workspace.isPairedRavenSelected, let accountRavenController,
-               accountRavenController.shouldShowInSidebar,
-               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
+            if showsAccountRaven, let accountRavenController {
                 if accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey) {
-                    if accountRavenController.showsLegacyChat {
+                    if accountRavenController.showsLegacyChat && accountRavenController.shouldShowInSidebar {
                         NativeRavenChatView(controller: accountRavenController)
                     } else {
-                        NativeAccountRavenChatPane(controller: accountRavenController)
+                        NativeAccountRavenChatPane(controller: accountRavenController, identity: ravenIdentity)
                     }
                 } else {
                     ProgressView("Checking Cloud account…")

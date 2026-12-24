@@ -852,7 +852,7 @@ final class WorkspaceStore {
 
     private(set) var isStoppingAgentRuns = false
     var hasActiveAgentRuns: Bool {
-        !queuedChatSends.isEmpty || !chatDraftStartIDs.isEmpty || sideChatOpenID != nil || sideChat?.pane.isRunning == true ||
+        !queuedChatSends.isEmpty || !chatDraftStarts.isEmpty || sideChatOpenID != nil || sideChat?.pane.isRunning == true ||
             chatStoreStorage.values.contains(where: \.isRunning) || chatLibrary?.hasActiveAgentRuns == true
     }
     @ObservationIgnored private var stoppedPendingSends: [Task<Void, Never>] = []
@@ -909,7 +909,7 @@ final class WorkspaceStore {
     /// runtime can begin. Keep that small operation owned by its pane so a
     /// second Return cannot create a duplicate empty chat.
     @ObservationIgnored private var chatDraftStartTasks: [UUID: Task<Void, Never>] = [:]
-    private var chatDraftStartIDs: [UUID: UUID] = [:]
+    private var chatDraftStarts: [UUID: (id: UUID, generation: UInt64)] = [:]
     @ObservationIgnored private var chatSelectionTask: Task<Void, Never>?
     @ObservationIgnored private var chatSelectionIntentID: UUID?
     var chatSearchQuery = "" {
@@ -2424,7 +2424,8 @@ final class WorkspaceStore {
     /// that owns the prompt. Existing chats retain their exact send contract.
     func canSubmitChat(from paneID: UUID) -> Bool {
         _ = nativeWindowSheetRevision
-        guard let chat = chatStoreStorage[paneID], chat.linkedPhoneRunIsCurrent == nil else { return false }
+        guard let chat = chatStoreStorage[paneID], chat.linkedPhoneRunIsCurrent == nil,
+              chatDraftStarts[paneID]?.generation != chat.selectionGeneration else { return false }
         let waitingForSubscription = chatSubscriptionReadiness?(chat.selectedThreadID)?.isPending == true
         guard !isStoppingAgentRuns, !quickOpen.isPresented, canUseChatLibrary, !hasPendingConfirmation,
               chatModelChooserRequest == nil, nativeWindowCloseAttachment?.currentWindow()?.attachedSheet == nil,
@@ -2441,7 +2442,7 @@ final class WorkspaceStore {
         if queuedChatSends[ObjectIdentifier(chat)] != nil || lostChatProjectAccess(for: chat) != nil { return false }
         if chat.canSend { return true }
         if chat.canQueueSendAfterCleanup && browsers.agentSession == nil { return true }
-        return chat.selectedThreadID == nil && canCreateChat && chatDraftStartTasks[paneID] == nil
+        return chat.selectedThreadID == nil && canCreateChat && chatDraftStarts[paneID] == nil
     }
 
     func chatSendUnavailableReason(from paneID: UUID) -> String? {
@@ -2826,17 +2827,24 @@ final class WorkspaceStore {
         guard chat.selectedThreadID == nil,
               let library = chatLibrary,
               chatDraftStartTasks[paneID] == nil else { return }
+        guard let configuration = expectedConfiguration ?? (try? currentChatConfiguration(paneID: paneID)) else {
+            chat.queuedSendMessage = "The model connection is unavailable. Your draft is kept; send again when ready."
+            return
+        }
 
         let operationID = UUID()
+        let freshGeneration = chat.selectionGeneration
+        let configurationRevision = chatConfigurationRevision
         let draft = chat.draft
         let draftRevision = chat.draftRevision
-        let attachments = chat.composerAttachments
+        let attachments = chat.composerAttachments, skillPicks = chat.skillPicks
+        let extensionStore = chat.extensions, extensionRevision = chat.extensions?.revisions
         let project = selectedChatProject
-        chatDraftStartIDs[paneID] = operationID
+        chatDraftStarts[paneID] = (operationID, freshGeneration)
         let operation = Task { [weak self, weak chat, library] in
             defer {
-                if let self, self.chatDraftStartIDs[paneID] == operationID {
-                    self.chatDraftStartIDs[paneID] = nil
+                if let self, self.chatDraftStarts[paneID]?.id == operationID {
+                    self.chatDraftStarts[paneID] = nil
                     self.chatDraftStartTasks[paneID] = nil
                 }
             }
@@ -2844,28 +2852,48 @@ final class WorkspaceStore {
                 guard let self else { return }
                 let thread = try await library.createThread(project: project, initializeSelection: self.newChatSelection(library))
                 guard !Task.isCancelled,
-                      self.chatDraftStartIDs[paneID] == operationID,
+                      self.chatDraftStarts[paneID]?.id == operationID,
                       !self.isClosed, !self.isInputFrozen,
+                      self.chatLibrary === library, self.selectedChatProject == project,
                       self.chatStoreStorage[paneID] === chat,
-                      chat?.selectedThreadID == nil,
-                      chat?.draftRevision == draftRevision,
-                      chat?.composerAttachments == attachments,
-                      chat?.draft.utf8.elementsEqual(draft.utf8) == true,
+                      let chat, chat.selectedThreadID == nil,
+                      chat.selectionGeneration == freshGeneration,
+                      chat.draftRevision == draftRevision,
+                      chat.composerAttachments == attachments, chat.skillPicks == skillPicks,
+                      chat.draft.utf8.elementsEqual(draft.utf8),
                       readinessIsCurrent?() != false else { return }
                 self.transferFreshComposer(paneID: paneID, threadID: thread.id)
-                chat?.select(threadID: thread.id)
-                if let chat, chat.selectedThreadID == thread.id {
-                    chat.replaceComposerAttachments(attachments, generation: chat.selectionGeneration)
-                    if let expectedConfiguration,
-                       (try? self.currentChatConfiguration(paneID: paneID)) != expectedConfiguration {
-                        chat.queuedSendMessage = "The model connection changed while this chat opened. Your draft is kept; send again to review it."
-                        return
-                    }
-                    _ = chat.send()
+                chat.select(threadID: thread.id)
+                guard chat.selectedThreadID == thread.id else { return }
+                let generation = chat.selectionGeneration
+                self.chatDraftStarts[paneID] = (operationID, generation)
+                chat.replaceComposerAttachments(attachments, generation: generation)
+                chat.moveFreshSkillPicks(skillPicks)
+                let selectedDraftRevision = chat.draftRevision
+                await chat.waitForFolderHydration()
+                guard !Task.isCancelled, self.chatDraftStarts[paneID]?.id == operationID,
+                      !self.isClosed, !self.isInputFrozen,
+                      self.chatLibrary === library, self.selectedChatProject == project,
+                      self.chatStoreStorage[paneID] === chat, chat.selectedThreadID == thread.id,
+                      chat.selectionGeneration == generation, chat.folderThreadIsHydrated,
+                      chat.draftRevision == selectedDraftRevision, chat.draft.utf8.elementsEqual(draft.utf8),
+                      chat.composerAttachments == attachments, chat.skillPicks == skillPicks else { return }
+                guard self.chatConfigurationRevision == configurationRevision else {
+                    chat.queuedSendMessage = "The model connection changed. Your draft is kept; send again to review it."
+                    return
                 }
+                guard chat.extensions === extensionStore, chat.extensions?.revisions == extensionRevision else {
+                    chat.queuedSendMessage = "Skills or tools changed. Your draft is kept; send again to review it."
+                    return
+                }
+                // Resume through ordinary Send admission after the pending
+                // operation has released this selection on the main actor.
+                self.chatDraftStartTasks[paneID] = nil
+                self.chatDraftStarts[paneID] = nil
+                self.sendChat(from: paneID, expectedConfiguration: configuration)
             } catch {
                 guard !Task.isCancelled,
-                      let self, self.chatDraftStartIDs[paneID] == operationID else { return }
+                      let self, self.chatDraftStarts[paneID]?.id == operationID else { return }
                 self.errorMessage = Self.chatMessage(error)
             }
         }
@@ -2886,7 +2914,7 @@ final class WorkspaceStore {
         let intent = QueuedChatSend(chat: chat)
         let threadID = chat.selectedThreadID, key = chatAccessKey(for: chat)
         let generation = chat.selectionGeneration, revision = chat.draftRevision, rawText = chat.draft
-        let attachments = chat.composerAttachments, context = chat.projectChatContext
+        let attachments = chat.composerAttachments, context = chat.projectChatContext, skillPicks = chat.skillPicks
         let choice = choices.choice(for: key), choiceRevision = choices.choices(for: key)?.revision
         let provider = choices.provider(for: key)
         let codexConnection = provider == .codex ? choices.effectiveCodexConnection(for: key) : nil
@@ -2894,7 +2922,7 @@ final class WorkspaceStore {
         let project = chatAgentProject(for: chat), selection = project?.selection
         let chatProject = threadID.flatMap { library.thread(id: $0)?.project }
         let access = agentAccess(for: chat), authorityIsCurrent = access.captureSendAuthority()
-        let extensionStore = chat.extensions, extensionRevision = chat.extensions?.catalog.revision
+        let extensionStore = chat.extensions, extensionRevision = chat.extensions?.revisions
         let mode = chatApprovalMode(for: key), bindingRevision = chatConfigurationRevision
         let sourceIsCurrent: @MainActor () -> Bool = { [weak self, weak chat, weak library, weak project] in
             guard let self, let chat, let library, let current = self.chatSubscriptionReadiness?(threadID),
@@ -2910,7 +2938,7 @@ final class WorkspaceStore {
                 self.chatLibrary === library && ownsChatSend &&
                 self.chatAccessKey(for: chat) == key && chat.selectedThreadID == threadID &&
                 chat.selectionGeneration == generation && chat.draftRevision == revision &&
-                chat.draft.utf8.elementsEqual(rawText.utf8) && chat.composerAttachments == attachments &&
+                chat.draft.utf8.elementsEqual(rawText.utf8) && chat.composerAttachments == attachments && chat.skillPicks == skillPicks &&
                 chat.projectChatContext.items == context.items && chat.projectChatContext.selection == context.selection &&
                 (threadID != nil || self.selectedChatProject == selectedProject) &&
                 self.chatAgentProject(for: chat) === project && project?.selection == selection &&
@@ -2919,7 +2947,7 @@ final class WorkspaceStore {
                 self.lostChatProjectAccess(for: chat) == nil &&
                 self.chatApprovalMode(for: key) == mode && self.browsers.agentSession == nil &&
                 !chat.memoryToolsEnabled && chat.fileAssistance?.contextPresentation == nil &&
-                chat.extensions === extensionStore && chat.extensions?.catalog.revision == extensionRevision &&
+                chat.extensions === extensionStore && chat.extensions?.revisions == extensionRevision &&
                 self.chatConfigurationRevision == bindingRevision &&
                 current.owner == readiness.owner && current.generation == readiness.generation &&
                 choices.choices(for: key)?.revision == choiceRevision &&
@@ -3013,12 +3041,12 @@ final class WorkspaceStore {
         guard !retry || retryPromptID != nil else { return }
         let intent = QueuedChatSend(chat: chat)
         let generation = chat.selectionGeneration, revision = chat.draftRevision, rawText = chat.draft
-        let attachments = chat.composerAttachments
+        let attachments = chat.composerAttachments, skillPicks = chat.skillPicks
         let context = chat.projectChatContext
         let project = chatAgentProject(for: chat), selection = project?.selection
         let chatProject = library.thread(id: threadID)?.project
         let access = agentAccess(for: paneID), authorityIsCurrent = agentAccess(for: paneID).captureSendAuthority()
-        let extensionStore = chat.extensions, extensionRevision = chat.extensions?.catalog.revision
+        let extensionStore = chat.extensions, extensionRevision = chat.extensions?.revisions
         let mode = chatApprovalMode(for: key)
         let sourceIsCurrent: @MainActor () -> Bool = { [weak self, weak chat, weak library, weak project] in
             guard let self, let chat, let library else { return false }
@@ -3029,14 +3057,14 @@ final class WorkspaceStore {
                 self.chatAccessKey(for: paneID) == key && chat.selectedThreadID == threadID &&
                 chat.selectionGeneration == generation && chat.draftRevision == revision &&
                 (!retry || chat.retryPromptID(replyID: replyID) == retryPromptID) &&
-                chat.draft.utf8.elementsEqual(rawText.utf8) && chat.composerAttachments == attachments &&
+                chat.draft.utf8.elementsEqual(rawText.utf8) && chat.composerAttachments == attachments && chat.skillPicks == skillPicks &&
                 chat.projectChatContext.items == context.items && chat.projectChatContext.selection == context.selection &&
                 !chat.memoryToolsEnabled && chat.fileAssistance?.contextPresentation == nil &&
                 self.chatAgentProject(for: chat) === project && project?.selection == selection &&
                 library.thread(id: threadID)?.project == chatProject &&
                 self.agentAccess(for: paneID) === access && authorityIsCurrent() &&
                 self.chatApprovalMode(for: key) == mode && self.browsers.agentSession == nil &&
-                chat.extensions === extensionStore && chat.extensions?.catalog.revision == extensionRevision &&
+                chat.extensions === extensionStore && chat.extensions?.revisions == extensionRevision &&
                 (try? self.currentChatConfiguration(paneID: paneID)) == configuration
         }
         // Observe input identities directly: terminal persistence is expected to
@@ -3044,9 +3072,9 @@ final class WorkspaceStore {
         // Stop follow-up. Unique draft/grant generations catch edit-and-restore.
         let invalidation = intent.invalidation
         withObservationTracking {
-            _ = chat.draftRevision; _ = chat.composerAttachments; _ = chat.selectedThreadID
+            _ = chat.draftRevision; _ = chat.composerAttachments; _ = chat.skillPicks; _ = chat.selectedThreadID
             _ = chat.selectionGeneration; _ = chat.projectChatContext; _ = chat.memoryToolsEnabled
-            _ = chat.fileAssistance?.contextPresentation; _ = chat.extensions?.catalog.revision
+            _ = chat.fileAssistance?.contextPresentation; _ = chat.extensions?.revisions
             _ = self.chatStoreStorage; _ = self.chatLibrary; _ = self.layout; _ = self.destination
             _ = self.chatAgentProject(for: chatProject); _ = project?.selection; _ = self.isClosed; _ = self.isInputFrozen
             _ = self.isCommittingLoss; _ = self.isStoppingAgentRuns; _ = library.isStoppingAgentRuns
@@ -3117,7 +3145,7 @@ final class WorkspaceStore {
         chat.requestRetry()
     }
 
-    func createChat(in requestedPaneID: UUID? = nil) {
+    func createChat(in requestedPaneID: UUID? = nil, picking skill: NativeSkill? = nil) {
         isRavenSelected = false
         guard canCreateChat, let library = chatLibrary else { return }
         let target: NativeChatPaneStore
@@ -3143,6 +3171,7 @@ final class WorkspaceStore {
            library.thread(id: current)?.project == project,
            library.isUntouchedEmptyChat(threadID: current),
            target.draft.isEmpty, target.composerAttachments.isEmpty {
+            if let skill { target.pick(skill) }
             focus(paneID)
             return
         }
@@ -3165,8 +3194,32 @@ final class WorkspaceStore {
                 }
                 self.ownedNewEmptyChatIDs.insert(thread.id)
                 self.selectChatPresentation(target, threadID: thread.id)
+                if let skill { target.pick(skill) }
                 self.focus(paneID)
             } catch { self.errorMessage = Self.chatMessage(error) }
+        }
+    }
+
+    /// A removed Project's chat can only be read, so its pane goes on to a new
+    /// chat. Text not sent yet stays with the old chat and returns with it.
+    func leaveChats(of project: NativeChatProjectReference) async {
+        guard !isClosed, let library = chatLibrary else { return }
+        for (paneID, target) in chatStoreStorage {
+            guard let previousThreadID = target.selectedThreadID,
+                  library.thread(id: previousThreadID)?.project?.key == project.key,
+                  creatingChatPanes.insert(paneID).inserted else { continue }
+            defer { creatingChatPanes.remove(paneID) }
+            do {
+                let thread = try await library.createThread(
+                    initializeSelection: newChatSelection(library, sourceThreadID: previousThreadID))
+                guard !isClosed, chatLibrary === library, chatStoreStorage[paneID] === target,
+                      target.selectedThreadID == previousThreadID else {
+                    try? await library.cleanupAbandonedEmptyChat(threadID: thread.id)
+                    continue
+                }
+                ownedNewEmptyChatIDs.insert(thread.id)
+                selectChatPresentation(target, threadID: thread.id)
+            } catch { errorMessage = Self.chatMessage(error) }
         }
     }
 
@@ -5560,7 +5613,7 @@ final class WorkspaceStore {
             queued + (chatSelectionTask.map { [$0] } ?? [])
         chatDraftStartTasks.values.forEach { $0.cancel() }
         chatDraftStartTasks.removeAll(keepingCapacity: false)
-        chatDraftStartIDs.removeAll(keepingCapacity: false)
+        chatDraftStarts.removeAll(keepingCapacity: false)
         chatSelectionTask = nil
         chatStoreStorage.removeAll(keepingCapacity: false)
         return Task {

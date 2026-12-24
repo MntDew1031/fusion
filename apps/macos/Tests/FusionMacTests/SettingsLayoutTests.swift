@@ -13,7 +13,8 @@ final class SettingsLayoutTests: XCTestCase {
         let headings: [(NativeSettingsTab, String)] = [
             (.models, "Local & API models"), (.usage, "Usage limits"), (.account, "Cloud account"),
             (.agentAccess, "How should Fusion actions be approved?"),
-            (.extensions, "Skills, tools & workflows"), (.folderAccess, "Manage folder access"),
+            (.extensions, "Tools & workflows"), (.folderAccess, "Manage folder access"),
+            (.skills, "Saved instructions for work you repeat. Type / in a chat to use one."),
             (.terminal, "Shell setup"), (.connectedServers, "SSH hosts"),
             (.notifications, "Notification permission"), (.diagnostics, "CLI compatibility"),
             (.general, "Appearance"),
@@ -84,7 +85,7 @@ final class SettingsLayoutTests: XCTestCase {
 
         let groups: [(String, [NativeSettingsTab])] = [
             ("Model connections and usage", [.models, .usage]),
-            ("Workspace and tools", [.agentAccess, .extensions, .folderAccess, .terminal, .connectedServers]),
+            ("Workspace and tools", [.agentAccess, .skills, .extensions, .folderAccess, .terminal, .connectedServers]),
             ("Account and sync", [.account]),
             ("App preferences", [.general, .notifications, .diagnostics]),
         ]
@@ -302,6 +303,57 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertTrue(commandWindow.firstResponder is NSTextView)
         try await pressSettingsKey(in: commandWindow, characters: "w", keyCode: 13, modifiers: .command)
         XCTAssertFalse(commandWindow.isVisible)
+    }
+
+    func testSearchBoxRingFollowsTheAccent() async throws {
+        _ = NSApplication.shared
+        let suite = "FusionSettingsRing-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); NativeAccentStore.shared.choose(.standard) }
+        defaults.set(NativeSettingsTab.agentAccess.rawValue, forKey: NativeSettingsTab.storageKey)
+        NativeAccentStore.shared.choose(.preset(.orange))
+        let host = NSHostingView(rootView: FusionSettingsView(notificationStatus: { .authorized }).defaultAppStorage(defaults))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 560), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.close() }
+        func field(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(field).first
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: name)
+            /// How many pixels around the search box are orange. The macOS ring would be blue or gray.
+            func ringPixels() async throws -> Int {
+                try await Task.sleep(for: .milliseconds(300))
+                host.layoutSubtreeIfNeeded()
+                let search = try XCTUnwrap(field(host))
+                let frame = host.convert(search.bounds, from: search)
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                if let captures = ProcessInfo.processInfo.environment["FUSION_NARROW_CAPTURES"], captures.hasPrefix("/"), captures != "/" {
+                    try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: captures)
+                        .appendingPathComponent("settings-ring-\(search.currentEditor() == nil ? "idle" : "typing")-\(name == .aqua ? "light" : "dark").png"))
+                }
+                let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+                let area = frame.insetBy(dx: -16, dy: -12)
+                var count = 0
+                for x in Int(max(0, area.minX) * scale)..<Int(area.maxX * scale) {
+                    for y in Int(max(0, area.minY) * scale)..<Int(area.maxY * scale) {
+                        guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        if color.redComponent > color.blueComponent + 0.3 { count += 1 }
+                    }
+                }
+                return count
+            }
+            window.makeFirstResponder(nil)
+            let idle = try await ringPixels()
+            XCTAssertEqual(idle, 0)
+            XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(field(host))))
+            let typing = try await ringPixels()
+            XCTAssertGreaterThan(typing, 100, "The ring is not in the chosen accent")
+        }
     }
 
     private func pressSettingsKey(in window: NSWindow, characters: String, keyCode: UInt16,

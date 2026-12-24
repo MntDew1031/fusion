@@ -192,6 +192,185 @@ final class NativeChatPaneStore {
         return .init(requestHistory())
     }
 
+    private var ownSkillPicks: [NativeSkillPick] = []
+    private struct CreatorContinuation {
+        let revision: UUID
+        let selection: UInt64
+        let reply: UUID
+    }
+    @ObservationIgnored private var creatorContinuation: CreatorContinuation?
+    /// Skills for the next message of the selected chat only.
+    var skillPicks: [NativeSkillPick] {
+        get {
+            guard let library, let selectedThreadID else { return ownSkillPicks }
+            return library.skillPicks[selectedThreadID] ?? []
+        }
+        set {
+            guard newValue != skillPicks else { return }
+            if let library, let selectedThreadID { library.skillPicks[selectedThreadID] = newValue.isEmpty ? nil : newValue }
+            else { ownSkillPicks = newValue }
+        }
+    }
+
+    var canPickSkill: Bool { skillPicks.count < NativeSkillPick.maximum }
+
+    func pick(_ skill: NativeSkill) {
+        guard canPickSkill, !skillPicks.contains(where: { $0.id == skill.id }) else { return }
+        skillPicks.append(.init(id: skill.id, name: skill.name))
+    }
+
+    /// The first message of a new chat creates that chat, so its skills follow it there.
+    func moveFreshSkillPicks(_ picks: [NativeSkillPick]) {
+        ownSkillPicks = []
+        skillPicks = picks
+    }
+
+    func removePick(_ pick: NativeSkillPick) { skillPicks.removeAll { $0.id == pick.id } }
+
+    /// The text of the picked skills as it is now. A deleted skill is an error, never a silent gap.
+    private func sentSkills(_ picks: [NativeSkillPick], continuingCreator: Bool = false) throws -> [NativeSentSkill] {
+        guard linkedPhoneInput == nil else { return [] }
+        if picks.isEmpty {
+            guard continuingCreator, let creator = continuedCreator else { return [] }
+            return [NativeSentSkill(creator)]
+        }
+        guard fileAssistance?.contextPresentation == nil else { throw NativeSkillSendError.fileAssistance }
+        return try picks.map {
+            guard let skill = extensions?.pickable($0) else { throw NativeSkillSendError.unavailable($0.name) }
+            return NativeSentSkill(skill)
+        }
+    }
+
+    /// Only the next new message in this pane can continue an explicitly picked creator reply.
+    private var continuedCreator: NativeSkill? {
+        guard let continuation = creatorContinuation, continuation.selection == selectionGeneration,
+              continuation.reply == messages.last?.id, linkedPhoneRunIsCurrent == nil,
+              fileAssistance?.contextPresentation == nil, let extensions,
+              extensions.creatorDraftRevision == continuation.revision else { return nil }
+        return extensions.pickable(.init(id: NativeSkill.creatorID, name: NativeSkill.creatorName))
+    }
+
+    private func rememberCreatorReply(_ messageID: UUID, text: String, revision: UUID?) {
+        guard let revision, !text.isEmpty, let extensions, extensions.skillsAreReady, extensions.creator.isOn,
+              extensions.creatorDraftRevision == revision else { return }
+        creatorContinuation = .init(revision: revision, selection: selectionGeneration, reply: messageID)
+    }
+
+    private func alwaysSkills(_ project: NativeChatProjectReference?, configuration: NativeModelConfiguration,
+                              picked: [NativeSentSkill]) -> [NativeSentSkill] {
+        guard linkedPhoneInput == nil, !configuration.provider.kind.isSubscription, fileAssistance?.contextPresentation == nil,
+              let extensions else { return [] }
+        return extensions.skills.filter { skill in
+            skill.applies(.always, toProject: project?.key) && !picked.contains { $0.id == skill.id }
+        }.map(NativeSentSkill.init)
+    }
+
+    /// Skills the model is told about and may load. A model without tools gets none of them.
+    private func listedSkills(_ project: NativeChatProjectReference?, configuration: NativeModelConfiguration,
+                              picked: [NativeSentSkill]) -> [NativeSentSkill] {
+        guard linkedPhoneInput == nil, !configuration.provider.kind.isSubscription, fileAssistance?.contextPresentation == nil,
+              configuration.admitsModelTools, library?.supportsToolHistory ?? true, let extensions else { return [] }
+        return extensions.skills.filter { skill in
+            skill.applies(.helpful, toProject: project?.key) && !picked.contains { $0.id == skill.id }
+        }.map(NativeSentSkill.init)
+    }
+
+    /// Bytes of text the model can take beside its reply, or nil when that is not known.
+    private static func promptRoom(_ configuration: NativeModelConfiguration) -> Int? {
+        guard let policy = try? NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+            providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
+            localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
+            requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens) else { return nil }
+        let limit = policy.capacity.limit
+        return (limit - policy.outputReserve - max(128, (limit + 19) / 20)) * policy.capacity.conversationPlanningUTF8BytesPerToken
+    }
+
+    /// Stops a message whose skills cannot fit. A message that is too long by itself keeps its own error,
+    /// and earlier messages are left to the model runtime, which can shorten them.
+    private static func requireRoom(for skills: [NativeSentSkill], listed: [NativeSentSkill] = [], prompt: String,
+                                    configuration: NativeModelConfiguration) throws {
+        guard !skills.isEmpty || !listed.isEmpty else { return }
+        let names = skills.map(\.name), skillBytes = skills.reduce(0) { $0 + $1.byteCount }
+        if configuration.provider.kind.isSubscription {
+            func fits(_ skills: [NativeSentSkill]) -> Bool {
+                (try? preflightSubscriptionHistory(NativeRuntimeGenerateRequest(prompt: prompt,
+                    provider: configuration.provider, subscriptionConnectionID: configuration.subscriptionConnectionID,
+                    reasoningEffort: configuration.reasoningEffort, subscriptionSkills: skills))) != nil
+            }
+            if !fits(skills), fits([]) { throw NativeSkillSendError.tooLong(names) }
+            return
+        }
+        guard let room = promptRoom(configuration), prompt.utf8.count <= room else { return }
+        let left = room - prompt.utf8.count - skillBytes
+        if left < 0 { throw NativeSkillSendError.tooLong(names) }
+        if listed.reduce(0, { $0 + $1.listedByteCount }) > left { throw NativeSkillSendError.listTooLong(listed.count) }
+    }
+
+    /// For the estimate beside the message box.
+    var composerSkillBytes: Int {
+        guard let model = try? configurationForObservation?() else { return 0 }
+        let picked = (try? sentSkills(skillPicks, continuingCreator: true))
+            ?? skillPicks.compactMap { extensions?.pickable($0) }.map(NativeSentSkill.init)
+        let project = threadProject ?? sideExtensionProject
+        return (picked + alwaysSkills(project, configuration: model, picked: picked)).reduce(0) { $0 + $1.byteCount }
+            + listedSkills(project, configuration: model, picked: picked).reduce(0) { $0 + $1.listedByteCount }
+    }
+
+    private static func failureMessage(_ error: Error, request: NativeRuntimeGenerateRequest) -> String {
+        let message = responseFailureMessage(error, provider: request.provider.kind)
+        let names = request.subscriptionSkills.map(\.name) + (request.extensionBinding?.configuration.skills.map(\.name) ?? [])
+        guard !names.isEmpty, case .runtimeFailure(let code, _, _)? = error as? NativeRuntimeError,
+              ["provider-context-exceeded", "provider-newest-input-too-large"].contains(code) else { return message }
+        return message + " This message also carried \(names.count == 1 ? "the skill" : "the skills") \(names.formatted(.list(type: .and)))."
+    }
+
+    /// Saved with the first sign of a reply, so a message that never reached a model names no skills.
+    private func recordSkillUse(_ request: NativeRuntimeGenerateRequest, owner: NativeChatRunOwner,
+                                library: NativeChatLibraryService, continuingCreator: Bool = false) async {
+        guard skillUseRecordedFor != owner.requestID else { return }
+        skillUseRecordedFor = owner.requestID
+        let local = request.extensionBinding?.configuration.skills ?? []
+        let entries = NativeSkillUse.entries(
+            picked: request.subscriptionSkills.map { (id: $0.id, name: $0.name) }
+                + local.filter { $0.picked == true }.map { (id: $0.id, name: $0.name) },
+            always: local.filter { $0.picked != true }.map(\.name), continuingCreator: continuingCreator)
+        guard !entries.isEmpty, library.supportsToolHistory else { return }
+        await library.recordSkillUse(entries, owner: owner)
+        if isCurrent(owner, library: library) { refreshFromLibrary() }
+    }
+
+    @ObservationIgnored private var skillUseRecordedFor: String?
+
+    struct MissingSkillRetry: Equatable, Identifiable {
+        let id = UUID()
+        let names: [String]
+        fileprivate let kept: [NativeSkillPick]
+        fileprivate let promptID: UUID
+        fileprivate let archivedPrompt: NativeChatMessageRecord?
+    }
+
+    /// A Retry waits here when a skill of the original message is gone.
+    private(set) var missingSkillRetry: MissingSkillRetry?
+    func cancelMissingSkillRetry() { missingSkillRetry = nil }
+
+    func retryWithoutMissingSkills(_ retry: MissingSkillRetry) {
+        guard missingSkillRetry == retry else { return }
+        missingSkillRetry = nil
+        if sideChatSeed != nil { retrySideChat(skills: retry.kept); return }
+        guard let library, let selectedThreadID, let source = library.thread(id: selectedThreadID),
+              let prompt = retry.archivedPrompt ?? source.messages.first(where: { $0.id == retry.promptID }) else { return }
+        requestSameChatRetry(source: source, prompt: prompt, archived: retry.archivedPrompt != nil, skills: retry.kept)
+    }
+
+    /// The skills the user had picked for an earlier message.
+    private func originalPicks(of prompt: NativeChatMessageRecord, in thread: NativeChatThreadRecord,
+                               library: NativeChatLibraryService) -> [NativeSkillPick] {
+        if let sent = library.sentSkillPicks[prompt.id] { return sent }
+        let executions = Set(thread.executions.filter { $0.userMessageID == prompt.id }.map(\.executionID))
+        return (thread.toolHistory?.records ?? []).filter { executions.contains($0.executionID) }
+            .flatMap(NativeSkillUse.uses).compactMap { use in use.id.map { NativeSkillPick(id: $0, name: use.name) } }
+    }
+
     @ObservationIgnored var composerAttachmentAdmission: @MainActor () -> Bool = { true }
 
     func replaceComposerAttachments(_ attachments: [NativeComposerAttachment], generation: UInt64) {
@@ -541,12 +720,18 @@ final class NativeChatPaneStore {
     }
 
     private func extensionBinding(for project: NativeChatProjectReference?, requestID: String,
-                                  configuration: NativeModelConfiguration, owner: NativeChatRunOwner? = nil)
+                                  configuration: NativeModelConfiguration, owner: NativeChatRunOwner? = nil,
+                                  prompt: String, skills: [NativeSentSkill] = [])
         throws -> NativeExtensionRunBinding? {
         guard linkedPhoneRunIsCurrent == nil else { return nil }
         let generation = owner?.selectionGeneration ?? selectionGeneration
         let library = library
         let approvalMode = currentExtensionApprovalMode()
+        let sent = skills + alwaysSkills(project, configuration: configuration, picked: skills)
+        let listed = listedSkills(project, configuration: configuration, picked: skills)
+        let room = Self.promptRoom(configuration).map { room in
+            max(0, room - prompt.utf8.count - sent.reduce(0) { $0 + $1.byteCount } - listed.reduce(0) { $0 + $1.listedByteCount })
+        }
         let observeSideOutcome: (@MainActor @Sendable (NativeExtensionToolCall, NativeChatToolOutcome?) -> Void)?
         if owner == nil, sideChatSeed != nil {
             observeSideOutcome = { [weak self] call, outcome in
@@ -557,7 +742,7 @@ final class NativeChatPaneStore {
         } else { observeSideOutcome = nil }
         return try extensions?.binding(project: project, provider: configuration.provider.kind,
             allowsTools: configuration.admitsModelTools && (library?.supportsToolHistory ?? true),
-            approvalMode: approvalMode,
+            approvalMode: approvalMode, picked: skills, skillRoom: room,
             library: library, owner: owner, observeStandaloneOutcome: observeSideOutcome, approve: { [weak self] request in
                 await self?.extensionApproval.review(request) ?? false
             }, isCurrent: { [weak self] in
@@ -675,6 +860,11 @@ final class NativeChatPaneStore {
     var folderThreadIsHydrated: Bool {
         library?.usesFolderStorage != true || folderHydratedThreadID == selectedThreadID
     }
+
+    func waitForFolderHydration() async {
+        await folderHydrationTask?.value
+    }
+
     private var rejoinedRun: NativeChatPaneStore? {
         guard let selectedThreadID, let source = library?.runPresentation(threadID: selectedThreadID),
               source !== self else { return nil }
@@ -952,6 +1142,12 @@ final class NativeChatPaneStore {
     @ObservationIgnored private let sideChatRoute: (@MainActor () throws -> (NativeModelConfiguration, any NativeChatRuntime))?
     private var sideChatFailedPrompt: NativeChatPaneMessage?
     private var sideChatFailedAttempt: ChatPreviousAttemptPresentation?
+    @ObservationIgnored private var sideChatFailedPicks: [NativeSkillPick] = []
+    /// A side chat saves nothing, so the skills of its replies are kept here.
+    private(set) var sideChatSkillUses: [UUID: [NativeSkillUse]] = [:]
+    func sideChatMayHoldSkillDraft(_ messageID: UUID) -> Bool {
+        sideChatSkillUses[messageID]?.contains(where: \.isCreator) == true
+    }
     private var sideChatAttemptsByPrompt: [UUID: [ChatPreviousAttemptPresentation]] = [:]
     @ObservationIgnored private var sideChatToolOutcomes: [NativeChatToolRecord] = []
 
@@ -982,23 +1178,34 @@ final class NativeChatPaneStore {
         return records
     }
 
-    private func retrySideChat() {
+    private func retrySideChat(skills: [NativeSkillPick]? = nil) {
         guard let original = sideChatFailedPrompt, messages.last?.id == original.id,
               draft.isEmpty, composerAttachments.isEmpty, fileAssistance?.contextPresentation == nil else {
             errorMessage = "Your draft and attached context are kept. Clear them before retrying this request."
             return
         }
+        let picks = skills ?? sideChatFailedPicks
+        let kept = picks.filter { extensions?.pickable($0) != nil }
+        guard kept == picks else {
+            missingSkillRetry = .init(names: picks.filter { !kept.contains($0) }.map(\.name), kept: kept,
+                                      promptID: original.id, archivedPrompt: nil)
+            return
+        }
+        let composerPicks = skillPicks
         draft = original.content
+        skillPicks = picks
         if !send(timeout: nil, replacingSidePrompt: original) { draft = "" }
+        skillPicks = composerPicks
     }
 
-    private func retainSideChatFailure(_ prompt: NativeChatPaneMessage) {
+    private func retainSideChatFailure(_ prompt: NativeChatPaneMessage, picks: [NativeSkillPick]) {
         guard sideChatSeed != nil else { return }
         sideChatFailedPrompt = prompt
+        sideChatFailedPicks = picks
         sideChatFailedAttempt = .init(id: prompt.id, status: "Failed",
             text: streamingResponse.isEmpty ? nil : streamingResponse,
             reasoning: streamingReasoning.isEmpty ? nil : streamingReasoning,
-            tools: sideChatToolOutcomes.map { .init(record: $0, executionStatus: .error) }, commandsRan: false)
+            tools: sideChatToolOutcomes.filter { !$0.isSkillUse }.map { .init(record: $0, executionStatus: .error) }, commandsRan: false)
     }
 
     private func observeSideTool(_ call: NativeExtensionToolCall, outcome: NativeChatToolOutcome?, requestID: String) {
@@ -1012,6 +1219,7 @@ final class NativeChatPaneStore {
               let requestedAt = outcome?.observedAtMilliseconds ?? (try? NativeChatMessageRecord.milliseconds(Date())),
               let record = try? NativeChatToolRecord(executionID: requestID, callID: call.callID,
                 sequence: sideChatToolOutcomes.count + 1, toolName: call.toolName,
+                relativePath: NativeSkillUse.requestedName(call),
                 requestedAtMilliseconds: requestedAt, outcome: outcome) else { return }
         sideChatToolOutcomes.append(record)
     }
@@ -1210,6 +1418,10 @@ final class NativeChatPaneStore {
                     reasoningEffort: configuration.reasoningEffort)
                 try Self.preflightSubscriptionHistory(preview)
             }
+            let picked = try sentSkills(skillPicks, continuingCreator: replacingSidePrompt == nil)
+            try Self.requireRoom(for: picked + alwaysSkills(threadProject ?? sideExtensionProject, configuration: configuration,
+                picked: picked), listed: listedSkills(threadProject ?? sideExtensionProject, configuration: configuration,
+                picked: picked), prompt: composerPrompt, configuration: configuration)
         } catch {
             state = .failed
             errorMessage = Self.message(error)
@@ -1232,6 +1444,7 @@ final class NativeChatPaneStore {
         let standaloneOwner: NativeStandaloneRuntimeRun?
         var lease: NativeFileAssistanceStore.RunLease?
         do {
+            let skills = try sentSkills(skillPicks, continuingCreator: replacingSidePrompt == nil)
             if let fileAssistance { lease = try fileAssistance.begin(scope: assistanceScope, requestID: requestID) }
             workspaceRun = lease == nil && configuration.admitsWorkspaceBinding ? try workspaceBinding?() : nil
             let history = requestHistory(excludingSidePrompt: replacingSidePrompt?.id)
@@ -1264,7 +1477,8 @@ final class NativeChatPaneStore {
                 browserBinding: bindBrowserTarget(captureBrowserTarget(configuration, usingFileAssistance: lease != nil),
                     configuration: configuration, workspace: workspaceRun),
                 extensionBinding: lease == nil ? try extensionBinding(for: sideExtensionProject, requestID: requestID,
-                    configuration: configuration) : nil)
+                    configuration: configuration, prompt: prompt, skills: skills) : nil,
+                subscriptionSkills: configuration.provider.kind.isSubscription ? skills : [])
             if isSubscriptionSideChat { try Self.preflightSubscriptionHistory(request) }
             else { try NativeRuntimeWireCodec.preflight(request) }
             invocation = try prepareStandaloneInvocation(request, binding: workspaceRun)
@@ -1286,6 +1500,9 @@ final class NativeChatPaneStore {
 
         let history = sideChatSeed == nil ? nil : standaloneRunHistory
         let sentMessage = NativeChatPaneMessage(role: .user, content: prompt)
+        let sentPicks = skillPicks
+        let creatorRevision = replacingSidePrompt == nil && sentPicks.contains { $0.id == NativeSkill.creatorID }
+            ? extensions?.creatorDraftRevision : nil
         let previousSideFailure = replacingSidePrompt == nil ? nil : sideChatFailedAttempt
         let earlierSideAttempts = replacingSidePrompt.flatMap { sideChatAttemptsByPrompt[$0.id] } ?? []
         let operation: @MainActor @Sendable () async -> Void = { [weak self] in
@@ -1319,7 +1536,7 @@ final class NativeChatPaneStore {
                     }
                     setTranscript(messages: remaining, items: NativeChatTranscriptPresenter.volatileItems(messages: remaining))
                 }
-                if replacingSidePrompt == nil { draft = prompt }
+                if replacingSidePrompt == nil { draft = prompt; skillPicks = sentPicks } else { sideChatFailedPicks = sentPicks }
                 errorMessage = Self.message(error)
                 state = .failed
                 task = nil
@@ -1381,6 +1598,12 @@ final class NativeChatPaneStore {
                                 fileAssistance: completion.marker, memoryCitation: memoryCitation(request, text: completion.text), reasoning: completion.reasoning)
                             if !completion.text.isEmpty || completion.reasoning != nil {
                                 append(message)
+                                rememberCreatorReply(message.id, text: completion.text, revision: creatorRevision)
+                                if sideChatSeed != nil {
+                                    let uses = NativeSkillUse.uses(in: request, continuingCreator: sentPicks.isEmpty)
+                                        + NativeSkillUse.named(in: sideChatToolOutcomes)
+                                    if !uses.isEmpty { sideChatSkillUses[message.id] = uses }
+                                }
                                 rememberAnsweringModel(reportedModelID, messageID: message.id, request: request)
                             }
                             if !request.attachments.isEmpty {
@@ -1404,7 +1627,7 @@ final class NativeChatPaneStore {
                         return
                     }
                     outcome = .error
-                    retainSideChatFailure(sentMessage)
+                    retainSideChatFailure(sentMessage, picks: sentPicks)
                     errorMessage = Self.missingResponseMessage(request.provider.kind)
                     streamingResponse = ""
                     state = .failed
@@ -1416,7 +1639,7 @@ final class NativeChatPaneStore {
                     guard isCurrent(request.requestID),
                           standaloneOwner.map({ self.isCurrentStandalone($0) }) ?? true else { return }
                     if let standaloneOwner { retainStandaloneAccounting(standaloneOwner) }
-                    if !cancelled { retainSideChatFailure(sentMessage) }
+                    if !cancelled { retainSideChatFailure(sentMessage, picks: sentPicks) }
                     streamingResponse = ""
                     if cancelled {
                         completeCancellation(request.requestID)
@@ -1429,7 +1652,7 @@ final class NativeChatPaneStore {
                         fileAssistance?.finish(lease: lease, restoreContext: true)
                         if lease != nil { draft = prompt }
                         state = .failed
-                        errorMessage = contextRejectionMessage ?? Self.responseFailureMessage(error, provider: request.provider.kind)
+                        errorMessage = contextRejectionMessage ?? Self.failureMessage(error, request: request)
                     }
                     task = nil
                 }
@@ -1454,6 +1677,8 @@ final class NativeChatPaneStore {
         }
 
         draft = ""
+        skillPicks = []
+        creatorContinuation = nil
         errorMessage = nil
         streamingResponse = ""
         if let replaced = replacingSidePrompt, messages.last?.id == replaced.id, let previousSideFailure {
@@ -2759,6 +2984,10 @@ final class NativeChatPaneStore {
         let pendingBegin: NativeChatPendingBeginExecution
         let workspaceRun: NativeWorkspaceRunBinding?
         var lease: NativeFileAssistanceStore.RunLease?
+        let picks = linkedPhoneInput == nil ? retrySource?.skills ?? skillPicks : []
+        let ownsComposerPicks = linkedPhoneInput == nil && retrySource?.skills == nil
+        let creatorRevision = retrySource == nil && picks.contains { $0.id == NativeSkill.creatorID }
+            ? extensions?.creatorDraftRevision : nil
         var accounting: NativeChatContextAccounting?
         // Every attempt starts from no accounting, so a send that fails before it
         // is published cannot leave the previous send's numbers on screen next to
@@ -2777,6 +3006,10 @@ final class NativeChatPaneStore {
                     throw MemoryPreparationFailure.changed
                 }
             }
+            let skills = try sentSkills(picks, continuingCreator: retrySource == nil)
+            try Self.requireRoom(for: skills + alwaysSkills(thread.project, configuration: configuration, picked: skills),
+                                 listed: listedSkills(thread.project, configuration: configuration, picked: skills),
+                                 prompt: prompt, configuration: configuration)
             if let fileAssistance { lease = try fileAssistance.begin(scope: assistanceScope, requestID: requestID) }
             workspaceRun = lease == nil && configuration.admitsWorkspaceBinding ? try workspaceBinding?() : nil
             let memoryRun = configuration.provider.kind.isSubscription || !configuration.admitsModelTools ? nil : try memoryBindingForSend(
@@ -2821,7 +3054,9 @@ final class NativeChatPaneStore {
                 browserBinding: bindBrowserTarget(lease == nil ? browserTarget : nil,
                     configuration: configuration, workspace: workspaceRun),
                 memoryBinding: memoryRun, extensionBinding: lease == nil
-                    ? try extensionBinding(for: thread.project, requestID: requestID, configuration: configuration, owner: owner) : nil)
+                    ? try extensionBinding(for: thread.project, requestID: requestID, configuration: configuration, owner: owner,
+                                           prompt: prompt, skills: skills) : nil,
+                subscriptionSkills: configuration.provider.kind.isSubscription ? skills : [])
             try Self.preflightDurableHistory(request)
             accounting = configuration.provider.kind.isSubscription
                 ? planned.accounting.recordingSubscriptionPreparation(
@@ -2892,6 +3127,8 @@ final class NativeChatPaneStore {
                     try requireProjectSendAccess()
                     guard isPreparing(owner, library: library) else { throw NativeRuntimeError.cancelled }
                     let (committedUser, _) = try await library.beginExecution(pendingBegin)
+                    if !picks.isEmpty { library.sentSkillPicks[userMessageID] = picks }
+                    if ownsComposerPicks, library.skillPicks[owner.threadID] == picks { library.skillPicks[owner.threadID] = nil }
                     try library.configureResponseLimit(owner: owner, maximumResponseBytes:
                         request.usesGenerationIdleTimeout ? NativeChatLibraryLimits.maximumStreamedAssistantMessageBytes :
                             NativeChatLibraryLimits.maximumMessageBytes)
@@ -2958,12 +3195,15 @@ final class NativeChatPaneStore {
                         case .answeringModel(let modelID):
                             reportedModelID = modelID
                         case .reasoningDelta(let text):
+                            await recordSkillUse(request, owner: owner, library: library, continuingCreator: picks.isEmpty)
                             try admitReasoning(text, maximumBytes: request.maximumResponseTextBytes)
                         case .delta(let text):
+                            await recordSkillUse(request, owner: owner, library: library, continuingCreator: picks.isEmpty)
                             try admitVisibleResponse(text, owner: owner, library: library)
                         case .toolReceiptDelivered:
                             refreshFromLibrary()
                         case .completed, .fileProposal:
+                            await recordSkillUse(request, owner: owner, library: library, continuingCreator: picks.isEmpty)
                             library.freezeResponse(owner: owner)
                             let completion = try prepareCompletion(event, request: request, lease: lease)
                             let committedAssistant = try await library.completeExecution(
@@ -2982,6 +3222,7 @@ final class NativeChatPaneStore {
                             }
                             try validateClaudeDelivery(request, binding: workspaceRun)
                             present(committedAssistant)
+                            rememberCreatorReply(assistantMessageID, text: completion.text, revision: creatorRevision)
                             rememberAnsweringModel(reportedModelID, messageID: assistantMessageID, request: request)
                             if !request.attachments.isEmpty {
                                 composerAttachments = []
@@ -3018,6 +3259,7 @@ final class NativeChatPaneStore {
                            !presentationIsDetached, draftValue.isEmpty, draftRevision == acknowledgedComposerRevision,
                            selectedThreadID == owner.threadID {
                             draft = composerSubmission.rawText
+                            if ownsComposerPicks { skillPicks = picks }
                             if error is NativeChatProjectSendError {
                                 recoveredProjectPrompt = (owner.threadID, userMessageID, draftRevision)
                             }
@@ -3026,7 +3268,7 @@ final class NativeChatPaneStore {
                         // which is the single mechanism for it. A second clear here
                         // only invited the two from diverging.
                         state = .failed
-                        errorMessage = failure.contextRejectionMessage ?? Self.responseFailureMessage(error, provider: request.provider.kind)
+                        errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
                         clearPrepared(owner)
                         runOwner = nil
                         task = nil
@@ -3034,6 +3276,7 @@ final class NativeChatPaneStore {
                 }
             }
             if presentationIsDetached { library.retainBackgroundRun(self, owner: owner) }
+            creatorContinuation = nil
             task = started
             // NOT published here. Owning a run proves this method dispatched it,
             // not that the runtime accepted it: a send cancelled or failed while
@@ -3090,6 +3333,7 @@ final class NativeChatPaneStore {
     }
 
     func cancel(userInitiated: Bool = true) {
+        creatorContinuation = nil
         if let rejoinedRun { rejoinedRun.cancel(userInitiated: userInitiated); return }
         if isRunning || isPreparingChatSend { linkedPhoneStopRequested?() }
         if let stopConnectionWait { stopConnectionWait(); return }
@@ -3176,12 +3420,14 @@ final class NativeChatPaneStore {
         let prompt: NativeChatMessageRecord
         let archived: Bool
         var recoveredDraftRevision: UUID? = nil
+        /// Skills of the original message. Nil sends the ones in the composer.
+        var skills: [NativeSkillPick]? = nil
 
         var isProvenEmpty: Bool { NativeChatRetrySafety.unsentPrompt(in: thread)?.id == prompt.id }
         var excludedTailPromptID: UUID? {
             guard thread.messages.last?.id == prompt.id,
                   let execution = thread.executions.first(where: { $0.userMessageID == prompt.id }),
-                  thread.toolHistory?.records.contains(where: { $0.executionID == execution.executionID }) != true
+                  thread.toolHistory?.records.contains(where: { $0.executionID == execution.executionID && !$0.isSkillUse }) != true
             else { return nil }
             return prompt.id
         }
@@ -3209,7 +3455,8 @@ final class NativeChatPaneStore {
         requestSameChatRetry(source: source, prompt: prompt)
     }
 
-    private func requestSameChatRetry(source: NativeChatThreadRecord, prompt: NativeChatMessageRecord, archived: Bool = false) {
+    private func requestSameChatRetry(source: NativeChatThreadRecord, prompt: NativeChatMessageRecord, archived: Bool = false,
+                                      skills: [NativeSkillPick]? = nil) {
         guard branchInputAdmission(.request), let library, library.canStartRun(threadID: source.id) else { return }
         guard !prompt.composerAttachmentsIncluded,
               source.executions.first(where: { $0.userMessageID == prompt.id })?.failureCode != .providerFailedWithoutReplayableContext else {
@@ -3221,7 +3468,14 @@ final class NativeChatPaneStore {
             return
         }
         do {
-            let retry = SameChatRetry(thread: source, prompt: prompt, archived: archived)
+            let picks = skills ?? originalPicks(of: prompt, in: source, library: library)
+            let kept = picks.filter { extensions?.pickable($0) != nil }
+            guard kept == picks else {
+                missingSkillRetry = .init(names: picks.filter { !kept.contains($0) }.map(\.name), kept: kept,
+                                          promptID: prompt.id, archivedPrompt: archived ? prompt : nil)
+                return
+            }
+            let retry = SameChatRetry(thread: source, prompt: prompt, archived: archived, skills: picks)
             try validateSameChatRetrySource(retry, library: library)
             let selected = try configuration?() ?? NativeModelConfiguration(provider: provider)
             if retry.isProvenEmpty && selected.provider.kind.isSubscription {
@@ -3998,7 +4252,7 @@ final class NativeChatPaneStore {
                 browserBinding: bindBrowserTarget(browserTarget, configuration: configuration,
                     workspace: workspaceRun), memoryBinding: memoryRun,
                 extensionBinding: try extensionBinding(for: branchThread.project, requestID: requestID,
-                    configuration: configuration, owner: owner))
+                    configuration: configuration, owner: owner, prompt: prompt))
             try Self.preflightDurableHistory(request)
             accounting = planned.accounting.recordingSubscriptionPreparation(
                 admissions: branchFolderPreparation?.summaryAdmissions ?? 0, purpose: planned.subscriptionPurpose)
@@ -4078,7 +4332,7 @@ final class NativeChatPaneStore {
                 clearPrepared(owner)
                 runOwner = nil
                 state = .failed
-                errorMessage = failure.contextRejectionMessage ?? Self.responseFailureMessage(error, provider: request.provider.kind)
+                errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
             }
         }
     }
@@ -4130,12 +4384,15 @@ final class NativeChatPaneStore {
                 case .answeringModel(let modelID):
                     reportedModelID = modelID
                 case .reasoningDelta(let text):
+                    await recordSkillUse(request, owner: owner, library: library)
                     try admitReasoning(text, maximumBytes: request.maximumResponseTextBytes)
                 case .delta(let text):
+                    await recordSkillUse(request, owner: owner, library: library)
                     try admitVisibleResponse(text, owner: owner, library: library)
                 case .toolReceiptDelivered:
                     refreshFromLibrary()
                 case .completed, .fileProposal:
+                    await recordSkillUse(request, owner: owner, library: library)
                     library.freezeResponse(owner: owner)
                     let completion = try prepareCompletion(event, request: request, lease: nil)
                     let committed = try await library.completeExecution(
@@ -4179,7 +4436,7 @@ final class NativeChatPaneStore {
                 completeCancellation(owner.requestID)
             } else {
                 state = .failed
-                errorMessage = failure.contextRejectionMessage ?? Self.responseFailureMessage(error, provider: request.provider.kind)
+                errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
                 clearPrepared(owner)
                 runOwner = nil
                 task = nil
@@ -4462,6 +4719,7 @@ final class NativeChatPaneStore {
     }
 
     private func invalidateRun() -> Task<Void, Never>? {
+        creatorContinuation = nil
         browserCancellation?.binding.cancel()
         if let attempt = archiveSendPreparation {
             fileAssistance?.invalidate()
@@ -5062,6 +5320,8 @@ final class NativeChatPaneStore {
         sideChatFailedPrompt = nil
         sideChatFailedAttempt = nil
         sideChatAttemptsByPrompt.removeAll()
+        sideChatFailedPicks = []
+        sideChatSkillUses.removeAll()
         sideChatToolOutcomes.removeAll()
         setTranscript(messages: [], items: [])
     }

@@ -15,6 +15,7 @@ struct NativeComposerContextPreview: Equatable, Sendable {
 
     let prompt: Int
     let attachments: Int
+    let skills: Int
     let history: Int?
     let toolsAndFraming: Int?
     let toolDefinitionBytes: Int?
@@ -22,7 +23,7 @@ struct NativeComposerContextPreview: Equatable, Sendable {
     let outputReserve: Int
     let needsCompaction: Bool
 
-    init(prompt: String, attachments: [NativeComposerAttachment], history: History?,
+    init(prompt: String, attachments: [NativeComposerAttachment], skillBytes: Int = 0, history: History?,
          policy: NativeChatContextBudgetPolicy.Resolution?,
          toolDefinitions: NativeComposerToolDefinitions = .unknown) {
         self.prompt = Self.estimate(prompt.utf8.count)
@@ -30,6 +31,7 @@ struct NativeComposerContextPreview: Equatable, Sendable {
             if item.isImage { totals.0 += 1 } else { totals.1 += item.byteCount }
         }
         self.attachments = Self.attachmentTokens(imageCount: images, textBytes: textBytes)
+        skills = Self.estimate(skillBytes)
         self.history = history.map { Self.estimate($0.bytes) }
         switch toolDefinitions {
         case .serializedBytes(let byteCount):
@@ -43,14 +45,14 @@ struct NativeComposerContextPreview: Equatable, Sendable {
         outputReserve = policy?.outputReserve ?? 0
         if let policy, let history {
             needsCompaction = history.requiresPreparation ||
-                Self.estimate(prompt.utf8.count + history.bytes) + self.attachments +
+                Self.estimate(prompt.utf8.count + history.bytes) + self.attachments + skills +
                     max(0, (toolsAndFraming ?? 0) - policy.framingReserve) > policy.budget.maximumEstimatedInputTokens
         } else {
             needsCompaction = history?.requiresPreparation == true
         }
     }
 
-    var estimatedInput: Int? { history.map { $0 + prompt + attachments + (toolsAndFraming ?? 0) } }
+    var estimatedInput: Int? { history.map { $0 + prompt + attachments + skills + (toolsAndFraming ?? 0) } }
 
     static func attachmentTokens(imageCount: Int, textBytes: Int) -> Int {
         estimate(textBytes) + imageCount * NativeComposerAttachment.Limits.imageVisionTokens

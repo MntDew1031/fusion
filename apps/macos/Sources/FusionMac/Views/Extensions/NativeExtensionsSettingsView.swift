@@ -10,11 +10,10 @@ struct NativeExtensionsSettingsView: View {
     @State private var message: String?
 
     private enum Editor: Identifiable {
-        case server(NativeMCPServer?), skill(NativeExtensionSkill?), runbook(NativeExtensionRunbook?)
+        case server(NativeMCPServer?), runbook(NativeExtensionRunbook?)
         var id: String {
             switch self {
             case .server(let value): "server:" + (value?.id.uuidString ?? "new")
-            case .skill(let value): "skill:" + (value?.id.uuidString ?? "new")
             case .runbook(let value): "runbook:" + (value?.id.uuidString ?? "new")
             }
         }
@@ -22,8 +21,8 @@ struct NativeExtensionsSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Skills, tools & workflows") {
-                Text("Local and API chats use these MCP tools and skills. Codex and Claude manage their own MCP servers and skills.")
+            Section("Tools & workflows") {
+                Text("Local and API chats use these MCP tools. Codex and Claude manage their own MCP servers.")
                     .foregroundStyle(.secondary)
                 if let project { Text("Current project: \(project.displayName)") }
                 else { Text("Open a project to enable extensions for it.").foregroundStyle(.secondary) }
@@ -34,27 +33,6 @@ struct NativeExtensionsSettingsView: View {
                     ForEach(store.catalog.servers) { server in serverRow(server, store: store) }
                 }
                 Button("Add MCP server…") { editor = .server(nil) }.disabled(store?.isReady != true)
-            }
-            NativeSettingSection("Skills", .skills) {
-                if let store {
-                    ForEach(store.catalog.skills) { skill in
-                        VStack(alignment: .leading) {
-                            Text(skill.name).font(.headline)
-                            Text(skill.description).foregroundStyle(.secondary)
-                            if let project {
-                                Toggle("Enable \(skill.name) for \(project.displayName)", isOn: Binding(
-                                    get: { skill.enabledProjectKeys.contains(project.key) },
-                                    set: { enabled in perform(skill.id) {
-                                        var changed = skill
-                                        changed.enabledProjectKeys = toggled(skill.enabledProjectKeys, key: project.key, enabled: enabled)
-                                        try await store.save(changed)
-                                    } }))
-                            }
-                            actions(name: skill.name, edit: { editor = .skill(skill) }, remove: { pendingDelete = .skill(skill) })
-                        }
-                    }
-                }
-                Button("Add skill…") { editor = .skill(nil) }.disabled(store?.isReady != true)
             }
             NativeSettingSection("Runbooks", .runbooks) {
                 if let store {
@@ -148,11 +126,6 @@ struct NativeExtensionsSettingsView: View {
         case .server(let server):
             NativeMCPServerEditor(server: server, onSave: { value, secret in
                 try await store.save(value, replacing: server, secret: secret)
-                editor = nil
-            }, onCancel: { editor = nil })
-        case .skill(let skill):
-            NativeSkillEditor(skill: skill, project: project, existing: store.catalog.skills, onSave: { value in
-                try await store.save(value)
                 editor = nil
             }, onCancel: { editor = nil })
         case .runbook(let runbook):

@@ -224,6 +224,7 @@ func requestWorkspaceChatParent(workspace: WorkspaceStore, paneID: UUID, chat: N
 
 struct WorkspaceChatModelPicker: View {
     @Environment(NativeChatLibraryService.self) private var chats
+    @Environment(\.composerRowIsNarrow) private var composerRowIsNarrow
     let workspace: WorkspaceStore
     let paneID: UUID
     let chat: NativeChatPaneStore
@@ -238,6 +239,8 @@ struct WorkspaceChatModelPicker: View {
                 workspace.admitsChatModelChooserRequest($0, paneID: paneID, chat: chat)
             } ?? false,
             retireKeyboardOpenRequest: { workspace.retireChatModelChooserRequest($0) })
+            // Otherwise the approval button is offered room for words that cannot fit in a narrow row anyway.
+            .layoutPriority(composerRowIsNarrow ? 1 : 0)
     }
 }
 

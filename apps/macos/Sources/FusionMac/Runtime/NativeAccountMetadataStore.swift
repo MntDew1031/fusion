@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 import FusionCore
 
@@ -12,7 +13,7 @@ protocol NativeAccountMetadataStorage: Sendable {
 
 /// Metadata only. Filesystem access is descriptor-relative and refuses symlinks.
 /// The process actor and advisory file lock serialize cooperating store instances.
-actor NativeAccountMetadataStore: NativeAccountMetadataStorage {
+actor NativeAccountMetadataStore: NativeAccountMetadataStorage, NativeRavenIdentityCaching {
     static let maximumBytes = 65_536
     static let maximumAccounts = 32
     let rootURL: URL
@@ -111,6 +112,61 @@ actor NativeAccountMetadataStore: NativeAccountMetadataStorage {
         catch { throw NativeIdentityError.metadataUnavailable }
         guard data.count <= Self.maximumBytes else { throw NativeIdentityError.metadataUnavailable }
 
+        try writePrivate(data, named: fileName, directory: directory)
+        return true
+    }
+
+    func readRavenIdentity(for scope: NativeCredentialKey) throws -> NativeRavenIdentityCacheEntry? {
+        guard let directory = try openRoot(create: false) else { return nil }
+        defer { close(directory) }
+        let file = openat(directory, ravenIdentityFile(scope), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if file < 0 && errno == ENOENT { return nil }
+        guard file >= 0 else { throw NativeIdentityError.metadataUnavailable }
+        defer { close(file) }
+        try validateFile(file, maximumBytes: Self.maximumIdentityBytes)
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
+        guard let data = try handle.read(upToCount: Self.maximumIdentityBytes + 1),
+              data.count <= Self.maximumIdentityBytes else { throw NativeIdentityError.metadataCorrupt }
+        let entry = try PropertyListDecoder().decode(NativeRavenIdentityCacheEntry.self, from: data)
+        guard entry.identity.isValid, entry.picture?.count == entry.identity.picture?.size else {
+            throw NativeIdentityError.metadataCorrupt
+        }
+        return entry
+    }
+
+    func saveRavenIdentity(_ entry: NativeRavenIdentityCacheEntry, for scope: NativeCredentialKey,
+                           lease: NativeMemoryVault.Lease) throws {
+        guard entry.identity.isValid, entry.picture?.count == entry.identity.picture?.size,
+              let directory = try openRoot(create: true) else { throw NativeIdentityError.metadataUnavailable }
+        defer { close(directory) }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let data = try encoder.encode(entry)
+        guard data.count <= Self.maximumIdentityBytes else { throw NativeIdentityError.metadataCorrupt }
+        try writePrivate(data, named: ravenIdentityFile(scope), directory: directory, lease: lease)
+    }
+
+    func removeRavenIdentity(for scope: NativeCredentialKey) throws {
+        guard let directory = try openRoot(create: false) else { return }
+        defer { close(directory) }
+        if unlinkat(directory, ravenIdentityFile(scope), 0) != 0 {
+            guard errno == ENOENT else { throw NativeIdentityError.metadataUnavailable }
+            return
+        }
+        guard fsync(directory) == 0 else { throw NativeIdentityError.metadataUnavailable }
+    }
+
+    private static let maximumIdentityBytes = NativeAccountRavenIdentity.maximumPictureBytes + 8_192
+
+    private func ravenIdentityFile(_ scope: NativeCredentialKey) -> String {
+        let fields = [scope.account.issuer.rawValue, scope.account.ownerId, scope.sessionId.uuidString]
+        let key = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "raven-identity-\(digest).plist"
+    }
+
+    private func writePrivate(_ data: Data, named name: String, directory: Int32,
+                              lease: NativeMemoryVault.Lease? = nil) throws {
         let temporaryName = ".accounts-\(UUID().uuidString).tmp"
         let file = openat(directory, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard file >= 0 else { throw NativeIdentityError.metadataUnavailable }
@@ -125,9 +181,12 @@ actor NativeAccountMetadataStore: NativeAccountMetadataStorage {
                 offset += count
             }
         }
-        guard fsync(file) == 0, renameat(directory, temporaryName, directory, fileName) == 0, fsync(directory) == 0
-        else { throw NativeIdentityError.metadataUnavailable }
-        return true
+        guard fsync(file) == 0 else { throw NativeIdentityError.metadataUnavailable }
+        func publish() throws {
+            guard renameat(directory, temporaryName, directory, name) == 0 else { throw NativeIdentityError.metadataUnavailable }
+        }
+        if let lease { try lease.active(publish) } else { try publish() }
+        guard fsync(directory) == 0 else { throw NativeIdentityError.metadataUnavailable }
     }
 
     private func readAccounts(directory: Int32) throws -> [NativeStoredAccount] {
@@ -173,12 +232,12 @@ actor NativeAccountMetadataStore: NativeAccountMetadataStorage {
         } catch { throw NativeIdentityError.metadataCorrupt }
     }
 
-    private func validateFile(_ file: Int32) throws {
+    private func validateFile(_ file: Int32, maximumBytes: Int = NativeAccountMetadataStore.maximumBytes) throws {
         var info = stat()
         guard fstat(file, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == geteuid(), info.st_nlink == 1, info.st_mode & 0o777 == 0o600
         else { throw NativeIdentityError.metadataUnavailable }
-        guard info.st_size <= Self.maximumBytes else { throw NativeIdentityError.metadataCorrupt }
+        guard info.st_size <= maximumBytes else { throw NativeIdentityError.metadataCorrupt }
     }
 
     private func openRoot(create: Bool) throws -> Int32? {

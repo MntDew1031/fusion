@@ -3,6 +3,7 @@ import SwiftUI
 
 struct NativeAccountRavenChatPane: View {
     @Bindable var controller: NativeAccountRavenController
+    var identity: NativeRavenIdentityPresentation
     @FocusState private var composerFocused: Bool
     @FocusState private var modelPickerFocused: Bool
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
@@ -20,8 +21,10 @@ struct NativeAccountRavenChatPane: View {
     /// The file this window asked for, so another window does not show it too.
     @State private var requestedFileID: String?
 
-    init(controller: NativeAccountRavenController, showsSharingChoices: Bool = false) {
+    init(controller: NativeAccountRavenController, identity: NativeRavenIdentityPresentation = .standard,
+         showsSharingChoices: Bool = false) {
         self.controller = controller
+        self.identity = identity
         _showsSharingChoices = State(initialValue: showsSharingChoices)
     }
 
@@ -176,12 +179,14 @@ struct NativeAccountRavenChatPane: View {
 
     private var emptyState: some View {
         VStack(spacing: Spectrum.Space.md) {
-            FusionGlyph()
-            if controller.isCheckingThread && controller.availability != .revoked && controller.availability != .signedOut {
+            NativeRavenIdentityAvatar(identity: identity, size: 32)
+            if controller.availability == .hidden {
+                Text("Offline").font(.callout).foregroundStyle(Spectrum.secondary)
+            } else if controller.isCheckingThread && controller.availability != .revoked && controller.availability != .signedOut {
                 ProgressView("Loading Raven history…")
                     .controlSize(.small)
             } else if controller.isPeerOnline {
-                Text("Raven").font(.title3.weight(.medium))
+                Text(verbatim: identity.name).font(.title3.weight(.medium))
             } else {
                 Text(controller.statusText).font(.callout).foregroundStyle(Spectrum.secondary)
             }
@@ -228,6 +233,13 @@ struct NativeAccountRavenChatPane: View {
                 // window's row; with no minimum they use the left gap instead of passing the right edge.
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
             } else {
+                if identity.name != NativeAccountRavenIdentity.defaultName || identity.picture != nil {
+                    HStack(spacing: Spectrum.Space.xs) {
+                        NativeRavenIdentityAvatar(identity: identity, size: 16)
+                        Text(verbatim: identity.name).font(.caption.weight(.medium)).foregroundStyle(Spectrum.secondary)
+                    }
+                    .accessibilityIdentifier("raven.message.author")
+                }
                 ChatMessageContentView(source: message.text, isStreaming: isStreaming, showMemoryCitations: false,
                                        isRavenReply: true, onOpenWebLink: { NSWorkspace.shared.open($0) })
                     .font(.system(size: proseSize))
@@ -248,7 +260,7 @@ struct NativeAccountRavenChatPane: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(isUser ? "Your message" : "Fusion message")
+        .accessibilityLabel(isUser ? "Your message" : "\(identity.isolatedName) message")
         .accessibilityIdentifier("raven.message.\(message.id)")
     }
 
@@ -259,11 +271,11 @@ struct NativeAccountRavenChatPane: View {
             if !controller.tray.isEmpty || controller.tray.notice != nil {
                 NativeRavenAttachmentTrayView(tray: controller.tray, notice: controller.attachmentNotice)
             }
-            ChatComposerEditor(text: $controller.draft, font: editorFont, placeholder: "Message Raven…",
+            ChatComposerEditor(text: $controller.draft, font: editorFont, placeholder: "Message \(identity.isolatedName)…",
                                placeholderFont: .system(size: proseSize)) { editor in
                 editor
                     .focused($composerFocused)
-                    .accessibilityLabel("Message Raven")
+                    .accessibilityLabel("Message \(identity.isolatedName)")
                     .accessibilityIdentifier("raven.chat.composer")
                     .background {
                         ChatComposerReturnMonitor(isActive: { composerFocused }, onFocus: {}, send: send)

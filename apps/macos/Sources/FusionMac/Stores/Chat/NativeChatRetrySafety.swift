@@ -22,7 +22,7 @@ enum NativeChatRetrySafety {
 
     static func requiresReview(thread: NativeChatThreadRecord, targetMessageID: UUID) -> Bool {
         let executions = Set(thread.executions.filter { $0.userMessageID == targetMessageID }.map(\.executionID))
-        let readOnly = Set(["listDirectory", "readFile", "readFileRange", "searchFiles"])
+        let readOnly = Set(["listDirectory", "readFile", "readFileRange", "searchFiles", NativeSkillUse.toolName])
         return thread.toolHistory?.records.contains {
             executions.contains($0.executionID) && !readOnly.contains($0.toolName) && $0.outcome?.status != .denied
         } ?? false

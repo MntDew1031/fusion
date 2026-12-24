@@ -87,6 +87,9 @@ struct ChatPaneView: View {
         let transcriptRevision: UInt64?
         let canProject: Bool
     }
+    @State private var skillList = NativeSkillSlashList()
+    @State private var skillDraftReviewer = NativeSkillDraftReviewer()
+    @State private var composerRowIsNarrow = false
     @State private var showsApprovalPicker = false
     @State private var showsProjectChatContext = false
     @State private var projectChatContextIssue: String?
@@ -169,7 +172,7 @@ struct ChatPaneView: View {
             try? NativeChatContextBudgetPolicy.resolve(contextCapacity, purpose: .conversation)
         let currentHistory = measuredComposerHistory == composerHistoryRevision ? composerHistoryPreview : nil
         let composerContextPreview = NativeComposerContextPreview(prompt: chat.composerPrompt,
-            attachments: chat.composerAttachments,
+            attachments: chat.composerAttachments, skillBytes: chat.composerSkillBytes,
             history: currentHistory,
             policy: composerPolicy,
             toolDefinitions: workspace.composerToolDefinitions(paneID: paneID, provider: selectedProvider))
@@ -660,6 +663,7 @@ struct ChatPaneView: View {
                         .font(.caption).foregroundStyle(Spectrum.secondary)
                 }
                 NativeComposerAttachmentList(chat: chat)
+                NativeSkillChips(chat: chat, provider: selectedProvider)
                 if let notice = workspace.subscriptionAttachmentNotice(paneID: paneID, chat: chat) ?? chat.localImageAttachmentNotice {
                     NativeDismissibleNoticeStrip(identity: "attachmentCompatibility:\(notice)") {
                     Text(notice).font(.caption).foregroundStyle(Spectrum.warning)
@@ -691,7 +695,8 @@ struct ChatPaneView: View {
                     NativeComposerAttachmentPicker(chat: chat, ownerID: chats.ownerID,
                         workspace: workspace, paneID: paneID,
                         canUseFileAssistance: !chatModels.provider(for: modelSelectionKey(chat)).isSubscription
-                            && chat.fileAssistance?.contextPresentation == nil)
+                            && chat.fileAssistance?.contextPresentation == nil,
+                        manageSkills: { settingsTab = .skills; openWindow(id: FusionSettingsView.windowID) })
                     NativeRunbookComposer(chat: chat, workspace: workspace)
                     composerAccessControl(chat, presentation: projectToolPresentation)
                     Spacer(minLength: Spectrum.Space.xs)
@@ -753,6 +758,8 @@ struct ChatPaneView: View {
                     WorkspaceChatModelPicker(workspace: workspace, paneID: paneID, chat: chat)
                     primaryAction(chat)
                 }
+                .environment(\.composerRowIsNarrow, composerRowIsNarrow)
+                .onGeometryChange(for: Bool.self) { $0.size.width < ComposerRowIsNarrow.width } action: { composerRowIsNarrow = $0 }
                 if let loss = workspace.lostChatProjectAccess(for: chat) {
                     HStack(spacing: Spectrum.Space.sm) {
                         Text("Folder unavailable")
@@ -773,6 +780,7 @@ struct ChatPaneView: View {
 
               }
               .chatComposerSurface(isFocused: keyboardFocus.wrappedValue == .composer(paneID))
+              .modifier(NativeSkillListModifier(list: skillList, chat: chat) { pickFromList($0, chat: chat) })
 
             }
             .frame(maxWidth: Spectrum.Metric.threadWidth)
@@ -791,6 +799,7 @@ struct ChatPaneView: View {
             composerHistoryPreview = projection
             measuredComposerHistory = composerHistoryRevision
         }
+        .modifier(NativeSkillDraftReview(reviewer: skillDraftReviewer, store: chat.extensions) { chats.skillProjects() })
         .sheet(item: $reviewedCode) { request in
             NativeReviewedCodeChangesView(request: request, store: workspace.projectCheckpoints)
         }
@@ -867,10 +876,19 @@ struct ChatPaneView: View {
                             workspace.layout.focusedPaneID == paneID && workspace.chatStore(for: paneID) === chat
                         },
                         onFocus: { workspace.recordKeyboardFocus(paneID) },
+                        listKey: { skillList.handle($0, draft: chat.draft) { pickFromList($0, chat: chat) } },
                         send: { send(chat) }
                     )
                 }
         }
+    }
+
+    /// The slash text only searched the list, so picking replaces it.
+    private func pickFromList(_ skill: NativeSkill, chat: NativeChatPaneStore) {
+        guard !workspace.isInputFrozen, chat.canPickSkill else { return }
+        draft(chat).wrappedValue = ""
+        chat.pick(skill)
+        keyboardFocus.wrappedValue = .composer(paneID)
     }
 
     private func emptyState(_ chat: NativeChatPaneStore) -> some View {
@@ -1013,6 +1031,8 @@ struct ChatPaneView: View {
                 } : nil, prepareRun: prepareRun, run: runSnippet, reviewCode: reviewChanges)
                 .font(.system(size: proseSize))
                 .chatMessageBubble(isUser: message.role == .user)
+                .environment(\.skillDraftReviewer, message.role == .assistant
+                    && NativeSkillDraftReviewer.allows(message.id, in: chat.transcriptItems) ? skillDraftReviewer : nil)
             if let attachments = message.localAttachments {
                 VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
                     ForEach(attachments.indices, id: \.self) { index in
@@ -1187,6 +1207,8 @@ struct ChatPaneView: View {
                 workspace.openToolMutationFile(reference, record: record, chat: chat,
                     chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
             })
+        case .skills(_, let uses):
+            NativeSkillUseLine(uses: uses)
         case .previousAttempts(_, let attempts):
             ChatPreviousAttemptsView(attempts: attempts)
         case .terminal(_, let presentation):
