@@ -567,7 +567,9 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             NativeChatFolderTransaction(id: message.id, messages: [message],
                 updatedAtMilliseconds: thread.updatedAtMilliseconds)
         }
-        let saved = try await store.create(metadata: NativeChatFolderMetadata(ownerID: owner, thread: thread),
+        var head = NativeChatFolderMetadata(ownerID: owner, thread: thread)
+        head.madeElsewhere = false
+        let saved = try await store.create(metadata: head,
             initialRecords: records, operationID: id)
         try accept(saved)
     }

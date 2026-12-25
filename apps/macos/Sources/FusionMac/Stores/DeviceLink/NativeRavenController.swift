@@ -859,6 +859,8 @@ final class NativeRavenController {
         case .ready:
             isConnected = true
             try await reconcile(relay: relay, listenerID: listenerID, streamID: streamID)
+        case .presence, .presenceReset:
+            break
         case .claimed(let delivery, let linkID):
             if pendingPairing?.offerID == linkID {
                 try await relay.acknowledge(id: delivery)

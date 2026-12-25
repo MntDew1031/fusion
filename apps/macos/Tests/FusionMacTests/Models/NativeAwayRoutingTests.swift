@@ -4,7 +4,7 @@ import XCTest
 
 final class NativeAwayRoutingTests: XCTestCase {
     private let home = "http://10.168.1.20:4000/v1"
-    private let tail = "http://192.0.2.40:4000/v1"
+    private let tail = "http://100.64.0.40:4000/v1"
     private let router = NativeGatewayMAC(rawValue: "02:11:22:33:44:55")!
 
     func testRealReaderFindsDefaultGatewayOnThisMac() throws {

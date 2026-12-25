@@ -11,13 +11,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-phone-router-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         let libraryURL = root.appendingPathComponent("library", isDirectory: true)
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -150,13 +150,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-78q-update-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("test", isDirectory: true)
         let libraryURL = root.appendingPathComponent("library", isDirectory: true)
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -273,10 +273,10 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-linked-phones-open-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -353,9 +353,9 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-device-link-workspace-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         let libraryURL = root.appendingPathComponent("Chat library", isDirectory: true)
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])

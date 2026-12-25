@@ -101,6 +101,18 @@ struct NativeLinkedPhonesSettingsView: View {
                         host.setProjectAllowed(project.id, allowed: $0)
                     }))
                 }
+                if let snapshot = host.projectSharingSnapshot() {
+                    ForEach(host.unavailableSharedProjects) { project in
+                        LabeledContent("\(project.name) (unavailable)") {
+                            Button("Stop sharing") {
+                                _ = try? host.revokeSavedProjectShares([project.id], matching: snapshot)
+                            }
+                            .accessibilityLabel("Stop sharing \(project.name)")
+                        }
+                        .accessibilityHint("This saved project is currently unavailable for linked devices.")
+                        .help("This saved project is currently unavailable for linked devices.")
+                    }
+                }
             }
 
             Section("Phones linked to this Mac") {

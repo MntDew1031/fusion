@@ -14,7 +14,7 @@ APP = Path(__file__).resolve().parent.parent
 SCRATCH = APP / ".build" / "update-feed-packaging-tests"
 OWNER = "fusion-dev"
 VERSION = "1.0.0"
-BUILD = "507"
+BUILD = "508"
 PLACEHOLDER = "FUSION_UPDATE_FEED_URL_BUILD_PLACEHOLDER"
 DEV_INPUT = "FUSION_DEVELOPER_UPDATE_FEED_URL"
 

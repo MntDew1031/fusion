@@ -302,6 +302,22 @@ enum NativeDeviceLinkEnvelope {
         return NativeDeviceLinkCrypto.base64url(sealed.ciphertext + sealed.tag)
     }
 
+    /// Changes a sealed message and keeps its number and time. Only for one that never left this Mac:
+    /// the same number must never protect two texts that others can see.
+    static func rewrite(_ frame: String, counter: UInt64, material: NativeDeviceLinkMaterial,
+                        _ change: (NativeDeviceLinkBody) -> NativeDeviceLinkBody?) throws -> String? {
+        try validate(material)
+        let bytes = try NativeDeviceLinkCrypto.decodeBase64url(frame)
+        guard counter > 0, bytes.count > 16 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        let box = try ChaChaPoly.SealedBox(nonce: nonce(counter), ciphertext: bytes.dropLast(16), tag: bytes.suffix(16))
+        let object = try NativeDeviceLinkWire.parseObject(
+            ChaChaPoly.open(box, using: SymmetricKey(data: material.sendKey),
+                            authenticating: associatedData(material, sending: true)))
+        guard let body = change(try NativeDeviceLinkBody.parse(object["body"])) else { return nil }
+        return try seal(body, counter: counter, timestamp: NativeDeviceLinkWire.timestamp(object["timestamp"]),
+                        material: material)
+    }
+
     /// Authenticated frames occupy their counters even when discarded for age.
     /// An expired Start exposes only the run ID for an encrypted rejection.
     static func open(_ frame: String, expectedCounter: UInt64, now: Int64,

@@ -328,26 +328,206 @@ final class NativeSettingsWorkspaceRouter {
         chat.retire()
     }
 
+    struct SavedFolderShares {
+        let confirmedIDs: Set<String>
+        let hasUnresolvedSavedIDs: Bool
+        fileprivate let forgottenIDs: Set<String>
+        fileprivate let snapshot: NativeDeviceLinkHost.ProjectSharingSnapshot
+
+        var isShared: Bool { !confirmedIDs.isEmpty }
+    }
+
+    struct ProjectSharingMenuState: Equatable {
+        enum Action: Equatable { case share, unshare }
+        enum Explanation: Equatable {
+            case checking, unavailable, unresolvedShares, ambiguousAccess, needsRememberedAccess, shareLimit
+        }
+
+        let isChecked: Bool?
+        let action: Action?
+        let explanation: Explanation?
+
+        static let checking = Self(isChecked: nil, action: nil, explanation: .checking)
+        static let unavailable = Self(isChecked: nil, action: nil, explanation: .unavailable)
+    }
+
+    struct ProjectSharingMenuLookup {
+        fileprivate let snapshot: NativeDeviceLinkHost.ProjectSharingSnapshot
+        fileprivate let keysByGrantID: [String: String]
+        fileprivate let eligibleIDs: Set<String>
+        fileprivate let unresolvedEligibleIDs: Set<String>
+        /// Saved shares of folders that are no longer remembered. They share nothing, and a folder
+        /// that is remembered again gets a new ID. The next change removes them.
+        fileprivate let forgottenIDs: Set<String>
+
+        fileprivate var hasUnresolvedSavedIDs: Bool {
+            !snapshot.savedIDs.subtracting(forgottenIDs).isSubset(of: Set(keysByGrantID.keys))
+        }
+
+        fileprivate func grantIDs(for projectKey: String) -> Set<String> {
+            Set(keysByGrantID.filter { $0.value == projectKey }.keys)
+        }
+
+        func state(for projectKey: String) -> ProjectSharingMenuState {
+            let matches = grantIDs(for: projectKey)
+            if !snapshot.savedIDs.isDisjoint(with: matches) {
+                return .init(isChecked: true, action: .unshare,
+                             explanation: hasUnresolvedSavedIDs ? .unresolvedShares : nil)
+            }
+            if hasUnresolvedSavedIDs {
+                return .init(isChecked: nil, action: nil, explanation: .unresolvedShares)
+            }
+            if matches.count > 1 || !unresolvedEligibleIDs.isEmpty {
+                return .init(isChecked: false, action: nil, explanation: .ambiguousAccess)
+            }
+            guard let id = matches.first, eligibleIDs.contains(id) else {
+                return .init(isChecked: false, action: nil, explanation: .needsRememberedAccess)
+            }
+            guard snapshot.canAddProject || !forgottenIDs.isEmpty else {
+                return .init(isChecked: false, action: nil, explanation: .shareLimit)
+            }
+            return .init(isChecked: false, action: .share, explanation: nil)
+        }
+
+        func grantIDToShare(for projectKey: String) -> String? {
+            guard state(for: projectKey).action == .share else { return nil }
+            return grantIDs(for: projectKey).first
+        }
+    }
+
+    func projectSharingMenuLookup(profileID: LocalProfileID, projectServices: NativeProjectServices,
+                                  host: NativeDeviceLinkHost, isCurrent: @MainActor () -> Bool) async throws
+        -> ProjectSharingMenuLookup {
+        try await resolveProjectSharingGrants(profileID: profileID, projectServices: projectServices,
+                                              host: host, savedOnly: false, isCurrent: isCurrent)
+    }
+
+    func enableSidebarProjectShare(for project: NativeChatProjectReference, grantID: String, profileID: LocalProfileID,
+                                   projectServices: NativeProjectServices, host: NativeDeviceLinkHost,
+                                   isCurrent: @MainActor () -> Bool) async throws {
+        let lookup = try await projectSharingMenuLookup(profileID: profileID, projectServices: projectServices,
+                                                        host: host, isCurrent: isCurrent)
+        try Task.checkCancellation()
+        guard isCurrent(), projectServices.recoveryState == .idle,
+              host.projectSharingSnapshot() == lookup.snapshot,
+              lookup.grantIDToShare(for: project.key) == grantID,
+              host.availableProjects.contains(where: { $0.id == grantID && !$0.isAllowed }) else {
+            throw NativePhoneRunAdmissionError(.projectUnavailable)
+        }
+        if !lookup.forgottenIDs.isEmpty {
+            try host.revokeSavedProjectShares(lookup.forgottenIDs, matching: lookup.snapshot)
+        }
+        host.setProjectAllowed(grantID, allowed: true)
+        guard host.projectSharingSnapshot()?.savedIDs.contains(grantID) == true else {
+            throw NativePhoneRunAdmissionError(.projectUnavailable)
+        }
+    }
+
+    func savedFolderShares(for project: NativeChatProjectReference, profileID: LocalProfileID,
+                           projectServices: NativeProjectServices, host: NativeDeviceLinkHost,
+                           isCurrent: @MainActor () -> Bool) async throws -> SavedFolderShares {
+        let lookup = try await resolveProjectSharingGrants(profileID: profileID, projectServices: projectServices,
+                                                           host: host, savedOnly: true, isCurrent: isCurrent)
+        return .init(confirmedIDs: lookup.grantIDs(for: project.key), hasUnresolvedSavedIDs: lookup.hasUnresolvedSavedIDs,
+                     forgottenIDs: lookup.forgottenIDs, snapshot: lookup.snapshot)
+    }
+
+    private func resolveProjectSharingGrants(profileID: LocalProfileID, projectServices: NativeProjectServices,
+                                             host: NativeDeviceLinkHost, savedOnly: Bool,
+                                             isCurrent: @MainActor () -> Bool) async throws -> ProjectSharingMenuLookup {
+        try Task.checkCancellation()
+        guard isCurrent(), let snapshot = host.projectSharingSnapshot(), snapshot.profileID == profileID else {
+            throw NativePhoneRunAdmissionError(.projectUnavailable)
+        }
+
+        func checkContext() throws {
+            try Task.checkCancellation()
+            guard isCurrent(), projectServices.recoveryState == .idle,
+                  host.projectSharingSnapshot() == snapshot else {
+                throw NativePhoneRunAdmissionError(.projectUnavailable)
+            }
+        }
+
+        func sharingGrants() async throws -> (grants: [ProjectGrantRecord], forgottenIDs: Set<String>) {
+            let remembered = try await Self.rememberedPhoneGrants(projectServices: projectServices)
+            return (remembered
+                .filter { $0.ownerID == profileID && (!savedOnly || snapshot.savedIDs.contains(Self.phoneGrantID($0))) }
+                .sorted { Self.phoneGrantID($0) < Self.phoneGrantID($1) },
+                snapshot.savedIDs.subtracting(remembered.map(Self.phoneGrantID)))
+        }
+
+        let (grants, forgottenIDs) = try await sharingGrants()
+        try checkContext()
+        guard Set(grants.map(Self.phoneGrantID)).count == grants.count else {
+            throw NativePhoneRunAdmissionError(.projectUnavailable)
+        }
+        var keysByGrantID: [String: String] = [:]
+        for grant in grants {
+            let reference = try? await resolvePhoneProjectReference(grant)
+            try checkContext()
+            keysByGrantID[Self.phoneGrantID(grant)] = reference?.key
+        }
+        let currentGrants = try await sharingGrants()
+        try checkContext()
+        guard grants == currentGrants.grants, forgottenIDs == currentGrants.forgottenIDs else { throw NativePhoneRunAdmissionError(.projectUnavailable) }
+
+        let eligible = Set(grants.filter(Self.isEligiblePhoneGrant).map(Self.phoneGrantID))
+        return .init(snapshot: snapshot, keysByGrantID: keysByGrantID,
+                     eligibleIDs: eligible.intersection(host.availableProjects.map(\.id)),
+                     unresolvedEligibleIDs: eligible.subtracting(keysByGrantID.keys), forgottenIDs: forgottenIDs)
+    }
+
+    @discardableResult
+    func revokeFolderShares(for project: NativeChatProjectReference, profileID: LocalProfileID,
+                            projectServices: NativeProjectServices, host: NativeDeviceLinkHost,
+                            isCurrent: @MainActor () -> Bool) async throws
+        -> (removedIDs: Set<String>, hasUnresolvedSavedIDs: Bool) {
+        let shares = try await savedFolderShares(for: project, profileID: profileID, projectServices: projectServices,
+                                                 host: host, isCurrent: isCurrent)
+        try Task.checkCancellation()
+        guard isCurrent(), projectServices.recoveryState == .idle else {
+            throw NativePhoneRunAdmissionError(.projectUnavailable)
+        }
+        let removed = try host.revokeSavedProjectShares(shares.confirmedIDs.union(shares.forgottenIDs),
+                                                        matching: shares.snapshot)
+        return (removed.subtracting(shares.forgottenIDs), shares.hasUnresolvedSavedIDs)
+    }
+
     static func phoneProjects(profileID: LocalProfileID, projectServices: NativeProjectServices) async throws
         -> [NativeDeviceLinkHost.ProjectChoice] {
-        try await phoneGrants(profileID: profileID, projectServices: projectServices).compactMap { grant in
-            guard let name = phoneProjectName(grant.displayName) else { return nil }
-            return .init(id: grant.id.rawValue.uuidString.lowercased(), name: name, isAllowed: false)
+        try await ownedPhoneGrants(profileID: profileID, projectServices: projectServices).map { grant in
+            .init(id: phoneGrantID(grant), name: phoneProjectName(grant.displayName) ?? "Unnamed folder",
+                  isAllowed: false, isEligible: isEligiblePhoneGrant(grant))
         }
     }
 
     private static func phoneGrants(profileID: LocalProfileID, projectServices: NativeProjectServices) async throws
         -> [ProjectGrantRecord] {
+        try await ownedPhoneGrants(profileID: profileID, projectServices: projectServices).filter(isEligiblePhoneGrant)
+    }
+
+    nonisolated private static func isEligiblePhoneGrant(_ grant: ProjectGrantRecord) -> Bool {
+        grant.mode == .readWrite && grant.allowsAgentReading && phoneProjectName(grant.displayName) != nil
+    }
+
+    private static func ownedPhoneGrants(profileID: LocalProfileID, projectServices: NativeProjectServices) async throws
+        -> [ProjectGrantRecord] {
+        try await rememberedPhoneGrants(projectServices: projectServices).filter { $0.ownerID == profileID }
+    }
+
+    private static func rememberedPhoneGrants(projectServices: NativeProjectServices) async throws
+        -> [ProjectGrantRecord] {
         guard projectServices.recoveryState == .idle else { throw NativePhoneRunAdmissionError(.projectUnavailable) }
         let grants = try await projectServices.access.rememberedGrants()
         guard projectServices.recoveryState == .idle else { throw NativePhoneRunAdmissionError(.projectUnavailable) }
-        return grants.filter {
-            $0.ownerID == profileID && $0.mode == .readWrite && $0.allowsAgentReading &&
-                phoneProjectName($0.displayName) != nil
-        }
+        return grants
     }
 
-    private static func phoneProjectName(_ label: String) -> String? {
+    nonisolated private static func phoneGrantID(_ grant: ProjectGrantRecord) -> String {
+        grant.id.rawValue.uuidString.lowercased()
+    }
+
+    nonisolated private static func phoneProjectName(_ label: String) -> String? {
         guard label != ".", label != "..", !label.contains("/"), !label.contains("\\"),
               !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         var name = ""

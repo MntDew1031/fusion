@@ -34,6 +34,8 @@ struct WorkspaceRootView: View {
     @State private var sidebarMotionDisabled = false
     @State private var sidebarRequestedVisibility: NavigationSplitViewVisibility = .all
     @State private var sidebarPresentationTask: Task<Void, Never>?
+    /// The last state set here. Only a change by the split view itself becomes a new request.
+    @State private var presentedSidebarVisibility: NavigationSplitViewVisibility = .all
     @State private var sidebarVisibilityBeforeFocus: NavigationSplitViewVisibility?
     @SceneStorage("nativeWorkspaceFocusField") private var savedFocusField = false
     @State private var contentTopInset: CGFloat = 0
@@ -62,6 +64,7 @@ struct WorkspaceRootView: View {
         sidebarPresentationTask?.cancel()
         sidebarPresentationTask = nil
         let isVisible = visibility != .detailOnly
+        presentedSidebarVisibility = visibility
         guard sidebarVisibility != visibility || sidebarContentVisible != isVisible else { return }
         let animation = FusionMotion.animation(entering: isVisible, reduceMotion: sidebarMotionDisabled)
         guard animation != nil else {
@@ -81,6 +84,8 @@ struct WorkspaceRootView: View {
             // Give a newly inserted sidebar one layout pass before revealing it.
             let delay: Duration = isVisible ? .milliseconds(17) : .seconds(FusionMotion.exitDuration)
             do { try await Task.sleep(for: delay) } catch { return }
+            // The wait can be over before a newer request cancels this one.
+            guard !Task.isCancelled else { return }
             if isVisible {
                 withAnimation(animation) { sidebarContentVisible = true }
             } else {
@@ -243,6 +248,7 @@ struct WorkspaceRootView: View {
             workspace.applyFocusFieldVisibility = nil
             sidebarPresentationTask?.cancel()
             sidebarPresentationTask = nil
+            presentedSidebarVisibility = sidebarRequestedVisibility
             sidebarVisibility = sidebarRequestedVisibility
             sidebarContentVisible = sidebarVisibility != .detailOnly
         }
@@ -252,7 +258,8 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: savedFocusField) { _, active in workspace.setFocusFieldActive(active) }
         .onChange(of: sidebarVisibility) { _, visibility in
-            guard sidebarPresentationTask == nil, sidebarRequestedVisibility != visibility else { return }
+            guard sidebarPresentationTask == nil, presentedSidebarVisibility != visibility,
+                  sidebarRequestedVisibility != visibility else { return }
             sidebarRequestedVisibility = visibility
         }
         .onChange(of: sidebarRequestedVisibility) { _, visibility in

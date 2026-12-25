@@ -178,7 +178,9 @@ final class NativeHostedSession {
         let verify = checkRejectedSession
         let key = credentialKey
         let token = grant.accessToken
+        let supportsPresence = handshake?.capabilities.contains("device-link-presence-v1") == true
         return NativeDeviceLinkRelay(grant: grant, authorize: { try publication.active {} }, now: now,
+                                     supportsPresence: supportsPresence,
                                      sessionRejected: { await verify(key, token) })
 #endif
     }

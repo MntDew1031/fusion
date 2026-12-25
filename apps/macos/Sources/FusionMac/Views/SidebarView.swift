@@ -10,6 +10,41 @@ enum SidebarChatDeletionCopy {
     }
 }
 
+struct SidebarProjectSharingMenu: View {
+    let state: NativeSettingsWorkspaceRouter.ProjectSharingMenuState
+    let busy: Bool
+    let setSharing: (Bool) -> Void
+    let openSettings: () -> Void
+
+    var body: some View {
+        if let checked = state.isChecked {
+            Toggle("Share with linked devices", isOn: Binding(get: { checked }, set: setSharing))
+                .disabled(state.action == nil || busy)
+        } else {
+            Button("Share with linked devices") {}
+                .disabled(true)
+        }
+        if let explanation = state.explanation {
+            Button(message(for: explanation)) {}
+                .disabled(true)
+            if explanation != .checking {
+                Button("Open Linked Phones Settings…", action: openSettings)
+            }
+        }
+    }
+
+    private func message(for explanation: NativeSettingsWorkspaceRouter.ProjectSharingMenuState.Explanation) -> String {
+        switch explanation {
+        case .checking: "Checking project sharing…"
+        case .unavailable: "Project sharing is currently unavailable."
+        case .unresolvedShares: "Some saved shares could not be matched to a folder."
+        case .ambiguousAccess: "Choose the remembered folder access in Settings."
+        case .needsRememberedAccess: "Remember this folder with agent access in Settings."
+        case .shareLimit: "The shared-project limit is reached."
+        }
+    }
+}
+
 struct SidebarRows: Equatable {
     var threads: [NativeChatThreadRecord] = []
     var projectOrder: [String] = []
@@ -62,6 +97,9 @@ struct SidebarView: View {
     @Environment(NativeChatLibraryService.self) private var chats
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @Environment(NativeDeviceServices.self) private var deviceServices: NativeDeviceServices?
+    @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
@@ -78,6 +116,9 @@ struct SidebarView: View {
     @State private var isSearching = false
     @State private var portability: ChatPortabilityView.Request?
     @State private var showingLocalChatTrash = false
+    @State private var sharingResult: ProjectSharingResult?
+    @State private var sharingRefreshID = UUID()
+    @State private var sharingActionInProgress = false
     @FocusState private var focusedChatAction: UUID?
     @FocusState private var searchFocused: Bool
 
@@ -448,6 +489,106 @@ struct SidebarView: View {
         .accessibilityIdentifier("sidebar.raven")
     }
 
+    private struct ProjectSharingRequest: Equatable {
+        let services: ObjectIdentifier
+        let host: ObjectIdentifier
+        let router: ObjectIdentifier
+        let snapshot: NativeDeviceLinkHost.ProjectSharingSnapshot
+        let availableProjects: [NativeDeviceLinkHost.ProjectChoice]
+        let rememberedRevisions: [ProjectGrantID: UInt64]
+        let refreshID: UUID
+    }
+
+    private struct ProjectSharingResult {
+        let request: ProjectSharingRequest
+        let lookup: NativeSettingsWorkspaceRouter.ProjectSharingMenuLookup?
+    }
+
+    private var projectSharingRequest: ProjectSharingRequest? {
+        guard workspace.canUseChatLibrary, !workspace.showsArchivedChats, !workspace.isSelectingChats,
+              !workspace.hasPendingConfirmation, let deviceServices, deviceServices.state == .ready,
+              deviceServices.chats === chats, workspace.chatLibrary === chats,
+              let services = deviceServices.projects, services.recoveryState == .idle,
+              let host = linkedPhones, let router = settingsRouter,
+              let snapshot = host.presentedProjectSharing, host.projectSharingSnapshot() == snapshot,
+              snapshot.profileID == deviceServices.profileID, snapshot.profileID == chats.ownerID else { return nil }
+        let revisions = Dictionary((workspace.projects?.remembered ?? []).map { ($0.id, $0.revision) },
+                                   uniquingKeysWith: max)
+        return .init(services: ObjectIdentifier(services), host: ObjectIdentifier(host), router: ObjectIdentifier(router),
+                     snapshot: snapshot, availableProjects: host.availableProjects, rememberedRevisions: revisions,
+                     refreshID: sharingRefreshID)
+    }
+
+    private func loadProjectSharingMenu(for request: ProjectSharingRequest?) async {
+        guard let request, let host = linkedPhones, let router = settingsRouter,
+              let services = deviceServices?.projects, projectSharingRequest == request else { return }
+        do {
+            let lookup = try await router.projectSharingMenuLookup(profileID: request.snapshot.profileID,
+                projectServices: services, host: host, isCurrent: { projectSharingRequest == request })
+            guard !Task.isCancelled, projectSharingRequest == request else { return }
+            sharingResult = .init(request: request, lookup: lookup)
+        } catch {
+            guard !Task.isCancelled, projectSharingRequest == request else { return }
+            sharingResult = .init(request: request, lookup: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func projectSharingActions(_ project: NativeChatProjectReference) -> some View {
+        if linkedPhones != nil {
+            let request = projectSharingRequest
+            let result = sharingResult?.request == request ? sharingResult : nil
+            let state: NativeSettingsWorkspaceRouter.ProjectSharingMenuState =
+                if request == nil { .unavailable }
+                else if let result { result.lookup?.state(for: project.key) ?? .unavailable }
+                else { .checking }
+
+            SidebarProjectSharingMenu(state: state, busy: sharingActionInProgress, setSharing: { wantsSharing in
+                guard let request, let lookup = result?.lookup else { return }
+                applyProjectSharing(wantsSharing, for: project, request: request, lookup: lookup)
+            }, openSettings: {
+                settingsRouter?.requestSettingsTab(.account)
+                openWindow(id: FusionSettingsView.windowID)
+            })
+        }
+    }
+
+    private func applyProjectSharing(_ wantsSharing: Bool, for project: NativeChatProjectReference,
+                                     request: ProjectSharingRequest,
+                                     lookup: NativeSettingsWorkspaceRouter.ProjectSharingMenuLookup) {
+        let action: NativeSettingsWorkspaceRouter.ProjectSharingMenuState.Action = wantsSharing ? .share : .unshare
+        guard !sharingActionInProgress, lookup.state(for: project.key).action == action,
+              let host = linkedPhones, let router = settingsRouter, let services = deviceServices?.projects else { return }
+        let isCurrent: @MainActor () -> Bool = {
+            let order = chats.sidebarOrder.order
+            guard projectSharingRequest == request, order.removing[project.key] == nil,
+                  order.removed[project.key] == nil else { return false }
+            return workspace.selectedChatProject?.key == project.key || order.known[project.key] != nil ||
+                workspace.recentChats.contains { $0.project?.key == project.key }
+        }
+        guard isCurrent() else { return }
+        sharingActionInProgress = true
+        Task { @MainActor in
+            defer { sharingActionInProgress = false }
+            do {
+                if wantsSharing {
+                    guard let grantID = lookup.grantIDToShare(for: project.key) else { return }
+                    try await router.enableSidebarProjectShare(for: project, grantID: grantID,
+                        profileID: request.snapshot.profileID, projectServices: services, host: host, isCurrent: isCurrent)
+                } else {
+                    try await router.revokeFolderShares(for: project, profileID: request.snapshot.profileID,
+                                                         projectServices: services, host: host, isCurrent: isCurrent)
+                }
+            } catch {
+                if !workspace.isClosed, deviceServices?.profileID == request.snapshot.profileID,
+                   deviceServices?.projects === services {
+                    workspace.errorMessage = "Project sharing could not be changed. Review Linked Phones in Settings."
+                }
+            }
+            sharingRefreshID = UUID()
+        }
+    }
+
     private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool,
                             among siblings: [SidebarItem]) -> some View {
         return HStack(spacing: Spectrum.Space.xs) {
@@ -536,6 +677,7 @@ struct SidebarView: View {
                     .disabled(workspace.projects?.canChooseFolder != true || workspace.isSelectingChats)
             }
             Divider()
+            projectSharingActions(group.project)
             moveActions(.project(group.id), among: siblings)
             if chats.usesFolderStorage {
                 Button("Remove Project…", role: .destructive) { workspace.requestProjectRemoval(group.project) }
@@ -783,6 +925,7 @@ struct SidebarView: View {
     var body: some View {
         let _ = chats.generation
         let archivedSearchKey = workspace.archivedChatSearchKey
+        let sharingRequest = projectSharingRequest
         HStack(spacing: 0) {
             iconRail
             VStack(spacing: 0) {
@@ -821,6 +964,9 @@ struct SidebarView: View {
         .onChange(of: chats.generation) { _, _ in workspace.reconcileChatSelection() }
         .task(id: archivedSearchKey) {
             await workspace.searchArchivedChats(key: archivedSearchKey)
+        }
+        .task(id: sharingRequest) {
+            await loadProjectSharingMenu(for: sharingRequest)
         }
         .alert("Rename Chat", isPresented: $workspace.isRenamingChat,
                presenting: workspace.pendingChatRename) { intent in

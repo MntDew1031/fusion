@@ -163,9 +163,9 @@ import XCTest
     func testTailscaleGateNeedsAUtunTailscaleLocalAddressAndATailscaleRemote() {
         let gate = NativeRouteAdmission.gate(.init(path: .tailscale), network: lo)
         XCTAssertTrue(gate(nil))
-        XCTAssertTrue(gate(.init(local: "100.101.102.103", remote: "192.0.2.40")))
+        XCTAssertTrue(gate(.init(local: "100.101.102.103", remote: "100.64.0.40")))
         XCTAssertTrue(gate(.init(local: "100.101.102.103", remote: "fd7a:115c:a1e0::1")))
-        XCTAssertFalse(gate(.init(local: "10.168.50.7", remote: "192.0.2.40")), "The route leaves through another interface")
+        XCTAssertFalse(gate(.init(local: "10.168.50.7", remote: "100.64.0.40")), "The route leaves through another interface")
         XCTAssertFalse(gate(.init(local: "100.101.102.103", remote: "10.168.1.146")))
         XCTAssertFalse(gate(.init(local: "100.101.102.103", remote: "fd7a:115c:a1e1::1")))
         var down = lo
@@ -529,7 +529,7 @@ import XCTest
         warp.interfaces = { ["utun3": ["100.96.0.4", "fd01:5ca1:ab1e::4"], "en0": ["10.168.50.7"]] }
         let gate = NativeRouteAdmission.gate(.init(path: .tailscale), network: warp)
         XCTAssertFalse(gate(nil))
-        XCTAssertFalse(gate(.init(local: "100.96.0.4", remote: "192.0.2.40")))
+        XCTAssertFalse(gate(.init(local: "100.96.0.4", remote: "100.64.0.40")))
         XCTAssertEqual(NativeNetworkObservation.tailscaleAddresses(["utun4": ["100.101.102.103", "fd7a:115c:a1e0::7"],
                                                                     "utun3": ["100.96.0.4"]]), ["100.101.102.103"])
     }
