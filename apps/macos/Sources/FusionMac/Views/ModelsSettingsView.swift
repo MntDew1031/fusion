@@ -297,6 +297,7 @@ struct ModelsSettingsView: View {
     @State private var showsCatalog = false
     @State private var showsKeyDetails = false
     @State private var showsAdvancedModelLimits = false
+    @Environment(NativeSettingsReveal.self) private var reveal: NativeSettingsReveal?
     @State private var showsAdvancedRouting = false
     @State private var isWorking = false
     @State private var isSaving = false
@@ -475,6 +476,7 @@ struct ModelsSettingsView: View {
                 }
                 .disabled(isWorking)
                 .accessibilityIdentifier("models.connectionPreset")
+                .settingsAnchor(.provider)
                 #endif
                 if let endpoint = draft.kind.publicAPIEndpoint {
                     LabeledContent("API endpoint", value: endpoint)
@@ -505,6 +507,7 @@ struct ModelsSettingsView: View {
                     text: Binding(get: { draft.apiKey }, set: { draft.apiKey = $0; clearCatalog() }),
                     prompt: Text(keyPrompt))
                     .disabled(isWorking || draft.removeSavedKey)
+                    .settingsAnchor(.apiKey)
                 if connections.hasSavedKey(for: draft.kind, baseURL: draft.baseURL) {
                     Toggle("Remove saved API key", isOn: Binding(get: { draft.removeSavedKey }, set: { draft.removeSavedKey = $0; clearCatalog() }))
                         .disabled(isWorking)
@@ -568,11 +571,12 @@ struct ModelsSettingsView: View {
                 let labels = limitLabels
                 let modelContext = savedModelLimits?.contextLimit.map { "Set for this model: \($0.formatted()) tokens" }
                 TextField("Exact model ID", text: Binding(get: { draft.modelID }, set: { draft.updateModelID($0) }), prompt: Text("Enter an ID or choose a discovered model"))
+                    .settingsAnchor(.modelID)
                     .font(.system(.body, design: .monospaced))
                     .autocorrectionDisabled()
                     .disabled(isWorking)
 
-                DisclosureGroup("Advanced model limits", isExpanded: $showsAdvancedModelLimits) {
+                DisclosureGroup(isExpanded: $showsAdvancedModelLimits) {
                 HStack(spacing: 8) {
                     TextField("Context window (tokens)", text: $draft.contextLimitText, prompt: Text("Automatic"))
                         .font(.system(.body, design: .monospaced))
@@ -633,6 +637,8 @@ struct ModelsSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("models.replySource")
                 }
+                } label: {
+                    Text("Advanced model limits").settingsAnchor(.modelLimits)
                 }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
@@ -708,7 +714,7 @@ struct ModelsSettingsView: View {
                 }
             }
             Section("Advanced · Home networks") {
-              DisclosureGroup("Home network and away routing", isExpanded: $showsAdvancedRouting) {
+              DisclosureGroup(isExpanded: $showsAdvancedRouting) {
                 Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in
                     do { try connections.selectNetworkLocation(location) }
                     catch { status = error.localizedDescription; failed = true }
@@ -749,6 +755,8 @@ struct ModelsSettingsView: View {
                             .accessibilityLabel("Remove \(home.label)")
                     }
                 }
+              } label: {
+                  Text("Home network and away routing").settingsAnchor(.homeNetwork)
               }
             }
             if showsSubscriptionAccounts {
@@ -766,6 +774,10 @@ struct ModelsSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: reveal?.request, initial: true) { _, request in
+            if request?.setting == .modelLimits { showsAdvancedModelLimits = true }
+            if request?.setting == .homeNetwork { showsAdvancedRouting = true }
+        }
         .task {
             connections.refreshHomeNetworkStatus()
             await connections.load()
@@ -811,7 +823,7 @@ struct ModelsSettingsView: View {
 
     @ViewBuilder private var modelActions: some View {
         Button("Load Models", systemImage: "arrow.clockwise", action: loadModels)
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.fusionProminent)
             .disabled(isWorking || draft.baseURL.isEmpty || !canLoadProviderCatalog ||
                       connections.pendingCredentials.contains(draft.kind))
             .help("Test this endpoint and discover the model IDs it advertises.")

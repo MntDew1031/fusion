@@ -16,12 +16,16 @@ struct NativeUsageSettingsView: View {
                     .foregroundStyle(.secondary)
                 TextField("Monthly requests", text: $requestLimit)
                     .accessibilityIdentifier("usage.requestLimit")
+                    .settingsAnchor(.monthlyRequests)
                 TextField("Monthly input tokens (estimated when unavailable)", text: $inputLimit)
                     .accessibilityIdentifier("usage.inputLimit")
+                    .settingsAnchor(.monthlyTokens)
                 TextField("Daily requests", text: $dailyRequestLimit)
                     .accessibilityIdentifier("usage.dailyRequestLimit")
+                    .settingsAnchor(.dailyRequests)
                 TextField("Daily input tokens (estimated when unavailable)", text: $dailyInputLimit)
                     .accessibilityIdentifier("usage.dailyInputLimit")
+                    .settingsAnchor(.dailyTokens)
                 Button("Save limits") {
                     guard let policy else { return }
                     saving = true

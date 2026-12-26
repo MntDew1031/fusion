@@ -8,6 +8,7 @@ struct NativeComposerAttachmentPicker: View {
     let workspace: WorkspaceStore
     let paneID: UUID
     let canUseFileAssistance: Bool
+    let manageSkills: () -> Void
     @State private var showsPicker = false
     @State private var pickingFolder = false
     @State private var pickerGeneration: UInt64?
@@ -50,6 +51,8 @@ struct NativeComposerAttachmentPicker: View {
                 }
                 .disabled(disabled || loading)
             }
+            NativeSkillMenu(chat: chat, manage: manageSkills)
+                .disabled(disabled)
             if hasOpenProject {
                 Divider()
                 Section("Project") {
@@ -237,6 +240,7 @@ struct NativeComposerContextInspector: View {
             NativeComposerContextPreviewRow(preview: preview, compact: nil)
             LabeledContent("Prompt", value: preview.prompt.formatted())
             LabeledContent("Attachments", value: preview.attachments.formatted())
+            if preview.skills > 0 { LabeledContent("Skills", value: preview.skills.formatted()) }
             LabeledContent("History", value: preview.history?.formatted() ?? "Unavailable")
             if let bytes = preview.toolDefinitionBytes, let tokens = preview.toolsAndFraming {
                 LabeledContent("Tool definitions", value: "\(bytes.formatted()) bytes · \(tokens.formatted()) estimated tokens")

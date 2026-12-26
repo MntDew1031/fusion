@@ -39,7 +39,7 @@ struct NativeSetupGuideView: View {
             switch self {
             case .welcome: "Welcome to Fusion"
             case .models: "Connect a model"
-            case .project: "Open a project folder"
+            case .project: "Open a Project"
             case .sync: "Sync (optional)"
             }
         }
@@ -132,7 +132,7 @@ struct NativeSetupGuideView: View {
         case .models:
             Text("Enter your model server address, load its models, then choose one. Fusion will not send a chat until you ask it to.")
         case .project:
-            Text("Open a project folder to browse and edit files, use Git and run a terminal. You can do this later from the sidebar.")
+            Text("Open a Project to browse and edit files, use Git and run a terminal. You choose the folder it works in. You can do this later from the sidebar.")
         case .sync:
             Text("Connect to your own Cloud server if you want to sync chats and memory with the web app and your other devices. You can set it up later in Account settings.")
         }
@@ -241,7 +241,7 @@ struct NativeSetupGuideView: View {
                     .keyboardShortcut(.defaultAction)
             case .models:
                 Button("Save and return to chat", action: save)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(!canSave)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("setupGuide.model.save")

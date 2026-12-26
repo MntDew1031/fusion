@@ -10,11 +10,10 @@ struct NativeExtensionsSettingsView: View {
     @State private var message: String?
 
     private enum Editor: Identifiable {
-        case server(NativeMCPServer?), skill(NativeExtensionSkill?), runbook(NativeExtensionRunbook?)
+        case server(NativeMCPServer?), runbook(NativeExtensionRunbook?)
         var id: String {
             switch self {
             case .server(let value): "server:" + (value?.id.uuidString ?? "new")
-            case .skill(let value): "skill:" + (value?.id.uuidString ?? "new")
             case .runbook(let value): "runbook:" + (value?.id.uuidString ?? "new")
             }
         }
@@ -22,41 +21,20 @@ struct NativeExtensionsSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Skills, tools & workflows") {
-                Text("Local and API chats use these MCP tools and skills. Codex and Claude manage their own MCP servers and skills.")
+            Section("Tools & workflows") {
+                Text("Local and API chats use these MCP tools. Codex and Claude manage their own MCP servers.")
                     .foregroundStyle(.secondary)
                 if let project { Text("Current project: \(project.displayName)") }
                 else { Text("Open a project to enable extensions for it.").foregroundStyle(.secondary) }
                 if let message = message ?? store?.errorMessage { Text(message).foregroundStyle(.secondary) }
             }
-            Section("MCP servers") {
+            NativeSettingSection("MCP servers", .mcpServers) {
                 if let store {
                     ForEach(store.catalog.servers) { server in serverRow(server, store: store) }
                 }
                 Button("Add MCP server…") { editor = .server(nil) }.disabled(store?.isReady != true)
             }
-            Section("Skills") {
-                if let store {
-                    ForEach(store.catalog.skills) { skill in
-                        VStack(alignment: .leading) {
-                            Text(skill.name).font(.headline)
-                            Text(skill.description).foregroundStyle(.secondary)
-                            if let project {
-                                Toggle("Enable \(skill.name) for \(project.displayName)", isOn: Binding(
-                                    get: { skill.enabledProjectKeys.contains(project.key) },
-                                    set: { enabled in perform(skill.id) {
-                                        var changed = skill
-                                        changed.enabledProjectKeys = toggled(skill.enabledProjectKeys, key: project.key, enabled: enabled)
-                                        try await store.save(changed)
-                                    } }))
-                            }
-                            actions(name: skill.name, edit: { editor = .skill(skill) }, remove: { pendingDelete = .skill(skill) })
-                        }
-                    }
-                }
-                Button("Add skill…") { editor = .skill(nil) }.disabled(store?.isReady != true)
-            }
-            Section("Runbooks") {
+            NativeSettingSection("Runbooks", .runbooks) {
                 if let store {
                     ForEach(store.catalog.runbooks) { runbook in
                         VStack(alignment: .leading) {
@@ -150,11 +128,6 @@ struct NativeExtensionsSettingsView: View {
                 try await store.save(value, replacing: server, secret: secret)
                 editor = nil
             }, onCancel: { editor = nil })
-        case .skill(let skill):
-            NativeSkillEditor(skill: skill, project: project, existing: store.catalog.skills, onSave: { value in
-                try await store.save(value)
-                editor = nil
-            }, onCancel: { editor = nil })
         case .runbook(let runbook):
             NativeRunbookEditor(runbook: runbook, project: project, existing: store.catalog.runbooks, onSave: { value in
                 try await store.save(value)
@@ -227,7 +200,7 @@ struct NativeMCPServerEditor: View {
             HStack {
                 Button("Cancel", action: onCancel)
                 Spacer()
-                Button("Save server") { save() }.buttonStyle(.borderedProminent)
+                Button("Save server") { save() }.buttonStyle(.fusionProminent)
             }.disabled(saving)
         }.padding(20).frame(width: 510)
     }

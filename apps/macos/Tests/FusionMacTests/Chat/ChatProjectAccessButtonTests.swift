@@ -96,7 +96,7 @@ import XCTest
         let popover = ChatComposerAccessPopover(mode: .fullAccess, modesEnabled: true,
             projectName: "Synthetic project",
             onSelect: { _ in }) {
-            Button("Change Project Folder…") {}
+            Button("Change Project…") {}
             Button("Disconnect") {}
         }
         let host = NSHostingView(rootView: popover)

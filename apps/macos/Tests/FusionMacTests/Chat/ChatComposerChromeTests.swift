@@ -118,7 +118,7 @@ final class ChatComposerChromeTests: XCTestCase {
         XCTAssertFalse(control.contains("Open Project Folder…"))
         XCTAssertTrue(pane.contains("Button(\"Reconnect\")"))
         XCTAssertTrue(pane.contains("chat.reconnectProjectAccess"))
-        XCTAssertEqual(control.components(separatedBy: "Button(\"Change Project Folder…\"").count - 1, 1)
+        XCTAssertEqual(control.components(separatedBy: "Button(\"Change Project…\"").count - 1, 1)
         XCTAssertEqual(control.components(separatedBy: "Button(\"Disconnect\"").count - 1, 1)
         XCTAssertFalse(control.contains("ChatProjectAccessMenu("))
         let shared = try viewSource("ChatProjectAccessPresentation")

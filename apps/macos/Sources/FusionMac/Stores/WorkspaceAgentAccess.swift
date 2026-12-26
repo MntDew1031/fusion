@@ -320,6 +320,8 @@ final class NativeAgentWorkspaceAccessStore {
     private(set) var mutationStatus: String?
     @ObservationIgnored var acquireMutationLease: (@MainActor (ProjectSelectionContext, NativeAgentMutationReview) throws -> NativeAgentEditorMutationLease)?
     @ObservationIgnored var checkpointStore: NativeProjectCheckpointStore?
+    /// Where file changes keep their recovery records. Only tests use another folder.
+    @ObservationIgnored var recoveryLocation: NativeAgentRecoveryLocation = .applicationSupport
     @ObservationIgnored var mutationDidSettle: @MainActor (ProjectFileIdentity) -> Void = { _ in }
     @ObservationIgnored private var approvalContinuation: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var durableApprovalContinuation: CheckedContinuation<DurableReviewResult, Never>?
@@ -513,7 +515,7 @@ final class NativeAgentWorkspaceAccessStore {
               !isApplying, !isChoosing, !isPreparingProjectAccess else { return }
         do {
             let candidate = try NativeAgentWorkspaceHost(rootURL: source.url, allowsEditing: source.editing,
-                recoveryLocation: .applicationSupport)
+                recoveryLocation: recoveryLocation)
             guard candidate.rootIdentity == source.selection.rootIdentity else {
                 await candidate.revoke()
                 return
@@ -624,7 +626,7 @@ final class NativeAgentWorkspaceAccessStore {
             }
             do {
                 let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: capabilities.editing,
-                    recoveryLocation: .applicationSupport)
+                    recoveryLocation: self.recoveryLocation)
                 guard candidate.rootIdentity == selected.rootIdentity, self.epoch == expectedEpoch, isCurrent() else {
                     if self.epoch == expectedEpoch, isCurrent() {
                         self.errorMessage = "The project opened, but agent reading could not start. Use Agent Access to try again."
@@ -684,7 +686,7 @@ final class NativeAgentWorkspaceAccessStore {
                     }
                     guard self.epoch == choice, isCurrent() else { return }
                     let candidate = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: allowEditing || allowCommands,
-                        recoveryLocation: .applicationSupport)
+                        recoveryLocation: self.recoveryLocation)
                     guard candidate.rootIdentity == selected.rootIdentity, isCurrent() else {
                         await candidate.revoke()
                         self.errorMessage = "Select the currently open project folder."

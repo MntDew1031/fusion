@@ -77,6 +77,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         var pendingExtensionCall: NativeExtensionToolCall?
         var pendingExtensionTask: Task<Void, Never>?
         var extensionCallCount = 0
+        var skillLoadCount = 0
         var memoryCallCount = 0
         var memoryResultBytes = 0
         var browserCallCount = 0
@@ -824,20 +825,27 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         run.ownedTasks.append(task)
     }
 
+    private static func extensionActivity(_ call: NativeExtensionToolCall,
+                                          binding: NativeExtensionRunBinding) -> (path: String, isSkill: Bool)? {
+        if let name = binding.skillName(for: call) { return (name, true) }
+        return binding.tool(for: call).map { ("MCP · " + $0.serverName, false) }
+    }
+
     private func handleExtensionCall(_ envelope: NativeRuntimeOutputEnvelope, run: Run) {
         guard run.accepted, let binding = run.request.extensionBinding,
-              let call = envelope.extensionCall, let tool = binding.tool(for: call),
+              let call = envelope.extensionCall, let activity = Self.extensionActivity(call, binding: binding),
               run.pendingToolCall == nil, run.pendingBrowserCall == nil, run.pendingMemoryCall == nil,
-              run.pendingExtensionCall == nil, run.extensionCallCount < 8,
+              run.pendingExtensionCall == nil,
+              activity.isSkill ? run.skillLoadCount < NativeSkillLoadLimits.maximumLoads : run.extensionCallCount < 8,
               run.seenToolCallIDs.insert(call.callID).inserted else {
             finish(run, error: .unsafeCapabilities)
             return
         }
-        run.extensionCallCount += 1
+        if activity.isSkill { run.skillLoadCount += 1 } else { run.extensionCallCount += 1 }
         guard generationProgress(run) else { return }
         run.pendingExtensionCall = call
         run.pendingReplyToolBoundary = true
-        yield(.toolActivity(toolName: tool.toolName, path: "MCP · " + tool.serverName), run: run)
+        yield(.toolActivity(toolName: call.toolName, path: activity.path), run: run)
         let prior = run.historyDelivery
         let task = Task { [weak self] in
             do { try await prior?.value } catch {
@@ -856,11 +864,14 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
     private func completeExtensionCall(run: Run, call: NativeExtensionToolCall, result: NativeWorkspaceToolResult) {
         guard active === run, !run.terminal, !run.cancellation.isCancelled, run.pendingExtensionCall == call else { return }
         do {
-            let safe = result.output.utf8.count <= 16_384 && !result.output.contains("\0")
+            let isSkillResult = run.request.extensionBinding?.skillName(for: call) != nil
+            let fits = isSkillResult ? NativeSkillLoadLimits.fits(result.output)
+                : result.output.utf8.count <= 16_384 && !result.output.contains("\0")
+            let safe = fits
                 ? result : .init(success: false, output: "Extension tool unavailable.")
             let payload = try NativeRuntimeWireCodec.extensionToolResult(
                 requestID: run.request.requestID, call: call, result: safe)
-            let frame = try prepareAuthenticatedFrame(payload, run: run)
+            let frame = try prepareAuthenticatedFrame(payload, run: run, isSkillResult: isSkillResult)
             try writeAuthenticatedFrame(frame, run: run)
             if let binding = run.request.extensionBinding {
                 let delivery = Task { try await binding.recordDelivery(call.callID) }
@@ -1360,7 +1371,8 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         publicationGrantID: String? = nil,
         browserPermit: NativeBrowserPublicationPermit? = nil,
         allowExpandedFrame: Bool = false,
-        allowExpandedWorkspaceContinuation: Bool = false
+        allowExpandedWorkspaceContinuation: Bool = false,
+        isSkillResult: Bool = false
     ) throws -> AuthenticatedFrame {
         guard let sessionKey = run.sessionKey, let sessionID = run.sessionID else {
             throw NativeRuntimeError.authenticationFailed
@@ -1372,7 +1384,10 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             sessionID: sessionID,
             sequence: sequence
         )
-        let generalLimit = browserPermit == nil ? NativeRuntimeProtocolV3.maximumGeneralRequestFrameBytes : NativeRuntimeProtocolV3.maximumGeneralResponseFrameBytes
+        // The runtime accepts a result for an admitted skill up to its
+        // response-frame limit. The generate and MCP request limits stay smaller.
+        let generalLimit = browserPermit != nil || isSkillResult
+            ? NativeRuntimeProtocolV3.maximumGeneralResponseFrameBytes : NativeRuntimeProtocolV3.maximumGeneralRequestFrameBytes
         guard (browserPermit == nil && (allowExpandedFrame || allowExpandedWorkspaceContinuation))
             || frame.count <= generalLimit + 1 else { throw NativeRuntimeError.frameTooLarge }
         // This synchronous authorization is the publication linearization

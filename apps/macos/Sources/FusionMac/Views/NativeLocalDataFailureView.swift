@@ -35,7 +35,7 @@ struct NativeLocalDataFailureView: View {
 
     @ViewBuilder private var actionButtons: some View {
         Button("Try Again", action: retry)
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.fusionProminent)
             .keyboardShortcut(.defaultAction)
             .accessibilityHint("Retries opening local Fusion data")
     }

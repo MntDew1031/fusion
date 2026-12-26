@@ -485,7 +485,7 @@ struct NativeMemoryVaultView: View {
                 Button("Allow editing", action: chooseVault)
                     .help("Choose the saved folder again to allow editing")
                     .accessibilityIdentifier("fusion.memory.vault.allowEditing")
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if vault == nil {
                 ContentUnavailableView("No writable vault chosen",
@@ -495,7 +495,7 @@ struct NativeMemoryVaultView: View {
                 Button("Choose vault…", action: chooseVault)
                     .help("Choose a Memory vault folder")
                     .accessibilityIdentifier("fusion.memory.vault.chooseEmpty")
-                    .buttonStyle(.borderedProminent).padding(.bottom, 24)
+                    .buttonStyle(.fusionProminent).padding(.bottom, 24)
             } else {
                 HSplitView {
                     explorer.frame(minWidth: 220, idealWidth: 280, maxWidth: 420)
@@ -1104,7 +1104,7 @@ struct NativeMemoryVaultView: View {
                         Button("History") { openHistory(selectedPath, deleted: false) }.disabled(isWorking || isDirty)
                     }
                     Button("Reload") { reloadSelected() }.disabled(isWorking)
-                    Button("Save") { save() }.buttonStyle(.borderedProminent)
+                    Button("Save") { save() }.buttonStyle(.fusionProminent)
                         .disabled(!isDirty || isWorking)
                         .keyboardShortcut("s", modifiers: .command)
                 }.padding(12)

@@ -14,9 +14,13 @@ struct NativePhoneRunRequest {
     let threadID: UUID?
     let legacyThreadID: UUID?
     let modelID: String?
+    /// The device chose `threadID` from the library list. Without that chat, nothing starts.
+    let namesChat: Bool
 
     init(id: String, chatID: String, projectID: String, mode: NativeDeviceLinkMode,
-         prompt: String, threadID: UUID?, legacyThreadID: UUID? = nil, linkID: String = "", modelID: String? = nil) {
+         prompt: String, threadID: UUID?, legacyThreadID: UUID? = nil, linkID: String = "", modelID: String? = nil,
+         namesChat: Bool = false) {
+        self.namesChat = namesChat
         self.id = id
         self.chatID = chatID
         self.linkID = linkID
@@ -58,6 +62,25 @@ final class NativeDeviceLinkHost {
         let id: String
         let name: String
         let isAllowed: Bool
+        let isEligible: Bool
+
+        init(id: String, name: String, isAllowed: Bool, isEligible: Bool = true) {
+            self.id = id
+            self.name = name
+            self.isAllowed = isAllowed
+            self.isEligible = isEligible
+        }
+    }
+
+    private static let maximumSharedProjects = 48
+
+    struct ProjectSharingSnapshot: Equatable {
+        let profileID: LocalProfileID
+        let savedIDs: Set<String>
+        let canAddProject: Bool
+        fileprivate let bindingID: UUID
+        fileprivate let credential: NativeCredentialKey?
+        fileprivate let account: NativeAccountKey?
     }
     struct PairingPresentation: Identifiable, Equatable {
         let id: String
@@ -84,6 +107,10 @@ final class NativeDeviceLinkHost {
             case .permissionRequired: "Linking needs your permission. Try again to approve linked phones in your browser."
             }
         }
+    }
+
+    enum PeerPresence: Equatable {
+        case unknown, offline, online
     }
 
     enum PairingState: Equatable {
@@ -128,6 +155,19 @@ final class NativeDeviceLinkHost {
             self.models = accepted
             self.defaultModelID = defaultModelID.flatMap { ids.contains($0) ? $0 : nil }
         }
+    }
+
+    /// Reads the chats and folders for the library list of linked devices.
+    struct Library {
+        /// False until this Mac may show its chat titles on linked devices.
+        let isReady: @MainActor () -> Bool
+        /// Resolves only the given shared folders. Nil when the chats cannot be read now.
+        let load: @MainActor (Set<String>) async -> NativeLinkedLibraryCatalog.Sources?
+        /// Whether a person has seen on this Mac that linked devices show chats.
+        var wasExplained: @MainActor () -> Bool = { true }
+        var explain: @MainActor () -> Void = {}
+
+        static let none = Self(isReady: { false }, load: { _ in nil })
     }
 
     typealias StartRun = @MainActor (NativePhoneRunRequest, @escaping @MainActor () -> Bool) async throws -> NativePhoneRunHandle
@@ -183,6 +223,14 @@ final class NativeDeviceLinkHost {
 
         var outboxHasCapacity: Bool {
             outbox.count < 64 && outbox.reduce(0, { $0 + $1.utf8.count }) < 400_000
+        }
+        /// Reply text leaves places free. A start, an approval and an error still fit behind it.
+        func hasRoom(for body: NativeDeviceLinkBody) -> Bool {
+            switch body {
+            case .reply: outbox.count < 48 && outboxHasCapacity
+            case .started, .finished, .approval, .approvalResult, .error: outbox.count < 256
+            default: outboxHasCapacity
+            }
         }
 
         init(material: NativeDeviceLinkMaterial, session: UUID, date: Date, lastSeen: Date? = nil,
@@ -317,9 +365,12 @@ final class NativeDeviceLinkHost {
         let mode: NativeDeviceLinkMode
         var handle: NativePhoneRunHandle?
         var task: Task<Void, Never>?
-        var replyTask: Task<Void, Never>?
         var approvalTasks: [UUID: Task<Void, Never>] = [:]
+        /// Text that is not sealed yet. It leaves here only once the outbox has it.
         var pendingReply = ""
+        /// Set when the run ended. These follow its last text.
+        var closing: [NativeDeviceLinkBody]?
+        var lastTurn = 0
 
         init(key: RunKey, project: String, chatID: String, mode: NativeDeviceLinkMode) {
             self.key = key
@@ -330,6 +381,7 @@ final class NativeDeviceLinkHost {
 
         var linkID: String { key.linkID }
         var id: String { key.id }
+        var wasStopped: Bool { closing?.contains(.finished(runId: id, reason: .stopped)) == true }
     }
     private enum HostError: Error { case unavailable, wrongScope, counterExhausted, queueFull, attachmentMoved }
 
@@ -343,9 +395,15 @@ final class NativeDeviceLinkHost {
     }
     private(set) var ceiling = NativeDeviceLinkMode.askForApproval
     private(set) var availableProjects: [ProjectChoice] = []
+    private(set) var unavailableSharedProjects: [ProjectChoice] = []
+    private(set) var presentedProjectSharing: ProjectSharingSnapshot?
     private(set) var phones: [Phone] = []
     private(set) var pairingState = PairingState.idle
     private(set) var relinkNotice: String?
+    /// Stays until it is closed, also after it was seen. It does not come back after a restart.
+    private(set) var showsLibraryNote = false
+    /// The pairing attempts whose sheet showed what the new device will see.
+    @ObservationIgnored private var explainedOffers: Set<String> = []
     @ObservationIgnored private var relinkNoticeTask: Task<Void, Never>?
     var pairing: PairingPresentation? {
         switch pairingState {
@@ -381,6 +439,11 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var listenerID = UUID()
     @ObservationIgnored private var connected = false
     @ObservationIgnored private var verifiedLinks: Set<String> = []
+    private var peerPresenceByLink: [String: PeerPresence] = [:]
+    /// Links whose device was reported away. Unlike the presence above, this outlives this Mac's own
+    /// stream, which the server ends every minute.
+    @ObservationIgnored private var awayLinks: Set<String> = []
+    @ObservationIgnored private var awayTimeout: Task<Void, Never>?
     @ObservationIgnored private var attachingLinks: [String: UUID] = [:]
     @ObservationIgnored private var receiveFailures: [String: NativeDeviceLinkReceiveFailures] = [:]
     @ObservationIgnored private var streamID = UUID()
@@ -394,16 +457,40 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var timedOutPairingID: String?
     @ObservationIgnored private var pairingDigests: [Data] = []
     @ObservationIgnored private var projectNames: [String: String] = [:]
+    @ObservationIgnored private var unavailableProjectNames: [String: String] = [:]
+    /// Every folder that is still remembered. Nil when the last read failed.
+    @ObservationIgnored private var rememberedProjectIDs: Set<String>?
+    /// Projects of the runs since the app started. A saved queue does not name them.
+    @ObservationIgnored private var runProjects: [RunKey: String] = [:]
+    @ObservationIgnored private var projectSharingBindingID = UUID()
+    @ObservationIgnored private var projectSharingBoundCredential: NativeCredentialKey?
     @ObservationIgnored private var projectsRequest = UUID()
     @ObservationIgnored private var projectRefresh: Task<Void, Never>?
     @ObservationIgnored private var loadProjects: (@MainActor () async throws -> [ProjectChoice])?
     @ObservationIgnored private var loadModels: (@MainActor () -> ModelCatalog)?
     @ObservationIgnored private var startRun: StartRun?
+    @ObservationIgnored private var library = Library.none
+    /// Only links whose device asked for the library list. Any other device would not understand its messages.
+    @ObservationIgnored private var libraryFeeds: [String: NativeLinkedLibraryFeed] = [:]
+    @ObservationIgnored private var changedLibraryFeeds: Set<String> = []
+    @ObservationIgnored private var libraryTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var stoppedDeliveryTimeout: Task<Void, Never>?
     @ObservationIgnored var endChatAccess: (@MainActor (NativePhoneChatAccessEnd) -> Void)?
     @ObservationIgnored var relayFactory: (@MainActor (NativeHostedSession) -> (any NativeDeviceLinkRelaying)?)?
     @ObservationIgnored private var runs: [RunKey: Run] = [:]
     @ObservationIgnored private var sendTasks: [String: Task<Void, Never>] = [:]
+    /// Ended runs whose last text still waits for room in the outbox.
+    @ObservationIgnored private var finishingRuns: [Run] = []
+    @ObservationIgnored private var replyTimers: [String: Task<Void, Never>] = [:]
+    /// Links whose wait is over. Their next piece is sealed as soon as the previous frame left.
+    @ObservationIgnored private var replyIsDue: Set<String> = []
+    @ObservationIgnored private var replyTurn = 0
+    /// Doubles when the relay is over its limit. Other Macs of the account share that limit.
+    @ObservationIgnored private var replySlowdown = 1
+    @ObservationIgnored private var replySlowdownChanged: Int64 = 0
+    @ObservationIgnored private var traffic: [String: NativeDeviceLinkTraffic] = [:]
+    /// The waits after a refusal. A short message ends the wait of its link.
+    @ObservationIgnored private var refusalWaits: [String: Task<Void, any Error>] = [:]
     @ObservationIgnored private var revocationTask: Task<Void, Never>?
     @ObservationIgnored private var enableRequest = UUID()
 
@@ -425,14 +512,28 @@ final class NativeDeviceLinkHost {
     func bind(connection: NativeConnectionStore, profileID: LocalProfileID?,
               projects: @escaping @MainActor () async throws -> [ProjectChoice],
               models: @escaping @MainActor () -> ModelCatalog = { .empty },
+              library: Library = .none,
               start: @escaping StartRun) {
+        self.library = library
+        let credential = connection.connected?.credentialKey
+        if self.profileID != profileID || self.connection !== connection || projectSharingBoundCredential != credential {
+            projectSharingBindingID = UUID()
+            projectSharingBoundCredential = credential
+        }
         if self.profileID != profileID {
             suspendConnection()
+            endLibraryFeeds()
             self.profileID = profileID
             enableRequest = UUID()
             isEnabling = false
             projectNames = [:]
+            unavailableProjectNames = [:]
+            rememberedProjectIDs = nil
+            showsLibraryNote = false
+            explainedOffers = []
             availableProjects = []
+            unavailableSharedProjects = []
+            presentedProjectSharing = nil
         }
         self.connection = connection
         loadProjects = projects
@@ -512,20 +613,25 @@ final class NativeDeviceLinkHost {
         let request = UUID()
         projectsRequest = request
         let refresh = Task { [weak self] in
-            let choices = (try? await loadProjects()) ?? []
+            let loaded = try? await loadProjects()
+            let choices = loaded ?? []
             guard let self, !Task.isCancelled, self.projectsRequest == request else { return }
             self.projectRefresh = nil
-            let previouslyAvailable = Set(self.projectNames.keys)
-            self.projectNames = Dictionary(choices.map { ($0.id, $0.name) },
+            self.rememberedProjectIDs = loaded.map { Set($0.map(\.id)) }
+            let previousNames = self.projectNames
+            self.projectNames = Dictionary(choices.filter(\.isEligible).map { ($0.id, $0.name) },
                                            uniquingKeysWith: { first, _ in first })
+            self.unavailableProjectNames = Dictionary(choices.filter { !$0.isEligible }.map { ($0.id, $0.name) },
+                                                      uniquingKeysWith: { first, _ in first })
             self.refreshPresentation()
-            for id in previouslyAvailable where self.projectNames[id] == nil {
+            for id in previousNames.keys where self.projectNames[id] == nil {
                 self.endChatAccess?(.project(id))
             }
             // Pending admissions classify their own failed refresh without ever starting.
             for run in self.runs.values where run.handle != nil && !self.mayUse(project: run.project, mode: run.mode) {
                 self.complete(run, reason: .stopped, cancel: true)
             }
+            if previousNames != self.projectNames { self.libraryMayHaveChanged() }
         }
         projectRefresh = refresh
         await refresh.value
@@ -553,6 +659,7 @@ final class NativeDeviceLinkHost {
             cancelPairing()
             try? change { $0.enabled = false }
             isEnabled = false
+            endLibraryFeeds()
             suspendConnection(deliveringStoppedRuns: true)
             return
         }
@@ -593,15 +700,26 @@ final class NativeDeviceLinkHost {
     // The reference endpoint tests inject an already-authorized loopback session
     // and an in-memory vault. The app always goes through setEnabled.
     func useFixture(relay: any NativeDeviceLinkRelaying,
+                    sharingOwner: LocalProfileID? = nil,
                     projects: @escaping @MainActor () async throws -> [ProjectChoice],
                     models: @escaping @MainActor () -> ModelCatalog = { .empty },
+                    library: Library = .none,
                     start: @escaping StartRun) throws {
+        self.library = library
         isFixture = true
         try loadState()
+        if let sharingOwner {
+            guard state?.owner == nil || state?.owner == sharingOwner else { throw HostError.wrongScope }
+            profileID = sharingOwner
+            projectSharingBindingID = UUID()
+        }
         loadProjects = projects
         loadModels = models
         startRun = start
-        try change { $0.enabled = true }
+        try change {
+            $0.enabled = true
+            if let sharingOwner { $0.owner = sharingOwner }
+        }
         connect(relay)
     }
 
@@ -616,14 +734,58 @@ final class NativeDeviceLinkHost {
 
     func setProjectAllowed(_ id: String, allowed: Bool) {
         guard projectNames[id] != nil else { return }
-        try? change {
-            if allowed, $0.projects.count < 48 { $0.projects.insert(id) }
-            if !allowed { $0.projects.remove(id) }
+        // Shares of folders that are no longer remembered go with the next change.
+        let forgotten = rememberedProjectIDs.map { (state?.projects ?? []).subtracting($0) } ?? []
+        if allowed {
+            try? change {
+                $0.projects.subtract(forgotten)
+                if $0.projects.count < Self.maximumSharedProjects { $0.projects.insert(id) }
+            }
+            libraryMayHaveChanged()
+        } else {
+            _ = try? removeSavedProjectShares(forgotten.union([id]))
         }
-        if !allowed {
+    }
+
+    func projectSharingSnapshot() -> ProjectSharingSnapshot? {
+        guard let profileID, let state, state.owner == profileID, !secureStateLost else { return nil }
+        return .init(profileID: profileID, savedIDs: state.projects,
+                     canAddProject: state.projects.count < Self.maximumSharedProjects, bindingID: projectSharingBindingID,
+                     credential: connection?.connected?.credentialKey, account: presentedAccount)
+    }
+
+    @discardableResult
+    func revokeSavedProjectShares(_ ids: Set<String>, matching snapshot: ProjectSharingSnapshot) throws -> Set<String> {
+        guard projectSharingSnapshot() == snapshot else { throw HostError.wrongScope }
+        return try removeSavedProjectShares(ids)
+    }
+
+    private func removeSavedProjectShares(_ ids: Set<String>) throws -> Set<String> {
+        guard let state, !secureStateLost else { throw HostError.unavailable }
+        let removed = state.projects.intersection(ids)
+        guard !removed.isEmpty else { return [] }
+        var damaged: [String] = []
+        try change {
+            $0.projects.subtract(removed)
+            for (id, link) in $0.links {
+                if let outbox = outbox(of: link, id: id, without: removed) {
+                    $0.links[id]?.outbox = outbox
+                } else if link.quarantined != true {
+                    // Its text could still leave. The link stays, but sends nothing more.
+                    $0.links[id]?.quarantined = true
+                    $0.links[id]?.quarantineReason = .outboundFailure
+                    damaged.append(id)
+                }
+            }
+        }
+        damaged.forEach(pauseLink)
+        withdrawFromLibraryFeeds(removed)
+        for id in removed.sorted() {
+            dropUnsentReplies(project: id)
             for run in runs.values where run.project == id { complete(run, reason: .stopped, cancel: true) }
             endChatAccess?(.project(id))
         }
+        return removed
     }
 
     func renamePhone(_ id: String, name: String) {
@@ -934,7 +1096,7 @@ final class NativeDeviceLinkHost {
         state = newValue
     }
 
-    private func change(_ body: (inout State) throws -> Void) throws {
+    private func change(afterSave: () -> Void = {}, _ body: (inout State) throws -> Void) throws {
         guard var next = state, !secureStateLost else { throw HostError.unavailable }
         try body(&next)
         do { try store(next) }
@@ -954,6 +1116,7 @@ final class NativeDeviceLinkHost {
             statusMessage = "Secure storage could not be updated. Restart Fusion to reconnect."
             throw error
         }
+        afterSave()
         refreshPresentation()
     }
 
@@ -965,6 +1128,13 @@ final class NativeDeviceLinkHost {
         availableProjects = projectNames.map { ProjectChoice(
             id: $0.key, name: $0.value, isAllowed: state?.projects.contains($0.key) == true
         ) }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        let projectSharing = projectSharingSnapshot()
+        if presentedProjectSharing != projectSharing { presentedProjectSharing = projectSharing }
+        let savedProjectIDs = projectSharing?.savedIDs ?? []
+        unavailableSharedProjects = unavailableProjectNames.compactMap { id, name in
+            guard savedProjectIDs.contains(id), projectNames[id] == nil else { return nil }
+            return ProjectChoice(id: id, name: name, isAllowed: true, isEligible: false)
+        }.sorted { ($0.name, $0.id) < ($1.name, $1.id) }
         if isFixture {
             pendingUnlinkCount = (state?.revocations ?? []).filter { $0.attachForUnlink == true }.count
         } else if let account = presentedAccount, state?.owner == profileID {
@@ -1005,6 +1175,29 @@ final class NativeDeviceLinkHost {
                          linkedAt: link.date, lastSeenAt: link.lastSeen,
                          status: status, connectionStatus: connectionStatus)
         }
+        let showsNote = isEnabled && !phones.isEmpty && (showsLibraryNote || !library.wasExplained())
+        if showsLibraryNote != showsNote { showsLibraryNote = showsNote }
+    }
+
+    /// Nil while the shared folders are not read yet.
+    var sharedProjectNames: [String]? {
+        let shared = availableProjects.filter(\.isAllowed).map(\.name)
+        return rememberedProjectIDs == nil && state?.projects.isEmpty == false ? nil : shared
+    }
+
+    func libraryNoteWasSeen() {
+        guard showsLibraryNote else { return }
+        library.explain()
+    }
+
+    func dismissLibraryNote() {
+        libraryNoteWasSeen()
+        showsLibraryNote = false
+    }
+
+    func pairingTextWasSeen(offerID: String) {
+        guard activePairingOffer?.id == offerID else { return }
+        explainedOffers.insert(offerID)
     }
 
     func dismissRelinkNotice() {
@@ -1157,10 +1350,16 @@ final class NativeDeviceLinkHost {
         }
     }
 
+    func peerPresence(for linkID: String) -> PeerPresence {
+        peerPresenceByLink[linkID] ?? .unknown
+    }
+
     private func resetStream() {
         streamID = UUID()
         connected = false
         verifiedLinks.removeAll()
+        peerPresenceByLink.removeAll()
+        awayTimeout?.cancel()
         attachingLinks.removeAll()
         sendTasks.values.forEach { $0.cancel() }
         sendTasks.removeAll()
@@ -1168,7 +1367,7 @@ final class NativeDeviceLinkHost {
     }
 
     private func suspendConnection(deliveringStoppedRuns: Bool = false) {
-        let stoppedLinks = Set(runs.values.map(\.linkID))
+        let stoppedLinks = Set((runs.values + finishingRuns).map(\.linkID))
         for run in runs.values {
             if deliveringStoppedRuns {
                 run.pendingReply = ""
@@ -1181,6 +1380,7 @@ final class NativeDeviceLinkHost {
             }
             complete(run, reason: .stopped, cancel: true)
         }
+        endFinishingRuns()
         endChatAccess?(.all)
         runAdmissionNotice = nil
         projectsRequest = UUID()
@@ -1192,6 +1392,7 @@ final class NativeDeviceLinkHost {
         }
         listener?.cancel()
         listener = nil
+        peerPresenceByLink.removeAll()
 
         if deliveringStoppedRuns, stoppedDeliveryTimeout != nil { return }
         guard deliveringStoppedRuns, connected,
@@ -1228,6 +1429,12 @@ final class NativeDeviceLinkHost {
         switch event {
         case .ready:
             try await reconcile(relay, listener: listenerID, stream: stream)
+        case .presence(let linkID, let connected):
+            guard self.connected, verifiedLinks.contains(linkID), linkCanContinue(linkID) else { return }
+            peerPresenceByLink[linkID] = connected ? .online : .offline
+            if connected { peerReturned(linkID) } else { awayLinks.insert(linkID) }
+        case .presenceReset:
+            peerPresenceByLink.removeAll()
         case .claimed(let delivery, let linkID):
             if ceremony?.activeOfferID == linkID ||
                 state?.links[linkID].map({ !$0.confirmed && $0.session == relay.binding.sessionID && hasScope($0, over: relay) }) == true {
@@ -1311,8 +1518,16 @@ final class NativeDeviceLinkHost {
             if link.replacement?.cancelled == true || replacementWasCancelled(id) { retirePairingOffer(id) }
             else { resumePairProof(id: id, over: relay) }
         }
-        for run in runs.values where verifiedLinks.contains(run.linkID) && !run.pendingReply.isEmpty { flushReply(run) }
-        for id in verifiedLinks { publishComputerName(id); drain(id) }
+        expireUnreportedAbsences()
+        for id in verifiedLinks {
+            // Text that waited for the connection need not wait for its timer as well.
+            replyIsDue.insert(id)
+            sealWaitingEnds(id)
+            publishComputerName(id)
+            drain(id)
+            sendReplyPiece(id)
+            scheduleLibraryChange(id)
+        }
         retryRevocations()
         if ceremonyRequested { offer() }
     }
@@ -1349,7 +1564,7 @@ final class NativeDeviceLinkHost {
                       state?.links[id]?.canVerifyForReceive == true, Self.legacyAttachmentUnavailable(error) {
                 verifyLink(id)
             } else {
-                verifiedLinks.remove(id)
+                clearLinkVerification(id)
                 if Self.isTransient(error) { throw error }
                 if case .http(let status, _)? = error as? NativeDeviceLinkRelayError,
                    status == 401 || status == 403 { throw error }
@@ -1533,7 +1748,10 @@ final class NativeDeviceLinkHost {
                 throw HostError.wrongScope
             }
         }
-        try change { record in
+        try change(afterSave: {
+            // Record the pairing explanation before the newly confirmed phone can show the note.
+            if explainedOffers.remove(id) != nil, state?.links[id]?.localOwner == profileID { library.explain() }
+        }) { record in
             if let target = pending.replacement {
                 guard replacementIsCurrent(target, in: record), var newLink = record.links[id],
                       let old = record.links[target.id] else { throw HostError.wrongScope }
@@ -1564,7 +1782,8 @@ final class NativeDeviceLinkHost {
             if pending.replacement == nil { superseded = Self.collapseDuplicates(in: &record, preferring: id) }
         }
         for oldID in superseded {
-            verifiedLinks.remove(oldID)
+            clearLinkVerification(oldID)
+            endLibraryFeed(oldID)
             attachingLinks.removeValue(forKey: oldID)
             sendTasks[oldID]?.cancel()
             sendTasks[oldID] = nil
@@ -1680,7 +1899,7 @@ final class NativeDeviceLinkHost {
         let failed = receiveFailures[linkID]?.digests ?? []
         let skippedStart: String?
         switch frame.opened {
-        case .message(.start(let id, _, _, _, _, _)), .startExpired(let id):
+        case .message(.start(let id, _, _, _, _, _)), .message(.startInChat(let id, _, _, _, _, _, _)), .startExpired(let id):
             skippedStart = recovered ? id : nil
         default:
             skippedStart = nil
@@ -1706,6 +1925,7 @@ final class NativeDeviceLinkHost {
             state.links[linkID] = current
         }
         receiveFailures[linkID] = nil
+        traffic[linkID, default: .init()].recordShortMessage(at: receivedAt)
         if recovered {
             let interrupted = runs.values.filter { $0.linkID == linkID }
             if interrupted.isEmpty {
@@ -1759,8 +1979,11 @@ final class NativeDeviceLinkHost {
 
     private func dispatch(_ body: NativeDeviceLinkBody, linkID: String) async {
         guard connected, verifiedLinks.contains(linkID), linkCanContinue(linkID) else { return }
+        defer { deviceIsBack(linkID) }
         switch body {
         case .listProjects(let requestID):
+            // An older version of the device's app asks this way, and it knows none of the list messages.
+            if NativeDeviceLinkWire.isModelDiscoveryRequest(requestID) { endLibraryFeed(linkID) }
             let generation = listenerID
             let stream = streamID
             await refreshProjects()
@@ -1768,6 +1991,10 @@ final class NativeDeviceLinkHost {
                   verifiedLinks.contains(linkID), linkCanContinue(linkID) else { return }
             let projects = availableProjects.filter(\.isAllowed).prefix(48).map {
                 NativeDeviceLinkBody.Project(id: $0.id, name: $0.name)
+            }
+            if NativeDeviceLinkWire.isCatalogRequest(requestID) {
+                offerLibrary(requestID: requestID, projects: Array(projects), linkID: linkID)
+                return
             }
             let advertisesModels = NativeDeviceLinkWire.isModelDiscoveryRequest(requestID)
             enqueue(.projects(requestId: requestID, projects: projects, supportsModels: advertisesModels),
@@ -1780,8 +2007,14 @@ final class NativeDeviceLinkHost {
             guard modelID == nil || state?.links[linkID]?.supportsModels == true else { return }
             admit(runID: runID, chatID: chatID, project: projectID, mode: mode, prompt: prompt, linkID: linkID,
                   modelID: modelID)
+        case .startInChat(let runID, let chatID, let projectID, let threadID, let mode, let prompt, let modelID):
+            guard let thread = UUID(uuidString: threadID) else { return }
+            admit(runID: runID, chatID: chatID, project: projectID, mode: mode, prompt: prompt, linkID: linkID,
+                  modelID: modelID, namedThread: thread)
+        case .catalog(let message):
+            await answerLibrary(message, linkID: linkID)
         case .stop(let runID):
-            if let run = runs[.init(linkID: linkID, id: runID)] { complete(run, reason: .stopped, cancel: true) }
+            stopRun(runID, linkID: linkID)
         case .decision(let runID, let approvalID, let allow):
             if let id = UUID(uuidString: approvalID) {
                 _ = reserveDecision(key: .init(linkID: linkID, id: runID), approvalID: id, requested: allow, fromPhone: true)
@@ -1790,9 +2023,66 @@ final class NativeDeviceLinkHost {
         }
     }
 
+    private func stopRun(_ runID: String, linkID: String) {
+        let key = RunKey(linkID: linkID, id: runID)
+        if let run = runs[key] {
+            complete(run, reason: .stopped, cancel: true)
+            return
+        }
+        guard let link = state?.links[linkID], link.admittedRuns.contains(runID),
+              !finishingRuns.contains(where: { $0.key == key }),
+              link.sendCounter > UInt64(link.outbox.count) else { return }
+
+        let first = link.sendCounter - UInt64(link.outbox.count)
+        for (index, frame) in link.outbox.enumerated() {
+            var hasTerminal = false
+            // Inspect the saved body regardless of age. Returning nil leaves the sealed frame untouched.
+            do {
+                _ = try NativeDeviceLinkEnvelope.rewrite(frame, counter: first + UInt64(index),
+                                                         material: link.material) { body in
+                    switch body {
+                    case .finished(let id, _), .error(let id, _): hasTerminal = id == runID
+                    default: break
+                    }
+                    return nil
+                }
+            } catch {
+                // The writer still owns the queue. Do not add a terminal we cannot rule out duplicating.
+                return
+            }
+            if hasTerminal { return }
+        }
+        enqueue(.finished(runId: runID, reason: .stopped), linkID: linkID)
+    }
+
     private func verifyLink(_ id: String) {
         verifiedLinks.insert(id)
         publishComputerName(id)
+    }
+
+    private func peerReturned(_ linkID: String) {
+        guard awayLinks.remove(linkID) != nil, verifiedLinks.contains(linkID) else { return }
+        replyIsDue.insert(linkID)
+        sealWaitingEnds(linkID)
+        sendReplyPiece(linkID)
+        deviceIsBack(linkID)
+    }
+
+    /// The server reports every link right after the stream opens. One that no longer does so must
+    /// not hold a reply forever.
+    private func expireUnreportedAbsences() {
+        awayTimeout?.cancel()
+        awayLinks.formIntersection(state?.links.keys.map { $0 } ?? [])
+        guard !awayLinks.isEmpty else { return }
+        awayTimeout = Task { [weak self] in
+            guard let self, (try? await self.sleep(.seconds(20))) != nil, !Task.isCancelled, self.connected else { return }
+            for id in self.awayLinks where self.peerPresence(for: id) == .unknown { self.peerReturned(id) }
+        }
+    }
+
+    private func clearLinkVerification(_ id: String) {
+        verifiedLinks.remove(id)
+        peerPresenceByLink.removeValue(forKey: id)
     }
 
     private func publishComputerName(_ id: String) {
@@ -1802,12 +2092,14 @@ final class NativeDeviceLinkHost {
         enqueue(body, linkID: id)
     }
 
-    private func enqueue(_ body: NativeDeviceLinkBody, linkID: String, advertisesModels: Bool = false) {
-        guard let link = state?.links[linkID], link.confirmed, link.quarantined != true else { return }
+    /// False only when the outbox is full. The caller then still has the message and tries again.
+    @discardableResult
+    private func enqueue(_ body: NativeDeviceLinkBody, linkID: String, advertisesModels: Bool = false) -> Bool {
+        guard let link = state?.links[linkID], link.confirmed, link.quarantined != true else { return true }
         do {
             try change { state in
                 guard var link = state.links[linkID], link.sendCounter < .max else { throw HostError.counterExhausted }
-                guard link.outboxHasCapacity else { throw HostError.queueFull }
+                guard link.hasRoom(for: body) else { throw HostError.queueFull }
                 let wire = try NativeDeviceLinkEnvelope.seal(body, counter: link.sendCounter, timestamp: now(),
                                                               material: link.material)
                 link.sendCounter += 1
@@ -1818,12 +2110,70 @@ final class NativeDeviceLinkHost {
             }
         } catch HostError.queueFull {
             statusMessage = "Linked phone messages are waiting for space. Try again after the phone reconnects."
-            return
+            return false
         } catch {
             quarantine(linkID, reason: .outboundFailure)
-            return
+            return true
+        }
+        if case .reply = body {} else {
+            traffic[linkID, default: .init()].queuedShortMessage(at: now())
+            refusalWaits[linkID]?.cancel()
         }
         drain(linkID)
+        return true
+    }
+
+    /// Takes the text of unshared projects out of the messages that are already sealed. Messages leave one
+    /// at a time, so only the first can have been sent. The others keep their numbers, and with them
+    /// the order and the link. A run from before a restart can be of any project, so its text goes too.
+    /// Nil when a waiting message cannot be read: nobody knows then what it would tell.
+    private func outbox(of link: Link, id: String, without projects: Set<String>) -> [String]? {
+        guard link.outbox.count > 1 else { return link.outbox }
+        guard link.sendCounter > UInt64(link.outbox.count) else { return nil }
+        let first = link.sendCounter - UInt64(link.outbox.count)
+        var changedRuns: Set<String> = []
+        func isRemoved(_ run: String) -> Bool {
+            runProjects[.init(linkID: id, id: run)].map(projects.contains) ?? true
+        }
+        return try? link.outbox.enumerated().map { index, frame in
+            guard index > 0 else { return frame }
+            return try NativeDeviceLinkEnvelope.rewrite(frame, counter: first + UInt64(index),
+                                                                material: link.material) { body in
+                switch body {
+                case .reply(let run, _) where isRemoved(run):
+                    changedRuns.insert(run)
+                    return .reply(runId: run, text: " ")
+                case .approval(let run, let approval, _, let deadline) where isRemoved(run):
+                    return .approval(runId: run, approvalId: approval, summary: "No longer shared", deadline: deadline)
+                case .finished(let run, .complete) where changedRuns.contains(run):
+                    return .finished(runId: run, reason: .stopped)
+                case .catalogOffer(let request, let offered, let features):
+                    return .catalogOffer(requestId: request, projects: offered.filter { !projects.contains($0.id) },
+                                         features: features)
+                case .catalog(.page(let page)):
+                    return .catalog(.refused(requestID: page.requestID, .notReady))
+                case .catalog(.chatsPage(let request, _, _, _)):
+                    return .catalog(.refused(requestID: request, .notReady))
+                case .catalog(.changed(let change)):
+                    // An unknown epoch makes the device ask for the whole list.
+                    return .catalog(.changed(.init(epoch: UUID().uuidString.lowercased(), from: change.from,
+                                                   revision: change.revision)))
+                default: return nil
+                }
+            } ?? frame
+        }
+    }
+
+    /// Text that waits here has not left. The device is told that the reply was stopped.
+    private func dropUnsentReplies(project: String) {
+        for run in runs.values where run.project == project { run.pendingReply = "" }
+        for run in finishingRuns where run.project == project && !run.pendingReply.isEmpty {
+            run.pendingReply = ""
+            run.closing = run.closing?.map {
+                if case .finished(let id, _) = $0 { .finished(runId: id, reason: .stopped) } else { $0 }
+            }
+            sealEnd(run)
+        }
     }
 
     private func drain(_ id: String) {
@@ -1838,6 +2188,10 @@ final class NativeDeviceLinkHost {
                 if self.listenerID == generation, self.streamID == stream {
                     self.sendTasks[id] = nil
                     if self.stoppedDeliveryTimeout != nil, self.sendTasks.isEmpty { self.closeTransport() }
+                    else {
+                        self.sendReplyPiece(id)
+                        self.scheduleLibraryChange(id)
+                    }
                 }
             }
             var backoff = NativeDeviceLinkReconnectBackoff(unitRandom: self.unitRandom)
@@ -1848,8 +2202,13 @@ final class NativeDeviceLinkHost {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.verifiedLinks.contains(id), self.state?.links[id]?.outbox.first == wire else { return }
                     try self.change { $0.links[id]?.outbox.removeFirst() }
-                    if self.state?.links[id]?.outbox.isEmpty == true { self.publishComputerName(id) }
+                    self.sealWaitingEnds(id)
+                    if self.state?.links[id]?.outbox.isEmpty == true {
+                        self.traffic[id]?.queueIsEmpty()
+                        self.publishComputerName(id)
+                    }
                     backoff.reset()
+                    self.relayAcceptedFrame()
                 } catch {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.state?.links[id]?.outbox.first == wire else { return }
@@ -1862,10 +2221,29 @@ final class NativeDeviceLinkHost {
                         else { self.quarantine(id, reason: .outboundFailure) }
                         return
                     }
-                    do { try await self.sleep(backoff.nextDelay()) } catch { return }
+                    let delay: Duration
+                    if case .http(429, _) = error as? NativeDeviceLinkRelayError {
+                        // The text gives way to the account's other Macs in both cases.
+                        self.replySlowdown = min(self.replySlowdown * 2, 8)
+                        self.replySlowdownChanged = self.now()
+                        delay = self.traffic[id]?.shortMessageWaits(now: self.now()) == true
+                            ? NativeDeviceLinkTraffic.shortMessageRetry : self.replyInterval(id)
+                        await self.waitAfterRefusal(delay, linkID: id)
+                        continue
+                    }
+                    delay = backoff.nextDelay()
+                    do { try await self.sleep(delay) } catch { return }
                 }
             }
         }
+    }
+
+    /// Ends early when a short message joins the queue. The caller checks whether its own task goes on.
+    private func waitAfterRefusal(_ delay: Duration, linkID: String) async {
+        let wait = Task { try await self.sleep(delay) }
+        refusalWaits[linkID] = wait
+        await withTaskCancellationHandler { _ = await wait.result } onCancel: { wait.cancel() }
+        if refusalWaits[linkID] == wait { refusalWaits[linkID] = nil }
     }
 
     private static func isTransient(_ error: Error) -> Bool {
@@ -1895,7 +2273,7 @@ final class NativeDeviceLinkHost {
     }
 
     private func pauseLink(_ id: String) {
-        verifiedLinks.remove(id)
+        clearLinkVerification(id)
         sendTasks[id]?.cancel()
         sendTasks[id] = nil
         for run in runs.values where run.linkID == id { complete(run, reason: .stopped, cancel: true) }
@@ -1905,8 +2283,10 @@ final class NativeDeviceLinkHost {
 
     private func removeLink(_ id: String, notifyRelay: Bool) {
         guard let link = state?.links[id] else { return }
+        endLibraryFeed(id)
         receiveFailures[id] = nil
-        verifiedLinks.remove(id)
+        traffic[id] = nil
+        clearLinkVerification(id)
         sendTasks[id]?.cancel()
         sendTasks[id] = nil
         let digest = suppressionDigest(id)
@@ -2069,7 +2449,7 @@ private extension NativeDeviceLinkHost {
     }
 
     func admit(runID: String, chatID: String, project: String, mode: NativeDeviceLinkMode,
-               prompt: String, linkID: String, modelID: String?) {
+               prompt: String, linkID: String, modelID: String?, namedThread: UUID? = nil) {
         guard verifiedLinks.contains(linkID), linkCanContinue(linkID), let link = state?.links[linkID],
               !link.admittedRuns.contains(runID) else { return }
         guard isEnabled else { enqueue(.error(runId: runID, code: .deviceOff), linkID: linkID); return }
@@ -2093,14 +2473,16 @@ private extension NativeDeviceLinkHost {
         guard (try? change({ $0.links[linkID]?.admittedRuns.insert(runID) })) != nil else { return }
         // A colon cannot appear in a wire identifier, so this cannot collide with a legacy key.
         let mappingKey = project + ":" + chatID
-        let mappedThread = link.threads[mappingKey]
+        let previousThread = link.threads[mappingKey]
+        let mappedThread = namedThread ?? previousThread
         let request = NativePhoneRunRequest(id: runID, chatID: chatID, projectID: project, mode: mode,
                                             prompt: prompt, threadID: mappedThread,
                                             legacyThreadID: mappedThread == nil ? link.threads[chatID] : nil,
-                                            linkID: linkID, modelID: modelID)
+                                            linkID: linkID, modelID: modelID, namesChat: namedThread != nil)
         let key = RunKey(linkID: linkID, id: runID)
         let current = Run(key: key, project: project, chatID: chatID, mode: mode)
         runs[key] = current
+        runProjects[key] = project
         current.task = Task { [weak self, weak current] in
             guard let self, let current else { return }
             await self.refreshProjects()
@@ -2145,11 +2527,11 @@ private extension NativeDeviceLinkHost {
                 catch { handle.stop(); return }
                 do { try handle.begin() }
                 catch {
-                    if modelID != nil, self.state?.links[linkID]?.threads[mappingKey] == handle.threadID {
+                    if modelID != nil || namedThread != nil, self.state?.links[linkID]?.threads[mappingKey] == handle.threadID {
                         // An explicit route can disappear during the final admission check.
                         // Keep the previous chat binding if the prepared handle never starts.
                         try? self.change { state in
-                            state.links[linkID]?.threads[mappingKey] = mappedThread
+                            state.links[linkID]?.threads[mappingKey] = previousThread
                             if link.threads[chatID] == handle.threadID {
                                 state.links[linkID]?.threads[chatID] = handle.threadID
                             }
@@ -2159,6 +2541,7 @@ private extension NativeDeviceLinkHost {
                     throw error
                 }
                 current.handle = handle
+                if let namedThread { self.forgetOtherChatIDs(of: namedThread, keeping: mappingKey, linkID: linkID) }
                 self.runAdmissionNotice = nil
                 self.visibleRuns.append(.init(id: runID, phoneName: self.state?.links[linkID]?.name ?? "Phone",
                                               threadID: handle.threadID, modelName: handle.modelName))
@@ -2169,7 +2552,9 @@ private extension NativeDeviceLinkHost {
                 }
                 self.complete(current, reason: valid() ? .failed : .stopped, cancel: true)
             } catch let failure as NativePhoneRunAdmissionError {
-                self.rejectRun(current, failure: failure)
+                // Only a device that named a chat knows this code.
+                let isKnown = failure.reason != .chatUnavailable || namedThread != nil
+                self.rejectRun(current, failure: isKnown ? failure : .init(.projectUnavailable, localNotice: failure.localNotice))
             } catch {
                 self.rejectRun(current, failure: .init(.deviceOff))
             }
@@ -2182,6 +2567,7 @@ private extension NativeDeviceLinkHost {
         current.task = nil
         if let notice = failure.localNotice { runAdmissionNotice = notice }
         enqueueRunError(runID: current.id, code: failure.reason, linkID: current.linkID)
+        scheduleLibraryChange(current.linkID)
     }
 
     private func enqueueRunError(runID: String, code: NativeDeviceLinkBody.ErrorCode, linkID: String) {
@@ -2200,14 +2586,7 @@ private extension NativeDeviceLinkHost {
                 complete(current, reason: .failed, cancel: true)
                 return
             }
-            if current.replyTask == nil {
-                current.replyTask = Task { [weak self, weak current] in
-                    guard let self else { return }
-                    do { try await self.sleep(.milliseconds(1600)) } catch { return }
-                    guard let current, self.runs[current.key] === current else { return }
-                    self.flushReply(current)
-                }
-            }
+            waitForReplyTurn(current.linkID)
         case .approval(let nativeID, let summary):
             guard state?.approvals.contains(where: {
                 $0.nativeID == nativeID && $0.linkID == current.linkID && $0.runID == current.id
@@ -2262,33 +2641,124 @@ private extension NativeDeviceLinkHost {
         current.task = nil
         current.approvalTasks.values.forEach { $0.cancel() }
         current.approvalTasks.removeAll()
-        flushReply(current)
+        var closing: [NativeDeviceLinkBody] = []
         let pending = state?.approvals.filter { $0.linkID == current.linkID && $0.runID == current.id } ?? []
         if !pending.isEmpty {
             try? change { $0.approvals.removeAll(where: { pending.contains($0) }) }
-            for item in pending {
-                enqueue(.approvalResult(runId: current.id, approvalId: item.id.uuidString.lowercased(), allow: false),
-                        linkID: current.linkID)
+            closing = pending.map {
+                .approvalResult(runId: current.id, approvalId: $0.id.uuidString.lowercased(), allow: false)
             }
         }
-        enqueue(.finished(runId: current.id, reason: reason), linkID: current.linkID)
+        closing.append(.finished(runId: current.id, reason: reason))
+        current.closing = closing
+        finishingRuns.append(current)
+        sealEnd(current)
+        if current.closing?.isEmpty == false { waitForReplyTurn(current.linkID) }
     }
 
-    private func flushReply(_ current: Run) {
-        current.replyTask?.cancel()
-        current.replyTask = nil
-        var chunk = ""
-        let pendingReply = current.pendingReply
-        current.pendingReply = ""
-        for scalar in pendingReply.unicodeScalars where Self.allowedText(scalar) {
-            let next = String(scalar)
-            if chunk.utf8.count + next.utf8.count > 4096 {
-                enqueue(.reply(runId: current.id, text: chunk), linkID: current.linkID)
-                chunk = ""
-            }
-            chunk += next
+    /// The last piece and the end of a reply do not wait for the interval. Longer text takes its turns first.
+    private func sealEnd(_ run: Run) {
+        // A device ignores messages older than two minutes. Text for one that is away stays here.
+        guard run.closing != nil, !awayLinks.contains(run.linkID) else { return }
+        let (piece, rest) = Self.nextPiece(run.pendingReply)
+        guard rest.isEmpty else { return }
+        guard piece.isEmpty || enqueue(.reply(runId: run.id, text: piece), linkID: run.linkID) else { return }
+        run.pendingReply = ""
+        while let next = run.closing?.first {
+            guard enqueue(next, linkID: run.linkID) else { return }
+            run.closing?.removeFirst()
         }
-        if !chunk.isEmpty { enqueue(.reply(runId: current.id, text: chunk), linkID: current.linkID) }
+        finishingRuns.removeAll { $0 === run }
+        scheduleLibraryChange(run.linkID)
+    }
+
+    /// An end that found no room is tried again after a frame left, and after a reconnect.
+    private func sealWaitingEnds(_ linkID: String) {
+        for run in finishingRuns where run.linkID == linkID { sealEnd(run) }
+    }
+
+    private func replyInterval(_ linkID: String) -> Duration {
+        let all = runs.values.filter { $0.handle != nil } + finishingRuns
+        let normal = Self.replyInterval(chatsOnLink: all.filter { $0.linkID == linkID }.count, allChats: all.count)
+        return replySlowdown == 1 ? normal : max(normal, min(normal * replySlowdown, .seconds(10)))
+    }
+
+    private func relayAcceptedFrame() {
+        guard replySlowdown > 1, now() - replySlowdownChanged >= 60_000 else { return }
+        replySlowdown /= 2
+        replySlowdownChanged = now()
+    }
+
+    private func waitingReplies(_ linkID: String) -> [Run] {
+        (finishingRuns + runs.values.filter { !$0.pendingReply.isEmpty }).filter { $0.linkID == linkID }
+    }
+
+    /// The chats of a link share its interval, so the link sends one piece at a time.
+    private func waitForReplyTurn(_ linkID: String) {
+        guard replyTimers[linkID] == nil, !replyIsDue.contains(linkID) else { return }
+        let wait = max(replyInterval(linkID) / max(1, waitingReplies(linkID).count),
+                       traffic[linkID]?.replyPause(now: now()) ?? .zero)
+        replyTimers[linkID] = Task { [weak self] in
+            guard let self else { return }
+            let slept: Void? = try? await self.sleep(wait)
+            self.replyTimers[linkID] = nil
+            guard slept != nil else { return }
+            self.replyIsDue.insert(linkID)
+            self.sendReplyPiece(linkID)
+        }
+    }
+
+    /// Seals the next piece only when no sealed frame is left on this link. An approval or a stop
+    /// therefore waits for at most the one frame that is already leaving.
+    private func sendReplyPiece(_ linkID: String) {
+        guard replyIsDue.contains(linkID) else { return }
+        guard let link = state?.links[linkID] else {
+            replyIsDue.remove(linkID)
+            finishingRuns.removeAll { $0.linkID == linkID }
+            return
+        }
+        // A stopped chat ends first. The others take turns.
+        guard let run = waitingReplies(linkID).min(by: {
+            ($0.wasStopped ? 0 : 1, $0.lastTurn) < ($1.wasStopped ? 0 : 1, $1.lastTurn)
+        }) else { replyIsDue.remove(linkID); return }
+        guard connected, verifiedLinks.contains(linkID), !awayLinks.contains(linkID),
+              sendTasks[linkID] == nil, link.outbox.isEmpty else { return }
+        replyIsDue.remove(linkID)
+        replyTurn += 1
+        run.lastTurn = replyTurn
+        let (piece, rest) = Self.nextPiece(run.pendingReply)
+        if piece.isEmpty || enqueue(.reply(runId: run.id, text: piece), linkID: linkID) { run.pendingReply = rest }
+        if rest.isEmpty { sealEnd(run) }
+        if !waitingReplies(linkID).isEmpty { waitForReplyTurn(linkID) }
+    }
+
+    /// The connection is closing. What did not fit cannot leave any more, so the phone is told that
+    /// the reply is incomplete.
+    private func endFinishingRuns() {
+        let ending = finishingRuns
+        finishingRuns.removeAll()
+        for run in ending {
+            for body in run.closing ?? [] {
+                if case .finished(let id, let reason) = body, !run.pendingReply.isEmpty, reason == .complete {
+                    enqueue(.finished(runId: id, reason: .failed), linkID: run.linkID)
+                } else { enqueue(body, linkID: run.linkID) }
+            }
+        }
+    }
+
+    private static func nextPiece(_ text: String) -> (piece: String, rest: String) {
+        let scalars = text.unicodeScalars
+        var piece = String.UnicodeScalarView(), bytes = 0, end = scalars.startIndex
+        while end < scalars.endIndex {
+            let scalar = scalars[end]
+            if allowedText(scalar) {
+                bytes += UTF8.width(scalar)
+                guard bytes <= 4096 else { break }
+                piece.append(scalar)
+            }
+            end = scalars.index(after: end)
+        }
+        return (String(piece), String(scalars[end...]))
     }
 
     static func wireText(_ text: String, limit: Int) -> String {
@@ -2303,6 +2773,189 @@ private extension NativeDeviceLinkHost {
 
     static func allowedText(_ scalar: UnicodeScalar) -> Bool {
         scalar.value >= 32 || [9, 10, 13].contains(scalar.value)
+    }
+}
+
+// MARK: - The library list of linked devices
+
+extension NativeDeviceLinkHost {
+    /// A chat, a folder or an activity may have changed. Devices with an open list hear of it later, combined.
+    func libraryMayHaveChanged() {
+        for id in libraryFeeds.keys {
+            changedLibraryFeeds.insert(id)
+            scheduleLibraryChange(id)
+        }
+    }
+
+    private func endLibraryFeed(_ linkID: String) {
+        libraryFeeds[linkID] = nil
+        changedLibraryFeeds.remove(linkID)
+        libraryTimers.removeValue(forKey: linkID)?.cancel()
+    }
+
+    private func endLibraryFeeds() { Array(libraryFeeds.keys).forEach(endLibraryFeed) }
+
+    private func offerLibrary(requestID: String, projects: [NativeDeviceLinkBody.Project], linkID: String) {
+        let offers = library.isReady()
+        if !offers { endLibraryFeed(linkID) } else if libraryFeeds[linkID] == nil { libraryFeeds[linkID] = .init() }
+        enqueue(.catalogOffer(requestId: requestID, projects: projects,
+                              features: offers ? ["models", NativeDeviceLinkWire.catalogFeature] : ["models"]),
+                linkID: linkID, advertisesModels: true)
+    }
+
+    private func answerLibrary(_ message: NativeLinkedCatalogMessage, linkID: String) async {
+        let requestID: String
+        switch message {
+        case .list(let id, _, _), .chats(let id, _, _): requestID = id
+        case .stop: libraryFeeds[linkID]?.close(); return
+        default: return
+        }
+        let generation = listenerID, stream = streamID
+        let sources = await librarySources(for: linkID)
+        guard listenerID == generation, streamID == stream, connected, verifiedLinks.contains(linkID),
+              linkCanContinue(linkID) else { return }
+        // Only a device that knows the list can ask, so it also knows this answer.
+        guard let sources, let state, let link = state.links[linkID], var feed = libraryFeeds[linkID],
+              let ids = try? NativeLinkedLibraryIDs(installIdentity: state.identity) else {
+            enqueue(.catalog(.refused(requestID: requestID, .notReady)), linkID: linkID)
+            return
+        }
+        // The shared folders are read after the wait. One that was unshared meanwhile is not in the answer.
+        switch message {
+        case .list(_, let known, let page):
+            let catalog = Self.catalog(ids: ids, sources: sources, sharedProjectIDs: state.projects)
+            let answer = feed.answer(requestID: requestID, known: known, page: page,
+                                     rows: .init(catalog, linkedChatIDs: Self.chatIDs(of: link)), hostID: ids.hostID, now: now())
+            libraryFeeds[linkID] = feed
+            enqueue(.catalog(answer), linkID: linkID)
+        case .chats(_, let projectID, let before):
+            let cursor = before.flatMap(NativeLinkedLibraryCatalog.Cursor.init(text:))
+            guard let found = NativeLinkedLibraryCatalog.chats(in: projectID, before: cursor,
+                limit: NativeLinkedCatalogMessage.maximumChatsPerRequest, ids: ids, sources: sources,
+                sharedProjectIDs: state.projects) else {
+                enqueue(.catalog(.refused(requestID: requestID, .projectUnavailable)), linkID: linkID)
+                return
+            }
+            guard before == nil || cursor != nil else {
+                enqueue(.catalog(.refused(requestID: requestID, .notReady)), linkID: linkID)
+                return
+            }
+            let rows = NativeLinkedLibraryFeed.Rows.chats(found.rows, linkedChatIDs: Self.chatIDs(of: link))
+            enqueue(.catalog(.chatsPage(requestID: requestID, projectID: projectID, chats: rows, next: found.next?.text)),
+                    linkID: linkID)
+        default: return
+        }
+    }
+
+    private func librarySources(for linkID: String) async -> NativeLinkedLibraryCatalog.Sources? {
+        guard libraryFeeds[linkID] != nil, library.isReady(), let shared = state?.projects else { return nil }
+        return await library.load(shared)
+    }
+
+    private static func catalog(ids: NativeLinkedLibraryIDs, sources: NativeLinkedLibraryCatalog.Sources,
+                                sharedProjectIDs: Set<String>) -> NativeLinkedLibraryCatalog {
+        .build(ids: ids, profile: sources.profile, currentProjects: sources.projects, sharedProjectIDs: sharedProjectIDs,
+               chatHeads: sources.chatHeads, activityByThreadID: sources.activityByThreadID)
+    }
+
+    /// The chat IDs of this one device. IDs of another link must never be in its list.
+    private static func chatIDs(of link: Link) -> [UUID: String] {
+        var result: [UUID: String] = [:]
+        // Keys with a project come last and win over those from before projects were saved with them.
+        let keys = link.threads.keys.sorted { ($0.contains(":") ? 1 : 0, $0) < ($1.contains(":") ? 1 : 0, $1) }
+        for key in keys {
+            guard let thread = link.threads[key] else { continue }
+            result[thread] = key.split(separator: ":", maxSplits: 1).last.map(String.init)
+        }
+        return result
+    }
+
+    /// The device's latest chat ID for a chat counts.
+    private func forgetOtherChatIDs(of thread: UUID, keeping key: String, linkID: String) {
+        guard let threads = state?.links[linkID]?.threads,
+              threads.contains(where: { $0.value == thread && $0.key != key }) else { return }
+        try? change { $0.links[linkID]?.threads = threads.filter { $0.value != thread || $0.key == key } }
+    }
+
+    /// Without presence, a device counts as there for two minutes after its last message. A suspended
+    /// app would otherwise collect changes in the relay's queue and leave no room for replies.
+    private func deviceIsThere(_ linkID: String) -> Bool {
+        guard connected, verifiedLinks.contains(linkID), !awayLinks.contains(linkID), linkCanContinue(linkID) else { return false }
+        switch peerPresence(for: linkID) {
+        case .online: return true
+        case .offline: return false
+        case .unknown:
+            guard let seen = state?.links[linkID]?.lastSeen else { return false }
+            return now() - Int64(seen.timeIntervalSince1970 * 1_000) <= 120_000
+        }
+    }
+
+    private func hasRun(on linkID: String) -> Bool {
+        runs.values.contains { $0.linkID == linkID } || finishingRuns.contains { $0.linkID == linkID }
+    }
+
+    private func deviceIsBack(_ linkID: String) {
+        guard var feed = libraryFeeds[linkID] else { return }
+        if feed.hasUnconfirmedRemoval, deviceIsThere(linkID) {
+            let removal = feed.repeatedRemoval(now: now())
+            libraryFeeds[linkID] = feed
+            if let removal { enqueue(.catalog(removal), linkID: linkID) }
+        }
+        scheduleLibraryChange(linkID)
+    }
+
+    /// Runs after the share was removed and saved. It does not wait for the interval or for a running chat.
+    private func withdrawFromLibraryFeeds(_ projects: Set<String>) {
+        for (id, var feed) in libraryFeeds {
+            let removal = feed.unshare(legacyProjectIDs: projects, deviceIsThere: deviceIsThere(id), now: now())
+            libraryFeeds[id] = feed
+            if let removal { enqueue(.catalog(removal), linkID: id) }
+        }
+    }
+
+    /// A change is read and sealed only when it is its turn, so no old ones collect.
+    private func scheduleLibraryChange(_ linkID: String) {
+        guard changedLibraryFeeds.contains(linkID), libraryTimers[linkID] == nil, !hasRun(on: linkID), deviceIsThere(linkID),
+              let delay = libraryFeeds[linkID]?.changeDelay(at: now()) else { return }
+        libraryTimers[linkID] = Task { [weak self] in
+            guard let self else { return }
+            // Several changes often come together, for example at the end of a reply.
+            let slept: Void? = try? await self.sleep(.milliseconds(max(delay, 1_500)))
+            guard slept != nil, !Task.isCancelled else { return }
+            await self.sendLibraryChange(linkID)
+        }
+    }
+
+    private func mayChangeLibrary(_ linkID: String) -> Bool {
+        !hasRun(on: linkID) && deviceIsThere(linkID) && sendTasks[linkID] == nil && state?.links[linkID]?.outbox.isEmpty == true
+    }
+
+    private func sendLibraryChange(_ linkID: String) async {
+        guard let epoch = libraryFeeds[linkID]?.epoch else { return }
+        guard mayChangeLibrary(linkID) else { libraryTimers[linkID] = nil; return }
+        changedLibraryFeeds.remove(linkID)
+        let sources = await librarySources(for: linkID)
+        guard !Task.isCancelled, var feed = libraryFeeds[linkID], feed.epoch == epoch else { return }
+        libraryTimers[linkID] = nil
+        guard let sources, mayChangeLibrary(linkID), let state, let link = state.links[linkID],
+              let ids = try? NativeLinkedLibraryIDs(installIdentity: state.identity) else {
+            changedLibraryFeeds.insert(linkID)
+            return
+        }
+        let rows = NativeLinkedLibraryFeed.Rows(Self.catalog(ids: ids, sources: sources, sharedProjectIDs: state.projects),
+                                                linkedChatIDs: Self.chatIDs(of: link))
+        let change = feed.change(to: rows, now: now())
+        libraryFeeds[linkID] = feed
+        if !feed.isUpToDate(with: rows) { changedLibraryFeeds.insert(linkID) }
+        if let change { enqueue(.catalog(change), linkID: linkID) } else { scheduleLibraryChange(linkID) }
+    }
+}
+
+extension NativeDeviceLinkHost {
+    /// Each chat gets a piece this often. Slow enough for the relay's limit of 48 messages a minute for one
+    /// link and 128 for the account, with room left for stops, approvals and other devices.
+    static func replyInterval(chatsOnLink: Int, allChats: Int) -> Duration {
+        .milliseconds(max(1600, 1500 * chatsOnLink, 750 * allChats))
     }
 }
 

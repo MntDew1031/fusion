@@ -49,7 +49,7 @@ struct NativeFileProposalReviewView: View {
                 Button("Discard", action: discard).disabled(!isEnabled)
                 Spacer()
                 Button(proposal.mode == .create ? "Open Draft" : "Apply to Editor", action: apply)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(!isEnabled)
                     .accessibilityHint("Changes only the editor. Does not save a file.")
             }

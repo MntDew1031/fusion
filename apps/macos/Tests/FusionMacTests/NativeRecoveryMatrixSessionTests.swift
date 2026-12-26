@@ -141,7 +141,7 @@ final class NativeRecoveryMatrixSessionTests: XCTestCase {
         await f.auth.releaseRefresh(denied: true)
         await f.connection.waitForCurrentOperation()
         XCTAssertNil(f.connection.connected)
-        XCTAssertEqual(f.connection.notice, "Signed out, sign in again")
+        XCTAssertEqual(f.connection.notice, "Signed out on this Mac. Sign in again")
         let credentials = try await f.vault.loadCredentials(for: initialSession.credentialKey)
         XCTAssertNil(credentials)
         XCTAssertEqual(f.library.thread(id: f.threadID), localBefore)
