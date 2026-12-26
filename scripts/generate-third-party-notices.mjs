@@ -215,6 +215,11 @@ for (const [key, physical] of [...npmPaths].sort(([a], [b]) => a.localeCompare(b
       addBlocker(`${identity}: no full license text from the package or a verified SPDX source`);
     }
   }
+  if (reviewed?.upstreamLicense) {
+    const upstream = reviewed.upstreamLicense;
+    licenseRefs.push(recordText(licenseTexts, reviewedText(upstream),
+      `${code(identity)} exact release-source license at ${code(upstream.url)}`));
+  }
   for (const component of reviewed?.componentNotices ?? []) {
     noticeRefs.push(recordText(noticeTexts, reviewedText(component),
       `${code(identity)} component notice from published ${code(component.member)}`));
@@ -231,6 +236,15 @@ const external = [...new Set(out?.imports?.filter(entry => entry.external && !en
 const goMod = text(join(repo, "remote-helper/go.mod"));
 const goVersion = goMod.match(/^go (\S+)/m)?.[1];
 const xsysVersion = goMod.match(/golang\.org\/x\/sys (\S+)/)?.[1];
+// The release-pinned Go toolchain vendors this package in its DNS resolver.
+const vendoredGoDNS = "v0.55.1-0.20260731170536-c1d18010be90";
+const goPatents = join(resources, "RemoteHelper/go-PATENTS");
+if (goVersion !== "1.27.4" ||
+    fileHash(goLicense) !== "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad" ||
+    !requireFile(goPatents) ||
+    fileHash(goPatents) !== "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc") {
+  addBlocker("Go standard-library vendored DNS license needs source review");
+}
 for (const arch of ["amd64", "arm64"]) {
   const helper = join(resources, `RemoteHelper/fusion-remote-helper-${arch}`);
   if (!requireFile(helper)) continue;
@@ -275,6 +289,7 @@ const evidenceText = [
   `- **SwiftTerm ${swiftPin.tag}** (${swiftPin.revision}), MIT. Copyright: ${excerptCopyright(text(swiftLicense)).join("; ")}. The bundled license follows below.`,
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms. ${excerptCopyright(text(nodeLicense)).slice(0, 2).join(" ")} The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.`,
   `- **Go ${goVersion} runtime/standard library** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. Copyright: ${excerptCopyright(text(goLicense)).join("; ")}. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.`,
+  `- **golang.org/x/net/dns/dnsmessage** (${vendoredGoDNS}), vendored by Go ${goVersion}. Its BSD-3-Clause license and patent notice match the packaged Go files byte for byte.`,
   `- **Fusion updater helper and atomic publication tool**, ${fusionAttribution}`,
   `- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, ${fusionAttribution} SwiftTerm's shader is covered by its MIT license above.`,
   "",
@@ -312,8 +327,11 @@ const userText = [
   "",
   `- **SwiftTerm ${swiftPin.tag}**, MIT.`,
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms.`,
-  `- **Go ${goVersion}** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause.`,
-  ...npmRecords.map(p => `- **${p.name} ${p.version}**, ${p.license}. ${p.attribution}.`),
+  `- **Go ${goVersion}** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. The included Go license and patents also cover the Go-standard-library vendored **golang.org/x/net/dns/dnsmessage** (\`${vendoredGoDNS}\`).`,
+  ...npmRecords.map(p => {
+    const scope = p.name === "@mastra/core" ? " (community components only)" : "";
+    return `- **${p.name} ${p.version}${scope}**, ${p.license}. ${p.attribution}.`;
+  }),
   "",
   "## Full license and notice texts",
   section("SwiftTerm", verbatim(text(swiftLicense))),

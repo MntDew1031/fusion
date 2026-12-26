@@ -39,6 +39,31 @@ class BundlePathTests(unittest.TestCase):
         self.assertEqual(counts["home_paths"], 2)
         self.assertEqual(counts["affected_entries"], 2)
 
+    def test_external_volume_paths_fail_in_text_and_mach_o(self):
+        (self.bundle / "runtime.cjs").write_text('"/Volumes/Example Work/source.js"')
+        (self.bundle / "executable").write_bytes(
+            b"\xcf\xfa\xed\xfe\x00/Volumes/fixture/build/Bundle.bundle\x00"
+        )
+        status, counts = self.scan()
+        self.assertEqual(status, 1)
+        self.assertEqual(counts["volume_paths"], 2)
+        self.assertEqual(counts["affected_entries"], 2)
+
+    def test_system_volume_firmlink_passes(self):
+        (self.bundle / "sandbox").write_text('"/System/Volumes/Data/private/var"')
+        status, counts = self.scan()
+        self.assertEqual(status, 0)
+        self.assertEqual(counts["volume_paths"], 0)
+
+    def test_unsigned_mode_rejects_home_paths_in_unpinned_node(self):
+        destination = self.bundle / "Contents" / "Resources" / "Updater"
+        destination.mkdir(parents=True)
+        (destination / "fusion-node").write_bytes(b"fixture /Users/example/build")
+        status, counts = self.scan("--unsigned-mac-app")
+        self.assertEqual(status, 1)
+        self.assertEqual(counts["home_paths"], 1)
+        self.assertEqual(counts["official_node_home_paths"], 0)
+
     def test_build_and_vault_names_fail(self):
         from check_bundle_paths import BUILD_DIRECTORY
         for value in (b"fusion-build-worktrees", b"Obsidian%20Vault", b"AI Memory", b"claude_mem", b"ai_mem"):

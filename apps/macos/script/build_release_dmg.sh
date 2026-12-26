@@ -17,6 +17,8 @@ asset="Fusion-$FUSION_EXPECTED_VERSION.dmg"
 assert_real_directory_chain "$app"
 verify_packaging_plist "$app/Contents/Info.plist"
 verify_packaged_update_feed_plist "$app/Contents/Info.plist"
+/usr/bin/python3 -B "$app_root/script/check_bundle_paths.py" "$app" --signed-mac-app
+node "$app_root/../../scripts/check-public-mastra-output.mjs" --signed-mac-app "$app"
 assert_exact_child_path "$parent" "$output" "$asset"
 [[ "$output" != "$app/"* ]] || packaging_fail "DMG output must be outside the app bundle"
 assert_new_path "$output"

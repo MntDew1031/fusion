@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { BrowserSessionContinuity } from "../src/lib/browser-session-continuity";
 
-const example = { ownerId: "user_tyler", threadId: "thread-a", workspaceKey: "example-compute-5" };
+const example = { ownerId: "user_example", threadId: "thread-a", workspaceKey: "example-compute-5" };
 const demo = { ownerId: "user_demo", threadId: "thread-a", workspaceKey: "example-compute-5" };
-const otherChat = { ownerId: "user_tyler", threadId: "thread-b", workspaceKey: "example-compute-5" };
+const otherChat = { ownerId: "user_example", threadId: "thread-b", workspaceKey: "example-compute-5" };
 const continuity = new BrowserSessionContinuity({ maxEntries: 2, ttlMs: 1_000 });
 
 assert.equal(continuity.remember(example, "https://example.com/docs?q=browser#private-fragment", 1_000), true);

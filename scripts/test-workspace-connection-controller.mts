@@ -7,7 +7,7 @@ assert.equal(createServerWorkspaceQuery("mounted", "."), "");
 assert.equal(createServerWorkspaceQuery("ssh-example-compute-5", "."), "?connectionId=ssh-example-compute-5");
 assert.equal(
   createServerWorkspaceQuery("ssh-example-compute-5", "/home/example/Fusion Project"),
-  "?connectionId=ssh-example-compute-5&workspaceRoot=%2Fhome%2Ftyler%2FFusion+Project",
+  "?connectionId=ssh-example-compute-5&workspaceRoot=%2Fhome%2Fexample%2FFusion+Project",
 );
 assert.equal(isTransientServerWorkspaceFailure(503, { code: "network-unreachable" }), true);
 assert.equal(isTransientServerWorkspaceFailure(503, { code: "ssh-handshake-failed" }), true);

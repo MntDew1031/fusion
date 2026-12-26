@@ -82,7 +82,8 @@
     "test:layout-perf": "npm run build && playwright test tests/workspace-layout-performance.spec.ts",
     "test:journeys": "npm run build && playwright test tests/",
     "test:mounted": "bash scripts/test-mounted-workspace.sh",
-    "test:ssh": "bash scripts/test-ssh-workspace.sh"
+    "test:ssh": "bash scripts/test-ssh-workspace.sh",
+    "test:native-runtime-mastra": "node --test scripts/test-mastra-community.mjs scripts/test-native-runtime-mastra-scan.mjs"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "2.0.62",

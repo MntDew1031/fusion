@@ -42,7 +42,8 @@ npm --prefix "$repository_root" run build:native-runtime
   packaging_fail "native runtime build did not produce a regular helper file"
 
 python3 "$app_root/TerminalSpike/renderer/prepare.py" --verify-existing
-swift_build=(swift build --package-path "$app_root" --build-system native
+swift_scratch="${FUSION_SWIFTPM_SCRATCH:-$app_root/.build}"
+swift_build=(swift build --package-path "$app_root" --scratch-path "$swift_scratch" --build-system native
   -Xswiftc -DFUSION_RELEASE_BUILD -Xswiftc -gnone
   -Xswiftc -file-prefix-map -Xswiftc "$repository_root=."
   -Xlinker -S)
@@ -79,13 +80,14 @@ assemble_bundle_payload "$staged_bundle" "$app_executable" "$runtime_source" "$i
   "$app_root/TerminalSpike/renderer/.build-deps/SwiftTerm/Sources/SwiftTerm/Apple/Metal/Shaders.metal" \
   "$app_root/TerminalSpike/renderer/Policy/LICENSE" "$app_build_dir/FusionLanguageServiceHelper" \
   "$icon_source"
-/usr/bin/python3 -B "$app_root/script/normalize_swift_diagnostics.py" \
+FUSION_SWIFTPM_SCRATCH="$swift_scratch" /usr/bin/python3 -B "$app_root/script/normalize_swift_diagnostics.py" \
   "$staged_bundle/Contents/MacOS/$FUSION_EXECUTABLE_NAME" "$repository_root"
 stage_updater_payload "$staged_bundle" "$app_root/.build/updater-module-cache"
 stage_node_runtime "$staged_bundle"
-/usr/bin/python3 "$app_root/script/normalize_pinned_node.py" "$staged_bundle/Contents/Resources/Updater/fusion-node"
 "$app_root/script/package_remote_helper.sh" --stage "$staged_bundle"
 "$app_root/script/verify_spotlight_candidate.sh" --bundle "$staged_bundle"
+/usr/bin/python3 -B "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root" --unsigned-mac-app
+node "$repository_root/scripts/check-public-mastra-output.mjs" --unsigned-mac-app "$staged_bundle"
 sign_bundle_payload "$staged_bundle" "$codesign_identity"
 notice_evidence="$candidate_parent/third-party-notices-$version-$build$candidate_suffix-evidence.md"
 assert_new_path "$notice_evidence"
@@ -93,7 +95,8 @@ node "$repository_root/scripts/generate-third-party-notices.mjs" \
   --bundle "$staged_bundle" --lock-file "$repository_root/package-lock.json" \
   --output "$repository_root/THIRD-PARTY-NOTICES.md" --evidence-output "$notice_evidence" --verify
 "$app_root/script/verify_spotlight_candidate.sh" --signed-bundle "$staged_bundle"
-/usr/bin/python3 "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root"
+/usr/bin/python3 -B "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root" --signed-mac-app
+node "$repository_root/scripts/check-public-mastra-output.mjs" --signed-mac-app "$staged_bundle"
 
 assert_new_path "$staged_archive"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$staged_bundle" "$staged_archive"

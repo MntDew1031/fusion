@@ -1,4 +1,6 @@
 import { build } from "esbuild";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -8,14 +10,26 @@ if (args.length && (args.length !== 2 || args[0] !== "--qa-offline-output")) {
   throw new Error("Expected --qa-offline-output <new helper path> or no arguments");
 }
 const qaOutput = args[1];
+const output = "apps/macos/Runtime/dist/fusion-native-runtime.cjs";
+const metadata = "apps/macos/Runtime/dist/fusion-native-runtime.meta.json";
+const script = name => fileURLToPath(new URL(name, import.meta.url));
+
+if (!qaOutput) {
+  // This changes only a private, lockfile-matched installation. The offline
+  // fixture below has no Mastra imports and needs no dependency preparation.
+  if (realpathSync(resolve("node_modules")) !== resolve("node_modules")) {
+    throw new Error("The native runtime requires its own local node_modules directory.");
+  }
+  execFileSync(process.execPath, [script("prepare-mastra-community.mjs")], { stdio: "inherit" });
+}
 const result = await build({
   entryPoints: ["apps/macos/Runtime/cli.ts"],
-  outfile: "apps/macos/Runtime/dist/fusion-native-runtime.cjs",
+  outfile: output,
   bundle: true,
   platform: "node",
   format: "cjs",
   target: "node22",
-  sourcemap: false,
+  sourcemap: qaOutput ? false : "external",
   // Keep esbuild's module labels relative to the checkout when node_modules
   // is a symlink to a shared dependency directory.
   preserveSymlinks: true,
@@ -36,10 +50,10 @@ const result = await build({
   } : {}),
 });
 if (!qaOutput) {
-  await writeFile(
-    "apps/macos/Runtime/dist/fusion-native-runtime.meta.json",
-    `${JSON.stringify(result.metafile, null, 2)}\n`,
-  );
+  await writeFile(metadata, `${JSON.stringify(result.metafile, null, 2)}\n`);
+  execFileSync(process.execPath, [script("check-public-mastra-output.mjs"), output, `${output}.map`, metadata], {
+    stdio: "inherit",
+  });
 }
 if (qaOutput) {
   const inputs = Object.keys(result.metafile.inputs);
