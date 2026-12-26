@@ -8,6 +8,7 @@ packaging_common="$app_root/script/packaging_common.sh"
 source "$packaging_common"
 freeze_packaging_contract
 export FUSION_RELEASE_PROFILE
+export SDKROOT="$(/usr/bin/xcrun --no-cache --sdk macosx --show-sdk-path)"
 
 info_plist="$app_root/Support/Info.plist"
 verify_packaging_plist "$info_plist"
@@ -86,6 +87,7 @@ stage_updater_payload "$staged_bundle" "$app_root/.build/updater-module-cache"
 stage_node_runtime "$staged_bundle"
 "$app_root/script/package_remote_helper.sh" --stage "$staged_bundle"
 "$app_root/script/verify_spotlight_candidate.sh" --bundle "$staged_bundle"
+/usr/bin/python3 -B "$app_root/script/verify_macos_sdk.py" "$staged_bundle" "$SDKROOT"
 /usr/bin/python3 -B "$app_root/script/check_bundle_paths.py" "$staged_bundle" --build-root "$repository_root" --unsigned-mac-app
 node "$repository_root/scripts/check-public-mastra-output.mjs" --unsigned-mac-app "$staged_bundle"
 sign_bundle_payload "$staged_bundle" "$codesign_identity"
@@ -114,6 +116,7 @@ assert_new_path "$app_bundle"
 archive_owned=1
 [[ -f "$archive" && ! -L "$archive" ]] || packaging_fail "archive publication failed"
 "$app_root/script/verify_spotlight_candidate.sh" --signed-bundle "$app_bundle"
+/usr/bin/python3 -B "$app_root/script/verify_macos_sdk.py" "$app_bundle" "$SDKROOT"
 candidate_root_owned=0
 archive_owned=0
 

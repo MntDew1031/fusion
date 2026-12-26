@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 import Darwin
 
-// Opaque preservation: private bytes are copied or compared, never decoded, hashed or logged.
+// Preservation copies and compares private bytes without interpreting or logging them.
 // All traversal uses pinned, no-follow descriptors, including parent components.
 private struct PairedFailure: Error, CustomStringConvertible {
     let description: String
@@ -110,6 +110,8 @@ private enum PairedFS {
 
 enum PairedUpdateBackup {
     private static let support = "Library/Application Support/com.obsidian-raven.fusion.mac.dev"
+    private static let productionPreferences = "Library/Preferences/com.obsidian-raven.fusion.mac.app.plist"
+    private static let preferencesRetryMarker = "update-preferences-retry.txt"
     static let roots = ["chats", "chats-v2", "presentation", "projects", "source-saving", "local-worker/tasks", "local-worker/tasks-v2", "device-profile.json"]
     static let optional: Set<String> = ["chats", "chats-v2", "projects", "source-saving", "local-worker/tasks-v2"]
     static let citation = "local-citation(?:s|-status)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -386,7 +388,64 @@ enum PairedUpdateBackup {
         guard typed != opaque else { throw PairedFailure("newest earlier paired backup has no unambiguous preference snapshot") }
         try PairedFS.owned(PairedFS.statPath(backup + "/preferences/" + (typed ? "nonsecret.plist" : "production-preferences.plist")))
     }
-    private static func backup(_ home: String, _ installed: String, _ build: String, _ scope: Scope, _ lockCount: Int) throws -> String {
+    private struct RestartPreferencesPending: Error, CustomStringConvertible {
+        let description = "Restart preferences did not settle on disk. Try again."
+    }
+
+    private static func restartPreferencesStamp(_ path: String, attempt: String) throws -> [Int64]? {
+        let parent = try PairedFS.descriptor(PairedFS.parent(path)); defer { close(parent) }
+        let leaf = PairedFS.leaf(path)
+        let fd = try PairedFS.check(openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK), "open restart preferences")
+        defer { close(fd) }
+        let info = try PairedFS.statFD(fd)
+        try PairedFS.owned(info)
+        guard info.st_size > 0, info.st_size <= 16 * 1024 * 1024 else { return nil }
+        var data = Data()
+        while data.count < Int(info.st_size) {
+            let bytes = try PairedFS.read(fd, maximum: min(64 * 1024, Int(info.st_size) - data.count))
+            guard !bytes.isEmpty else { return nil }
+            data.append(bytes)
+        }
+        let stamp = PairedFS.stamp(info)
+        guard try PairedFS.stamp(PairedFS.statFD(fd)) == stamp,
+              try PairedFS.stamp(PairedFS.statAt(parent, leaf)) == stamp,
+              let values = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let target = values["fusion.native.updates.restartTarget"] as? [String: Any],
+              target["attempt"] as? String == attempt else { return nil }
+        return stamp
+    }
+
+    private static func waitForRestartPreferences(_ path: String, attempt: String) throws -> [Int64] {
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var matching: (stamp: [Int64], since: TimeInterval)?
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let stamp = try? restartPreferencesStamp(path, attempt: attempt)
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now < deadline else { break }
+            if let stamp {
+                if let previous = matching, previous.stamp == stamp {
+                    if now - previous.since >= 0.5 { return stamp }
+                } else {
+                    matching = (stamp, now)
+                }
+            } else {
+                matching = nil
+            }
+            Thread.sleep(forTimeInterval: min(0.1, deadline - now))
+        }
+        throw RestartPreferencesPending()
+    }
+
+    private static func backup(_ home: String, _ installed: String, _ build: String, _ scope: Scope,
+                               _ lockCount: Int, expectedPreferences: [Int64]? = nil) throws -> String {
+        let livePreferences = home + "/" + productionPreferences
+        func requireExpectedPreferences() throws {
+            if let expectedPreferences,
+               (try? PairedFS.stamp(PairedFS.statPath(livePreferences))) != expectedPreferences {
+                throw RestartPreferencesPending()
+            }
+        }
+        try requireExpectedPreferences()
         let backupName = "Fusion-Recovery-Backups.noindex", backups = home + "/" + backupName
         let homeFD = try PairedFS.descriptor(home); defer { close(homeFD) }
         try PairedFS.owned(PairedFS.statFD(homeFD), directory: true)
@@ -404,7 +463,9 @@ enum PairedUpdateBackup {
         let backup = backups + "/" + name
         try PairedFS.mkdir(backup + "/preferences")
         let preference = backup + "/preferences/production-preferences.plist"
-        _ = try copyPrivate(home + "/Library/Preferences/com.obsidian-raven.fusion.mac.app.plist", preference)
+        try requireExpectedPreferences()
+        _ = try copyPrivate(livePreferences, preference)
+        try requireExpectedPreferences()
         let prefParent = try PairedFS.descriptor(PairedFS.parent(preference)); defer { close(prefParent) }
         let pref = try PairedFS.check(openat(prefParent, PairedFS.leaf(preference), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK), "open preference backup"); defer { close(pref) }
         try PairedFS.owned(PairedFS.statFD(pref))
@@ -475,7 +536,8 @@ enum PairedUpdateBackup {
         throw PairedFailure("exec publisher failed (errno \(errno))")
     }
     // Result files contain only this closed vocabulary. Diagnostics stay in logs.
-    private static let resultCodes: Set<String> = ["permission", "location", "quarantine", "signature", "staged", "running", "profile", "replacement", "relaunch", "unknown"]
+    private static let preferencesPendingReason = "preferencesPending"
+    private static let resultCodes: Set<String> = ["permission", "location", "quarantine", "signature", "staged", "running", "profile", preferencesPendingReason, "replacement", "relaunch", "unknown"]
     // access checks the caller's effective filesystem authorization, including
     // ACL rights needed to add a staged directory and replace the current app.
     // Status 77 is reserved for an OS permission denial; other guard failures
@@ -511,6 +573,19 @@ enum PairedUpdateBackup {
         try PairedFS.write(output, Data((reason + "\n").utf8))
         _ = try PairedFS.check(fsync(output), "sync update result")
         _ = try PairedFS.check(fsync(profile), "sync update result directory")
+    }
+
+    /// A failed write can leave no restart target for the relaunched app to consume.
+    private static func writePreferencesRetry(_ home: String, _ attempt: String) throws {
+        let profile = try PairedFS.descriptor(home + "/" + support); defer { close(profile) }
+        try PairedFS.owned(PairedFS.statFD(profile), directory: true, privateMode: true)
+        let temporary = "update-preferences-retry-" + attempt + ".tmp"
+        let fd = try PairedFS.check(openat(profile, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600), "create update retry notice")
+        defer { close(fd); _ = unlinkat(profile, temporary, 0) }
+        try PairedFS.write(fd, Data((attempt + "\n").utf8))
+        _ = try PairedFS.check(fsync(fd), "sync update retry notice")
+        _ = try PairedFS.check(renameat(profile, temporary, profile, preferencesRetryMarker), "publish update retry notice")
+        _ = try PairedFS.check(fsync(profile), "sync update retry directory")
     }
     private struct ApplyFailure: Error, CustomStringConvertible {
         let reason: String
@@ -552,7 +627,8 @@ enum PairedUpdateBackup {
             phase = "running"
             try stopped(installed)
             phase = "profile"
-            let backup = try backup(home, installed, build, scope, held.count)
+            let settled = try waitForRestartPreferences(home + "/" + productionPreferences, attempt: attempt)
+            let backup = try backup(home, installed, build, scope, held.count, expectedPreferences: settled)
             phase = "running"
             try stopped(installed)
             // The backup can outlive another install attempt. Check the original
@@ -577,7 +653,9 @@ enum PairedUpdateBackup {
             try execute(["/bin/bash", "-c", command, "fusion-update", work, version, build, backup,
                          held.map(String.init).joined(separator: " "), priorIdentity.map(String.init).joined(separator: ":"), attempt],
                         environment: ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home])
-        } catch { throw ApplyFailure(reason: phase, underlying: error) }
+        } catch {
+            throw ApplyFailure(reason: error is RestartPreferencesPending ? preferencesPendingReason : phase, underlying: error)
+        }
     }
 
     private static func verifyInstalledDeveloperID(_ installed: String) throws {
@@ -622,8 +700,13 @@ enum PairedUpdateBackup {
             fputs("Automatic update stopped: \(error). Retained backup requires inspection.\n", stderr)
             if args.count == 5 && args[0] == "--apply" && validAttempt(args[4]) {
                 // Persist before the old app can reopen and consume the result.
-                do { try writeResult(realHome(), args[4], (error as? ApplyFailure)?.reason ?? "unknown") }
+                let reason = (error as? ApplyFailure)?.reason ?? "unknown"
+                do { try writeResult(realHome(), args[4], reason) }
                 catch { fputs("Could not persist updater result.\n", stderr) }
+                if reason == preferencesPendingReason {
+                    do { try writePreferencesRetry(realHome(), args[4]) }
+                    catch { fputs("Could not persist update retry notice.\n", stderr) }
+                }
                 do {
                     try stopped("/Applications/Fusion.app")
                     try verifyInstalledDeveloperID("/Applications/Fusion.app")

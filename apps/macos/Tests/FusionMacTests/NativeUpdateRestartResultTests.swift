@@ -122,6 +122,30 @@ final class NativeUpdateRestartResultTests: XCTestCase {
         }
     }
 
+    func testPreferencesTimeoutOffersRetryWhenRestartTargetWasNeverSaved() throws {
+        let fixture = try Fixture()
+        defer { fixture.trash() }
+        let marker = fixture.profile.appendingPathComponent("update-preferences-retry.txt")
+        try fixture.writeResult(UUID().uuidString.lowercased() + "\n", at: marker)
+
+        let problem = fixture.controller().updateProblem
+        XCTAssertEqual(problem?.message, "Fusion couldn't finish preparing the update. Try again.")
+        XCTAssertNil(problem?.downloadURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertNil(fixture.controller().updateProblem)
+    }
+
+    func testPreferencesTimeoutForPersistedRestartTargetOffersRetry() throws {
+        let fixture = try Fixture()
+        defer { fixture.trash() }
+        try fixture.writeResult("preferencesPending\n", at: fixture.recordTarget())
+
+        let problem = fixture.controller().updateProblem
+        XCTAssertEqual(problem?.message, "Fusion couldn't finish preparing the update. Try again.")
+        XCTAssertNil(problem?.downloadURL)
+        XCTAssertNil(fixture.controller().updateProblem)
+    }
+
     func testRestartProblemLinksToTheBoundBetaAssetAndOmitsDeveloperLink() throws {
         let fixture = try Fixture()
         defer { fixture.trash() }
@@ -193,7 +217,9 @@ final class NativeUpdateRestartResultTests: XCTestCase {
         let defaults: UserDefaults
 
         init() throws {
-            let temp = try XCTUnwrap(NativeUpdateController.physicalFileURL(NSTemporaryDirectory()))
+            let fixtureRoot = ProcessInfo.processInfo.environment["FUSION_UPDATE_RESTART_TEST_TMP"]
+                ?? NSTemporaryDirectory()
+            let temp = try XCTUnwrap(NativeUpdateController.physicalFileURL(fixtureRoot))
             root = temp.appendingPathComponent("FusionUpdateRestart-\(UUID())")
             app = root.appendingPathComponent("Applications/Fusion.app")
             profile = root.appendingPathComponent("Profile")
