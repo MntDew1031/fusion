@@ -211,7 +211,7 @@ actor NativeLocalWorkerRunCoordinator {
             if startingID == admissionID { startingID = nil }
         }
         let task = try await currentTask(taskID)
-        guard task.model == NativeLocalWorkerTaskStore.modelName,
+        guard NativeLiteLLMQwenFamily.matching(task.model) == .qwen38,
               [.ready, .interrupted, .pausedNeedsRevalidation].contains(task.phase),
               !task.requiresNativeSettlement else {
             throw Failure.staleProjectSelection

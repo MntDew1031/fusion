@@ -384,7 +384,7 @@ final class NativeChatCompactContinueTests: XCTestCase {
         }
         func pane(_ runtime: AutomaticMemoryRuntime) -> NativeChatPaneStore {
             let model = NativeModelConfiguration(provider: .init(kind: .litellm, providerId: "litellm",
-                modelId: "SP-qwen4:35b", baseUrl: "http://127.0.0.1:1/v1"),
+                modelId: "example-legacy-qwen4:35b", baseUrl: "http://127.0.0.1:1/v1"),
                 contextCapacity: .init(limit: 16_384, provenance: .manual))
             return NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: model.provider,
                 configuration: { model }, library: library, initialSelection: .restored(threadID))

@@ -10,7 +10,7 @@ import { NATIVE_WORKSPACE_MAX_CALLS } from "../../../../src/mastra/tools/native-
 import { NATIVE_BROWSER_MAX_CALLS } from "../../../../src/mastra/tools/native-browser-tool-schema";
 
 const critical = "Historical critical tool states (fusion.tool-state):\n14 exact synthetic receipts; cancelled outcome unknown.";
-const config = { kind: "litellm" as const, providerId: "litellm", modelId: "SP-qwen3.8:27b",
+const config = { kind: "litellm" as const, providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
   baseUrl: "http://127.0.0.1:1/v1", apiKey: "fixture-key" };
 const policy = { version: 1 as const, capacityTokens: 131_072, capacityProvenance: "manual" as const,
   outputReserveTokens: 128, accountingPolicy: "estimated-openai-compatible-body-v1" as const };

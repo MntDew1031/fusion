@@ -98,7 +98,7 @@ final class NativeLocalWorkerRunCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(run.attempt, 2)
         XCTAssertEqual(run.promptContext.taskID, task.id)
-        XCTAssertEqual(run.promptContext.model, NativeLocalWorkerTaskStore.modelName)
+        XCTAssertEqual(run.promptContext.model, LocalWorkerTestModel.id)
         XCTAssertEqual(run.promptContext.brief, task.brief)
         XCTAssertEqual(run.promptContext.compactPlan, task.compactPlan)
         XCTAssertEqual(run.promptContext.allowedPaths, task.allowedPaths)
@@ -485,7 +485,7 @@ final class NativeLocalWorkerRunCoordinatorTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: model.connection.baseURL,
-            modelID: NativeLocalWorkerTaskStore.modelName,
+            modelID: LocalWorkerTestModel.id,
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -562,7 +562,7 @@ final class NativeLocalWorkerRunCoordinatorTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: model.connection.baseURL,
-            modelID: NativeLocalWorkerTaskStore.modelName,
+            modelID: LocalWorkerTestModel.id,
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -1850,7 +1850,7 @@ final class NativeLocalWorkerRunCoordinatorTests: XCTestCase {
         advertisedContextLimit: Int? = nil
     ) async throws -> NativeModelConnectionStore {
         let discovered = advertisedContextLimit.map {
-            [NativeDiscoveredModel(id: NativeLocalWorkerTaskStore.modelName, contextLimit: $0)]
+            [NativeDiscoveredModel(id: LocalWorkerTestModel.id, contextLimit: $0)]
         } ?? []
         let store = await MainActor.run {
             NativeModelConnectionStore(
@@ -1872,7 +1872,7 @@ final class NativeLocalWorkerRunCoordinatorTests: XCTestCase {
         try await store.save(
             kind: kind,
             baseURL: endpoint,
-            modelID: NativeLocalWorkerTaskStore.modelName,
+            modelID: LocalWorkerTestModel.id,
             customContextLimit: customContextLimit,
             advertisedContextLimit: advertisedContextLimit,
             apiKeyUpdate: .replace(apiKey)

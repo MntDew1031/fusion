@@ -251,7 +251,7 @@ actor NativeLocalWorkerRuntimeOwner {
               !candidate.pauseRequested,
               preparation.preparedRun.requestID == preparation.request.requestID,
               preparation.request.provider.kind == .litellm,
-              preparation.request.provider.modelId == NativeLocalWorkerTaskStore.modelName,
+              preparation.request.provider.modelId.utf8.elementsEqual(preparation.run.promptContext.model.utf8),
               preparation.request.workspace == (preparation.run.promptContext.mode == .execute
                 ? preparation.run.binding.configuration
                 : nil),
@@ -722,9 +722,9 @@ private enum NativeLocalWorkerRuntimeRequestBuilder {
         let connection = model.connection
         let configuration = model.configuration
         guard context.taskID == run.taskID,
-              context.model == NativeLocalWorkerTaskStore.modelName,
+              NativeLiteLLMQwenFamily.matching(context.model) == .qwen38,
               connection.kind == .litellm,
-              connection.modelID == NativeLocalWorkerTaskStore.modelName,
+              connection.modelID.utf8.elementsEqual(context.model.utf8),
               (try? NativeModelEndpoint.canonicalBaseURL(
                 connection.baseURL,
                 kind: connection.kind
@@ -733,7 +733,7 @@ private enum NativeLocalWorkerRuntimeRequestBuilder {
         }
         guard configuration.provider.withoutNetworkRoute == connection.provider,
               configuration.provider.kind == .litellm,
-              configuration.provider.modelId == NativeLocalWorkerTaskStore.modelName,
+              configuration.provider.modelId.utf8.elementsEqual(context.model.utf8),
               configuration.subscriptionConnectionID == nil,
               configuration.contextCapacity == connection.contextCapacity,
               !configuration.supportsSubscriptionWorkspaceReads,
@@ -830,7 +830,7 @@ private enum NativeLocalWorkerRuntimeRequestBuilder {
         // would invite a hallucinated call that cannot safely fit its compact
         // worker context.
         let availableToolNames: [String]
-        if context.model == NativeLocalWorkerTaskStore.modelName,
+        if NativeLiteLLMQwenFamily.matching(context.model) == .qwen38,
            context.orderedToolNames.contains("readFileRange") {
             availableToolNames = context.orderedToolNames.filter { $0 != "readFile" }
         } else {

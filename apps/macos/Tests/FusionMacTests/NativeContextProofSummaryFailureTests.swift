@@ -124,7 +124,7 @@ final class NativeContextProofSummaryFailureTests: XCTestCase {
 
     private func makeFixture() async throws -> Fixture {
         let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
-                                                modelId: NativeQwenContextNegotiation.modelID,
+                                                modelId: "example-legacy-qwen3.8:27b",
                                                 baseUrl: "http://127.0.0.1:31999/v1")
         let liveProof = try NativeModelContextLiveProof(kind: .litellm, baseURL: provider.baseUrl,
             modelID: provider.modelId, serverObservedInputTokens: 8_192,

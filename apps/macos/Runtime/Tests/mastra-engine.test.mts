@@ -281,7 +281,7 @@ test("Only internal summaries request reasoning controls and retain their smalle
   assert(address && typeof address === "object");
   const base: GenerateRequest = {
     type: "generate", requestId: "summary-profile", prompt: "Summarize earlier turns.", history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5_000, maxOutputTokens: 2_048,
   };
@@ -359,7 +359,7 @@ test("Qwen ordinary tool modes preserve model reasoning without an app response 
   assert(address && typeof address === "object");
   const base: GenerateRequest = {
     type: "generate", requestId: "workspace-profile", prompt: "Inspect workspace.", history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5_000, maxOutputTokens: 2_048,
   };
@@ -367,7 +367,7 @@ test("Qwen ordinary tool modes preserve model reasoning without an app response 
   const dummyExecuteWorkspace = async () => ({ success: true, output: "ok" });
   const dummyExecuteBrowser = async () => ({ success: true, output: "{}" });
 
-  // 1. Workspace Qwen (exact LiteLLM SP-qwen3.8:27b) uses default reasoning.
+  // 1. Workspace Qwen (exact LiteLLM example-legacy-qwen3.8:27b) uses default reasoning.
   await generateNativeLocalResponse(
     { ...base, requestId: "workspace-qwen", workspace: readGrant },
     AbortSignal.timeout(5_000), async () => {}, dummyExecuteWorkspace);
@@ -445,8 +445,8 @@ test("Qwen file assistance preserves reasoning and the bounded proposal contract
       if (hasProposalTool) {
         const args = mode === "create" ? { text: "", suggestedName: "new.swift" } : { text: "\uFEFFafter\r\n" };
         const calls = [{ index: 0, id: "call_1", type: "function", function: { name: "proposeNativeFile", arguments: JSON.stringify(args) } }];
-        response.write(`data: ${JSON.stringify({ id: "qwen-fixture", object: "chat.completion.chunk", created: 1, model: "SP-qwen3.8:27b", choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: null }] })}\n\n`);
-        response.write(`data: ${JSON.stringify({ id: "qwen-fixture", object: "chat.completion.chunk", created: 1, model: "SP-qwen3.8:27b", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+        response.write(`data: ${JSON.stringify({ id: "qwen-fixture", object: "chat.completion.chunk", created: 1, model: "example-legacy-qwen3.8:27b", choices: [{ index: 0, delta: { role: "assistant", tool_calls: calls }, finish_reason: null }] })}\n\n`);
+        response.write(`data: ${JSON.stringify({ id: "qwen-fixture", object: "chat.completion.chunk", created: 1, model: "example-legacy-qwen3.8:27b", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
       } else {
         response.write(fixtureChunk({ role: "assistant", content: "ordinary response" }, null));
         response.write(fixtureChunk({}, "stop"));
@@ -461,12 +461,12 @@ test("Qwen file assistance preserves reasoning and the bounded proposal contract
 
   const base: GenerateRequest = {
     type: "generate", requestId: "file-assistance-qwen", prompt: "Propose replacement.", history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5_000, maxOutputTokens: 2_048,
   };
 
-  // 1. Exact LiteLLM SP-qwen3.8:27b file assistance disables thinking.
+  // 1. Exact LiteLLM example-legacy-qwen3.8:27b file assistance disables thinking.
   const replace = await generateNativeLocalResponse(
     { ...base, requestId: "file-assistance-replace", fileAssistance: proposalContext },
     AbortSignal.timeout(5_000), async () => {});
@@ -502,8 +502,8 @@ test("Qwen file assistance preserves reasoning and the bounded proposal contract
 
   assert.equal(bodies.length, 4);
 
-  // 1. File assistance replace (exact LiteLLM SP-qwen3.8:27b):
-  assert.equal(bodies[0].model, "SP-qwen3.8:27b");
+  // 1. File assistance replace (exact LiteLLM example-legacy-qwen3.8:27b):
+  assert.equal(bodies[0].model, "example-legacy-qwen3.8:27b");
   assert.equal(bodies[0].max_tokens, 2_048);
   assert.equal(bodies[0].chat_template_kwargs, undefined);
   assert.deepEqual(bodies[0].tool_choice, { type: "function", function: { name: "proposeNativeFile" } });
@@ -516,7 +516,7 @@ test("Qwen file assistance preserves reasoning and the bounded proposal contract
   assert.match(replaceMsg.content, /test\.swift/);
 
   // 2. File assistance create (dotted local.litellm):
-  assert.equal(bodies[1].model, "SP-qwen3.8:27b");
+  assert.equal(bodies[1].model, "example-legacy-qwen3.8:27b");
   assert.equal(bodies[1].max_tokens, 2_048);
   assert.equal(bodies[1].chat_template_kwargs, undefined);
   assert.deepEqual(bodies[1].tool_choice, { type: "function", function: { name: "proposeNativeFile" } });
@@ -528,7 +528,7 @@ test("Qwen file assistance preserves reasoning and the bounded proposal contract
   assert.match(createMsg.content, /Native file assistance: propose a new file/);
 
   // 3. Ordinary tool-free Qwen:
-  assert.equal(bodies[2].model, "SP-qwen3.8:27b");
+  assert.equal(bodies[2].model, "example-legacy-qwen3.8:27b");
   assert.equal(bodies[2].max_tokens, undefined);
   assert.equal(bodies[2].chat_template_kwargs, undefined);
   assert.equal(bodies[2].tools, undefined);
@@ -566,7 +566,7 @@ test("exact Qwen tool continuations retain the separate reasoning channel and re
   context.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address();
   assert(address && typeof address === "object");
-  const qwen = { kind: "litellm" as const, providerId: "litellm", modelId: "SP-qwen3.8:27b",
+  const qwen = { kind: "litellm" as const, providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
     baseUrl: `http://127.0.0.1:${address.port}/v1` };
   const base: GenerateRequest = {
     type: "generate", requestId: "qwen-continuation", prompt: "Check once, then answer.", history: [],
@@ -716,17 +716,19 @@ test("Qwen Local Worker instructions require a bounded initial range without cha
     tools: ["readFile", "readFileRange", "editFile", "runCommand"],
     declaredCommandIds: ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
   });
-  const qwen = nativeWorkspaceInstructions(worker, undefined, {
-    kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b", baseUrl: "http://127.0.0.1:8080/v1",
-  }, true);
-  assert.match(qwen, /first action is a required readFileRange/);
-  assert.match(qwen, /startLine 1 with maxLines 20/);
-  assert.match(qwen, /Every later readFileRange must explicitly use startLine and maxLines 1 through 20/);
-  assert.match(qwen, /readFile is intentionally unavailable/);
-  assert.match(qwen, /readFileRange, editFile, runCommand/);
+  for (const modelId of ["example-legacy-qwen3.8:27b", "workbench/Fixture-Qwen3.8-27B", "qwen3.8:27b"]) {
+    const qwen = nativeWorkspaceInstructions(worker, undefined, {
+      kind: "litellm", providerId: "litellm", modelId, baseUrl: "http://127.0.0.1:8080/v1",
+    }, true);
+    assert.match(qwen, /first action is a required readFileRange/);
+    assert.match(qwen, /startLine 1 with maxLines 20/);
+    assert.match(qwen, /Every later readFileRange must explicitly use startLine and maxLines 1 through 20/);
+    assert.match(qwen, /readFile is intentionally unavailable/);
+    assert.match(qwen, /readFileRange, editFile, runCommand/);
+  }
   const other = nativeWorkspaceInstructions(worker, undefined, {
-    kind: "litellm", providerId: "litellm", modelId: "another-model", baseUrl: "http://127.0.0.1:8080/v1",
-  });
+    kind: "litellm", providerId: "litellm", modelId: "local-gemma", baseUrl: "http://127.0.0.1:8080/v1",
+  }, true);
   assert.doesNotMatch(other, /first action is a required readFileRange/);
 });
 
@@ -1286,7 +1288,7 @@ test("one workspace tool call above the allowance is rejected before host execut
   context.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   const address = server.address(); assert(address && typeof address === "object");
   const request: GenerateRequest = { type: "generate", requestId: "workspace-step-overflow", prompt: "Keep reading files.", history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b", baseUrl: `http://127.0.0.1:${address.port}/v1` },
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b", baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5000, maxOutputTokens: 128, workspace: localWorkerReadGrant };
   await assert.rejects(generateNativeLocalResponse(request, AbortSignal.timeout(5000), async () => {}, async call => {
     hostCalls.push(call);
@@ -1502,7 +1504,7 @@ test("Local Worker v2 continues range-read/edit/declared-command/range-read with
   const request: GenerateRequest = {
     type: "generate", requestId: "local-worker-v2-fixture", prompt: "Read README.md, make the bounded edit, run the declared check, then read it again.", history: [],
     inferenceProfile: "local-worker",
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b", baseUrl: `http://127.0.0.1:${address.port}/v1` },
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b", baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5000, maxOutputTokens: 128, workspace,
   };
   const result = await generateNativeLocalResponse(request, AbortSignal.timeout(5000), async () => {}, async call => {
@@ -1607,7 +1609,7 @@ test("Qwen Local Worker refuses a hallucinated unbounded read before the native 
     type: "generate", requestId: "qwen-unbounded-read-fixture", prompt: "Read README.md in bounded ranges only.", history: [],
     inferenceProfile: "local-worker",
     provider: {
-      kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+      kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1`,
     },
     timeoutMs: 5000, maxOutputTokens: 128, workspace,

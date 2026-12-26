@@ -36,7 +36,7 @@ function makeValidPolicy(overrides: Record<string, unknown> = {}): ContextBudget
 
 function makeValidBody(overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
-    model: "SP-qwen3.8:27b",
+    model: "example-legacy-qwen3.8:27b",
     messages: [
       { role: "system", content: "You are a helpful assistant." },
       { role: "user", content: "Hello, world!" },
@@ -61,7 +61,7 @@ test("pinned memory instructions count toward the full provider budget on every 
 
 test("74N verified window accepts a repartition while rejecting oversized complete requests", () => {
   const policy = makeValidPolicy({ capacityTokens: 130_541, outputReserveTokens: 32_768 });
-  const ratio = nativeWireEstimateRatio({ kind: "litellm", modelId: "SP-qwen4:35b" });
+  const ratio = nativeWireEstimateRatio({ kind: "litellm", modelId: "example-legacy-qwen4:35b" });
   assert.equal(ratio, 3);
   const accepted = accountSerializedProviderBody(makeValidBody({ max_tokens: 32_768 }), policy, ratio);
   assert.equal(accepted.isAdmitted, true);
@@ -1322,7 +1322,7 @@ test("11. Pure Function Guarantees & Non-Mutation", async (t) => {
 
     const policySnapshot = JSON.stringify(policy);
     const body = JSON.stringify({
-      model: "SP-qwen3.8:27b",
+      model: "example-legacy-qwen3.8:27b",
       messages: [{ role: "user", content: "immutable test" }],
       max_tokens: 2_048,
       extra_custom_field: { keep: "all", nested: [1, 2, 3] },

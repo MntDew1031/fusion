@@ -43,7 +43,7 @@ import FusionCore
         XCTAssertFalse(NativeModelSettingsSaveDecision.allowsSave(draft: draft, savedConnection: saved))
     }
 
-    private let model = "SP-qwen3.8:27b"
+    private let model = "example-legacy-qwen3.8:27b"
     private func presentation(catalog: [NativeChatModelOption]? = nil, loading: Bool = false,
                               error: String? = nil, manual: Int? = nil,
                               pending: Bool = false, keyFailed: Bool = false,

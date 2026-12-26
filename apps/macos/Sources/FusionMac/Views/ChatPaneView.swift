@@ -713,7 +713,7 @@ struct ChatPaneView: View {
                                     presentation: contextStatus,
                                     memoryUnavailable: contextMemoryUnavailable,
                                     verifyContextCapacity: chatModels.provider(for: modelSelectionKey(chat)) == .litellm &&
-                                        chatModels.modelID(for: .litellm, local: modelConnections, chat: modelSelectionKey(chat)) == NativeQwenContextNegotiation.modelID
+                                        NativeLiteLLMQwenFamily.matching(chatModels.modelID(for: .litellm, local: modelConnections, chat: modelSelectionKey(chat))) == .qwen38
                                         ? { settingsTab = .models; openWindow(id: FusionSettingsView.windowID) } : nil
                                 )
                             }

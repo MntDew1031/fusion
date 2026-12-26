@@ -8,7 +8,7 @@ import XCTest
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         let local = NativeModelConnectionStore(preferences: SelectionMemoryPreferences(), vault: SelectionEmptyVault())
         await local.load()
-        try await local.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1", modelID: "SP-qwen3.8:27b", apiKeyUpdate: .unchanged)
+        try await local.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1", modelID: "example-legacy-qwen3.8:27b", apiKeyUpdate: .unchanged)
         let selection = NativeChatModelSelectionStore(defaults: defaults)
         selection.load(local: local)
         return (local, selection, defaults)
@@ -87,7 +87,7 @@ import XCTest
         try selection.selectProvider(.claude)
         XCTAssertEqual(try selection.configuration(local: local).provider.modelId, "sonnet")
         try selection.selectProvider(.litellm)
-        XCTAssertEqual(try selection.configuration(local: local).provider.modelId, "SP-qwen3.8:27b")
+        XCTAssertEqual(try selection.configuration(local: local).provider.modelId, "example-legacy-qwen3.8:27b")
         try selection.selectProvider(.codex)
         let restored = NativeChatModelSelectionStore(defaults: defaults)
         restored.load(local: local)

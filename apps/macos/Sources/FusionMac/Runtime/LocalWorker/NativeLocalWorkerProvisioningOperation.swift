@@ -37,14 +37,16 @@ actor NativeLocalWorkerProvisioningOperation {
     }
 
     struct Request: Sendable {
+        let modelID: String
         let brief: String
         let compactPlan: String
         let allowedPaths: [String]
         let validationCommands: [String]
         let scope: NativeLocalWorkerTaskStore.ScopeSnapshot
 
-        init(brief: String, compactPlan: String, allowedPaths: [String],
+        init(modelID: String, brief: String, compactPlan: String, allowedPaths: [String],
              validationCommands: [String], scope: NativeLocalWorkerTaskStore.ScopeSnapshot) {
+            self.modelID = modelID
             self.brief = brief
             self.compactPlan = compactPlan
             self.allowedPaths = allowedPaths
@@ -138,7 +140,8 @@ actor NativeLocalWorkerProvisioningOperation {
             // explicit Full Access Start/Resume path that owns its private
             // checkout and process cleanup. A reviewed label cannot later be
             // upgraded into that owner.
-            guard !request.scope.toolNames.contains("runCommand") ||
+            guard NativeLiteLLMQwenFamily.matching(request.modelID) == .qwen38,
+                  !request.scope.toolNames.contains("runCommand") ||
                     request.scope.approvalMode == "fullAccess" else {
                 throw Failure.invalidRequest
             }
@@ -236,7 +239,7 @@ actor NativeLocalWorkerProvisioningOperation {
             advance("persist-task")
             let task: NativeLocalWorkerTaskStore.Task
             do {
-                task = try await store.create(draft)
+                task = try await store.create(draft, modelID: request.modelID)
             } catch {
                 throw Failure.commitUncertain
             }

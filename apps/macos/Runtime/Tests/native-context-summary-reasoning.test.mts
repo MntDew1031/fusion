@@ -8,7 +8,7 @@ import { createNativeContextSummarizer, nativeContextSummaryModelProfile,
 import { NativeContextCoordinator, contextSummaryPolicy } from "../../../../src/mastra/native-context-coordinator";
 import { accountSerializedProviderBody, type ContextBudgetPolicy } from "../../../../src/mastra/native-context-budget";
 
-const modelId = "SP-qwen4:35b";
+const modelId = "example-legacy-qwen4:35b";
 const memory = "The synthetic manifest has 24 cartons. Keep the unresolved inspection outcome uncertain.";
 const policy: ContextBudgetPolicy = { version: 1, capacityTokens: 8192, capacityProvenance: "manual",
   outputReserveTokens: 2048, accountingPolicy: "estimated-openai-compatible-body-v1" };
@@ -43,6 +43,7 @@ test("Qwen4 archive summary disables hidden thinking while the ordinary conversa
     history: [{ role: "user", content: "There are 24 cartons; inspection outcome is unknown." }],
     provider, inferenceProfile: "context-summary", maxOutputTokens: 4096, timeoutMs: 5000 };
   const result = await generateNativeLocalResponse(request, AbortSignal.timeout(5000), async () => {});
+  assert.equal(bodies[0].model, modelId);
   assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
   assert.equal(bodies[0].reasoning_format, "deepseek");
   assert.equal(bodies[0].max_tokens, 1536);
@@ -53,6 +54,7 @@ test("Qwen4 archive summary disables hidden thinking while the ordinary conversa
   const ordinary = await generateNativeLocalResponse({ ...request, requestId: "ordinary-conversation",
     inferenceProfile: undefined }, AbortSignal.timeout(5000), async (text, kind) => { deltas.push({ text, kind }); });
   assert.equal(bodies.length, 2, "Neither summary nor primary is retried");
+  assert.equal(bodies[1].model, modelId);
   assert.equal(bodies[1].chat_template_kwargs, undefined);
   assert.equal(Object.hasOwn(bodies[1], "max_tokens"), false);
   assert.equal(ordinary.text, "Continue with the manifest.");
@@ -60,7 +62,26 @@ test("Qwen4 archive summary disables hidden thinking while the ordinary conversa
     "Synthetic ordinary thinking.");
 });
 
+test("Qwen reasoning profiles follow the LiteLLM family and leave the ID intact", () => {
+  const provider = { kind: "litellm" as const, providerId: "local.litellm",
+    baseUrl: "http://127.0.0.1:8080/v1" };
+  for (const modelId of ["example-legacy-qwen3.8:27b", "workbench/Fixture-Qwen3.8-27B", "qwen3.8:27b"]) {
+    assert.deepEqual(qwenChatReasoningProviderOptions({ ...provider, modelId }),
+      { local: { reasoning_format: "deepseek" } });
+    assert.deepEqual(qwenChatReasoningProviderOptions({ ...provider, modelId }, true),
+      { local: { reasoning_format: "deepseek", chat_template_kwargs: { enable_thinking: false } } });
+  }
+  for (const modelId of ["example-legacy-qwen4:35b", "example_Qwen4:35b", "qwen4"]) {
+    assert.equal(qwenChatReasoningProviderOptions({ ...provider, modelId }), undefined);
+    assert.deepEqual(qwenChatReasoningProviderOptions({ ...provider, modelId }, true),
+      { local: { reasoning_format: "deepseek", chat_template_kwargs: { enable_thinking: false } } });
+  }
+  assert.equal(qwenChatReasoningProviderOptions({ ...provider, modelId: "local-gemma" }, true), undefined);
+  assert.equal(qwenChatReasoningProviderOptions({ ...provider, kind: "custom", modelId: "qwen4" }, true), undefined);
+});
+
 test("real bounded context chunking uses Qwen4 tool-free summaries with thinking disabled", async t => {
+  const modelId = "example_Qwen4:35b";
   const bodies: Record<string, any>[] = [];
   const server = createServer(async (request, response) => {
     const pieces: Buffer[] = [];
@@ -96,6 +117,7 @@ test("real bounded context chunking uses Qwen4 tool-free summaries with thinking
     assert.equal(coordinator.coverage?.cycleCount, 2);
     assert.deepEqual(projected.slice(-2), original.slice(-2), "The newest raw tool cycle is preserved");
     for (const body of bodies) {
+      assert.equal(body.model, modelId);
       assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
       assert.equal(body.max_tokens, contextSummaryPolicy(policy).outputReserveTokens);
       assert.equal(body.tools, undefined);
@@ -115,7 +137,7 @@ test("summary reasoning policy preserves ordinary and hosted options", () => {
     assert.equal(nativeContextSummaryModelProfile(other, 4096).providerOptions, undefined);
     assert.equal(nativeContextSummaryModelProfile(other, 4096).modelSettings.maxOutputTokens, 4096);
   }
-  assert.deepEqual(qwenChatReasoningProviderOptions({ ...provider, modelId: "SP-qwen3.8:27b" }),
+  assert.deepEqual(qwenChatReasoningProviderOptions({ ...provider, modelId: "example-legacy-qwen3.8:27b" }),
     { local: { reasoning_format: "deepseek" } });
 });
 

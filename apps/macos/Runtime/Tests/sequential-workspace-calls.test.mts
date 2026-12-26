@@ -70,7 +70,7 @@ for (const behavior of ["honors-sequential", "ignores-sequential", "plain-chat"]
   });
 }
 
-test("SP-qwen-compatible fusion_runCommand failure receipt continues with a new tool and preserves OpenAI tool IDs", async context => {
+test("example-legacy-qwen-compatible fusion_runCommand failure receipt continues with a new tool and preserves OpenAI tool IDs", async context => {
   const bodies: Record<string, unknown>[] = [];
   const hostCalls: { toolName: string; arguments: unknown }[] = [];
   const operations = [
@@ -92,8 +92,8 @@ test("SP-qwen-compatible fusion_runCommand failure receipt continues with a new 
           function: { name: operation.name, arguments: JSON.stringify(operation.arguments) } }] }
         : { role: "assistant", content: "The command failed with exit code 1, then README.md was read." };
       const chunk = (value: unknown, finish_reason: string | null) => `data: ${JSON.stringify({
-        id: "sp-qwen-continuation-fixture", object: "chat.completion.chunk", created: 1,
-        model: "SP-qwen3.8:27b", choices: [{ index: 0, delta: value, finish_reason }],
+        id: "example-legacy-qwen-continuation-fixture", object: "chat.completion.chunk", created: 1,
+        model: "example-legacy-qwen3.8:27b", choices: [{ index: 0, delta: value, finish_reason }],
       })}\n\n`;
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.write(chunk(delta, null));
@@ -104,9 +104,9 @@ test("SP-qwen-compatible fusion_runCommand failure receipt continues with a new 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   context.after(() => { server.closeAllConnections(); server.close(); });
   const address = server.address(); assert(address && typeof address === "object");
-  const request: GenerateRequest = { type: "generate", requestId: "sp-qwen-command-receipt",
+  const request: GenerateRequest = { type: "generate", requestId: "example-legacy-qwen-command-receipt",
     prompt: "Run the check and inspect README.md even if the check fails.", history: [],
-    provider: { kind: "litellm", providerId: "local.litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "local.litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5000, maxOutputTokens: 8192, workspace: { version: 1,
       grantId: "12345678-1234-1234-1234-123456789abc", tools: ["runCommand", "readFile"] },
@@ -156,14 +156,14 @@ test("streamed server error after a command receipt keeps the receipt singular a
       response.writeHead(200, { "content-type": "text/event-stream" });
       if (bodies.length === 1) {
         response.write(`data: ${JSON.stringify({
-          id: "sp-qwen-error-fixture", object: "chat.completion.chunk", created: 1,
-          model: "SP-qwen3.8:27b", choices: [{ index: 0, delta: { role: "assistant",
+          id: "example-legacy-qwen-error-fixture", object: "chat.completion.chunk", created: 1,
+          model: "example-legacy-qwen3.8:27b", choices: [{ index: 0, delta: { role: "assistant",
             tool_calls: [{ index: 0, id: "fusion_runCommand-1", type: "function",
               function: { name: "runCommand", arguments: JSON.stringify({ path: ".", command: "false", timeoutSeconds: 10 }) } }] },
             finish_reason: null }],
         })}\n\n`);
-        response.write(`data: ${JSON.stringify({ id: "sp-qwen-error-fixture",
-          object: "chat.completion.chunk", created: 1, model: "SP-qwen3.8:27b",
+        response.write(`data: ${JSON.stringify({ id: "example-legacy-qwen-error-fixture",
+          object: "chat.completion.chunk", created: 1, model: "example-legacy-qwen3.8:27b",
           choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
         response.end("data: [DONE]\n\n");
       } else {
@@ -177,9 +177,9 @@ test("streamed server error after a command receipt keeps the receipt singular a
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   context.after(() => { server.closeAllConnections(); server.close(); });
   const address = server.address(); assert(address && typeof address === "object");
-  const request: GenerateRequest = { type: "generate", requestId: "sp-qwen-stream-error",
+  const request: GenerateRequest = { type: "generate", requestId: "example-legacy-qwen-stream-error",
     prompt: "Run the check.", history: [], provider: { kind: "litellm",
-      providerId: "local.litellm", modelId: "SP-qwen3.8:27b",
+      providerId: "local.litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` }, timeoutMs: 5000,
     maxOutputTokens: 8192, workspace: { version: 1,
       grantId: "12345678-1234-1234-1234-123456789abc", tools: ["runCommand"] },

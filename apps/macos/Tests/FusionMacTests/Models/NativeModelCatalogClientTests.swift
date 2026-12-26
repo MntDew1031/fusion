@@ -231,7 +231,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         catch { XCTAssertEqual(error as? NativeModelConnectionError, .authentication) }
     }
     func testTransientLocalNetworkProbeDenialRetriesFreshDiscoveryBeforeWarning() async throws {
-        let body = Data(#"{"data":[{"id":"SP-qwen3.8:27b"}]}"#.utf8)
+        let body = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b"}]}"#.utf8)
         CatalogURLProtocol.state.reset([
             .failure(NSURLErrorNotConnectedToInternet),
             .response(200, [:], [body])
@@ -245,7 +245,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
             apiKey: "fixture-key"
         )
 
-        XCTAssertEqual(models, ["SP-qwen3.8:27b"])
+        XCTAssertEqual(models, ["example-legacy-qwen3.8:27b"])
         XCTAssertEqual(connection.snapshot().started, 1)
         XCTAssertEqual(connection.snapshot().cancelled, 1)
         let requests = CatalogURLProtocol.state.snapshot().0
@@ -281,7 +281,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         XCTAssertEqual(CatalogURLProtocol.state.snapshot().0.count, 1)
     }
     func testSecondRetryAfterSecondProbeDenialSucceedsAndPreservesHeaders() async throws {
-        let body = Data(#"{"data":[{"id":"SP-qwen3.8:27b"}]}"#.utf8)
+        let body = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b"}]}"#.utf8)
         CatalogURLProtocol.state.reset([
             .failure(NSURLErrorNotConnectedToInternet),
             .failure(NSURLErrorNotConnectedToInternet),
@@ -296,7 +296,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
             apiKey: "fixture-key"
         )
 
-        XCTAssertEqual(models, ["SP-qwen3.8:27b"])
+        XCTAssertEqual(models, ["example-legacy-qwen3.8:27b"])
         XCTAssertEqual(connection.snapshot().started, 2)
         XCTAssertEqual(connection.snapshot().cancelled, 2)
         let requests = CatalogURLProtocol.state.snapshot().0
@@ -453,7 +453,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
     /// every bounded attempt fails, and the user's next Refresh Models succeeds
     /// at once. The first call must not have claimed a durable denial.
     func testLaunchRaceReportsUnreachableAndNextRefreshSucceeds() async throws {
-        let body = Data(#"{"data":[{"id":"SP-qwen3.8:27b"}]}"#.utf8)
+        let body = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b"}]}"#.utf8)
         CatalogURLProtocol.state.reset([
             .failure(NSURLErrorNotConnectedToInternet),
             .failure(NSURLErrorNotConnectedToInternet),
@@ -487,7 +487,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
             apiKey: "fixture-key"
         )
 
-        XCTAssertEqual(models, ["SP-qwen3.8:27b"])
+        XCTAssertEqual(models, ["example-legacy-qwen3.8:27b"])
         XCTAssertEqual(source.connections.count, 3)
         let requests = CatalogURLProtocol.state.snapshot().0
         XCTAssertEqual(requests.count, 5)
@@ -525,7 +525,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {"max_input_tokens": 32768}
             }
           ]
@@ -533,7 +533,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         """#.utf8), kind: .litellm)
 
         XCTAssertEqual(models, [NativeDiscoveredModel(
-            id: "SP-qwen3.8:27b",
+            id: "example-legacy-qwen3.8:27b",
             contextAdvertisement: .advertised(32_768)
         )])
     }
@@ -541,7 +541,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         let accepted = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
           "data": [
-            {"id": "SP-qwen3.8:27b", "max_input_tokens": 32768}
+            {"id": "example-legacy-qwen3.8:27b", "max_input_tokens": 32768}
           ]
         }
         """#.utf8), kind: .litellm)
@@ -549,7 +549,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         XCTAssertEqual(accepted.first?.contextAdvertisement, .advertised(32_768))
 
         for rawValue in ["999", "2000001"] {
-            let data = Data(#"{"data":[{"id":"SP-qwen3.8:27b","max_input_tokens":\#(rawValue)}]}"#.utf8)
+            let data = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b","max_input_tokens":\#(rawValue)}]}"#.utf8)
             let model = try XCTUnwrap(
                 NativeModelCatalogClient.parseEntries(data, kind: .litellm).first
             )
@@ -561,7 +561,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {"id": "another-model", "model_info": {"max_input_tokens": 65536}},
-            {"id": "SP-qwen3.8:27b", "model_info": {"max_input_tokens": "bad"}}
+            {"id": "example-legacy-qwen3.8:27b", "model_info": {"max_input_tokens": "bad"}}
           ]
         }
         """#.utf8)
@@ -581,7 +581,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
     }
     func testLiteLLMQwenMalformedNestedContextCapacityIsAmbiguousOnlyWhenFieldIsPresent() throws {
         for rawValue in [#""32768""#, "true", "32768.5", "999", "2000001"] {
-            let data = Data(#"{"data":[{"id":"SP-qwen3.8:27b","model_info":{"max_input_tokens":\#(rawValue)}}]}"#.utf8)
+            let data = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b","model_info":{"max_input_tokens":\#(rawValue)}}]}"#.utf8)
             let model = try XCTUnwrap(
                 NativeModelCatalogClient.parseEntries(data, kind: .litellm).first
             )
@@ -591,7 +591,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         let unrelated = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
           "data": [
-            {"id": "SP-qwen3.8:27b", "model_info": {"other": "bad"}}
+            {"id": "example-legacy-qwen3.8:27b", "model_info": {"other": "bad"}}
           ]
         }
         """#.utf8), kind: .litellm)
@@ -602,7 +602,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 32768,
               "model_info": {"max_input_tokens": 32768}
             }
@@ -615,7 +615,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 16384,
               "model_info": {"max_input_tokens": 32768}
             }
@@ -629,7 +629,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {"context_length": 32768}
             }
           ]
@@ -637,7 +637,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         """#.utf8), kind: .litellm)
 
         XCTAssertEqual(models, [NativeDiscoveredModel(
-            id: "SP-qwen3.8:27b",
+            id: "example-legacy-qwen3.8:27b",
             contextAdvertisement: .advertised(32_768)
         )])
     }
@@ -646,7 +646,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {
                 "context_length": 32768,
                 "max_input_tokens": 32768
@@ -657,7 +657,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         """#.utf8), kind: .litellm)
 
         XCTAssertEqual(models, [NativeDiscoveredModel(
-            id: "SP-qwen3.8:27b",
+            id: "example-legacy-qwen3.8:27b",
             contextAdvertisement: .advertised(32_768)
         )])
     }
@@ -666,7 +666,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {
                 "context_length": 32768,
                 "max_input_tokens": 65536
@@ -677,13 +677,13 @@ final class NativeModelCatalogClientTests: XCTestCase {
         """#.utf8), kind: .litellm)
 
         XCTAssertEqual(models, [NativeDiscoveredModel(
-            id: "SP-qwen3.8:27b",
+            id: "example-legacy-qwen3.8:27b",
             contextAdvertisement: .ambiguous
         )])
     }
     func testLiteLLMQwenMalformedNestedContextLengthIsAmbiguousOnlyWhenFieldIsPresent() throws {
         for rawValue in [#""32768""#, "true", "32768.5", "999", "2000001"] {
-            let data = Data(#"{"data":[{"id":"SP-qwen3.8:27b","model_info":{"context_length":\#(rawValue)}}]}"#.utf8)
+            let data = Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b","model_info":{"context_length":\#(rawValue)}}]}"#.utf8)
             let model = try XCTUnwrap(
                 NativeModelCatalogClient.parseEntries(data, kind: .litellm).first
             )
@@ -694,7 +694,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {
                 "context_length": 32768,
                 "max_input_tokens": "bad"
@@ -709,7 +709,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "model_info": {
                 "context_length": "bad",
                 "max_input_tokens": 32768
@@ -725,7 +725,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {"id": "another-model", "model_info": {"context_length": 65536}},
-            {"id": "SP-qwen3.8:27b", "model_info": {"context_length": "bad"}}
+            {"id": "example-legacy-qwen3.8:27b", "model_info": {"context_length": "bad"}}
           ]
         }
         """#.utf8)
@@ -746,7 +746,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         let ollama = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
           "models": [
-            {"name": "SP-qwen3.8:27b", "model_info": {"context_length": 32768}}
+            {"name": "example-legacy-qwen3.8:27b", "model_info": {"context_length": 32768}}
           ]
         }
         """#.utf8), kind: .ollama)
@@ -757,7 +757,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 32768,
               "model_info": {"context_length": 32768}
             }
@@ -770,7 +770,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 16384,
               "model_info": {"context_length": 32768}
             }
@@ -783,7 +783,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 32768,
               "model_info": {"context_length": 32768, "max_input_tokens": 32768}
             }
@@ -796,7 +796,7 @@ final class NativeModelCatalogClientTests: XCTestCase {
         {
           "data": [
             {
-              "id": "SP-qwen3.8:27b",
+              "id": "example-legacy-qwen3.8:27b",
               "context_length": 16384,
               "model_info": {"context_length": 32768, "max_input_tokens": 32768}
             }
@@ -903,17 +903,17 @@ final class NativeModelCatalogClientTests: XCTestCase {
     }
     func test74NQwenCatalogFixtureSeparatesAdvertisementFromHistorical8KProof() async throws {
         CatalogURLProtocol.state.reset([
-            .response(200, [:], [Data(#"{"data":[{"id":"SP-qwen3.8:27b"},{"id":"SP-qwen4:35b"}]}"#.utf8)]),
+            .response(200, [:], [Data(#"{"data":[{"id":"example-legacy-qwen3.8:27b"},{"id":"example-legacy-qwen4:35b"}]}"#.utf8)]),
             .response(200, [:], [Data(#"""
             {"data":[
-              {"model_name":"SP-qwen3.8:27b","model_info":{"max_input_tokens":131072,"supports_function_calling":true}},
-              {"model_name":"SP-qwen4:35b","model_info":{"max_input_tokens":131072,"supports_function_calling":true}}
+              {"model_name":"example-legacy-qwen3.8:27b","model_info":{"max_input_tokens":131072,"supports_function_calling":true}},
+              {"model_name":"example-legacy-qwen4:35b","model_info":{"max_input_tokens":131072,"supports_function_calling":true}}
             ]}
             """#.utf8)])
         ])
         let endpoint = "http://127.0.0.1:8080"
         let models = try await client().discoveredModels(kind: .litellm, baseURL: endpoint, apiKey: nil)
-        XCTAssertEqual(models.map(\.id), ["SP-qwen3.8:27b", "SP-qwen4:35b"])
+        XCTAssertEqual(models.map(\.id), ["example-legacy-qwen3.8:27b", "example-legacy-qwen4:35b"])
         for model in models {
             XCTAssertEqual(model.contextAdvertisement, .advertised(131_072))
             XCTAssertNil(model.maxOutputTokens)

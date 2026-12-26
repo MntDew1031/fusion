@@ -84,6 +84,10 @@ const lock = JSON.parse(lockBytes).packages;
 const swiftPin = json(join(repo, "apps/macos/TerminalSpike/renderer/Policy/UPSTREAM.json"));
 const swiftSource = join(repo, "apps/macos/TerminalSpike/renderer/Policy/LICENSE");
 if (fileHash(swiftLicense) !== fileHash(swiftSource) || fileHash(swiftSource) !== swiftPin.licenseSHA256) addBlocker("SwiftTerm license differs from the pinned policy source");
+// The SwiftTerm-derived notices below were reviewed against this renderer pin.
+if (swiftPin.revision !== "5d14406844143538cd8f8851d2d8a67c1fe443e5") {
+  addBlocker("SwiftTerm changed: recheck libsixel, Ghostty and Unicode source notices");
+}
 const buildOnlySwiftPackages = new Set(["swift-argument-parser", "swift-docc-plugin", "swift-docc-symbolkit"]);
 const swiftResolutions = ["apps/macos/Package.resolved", "apps/macos/TerminalSpike/renderer/Package.resolved"].map(path => {
   const bytes = readFileSync(join(repo, path));
@@ -239,6 +243,37 @@ const xsysVersion = goMod.match(/golang\.org\/x\/sys (\S+)/)?.[1];
 // The release-pinned Go toolchain vendors this package in its DNS resolver.
 const vendoredGoDNS = "v0.55.1-0.20260731170536-c1d18010be90";
 const goPatents = join(resources, "RemoteHelper/go-PATENTS");
+const goSourceNotices = [];
+for (const [title, file, expected] of [
+  ["Inferno memory move in Go 1.27.4", "inferno-memmove-MIT.txt", "b29230c2fd1b481ef5306da20b8c49a3c8211255d44db7007156321fb270463d"],
+  ["SunPro logarithm in Go 1.27.4", "sunpro-log-notice.txt", "1fad26590385d93b00c0d91989ee71cd1c91c74a126485f1b4f0bb44f7a32354"],
+]) {
+  const path = join(repo, "remote-helper/licenses", file);
+  if (!requireFile(path)) continue;
+  if (fileHash(path) !== expected) addBlocker(`${title}: reviewed source notice changed`);
+  else goSourceNotices.push(section(title, verbatim(text(path))));
+}
+const nativeNoticeComponents = [
+  "- **libsixel 1.8.6 color routines**, adapted by SwiftTerm from `src/fromsixel.c` (revision `554335482137b4b4c1da7d461d884aea1d9d689f`, same file as 1.8.6). MIT, Hayaki Saito, with the original sixel notice from kmiya@culti.",
+  "- **Ghostty URL and path matching**, adapted by SwiftTerm from `src/config/url.zig` (revision `f66064b0b09e99d8877f9201f8c90f9b2edbbf25`). MIT, Mitchell Hashimoto and Ghostty contributors.",
+  "- **Unicode Character Database 17.0.0**, used in SwiftTerm’s width, emoji variation, Arabic shaping and mirroring tables and Go’s Unicode tables. Data copyright © 2025 Unicode, Inc. Unicode License V3.",
+  "- **Swift 6.4.2 Compatibility56**, linked by Apple's Xcode, exact Apple source revision not published. Copyright © 2014–2020 Apple Inc. and the Swift project authors. Apache-2.0 with the Swift Runtime Library Exception.",
+  "- **Clang compiler-rt**, linked by Apple's Xcode, exact Apple source revision not published. Apache-2.0 with LLVM Exceptions.",
+];
+const nativeSourceNotices = [];
+for (const [title, file, expected] of [
+  ["libsixel 1.8.6", "libsixel-1.8.6-LICENSE", "f719f01f57fec5dea2103ce3b2443b0d457bac44dcb8989f08885116bae12d18"],
+  ["Original sixel license, 2014-03-02 source", "libsixel-1.8.6-LICENSE.sixel", "0ca026a0d26e71c6c3c2fae5593eff1d259f3111e88a208644955dec33127432"],
+  ["Ghostty URL and path matching", "ghostty-f66064b-LICENSE", "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1"],
+  ["Unicode Character Database 17.0.0", "unicode-17.0.0-LICENSE", "fe5c62b543e287981db198f2acfa0ca732d12591a1024536dc8fd85dacd77104"],
+  ["Swift 6.4.2 Compatibility56", "swift-6.4.2-LICENSE.txt", "770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55"],
+  ["Clang compiler-rt", "compiler-rt-LICENSE.txt", "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d"],
+]) {
+  const path = join(repo, "apps/macos/Support/ThirdPartyNotices", file);
+  if (!requireFile(path)) continue;
+  if (fileHash(path) !== expected) addBlocker(`${title}: reviewed source notice changed`);
+  else nativeSourceNotices.push(section(title, verbatim(text(path))));
+}
 if (goVersion !== "1.27.4" ||
     fileHash(goLicense) !== "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad" ||
     !requireFile(goPatents) ||
@@ -290,6 +325,8 @@ const evidenceText = [
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms. ${excerptCopyright(text(nodeLicense)).slice(0, 2).join(" ")} The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.`,
   `- **Go ${goVersion} runtime/standard library** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. Copyright: ${excerptCopyright(text(goLicense)).join("; ")}. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.`,
   `- **golang.org/x/net/dns/dnsmessage** (${vendoredGoDNS}), vendored by Go ${goVersion}. Its BSD-3-Clause license and patent notice match the packaged Go files byte for byte.`,
+  "- **Inferno memory move and SunPro logarithm**, from the Go 1.27.4 runtime and standard library sources. Both source notices are reproduced in the bundled notices.",
+  ...nativeNoticeComponents,
   `- **Fusion updater helper and atomic publication tool**, ${fusionAttribution}`,
   `- **Fusion application, terminal bootstrap, language service helper, remote helper, shell scripts and artwork**, ${fusionAttribution} SwiftTerm's shader is covered by its MIT license above.`,
   "",
@@ -328,6 +365,9 @@ const userText = [
   `- **SwiftTerm ${swiftPin.tag}**, MIT.`,
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms.`,
   `- **Go ${goVersion}** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. The included Go license and patents also cover the Go-standard-library vendored **golang.org/x/net/dns/dnsmessage** (\`${vendoredGoDNS}\`).`,
+  "- **Inferno memory move and SunPro logarithm**, from the Go 1.27.4 runtime and standard library. Their source notices are reproduced below.",
+  ...nativeNoticeComponents,
+  "- **Fusion application, helpers, icons and artwork** are covered by Fusion’s source-available license, Apache-2.0 with Commons Clause v1.0. The full text is included in the bundled Fusion license.",
   ...npmRecords.map(p => {
     const scope = p.name === "@mastra/core" ? " (community components only)" : "";
     return `- **${p.name} ${p.version}${scope}**, ${p.license}. ${p.attribution}.`;
@@ -340,6 +380,8 @@ const userText = [
   section("Go patents", verbatim(text(join(resources, "RemoteHelper/go-PATENTS")))),
   section("golang.org/x/sys", verbatim(text(xsysLicense))),
   section("golang.org/x/sys patents", verbatim(text(join(resources, "RemoteHelper/x-sys-PATENTS")))),
+  ...goSourceNotices,
+  ...nativeSourceNotices,
   ...userSections(licenseTexts, "license"),
   ...userSections(noticeTexts, "notice"),
 ].join("\n") + "\n";

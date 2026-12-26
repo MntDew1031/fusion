@@ -56,7 +56,7 @@ actor NativeLocalWorkerPrivateWorktreeService: NativeLocalWorkerWorktreeServing 
         state = .claiming
         do {
             try task.validate()
-            guard task.model == NativeLocalWorkerTaskStore.modelName,
+            guard NativeLiteLLMQwenFamily.matching(task.model) == .qwen38,
                   task.scopeSnapshot.approvalMode == "fullAccess" else {
                 throw Failure.invalidTask
             }

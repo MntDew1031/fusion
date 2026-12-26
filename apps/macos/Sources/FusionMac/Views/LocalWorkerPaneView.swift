@@ -332,13 +332,19 @@ struct LocalWorkerPaneView: View {
         .accessibilityIdentifier("localWorker.details.\(task.id.uuidString)")
     }
 
+    private var workerModelID: String? {
+        guard let modelID = modelConnections?.connections.first(where: { $0.kind == .litellm })?.modelID,
+              NativeLiteLLMQwenFamily.matching(modelID) == .qwen38 else { return nil }
+        return modelID
+    }
+
     private func taskForm(_ coordinator: NativeLocalWorkerTaskCoordinator) -> some View {
         card {
             HStack {
                 Label("New local task", systemImage: "plus.rectangle.on.rectangle")
                     .font(.headline)
                 Spacer()
-                Text(NativeLocalWorkerTaskStore.modelName)
+                Text(workerModelID ?? "Qwen 3.8 required")
                     .font(.caption.monospaced())
                     .foregroundStyle(Spectrum.info)
             }
@@ -399,14 +405,14 @@ struct LocalWorkerPaneView: View {
 
             HStack(spacing: 10) {
                 Button("Prepare Task", systemImage: "shippingbox") {
-                    guard let projects = workspace.projects else { return }
+                    guard let projects = workspace.projects, let workerModelID else { return }
                     let existingIDs = Set(coordinator.tasks.map(\.id))
                     let paths = allowedPaths.split(whereSeparator: \.isNewline).map(String.init)
                     let commands = approvalMode == "fullAccess"
                         ? validationCommands.split(whereSeparator: \.isNewline).map(String.init)
                         : []
                     Task {
-                        await coordinator.provision(projects: projects, paneID: paneID,
+                        await coordinator.provision(projects: projects, paneID: paneID, modelID: workerModelID,
                                                     brief: NativeLocalWorkerTaskPresentation.taskRowBrief(from: taskPrompt), compactPlan: taskPrompt,
                                                     allowedPaths: paths, validationCommands: commands,
                                                     approvalMode: approvalMode)
@@ -416,7 +422,7 @@ struct LocalWorkerPaneView: View {
                         }
                     }
                 }
-                .disabled(!canPrepareTask || coordinator.isProvisioning)
+                .disabled(workerModelID == nil || !canPrepareTask || coordinator.isProvisioning)
                 .accessibilityIdentifier("localWorker.prepare")
                 Button("Cancel", role: .cancel) { resetTaskForm() }
                     .disabled(coordinator.isProvisioning)

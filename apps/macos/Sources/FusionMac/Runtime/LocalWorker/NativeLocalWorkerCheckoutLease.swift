@@ -331,7 +331,7 @@ actor NativeLocalWorkerCheckoutLease: NativeLocalWorkerWorktreeLease {
         } catch {
             throw Failure.invalidTask
         }
-        guard task.model == NativeLocalWorkerTaskStore.modelName,
+        guard NativeLiteLLMQwenFamily.matching(task.model) == .qwen38,
               task.id == checkout.snapshot.taskID else {
             throw Failure.invalidTask
         }

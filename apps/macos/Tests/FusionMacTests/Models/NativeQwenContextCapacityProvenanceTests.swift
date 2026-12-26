@@ -27,7 +27,7 @@ private struct QwenContextCatalog: NativeModelCatalog {
 }
 
 final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
-    private let qwenID = "SP-qwen3.8:27b"
+    private let qwenID = "example-legacy-qwen3.8:27b"
     private let endpoint = "http://127.0.0.1:31031/v1"
 
     @MainActor
@@ -82,7 +82,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
 
         let qwen4Target = NativeQwenCapacityVerificationControlState(
             kind: .litellm,
-            modelID: NativeQwenContextNegotiation.qwen4ModelID,
+            modelID: "example-legacy-qwen4:35b",
             customContextLimit: 32_768,
             advertisedContextLimit: nil
         )
@@ -143,7 +143,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
         let discovered = try XCTUnwrap(NativeModelCatalogClient.parseEntries(Data(#"""
         {
             "data":[{
-                "id":"SP-qwen3.8:27b",
+                "id":"example-legacy-qwen3.8:27b",
                 "model_info":{"max_input_tokens":32768}
             }]
         }
@@ -267,7 +267,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
         let malformedDiscovery = try XCTUnwrap(NativeModelCatalogClient.parseEntries(Data(#"""
         {
             "data":[{
-                "id":"SP-qwen3.8:27b",
+                "id":"example-legacy-qwen3.8:27b",
                 "model_info":{"max_input_tokens":"32768"}
             }]
         }
@@ -528,7 +528,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
     func testQwenDiscoveryDistinguishesAdvertisedAbsentAndAmbiguousMetadata() throws {
         let advertised = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
-            "data":[{"id":"SP-qwen3.8:27b","max_input_tokens":32768}]
+            "data":[{"id":"example-legacy-qwen3.8:27b","max_input_tokens":32768}]
         }
         """#.utf8), kind: .litellm)
         XCTAssertEqual(advertised.first?.contextAdvertisement, .advertised(32_768))
@@ -536,7 +536,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
 
         let absent = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
-            "data":[{"id":"SP-qwen3.8:27b"}]
+            "data":[{"id":"example-legacy-qwen3.8:27b"}]
         }
         """#.utf8), kind: .litellm)
         XCTAssertEqual(absent.first?.contextAdvertisement, .absent)
@@ -545,8 +545,8 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
         let ambiguous = try NativeModelCatalogClient.parseEntries(Data(#"""
         {
             "data":[
-                {"id":"SP-qwen3.8:27b","max_input_tokens":32768},
-                {"id":"SP-qwen3.8:27b","context_length":"32768"}
+                {"id":"example-legacy-qwen3.8:27b","max_input_tokens":32768},
+                {"id":"example-legacy-qwen3.8:27b","context_length":"32768"}
             ]
         }
         """#.utf8), kind: .litellm)
@@ -627,7 +627,7 @@ final class NativeQwenContextCapacityProvenanceTests: XCTestCase {
         let nearbyAlias = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: "sp-qwen3.8:27b",
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 24_576,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true

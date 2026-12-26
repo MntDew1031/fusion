@@ -1,3 +1,4 @@
+import { nativeLiteLLMQwenFamily } from "../../../src/mastra/native-qwen-model-family";
 import { NativeTurnOutputBudget } from "../../../src/mastra/native-turn-output-budget";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "../../../src/mastra/native-critical-state-witness";
 import { nativeWireEstimateRatio, type ContextBudgetPolicy } from "../../../src/mastra/native-context-budget";
@@ -721,8 +722,7 @@ ${JSON.stringify({
   // read. Later steps retain the normal auto choice for task completion.
   const initialQwenWorkspaceTool = isLocalWorker
     && workspace !== undefined
-    && provider.kind === "litellm"
-    && provider.modelId === "SP-qwen3.8:27b"
+    && nativeLiteLLMQwenFamily(provider) === "qwen3.8"
     ? (workspace.tools.includes("readFileRange") ? "readFileRange" : workspace.tools.includes("readFile") ? "readFile" : undefined)
     : undefined;
   // The exact Qwen Local Worker route can receive a small bounded range, but a

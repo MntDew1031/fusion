@@ -29,6 +29,7 @@ final class NativeLocalWorkerProvisioningOperationTests: XCTestCase {
         let store = try NativeLocalWorkerTaskStore(rootURL: storeRoot)
         let taskID = UUID(uuidString: "00000000-0000-0000-0000-000000000050")!
         let request = NativeLocalWorkerProvisioningOperation.Request(
+            modelID: LocalWorkerTestModel.id,
             brief: "Inspect README in the isolated checkout.",
             compactPlan: "Read README and report verified evidence.",
             allowedPaths: ["README.md"],
@@ -54,7 +55,7 @@ final class NativeLocalWorkerProvisioningOperationTests: XCTestCase {
         XCTAssertEqual(task.id, taskID)
         XCTAssertEqual(task.phase, .ready)
         XCTAssertEqual(task.attempt, 0)
-        XCTAssertEqual(task.model, NativeLocalWorkerTaskStore.modelName)
+        XCTAssertEqual(task.model, LocalWorkerTestModel.id)
         XCTAssertEqual(task.worktree.relativePath, ".")
         XCTAssertEqual(task.worktree.branch, NativeLocalWorkerTaskSnapshot.branchName(for: taskID))
         XCTAssertNotNil(task.worktree.checkoutWitness)
@@ -93,6 +94,7 @@ final class NativeLocalWorkerProvisioningOperationTests: XCTestCase {
         let operation = NativeLocalWorkerProvisioningOperation(
             store: store, sourceLease: lease, privateParent: parent,
             request: .init(
+                modelID: LocalWorkerTestModel.id,
                 brief: "Inspect README and run the declared status check.",
                 compactPlan: "Read README, run the named validation command, and report the receipt.",
                 allowedPaths: ["README.md"], validationCommands: ["git status --short"],
@@ -145,6 +147,7 @@ final class NativeLocalWorkerProvisioningOperationTests: XCTestCase {
             sourceLease: lease,
             privateParent: parent,
             request: .init(
+                modelID: LocalWorkerTestModel.id,
                 brief: "Run the check.", compactPlan: "Use one command.", allowedPaths: ["README.md"],
                 validationCommands: ["git status --short"],
                 scope: .init(toolNames: ["readFile", "runCommand"], approvalMode: "reviewed")

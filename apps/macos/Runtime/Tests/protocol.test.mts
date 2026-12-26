@@ -1270,7 +1270,7 @@ test("model route diagnostic crosses the authenticated channel without route ide
     await route?.({ path: "Home", trigger: "saved-home" });
     return { text: "", finishReason: "stop" };
   });
-  send(harness, request({ provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+  send(harness, request({ provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
     baseUrl: "http://127.0.0.1:11434/v1", apiKey: "fixture-secret",
     networkRoute: { path: "home", gatewayMAC: "02:11:22:33:44:55" } } }));
   await waitForPayload(harness, payload => payload.type === "result");

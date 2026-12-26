@@ -373,7 +373,7 @@ final class NativeChatPaneStore {
         ChatStreamingPerformance.interval("Stream apply") {
             let content = NativeChatReasoningContent(response, reasoning: streamingReasoning, isStreaming: true,
                 canContainUntaggedReasoning: activeProvider?.kind == .litellm &&
-                    activeProvider?.modelId == NativeQwenContextNegotiation.modelID)
+                    NativeLiteLLMQwenFamily.matching(activeProvider?.modelId) == .qwen38)
             let hasResponse = !content.answer.isEmpty || content.reasoning != nil
             if hasResponse && ownedStreamingMessage.startedAt == nil { ownedStreamingMessage.startedAt = Date() }
             if !hasResponse { ownedStreamingMessage.startedAt = nil }
@@ -2156,7 +2156,7 @@ final class NativeChatPaneStore {
             return try NativeSubscriptionRequestContract.summaryOutputTokens()
         }
         let policy = try NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity)
-        return configuration.provider.kind == .litellm && ["SP-qwen3.8:27b", "SP-qwen4:35b"].contains(configuration.provider.modelId)
+        return configuration.provider.kind == .litellm && NativeQwenContextNegotiation.supportsModel(configuration.provider.modelId)
             ? min(policy.maximumOutputTokens, 1536)
             : policy.maximumOutputTokens
     }

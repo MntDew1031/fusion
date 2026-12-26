@@ -10,7 +10,7 @@ const fixtureChunk = (delta: unknown, finishReason: string | null) =>
     id: "chunk-closure",
     object: "chat.completion.chunk",
     created: 1,
-    model: "SP-qwen3.8:27b",
+    model: "example-legacy-qwen3.8:27b",
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   })}\n\n`;
 
@@ -27,7 +27,7 @@ type CapturedBody = {
   messages: Array<{ role: string; content: unknown }>;
 };
 
-test("SP-qwen3.8:27b workspace request sends workspace tools without suppressing reasoning, and abrupt connection closure yields provider-unreachable without host tool execution", async (context) => {
+test("example-legacy-qwen3.8:27b workspace request sends workspace tools without suppressing reasoning, and abrupt connection closure yields provider-unreachable without host tool execution", async (context) => {
   const captured: { body: CapturedBody | null } = { body: null };
   const server = createServer((req, res) => {
     let raw = "";
@@ -55,7 +55,7 @@ test("SP-qwen3.8:27b workspace request sends workspace tools without suppressing
     provider: {
       kind: "litellm",
       providerId: "litellm",
-      modelId: "SP-qwen3.8:27b",
+      modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     },
     timeoutMs: 5_000,
@@ -83,7 +83,7 @@ test("SP-qwen3.8:27b workspace request sends workspace tools without suppressing
 
   // 2. Outgoing body carries exact model, default reasoning settings, and workspace tools
   assert.ok(captured.body !== null, "Outgoing request body should have been received by mock server");
-  assert.equal(captured.body.model, "SP-qwen3.8:27b");
+  assert.equal(captured.body.model, "example-legacy-qwen3.8:27b");
   assert.equal(captured.body.chat_template_kwargs, undefined);
   assert.ok(Array.isArray(captured.body.tools) && captured.body.tools.length === 2);
   const toolNames = captured.body.tools.map(tool => {
@@ -110,7 +110,7 @@ test("SP-qwen3.8:27b workspace request sends workspace tools without suppressing
   );
 });
 
-test("SP-qwen3.8:27b workspace request empty stream closure yields provider-response-invalid without host tool execution", async (context) => {
+test("example-legacy-qwen3.8:27b workspace request empty stream closure yields provider-response-invalid without host tool execution", async (context) => {
   const captured: { body: CapturedBody | null } = { body: null };
   const server = createServer((req, res) => {
     let raw = "";
@@ -138,7 +138,7 @@ test("SP-qwen3.8:27b workspace request empty stream closure yields provider-resp
     provider: {
       kind: "litellm",
       providerId: "litellm",
-      modelId: "SP-qwen3.8:27b",
+      modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     },
     timeoutMs: 5_000,
@@ -166,7 +166,7 @@ test("SP-qwen3.8:27b workspace request empty stream closure yields provider-resp
 
   // 2. Outgoing body carries exact model, default reasoning settings, and workspace tools
   assert.ok(captured.body !== null);
-  assert.equal(captured.body.model, "SP-qwen3.8:27b");
+  assert.equal(captured.body.model, "example-legacy-qwen3.8:27b");
   assert.equal(captured.body.chat_template_kwargs, undefined);
 
   // 3. Surfaced diagnostic distinguishes empty / invalid response
@@ -179,7 +179,7 @@ test("SP-qwen3.8:27b workspace request empty stream closure yields provider-resp
   );
 });
 
-test("SP-qwen3.8:27b workspace request mid-stream closure after partial text yields provider-stream-disconnected without host tool execution", async (context) => {
+test("example-legacy-qwen3.8:27b workspace request mid-stream closure after partial text yields provider-stream-disconnected without host tool execution", async (context) => {
   const captured: { body: CapturedBody | null } = { body: null };
   const server = createServer((req, res) => {
     let raw = "";
@@ -208,7 +208,7 @@ test("SP-qwen3.8:27b workspace request mid-stream closure after partial text yie
     provider: {
       kind: "litellm",
       providerId: "litellm",
-      modelId: "SP-qwen3.8:27b",
+      modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     },
     timeoutMs: 5_000,
@@ -251,7 +251,7 @@ test("SP-qwen3.8:27b workspace request mid-stream closure after partial text yie
   );
 });
 
-test("SP-qwen3.8:27b plain text request preserves partial delta and transport failure after socket reset", async (context) => {
+test("example-legacy-qwen3.8:27b plain text request preserves partial delta and transport failure after socket reset", async (context) => {
   const captured: { body: Record<string, unknown> | null } = { body: null };
   const server = createServer((req, res) => {
     let raw = "";
@@ -279,7 +279,7 @@ test("SP-qwen3.8:27b plain text request preserves partial delta and transport fa
     provider: {
       kind: "litellm",
       providerId: "litellm",
-      modelId: "SP-qwen3.8:27b",
+      modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1`,
     },
     timeoutMs: 5_000,
@@ -304,7 +304,7 @@ test("SP-qwen3.8:27b plain text request preserves partial delta and transport fa
   assert.deepEqual(deltas, ["Observed partial answer."]);
   assert.equal(hostToolCalls.length, 0);
   assert.ok(captured.body !== null);
-  assert.equal(captured.body.model, "SP-qwen3.8:27b");
+  assert.equal(captured.body.model, "example-legacy-qwen3.8:27b");
   assert.equal(captured.body.tools, undefined);
   assert.ok(caughtError !== null);
   assert.equal(nativeFailureDiagnostic(caughtError).code, "provider-stream-disconnected");

@@ -17,7 +17,7 @@ private actor QwenPreflightVault: NativeModelCredentialVault {
 }
 
 private struct QwenPreflightCatalog: NativeModelCatalog {
-    var modelID: String = NativeQwenContextNegotiation.modelID
+    var modelID: String = "example-legacy-qwen3.8:27b"
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
         [modelID]
     }
@@ -90,7 +90,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         let firstRequest = try XCTUnwrap(JSONSerialization.jsonObject(with: firstRequestBody) as? [String: Any])
         XCTAssertEqual(Set(firstRequest.keys),
                        ["model", "messages", "max_tokens", "temperature", "stream", "chat_template_kwargs"])
-        XCTAssertEqual(firstRequest["model"] as? String, NativeQwenContextNegotiation.modelID)
+        XCTAssertEqual(firstRequest["model"] as? String, "example-legacy-qwen3.8:27b")
         XCTAssertEqual(firstRequest["max_tokens"] as? Int, 1_024)
         XCTAssertEqual(firstRequest["stream"] as? Bool, false)
         XCTAssertNil(firstRequest["tools"])
@@ -117,9 +117,9 @@ final class NativeQwenContextPreflightTests: XCTestCase {
                 content: "\(first) \(last)")
         }
         let store = try await makeStore(contextProbe: NativeModelContextProbe(transport: transport),
-            modelID: "SP-qwen4:35b")
+            modelID: "example-legacy-qwen4:35b")
         let proof = try await store.measureQwenWorkerContext()
-        XCTAssertEqual(proof.modelID, "SP-qwen4:35b")
+        XCTAssertEqual(proof.modelID, "example-legacy-qwen4:35b")
         XCTAssertEqual(proof.provenContextLimit, 32_692)
         XCTAssertEqual(proof.requestedOutputTokens, 8_192)
         let requests = await transport.requests
@@ -127,7 +127,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         for request in requests {
             let body = try XCTUnwrap(request.httpBody)
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-            XCTAssertEqual(object["model"] as? String, "SP-qwen4:35b")
+            XCTAssertEqual(object["model"] as? String, "example-legacy-qwen4:35b")
             XCTAssertEqual(request.url?.host, "127.0.0.1")
         }
         try Self.assertNoThinkingProfile(requests)
@@ -551,7 +551,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -576,7 +576,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -591,7 +591,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         try await store.save(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             customContextLimit: 32_768,
             advertisedContextLimit: 32_768,
             apiKeyUpdate: .unchanged
@@ -611,7 +611,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -634,7 +634,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 24_500,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -667,7 +667,7 @@ final class NativeQwenContextPreflightTests: XCTestCase {
         contextProbe: any NativeModelContextProbing,
         customContextLimit: Int? = nil,
         advertisedContextLimit: Int? = 32_768,
-        modelID: String = NativeQwenContextNegotiation.modelID
+        modelID: String = "example-legacy-qwen3.8:27b"
     ) async throws -> NativeModelConnectionStore {
         let preferences = preferences ?? QwenPreflightPreferences()
         let store = NativeModelConnectionStore(
