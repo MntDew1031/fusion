@@ -859,6 +859,8 @@ final class NativeRavenController {
         case .ready:
             isConnected = true
             try await reconcile(relay: relay, listenerID: listenerID, streamID: streamID)
+        case .presence, .presenceReset:
+            break
         case .claimed(let delivery, let linkID):
             if pendingPairing?.offerID == linkID {
                 try await relay.acknowledge(id: delivery)
@@ -1282,7 +1284,7 @@ final class NativeRavenController {
                 refreshModels()
             case .approvalModeForbidden:
                 finishRun(error: "Raven doesn't allow this approval mode.")
-            case .projectUnavailable:
+            case .projectUnavailable, .chatUnavailable:
                 finishRun(error: "This project is no longer available on Raven.")
             case .runBusy:
                 finishRun(error: "Raven is already running a task. Try again when it finishes.")
@@ -1290,7 +1292,8 @@ final class NativeRavenController {
                 finishRun(error: "Raven isn't accepting requests right now. Check that Raven is running.")
             }
 
-        case .listProjects, .listModels, .start, .stop, .decision, .computerName:
+        // Raven is never asked for the library list, so its messages mean nothing here.
+        case .listProjects, .listModels, .start, .startInChat, .stop, .decision, .computerName, .catalogOffer, .catalog:
             break
         }
     }

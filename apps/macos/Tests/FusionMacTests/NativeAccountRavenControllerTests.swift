@@ -11,6 +11,19 @@ final class NativeAccountRavenControllerTests: XCTestCase {
                  .init(id: "default", name: "Default model", provider: "fixture")],
         defaultModelID: "default", localityByModelID: ["explicit": "local", "default": "local"])
 
+    func testIdentityCacheOffersColdOfflineChatWithoutTakingPriorityOverThePairedFallback() async throws {
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: false))
+        XCTAssertTrue(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: true))
+        let legacy = ControlledAccountRaven([], supportsPrivacy: false)
+        await legacy.failThreads([NativeAccountRavenError.server(status: 404, code: "request_failed")])
+        controller.bind(scope: try scope(), grantID: UUID(), client: legacy)
+        try await wait("no agent or shared history") { controller.availability == .noAgent && controller.showsLegacyChat }
+        XCTAssertTrue(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: true))
+        XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: true, hasCachedIdentity: true))
+    }
+
     func testCloudNoticeChoiceIsAccountScopedAndNewExternalDestinationStillShows() async throws {
         let suite = "fusion.test.raven-notice.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

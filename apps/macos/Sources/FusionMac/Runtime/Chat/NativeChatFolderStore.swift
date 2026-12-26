@@ -41,6 +41,7 @@ struct NativeChatFolderMetadata: Codable, Equatable, Sendable, Identifiable {
         case schemaVersion, ownerID, id, revision, legacyTitle = "title", wideTitle, titleIsUserDefined
         case pinned, archived, createdAtMilliseconds, updatedAtMilliseconds, project, lineage
         case inheritedResponseContexts, messageCount, committedBytes, operationID, operationDigest
+        case madeElsewhere
     }
     var titleIsUserDefined: Bool
     var pinned: Bool
@@ -54,6 +55,9 @@ struct NativeChatFolderMetadata: Codable, Equatable, Sendable, Identifiable {
     var committedBytes: Int64
     var operationID: UUID?
     var operationDigest: Data?
+    /// True for a chat that came from another device through account sync, false for one made on this Mac.
+    /// Nil means unknown: a chat from before this mark, or one that an older version has saved since.
+    var madeElsewhere: Bool?
 
     init(ownerID: LocalProfileID, id: UUID = UUID(), revision: UInt64 = 1,
          title: String = "New Chat", titleIsUserDefined: Bool = false, pinned: Bool = false, archived: Bool = false,
@@ -436,7 +440,7 @@ actor NativeChatFolderStore {
     func clonePrefix(sourceThreadID: UUID, target: NativeChatMessageRecord,
                      expectedSourceRevision: UInt64, metadata: NativeChatFolderMetadata,
                      submitted: NativeChatMessageRecord, operationID: UUID? = nil) throws -> NativeChatFolderSnapshot {
-        let bound = try bindPublication(metadata, operationID: operationID,
+        var bound = try bindPublication(metadata, operationID: operationID,
             intent: PublicationIntent(kind: "clone", metadata: unbound(metadata), sourceThreadID: sourceThreadID,
                 sourceRevision: expectedSourceRevision, target: target, submitted: submitted))
         return try withRoot { root in
@@ -445,6 +449,7 @@ actor NativeChatFolderStore {
                 let current = try state(source, sourceThreadID).metadata
                 guard current.revision == expectedSourceRevision else { throw NativeChatLibraryError.staleThread }
                 guard metadata.id != sourceThreadID else { throw NativeChatLibraryError.duplicateThreadID }
+                bound.madeElsewhere = current.madeElsewhere
                 let log = try IO.file(source, "messages.jsonl"); defer { Darwin.close(log) }
                 var cursor: Int64 = 0
                 var pending: [NativeChatMessageRecord] = []
@@ -479,7 +484,7 @@ actor NativeChatFolderStore {
         -> NativeChatFolderSnapshot {
         let additions = messages.map { NativeChatFolderTransaction(id: $0.id, messages: [$0],
             updatedAtMilliseconds: max($0.createdAtMilliseconds, metadata.updatedAtMilliseconds)) }
-        let bound = try bindPublication(metadata, operationID: operationID,
+        var bound = try bindPublication(metadata, operationID: operationID,
             intent: PublicationIntent(kind: "clone-through-message", metadata: unbound(metadata),
                 sourceThreadID: sourceThreadID, sourceRevision: expectedSourceRevision, target: target,
                 preservingSourceHistory: preservingSourceHistory ? true : nil),
@@ -490,6 +495,7 @@ actor NativeChatFolderStore {
                 let current = try state(source, sourceThreadID).metadata
                 guard current.revision == expectedSourceRevision else { throw NativeChatLibraryError.staleThread }
                 guard metadata.id != sourceThreadID else { throw NativeChatLibraryError.duplicateThreadID }
+                bound.madeElsewhere = current.madeElsewhere
                 let log = try IO.file(source, "messages.jsonl"); defer { Darwin.close(log) }
                 let sourceRolling = try contextFile(source, log: log, metadata: current)?.rolling
                 // A retried prompt is sent separately and must not also be in its summary.
@@ -549,6 +555,8 @@ actor NativeChatFolderStore {
 
     private func unbound(_ metadata: NativeChatFolderMetadata) -> NativeChatFolderMetadata {
         var copy = metadata; copy.operationID = nil; copy.operationDigest = nil
+        // The mark says where a chat came from. It is not part of what an operation asked for.
+        copy.madeElsewhere = nil
         return copy
     }
 
@@ -1064,10 +1072,11 @@ actor NativeChatFolderStore {
             if !exists, errno != ENOENT { throw IO.fail() }
             if !exists {
                 guard expectedLocalRevision == nil else { throw NativeChatLibraryError.staleThread }
-                let head = NativeChatFolderMetadata(ownerID: ownerID, id: incoming.chat.chatId,
+                var head = NativeChatFolderMetadata(ownerID: ownerID, id: incoming.chat.chatId,
                     title: incoming.chat.title, titleIsUserDefined: true, pinned: incoming.chat.pinned,
                     archived: incoming.chat.archived, createdAtMilliseconds: incoming.chat.createdAt,
                     updatedAtMilliseconds: incoming.chat.updatedAt)
+                head.madeElsewhere = true
                 var records = try syncTransactions(incoming.messages, updatedAt: incoming.chat.updatedAt).makeIterator()
                 _ = try publish(root, metadata: head, syncSnapshot: incoming,
                     authorizePublication: authorize, syncPublication: publication) { records.next() }
@@ -1104,10 +1113,11 @@ actor NativeChatFolderStore {
                         title: title, createdAt: incoming.chat.createdAt, updatedAt: incoming.chat.updatedAt,
                         pinned: incoming.chat.pinned, archived: incoming.chat.archived, summary: incoming.chat.summary),
                         messages: incoming.messages.map { $0.rebound(to: copyID) })
-                    let head = NativeChatFolderMetadata(ownerID: ownerID, id: copyID,
+                    var head = NativeChatFolderMetadata(ownerID: ownerID, id: copyID,
                         title: title, titleIsUserDefined: true, pinned: incoming.chat.pinned,
                         archived: incoming.chat.archived, createdAtMilliseconds: incoming.chat.createdAt,
                         updatedAtMilliseconds: incoming.chat.updatedAt)
+                    head.madeElsewhere = true
                     var copyInfo = stat()
                     if fstatat(root, copyID.uuidString, &copyInfo, AT_SYMLINK_NOFOLLOW) == 0 {
                         let saved = try withChat(root, copyID) {

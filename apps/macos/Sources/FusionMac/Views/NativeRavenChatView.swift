@@ -186,7 +186,7 @@ struct NativeRavenChatView<Controller: NativeRavenChatPresenting>: View {
 
             if !controller.isLinked, let onOpenSettings {
                 Button("Open Settings") { onOpenSettings() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .padding(.top, 4)
                     .accessibilityIdentifier("raven.chat.openSettings")
             }
@@ -475,7 +475,7 @@ struct NativeRavenApprovalCard<Controller: NativeRavenChatPresenting>: View {
                             Button("Approve") {
                                 controller.decide(approvalID: approvalID, allow: true)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.fusionProminent)
                             .controlSize(.small)
                             .disabled(alreadySent || !controller.isRunActive)
                             .accessibilityIdentifier("raven.approval.approve.\(approvalID)")

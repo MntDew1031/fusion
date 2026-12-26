@@ -12,8 +12,8 @@ final class NativeChatProjectGroupingTests: XCTestCase {
         let b = try NativeChatThreadRecord(project: second)
         let loose = try NativeChatThreadRecord()
         let groups = NativeChatProjectGroup.groups(threads: [b, loose, a], selected: first)
-        XCTAssertEqual(groups.map(\.id), [first.key, second.key])
-        XCTAssertEqual(groups.map { $0.threads.map(\.id) }, [[a.id], [b.id]])
+        XCTAssertEqual(groups.map(\.id), [second.key, first.key], "The selected project stays where it is")
+        XCTAssertEqual(groups.map { $0.threads.map(\.id) }, [[b.id], [a.id]])
     }
 
     func testEmptySelectedProjectHasAGroupAndPathNormalizationIsStable() throws {

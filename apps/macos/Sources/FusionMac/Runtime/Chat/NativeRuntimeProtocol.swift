@@ -572,6 +572,8 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
     private(set) var browserBinding: NativeBrowserRunBinding?
     private(set) var memoryBinding: NativeMemoryRunBinding?
     private(set) var extensionBinding: NativeExtensionRunBinding?
+    /// Skills picked for this message in a ChatGPT or Claude chat. Other chats carry them in `extensionBinding`.
+    let subscriptionSkills: [NativeSentSkill]
     var browser: NativeBrowserConfiguration? { browserBinding?.configuration }
 
     @MainActor func withBrowserChatHistoryBridge(_ bridge: NativeBrowserChatHistoryBridge) -> Self {
@@ -604,6 +606,7 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
         browserBinding: NativeBrowserRunBinding? = nil,
         memoryBinding: NativeMemoryRunBinding? = nil,
         extensionBinding: NativeExtensionRunBinding? = nil,
+        subscriptionSkills: [NativeSentSkill] = [],
         usageCreatedAt: Date = Date()
     ) throws {
         guard Self.isValidRequestID(requestID) else {
@@ -760,8 +763,11 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
         self.browserBinding = browserBinding
         guard extensionBinding == nil || (!provider.kind.isSubscription && inferenceProfile == nil && fileAssistance == nil)
         else { throw NativeRuntimeError.unsafeCapabilities }
+        guard subscriptionSkills.isEmpty || (provider.kind.isSubscription && subscriptionPurpose != .summary)
+        else { throw NativeRuntimeError.unsafeCapabilities }
         self.memoryBinding = memoryBinding
         self.extensionBinding = extensionBinding
+        self.subscriptionSkills = subscriptionSkills
         try NativeSubscriptionRequestContract.validate(self)
     }
 

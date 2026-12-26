@@ -4,11 +4,12 @@ import FusionCore
 import Observation
 
 enum NativeExtensionsError: Error, LocalizedError {
-    case unavailable, changed, invalid, capacity, disabled
+    case unavailable, changed, skillsChanged, invalid, capacity, disabled
     var errorDescription: String? {
         switch self {
         case .unavailable: "The private Extensions library is unavailable."
         case .changed: "Extensions changed. Reopen the editor and try again."
+        case .skillsChanged: "This skill changed in the meantime. Close the editor and open it again."
         case .invalid: "Review the extension’s settings and try again."
         case .capacity: "This project exceeds the extension tool or context limits."
         case .disabled: "This runbook is no longer enabled for the chat’s project."
@@ -46,7 +47,12 @@ struct NativeExtensionsCatalog: Codable, Equatable, Sendable {
     }
 }
 
+private struct NativeSkillsUnreadable: Error {}
+private struct NativeSkillsHeader: Decodable { let version: Int; let owner: LocalProfileID }
+
 private actor NativeExtensionsDisk {
+    private static let skillsFile = "skills.json"
+    private static let keptPrefix = "skills-unreadable-"
     private let root: URL
     private let owner: LocalProfileID
     private typealias IO = NativeChatFolderIO
@@ -67,7 +73,108 @@ private actor NativeExtensionsDisk {
         }
     }
 
+    /// The first call copies the skills out of extensions.json and records that by creating skills.json.
+    /// An unreadable skills.json is kept under another name. A kept file without a skills.json means that
+    /// Fusion stopped in between, so that is a recovery too and never a first copy.
+    func loadSkills() throws -> NativeSkillCatalog {
+        try locked { directory in
+            var kept: String?, isUnreadable = false
+            do {
+                if let saved = try readSkills(directory) { return saved }
+                kept = try newestKeptFile(directory)
+            } catch is NativeSkillsUnreadable { isUnreadable = true }
+            // Read first: if this fails too, nothing has moved.
+            let old = try read(directory).skills
+            if isUnreadable {
+                let name = "\(Self.keptPrefix)\(UUID().uuidString).json"
+                guard renameatx_np(directory, Self.skillsFile, directory, name, UInt32(RENAME_EXCL)) == 0 else { throw IO.fail() }
+                try IO.sync(directory)
+                kept = name
+            }
+            let catalog = kept.map { NativeSkillCatalog(owner: owner, recovering: old, from: $0) }
+                ?? NativeSkillCatalog(owner: owner, copying: old)
+            try writeSkills(catalog, in: directory)
+            return catalog
+        }
+    }
+
+    private func newestKeptFile(_ directory: Int32) throws -> String? {
+        let copy = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard copy >= 0 else { throw IO.fail() }
+        guard let stream = fdopendir(copy) else { close(copy); throw IO.fail() }
+        defer { closedir(stream) }
+        var newest: (name: String, changed: Int)?
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw IO.fail() }
+                return newest?.name
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            var status = stat()
+            guard name.hasPrefix(Self.keptPrefix), fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            if status.st_ctimespec.tv_sec >= newest?.changed ?? 0 { newest = (name, status.st_ctimespec.tv_sec) }
+        }
+    }
+
+    /// `deleted` also leaves extensions.json, so an older Fusion does not bring the skill back.
+    /// That file goes first: if Fusion stops in between, the skill is still there to delete again.
+    func write(_ next: NativeSkillCatalog, replacing prior: NativeSkillCatalog, deleted: UUID? = nil) throws -> NativeExtensionsCatalog? {
+        try next.validate()
+        guard next.owner == owner, prior.revision < UInt64.max, next.revision == prior.revision + 1 else { throw NativeExtensionsError.invalid }
+        return try locked { directory in
+            guard try readSkills(directory) == prior else { throw NativeExtensionsError.skillsChanged }
+            var changed: NativeExtensionsCatalog?
+            if let deleted {
+                var old = try read(directory)
+                if old.skills.contains(where: { $0.id == deleted }) {
+                    guard old.revision < UInt64.max else { throw NativeExtensionsError.capacity }
+                    old.skills.removeAll { $0.id == deleted }
+                    old.revision += 1
+                    try IO.atomic(directory, name: "extensions.json", data: JSONEncoder().encode(old))
+                    changed = old
+                }
+            }
+            try writeSkills(next, in: directory)
+            return changed
+        }
+    }
+
+    private func writeSkills(_ catalog: NativeSkillCatalog, in directory: Int32) throws {
+        let data = try JSONEncoder().encode(catalog)
+        guard data.count <= 8_388_608 else { throw NativeExtensionsError.capacity }
+        try IO.atomic(directory, name: Self.skillsFile, data: data)
+    }
+
+    private func readSkills(_ directory: Int32) throws -> NativeSkillCatalog? {
+        var status = stat()
+        if fstatat(directory, Self.skillsFile, &status, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw IO.fail() }
+            return nil
+        }
+        let file = try IO.file(directory, Self.skillsFile)
+        defer { close(file) }
+        let size = try IO.info(file).st_size
+        guard size > 0, size <= 8_388_608 else { throw NativeSkillsUnreadable() }
+        let data = try IO.read(file, offset: 0, count: Int(size))
+        // A file from a newer Fusion is left alone.
+        if let header = try? JSONDecoder().decode(NativeSkillsHeader.self, from: data),
+           header.version > NativeSkillCatalog.currentVersion || header.owner != owner { throw NativeExtensionsError.unavailable }
+        do {
+            try StrictLocalJSONDocument.validate(data)
+            let result = try JSONDecoder().decode(NativeSkillCatalog.self, from: data)
+            try result.validate()
+            return result
+        } catch { throw NativeSkillsUnreadable() }
+    }
+
     private func coordinated<Value>(_ body: (Int32, NativeExtensionsCatalog) throws -> Value) throws -> Value {
+        try locked { try body($0, read($0)) }
+    }
+
+    private func locked<Value>(_ body: (Int32) throws -> Value) throws -> Value {
         let parent = try IO.parent(root)
         defer { close(parent) }
         let directory = try IO.directory(parent, "extensions", create: true)
@@ -77,7 +184,7 @@ private actor NativeExtensionsDisk {
         try IO.lock(lock)
         defer { _ = flock(lock, LOCK_UN) }
         try IO.matches(lock, directory, ".lock")
-        let result = try body(directory, read(directory))
+        let result = try body(directory)
         try IO.matches(lock, directory, ".lock")
         return result
     }
@@ -103,6 +210,11 @@ private actor NativeExtensionsDisk {
 
 @MainActor @Observable final class NativeExtensionsStore {
     private(set) var catalog: NativeExtensionsCatalog
+    /// Skills live in their own file. `catalog.skills` only holds what older Fusion builds see.
+    private(set) var skillCatalog: NativeSkillCatalog
+    private(set) var skillsAreReady = false
+    private(set) var creatorDraftRevision = UUID()
+    var skillsMessage: String?
     private(set) var isReady = false
     private(set) var isSaving = false
     private(set) var errorMessage: String?
@@ -113,14 +225,77 @@ private actor NativeExtensionsDisk {
     init(root: URL, owner: LocalProfileID, client: NativeMCPClient = .init(),
          credentials: any NativeMCPCredentialVault = KeychainNativeMCPCredentialVault()) {
         catalog = .init(owner: owner)
+        skillCatalog = .init(owner: owner)
         disk = .init(root: root, owner: owner)
         mcp = client; self.credentials = credentials
     }
 
     func load() async {
         guard !isSaving else { return }
+        creatorDraftRevision = UUID()
         do { catalog = try await disk.load(); isReady = true; errorMessage = nil }
         catch { isReady = false; errorMessage = NativeExtensionsError.unavailable.localizedDescription }
+        do {
+            skillCatalog = try await disk.loadSkills(); skillsAreReady = true
+            skillsMessage = skillCatalog.recoveredFrom.map {
+                "Your skills file could not be read. It was kept as \($0) in Fusion's Extensions folder. "
+                    + (skillCatalog.skills.isEmpty ? "There were no older skills to bring back."
+                        : "Older copies of your skills are back, turned off. Check each one before you turn it on.")
+                    + " \(NativeSkill.creatorName) is turned off too."
+            }
+        } catch {
+            skillsAreReady = false
+            skillsMessage = "Your skills could not be opened. Nothing was changed. Restart Fusion to try again."
+        }
+    }
+
+    /// Changes whenever something a run was given may have changed.
+    var revisions: [UInt64] { [catalog.revision, skillCatalog.revision] }
+
+    /// The user's own skills.
+    var skills: [NativeSkill] { skillCatalog.skills }
+    var creator: NativeSkill { .creator(isOn: skillCatalog.creatorIsOff != true) }
+    /// The user's own skills and the built-in one, in name order.
+    var allSkills: [NativeSkill] { (skills + [creator]).sorted { $0.name < $1.name } }
+
+    func setCreator(isOn: Bool) async throws { try await updateSkills { $0.creatorIsOff = isOn ? nil : true } }
+
+    /// `original` is the skill as the editor opened it, or nil for a new one.
+    @discardableResult func save(_ skill: NativeSkill, replacing original: NativeSkill?) async throws -> NativeSkill {
+        guard skillCatalog.skills.first(where: { $0.id == skill.id }) == original else { throw NativeExtensionsError.skillsChanged }
+        var saved = skill
+        try await updateSkills { saved = try $0.save(skill) }
+        return saved
+    }
+
+    func delete(_ skill: NativeSkill) async throws {
+        guard skillCatalog.skills.contains(skill) else { throw NativeExtensionsError.skillsChanged }
+        try await updateSkills(deleting: skill.id) { $0.remove(skill.id) }
+    }
+
+    /// The notice about a recovery comes back after a restart until it is dismissed here.
+    func dismissSkillsMessage() async {
+        skillsMessage = nil
+        guard skillCatalog.recoveredFrom != nil else { return }
+        try? await updateSkills { $0.recoveredFrom = nil }
+    }
+
+    func duplicate(_ skill: NativeSkill) async throws -> NativeSkill {
+        let copy = NativeSkill(name: skillCatalog.copyName(of: skill.name), description: skill.description,
+                               instructions: skill.instructions, isOn: skill.isOn, source: skill.source)
+        return try await save(copy, replacing: nil)
+    }
+
+    private func updateSkills(deleting id: UUID? = nil, _ change: (inout NativeSkillCatalog) throws -> Void) async throws {
+        guard skillsAreReady, !isSaving, skillCatalog.revision < UInt64.max else { throw NativeExtensionsError.unavailable }
+        isSaving = true
+        defer { isSaving = false }
+        var next = skillCatalog
+        try change(&next)
+        next.revision += 1
+        if let changed = try await disk.write(next, replacing: skillCatalog, deleted: id) { catalog = changed }
+        if next.creatorIsOff != skillCatalog.creatorIsOff { creatorDraftRevision = UUID() }
+        skillCatalog = next
     }
 
     private func update(_ mutation: (inout NativeExtensionsCatalog) throws -> Void) async throws {
@@ -139,12 +314,6 @@ private actor NativeExtensionsDisk {
         else { items.append(item) }
     }
 
-    func save(_ skill: NativeExtensionSkill) async throws {
-        try await update { next in
-            Self.upsert(try NativeExtensionValidation.normalizedSkill(skill, in: next.skills), in: &next.skills)
-        }
-    }
-
     func save(_ runbook: NativeExtensionRunbook) async throws {
         try await update { next in
             Self.upsert(try NativeExtensionValidation.normalizedRunbook(runbook, in: next.runbooks), in: &next.runbooks)
@@ -152,12 +321,11 @@ private actor NativeExtensionsDisk {
     }
 
     enum Deletion: Equatable {
-        case server(NativeMCPServer), skill(NativeExtensionSkill), runbook(NativeExtensionRunbook)
+        case server(NativeMCPServer), runbook(NativeExtensionRunbook)
 
         var name: String {
             switch self {
             case .server(let value): value.name
-            case .skill(let value): value.name
             case .runbook(let value): value.name
             }
         }
@@ -169,9 +337,6 @@ private actor NativeExtensionsDisk {
             case .server(let server):
                 guard next.servers.contains(server) else { throw NativeExtensionsError.changed }
                 next.servers.removeAll { $0.id == server.id }
-            case .skill(let skill):
-                guard next.skills.contains(skill) else { throw NativeExtensionsError.changed }
-                next.skills.removeAll { $0.id == skill.id }
             case .runbook(let runbook):
                 guard next.runbooks.contains(runbook) else { throw NativeExtensionsError.changed }
                 next.runbooks.removeAll { $0.id == runbook.id }
@@ -259,18 +424,35 @@ private actor NativeExtensionsDisk {
         return try NativeExtensionValidation.compiledPrompt(for: reviewed, workspaceLabel: project.displayName, objective: objective)
     }
 
+    /// Skills a message can start with, in name order.
+    var pickableSkills: [NativeSkill] { skillsAreReady ? allSkills.filter(\.isOn) : [] }
+
+    func pickable(_ pick: NativeSkillPick) -> NativeSkill? { pickableSkills.first { $0.id == pick.id } }
+
     func binding(project: NativeChatProjectReference?, provider: NativeLocalProviderKind, allowsTools: Bool,
-                 approvalMode: NativeAgentApprovalMode? = nil,
+                 approvalMode: NativeAgentApprovalMode? = nil, picked: [NativeSentSkill] = [], skillRoom: Int? = nil,
                  library: NativeChatLibraryService? = nil, owner: NativeChatRunOwner? = nil,
                  observeStandaloneOutcome: (@MainActor @Sendable (NativeExtensionToolCall, NativeChatToolOutcome?) -> Void)? = nil,
                  approve: @escaping @MainActor @Sendable (NativeExtensionReview) async -> Bool = { _ in false },
                  isCurrent: @escaping @MainActor @Sendable () -> Bool) throws -> NativeExtensionRunBinding? {
-        guard isReady, let project, !provider.isSubscription else { return nil }
-        let revision = catalog.revision
-        let skills = catalog.skills.filter { $0.enabledProjectKeys.contains(project.key) }.map {
+        guard !provider.isSubscription else { return nil }
+        let revision = revisions
+        let skills = skillCatalog.skills.filter { skill in
+            skill.applies(.always, toProject: project?.key) && !picked.contains { $0.id == skill.id }
+        }.map {
             NativeExtensionConfiguration.Skill(id: $0.id, name: $0.name, description: $0.description, instructions: $0.instructions)
+        } + picked.map {
+            NativeExtensionConfiguration.Skill(id: $0.id, name: $0.name, description: $0.description,
+                                               instructions: $0.instructions, picked: true)
         }
-        let servers = allowsTools ? catalog.servers.filter { $0.enabledWorkspaceKeys.contains(project.key) } : []
+        // Read now, so a skill the model loads later is the one that was offered.
+        let loadable = allowsTools ? skillCatalog.skills.filter { skill in
+            skill.applies(.helpful, toProject: project?.key) && !picked.contains { $0.id == skill.id }
+        } : []
+        let room = skillRoom.map(SkillRoom.init)
+        let servers = allowsTools && isReady ? catalog.servers.filter { server in
+            project.map { server.enabledWorkspaceKeys.contains($0.key) } ?? false
+        } : []
         let tools = try servers.flatMap { server in
             try server.discoveredTools.filter { $0.available && server.allowedToolNames.contains($0.name) }.map { tool in
                 try NativeExtensionConfiguration.Tool(serverId: server.id, serverName: server.name,
@@ -279,13 +461,19 @@ private actor NativeExtensionsDisk {
             }
         }
         guard tools.count <= 32 else { throw NativeExtensionsError.capacity }
-        guard !skills.isEmpty || !tools.isEmpty else { return nil }
-        let configuration = NativeExtensionConfiguration(grantId: UUID(), skills: skills, tools: tools)
+        guard !skills.isEmpty || !tools.isEmpty || !loadable.isEmpty else { return nil }
+        let configuration = NativeExtensionConfiguration(grantId: UUID(), skills: skills, tools: tools,
+            loadable: loadable.isEmpty ? nil : loadable.map { .init(id: $0.id, name: $0.name, description: $0.description) })
         let current: @MainActor @Sendable () -> Bool = { [weak self] in
-            self?.catalog.revision == revision && isCurrent()
+            self?.revisions == revision && isCurrent()
         }
         return NativeExtensionRunBinding(configuration: configuration, execute: { [weak self] call in
             guard let self else { return Self.unavailable }
+            if let name = NativeSkillUse.requestedName(call) {
+                guard call.grantID == configuration.grantId, let skill = loadable.first(where: { $0.name == name }) else { return Self.unavailable }
+                return await self.load(skill, call: call, room: room, current: current, library: library, owner: owner,
+                                       observeStandaloneOutcome: observeStandaloneOutcome)
+            }
             return await self.execute(call, configuration: configuration, servers: servers, current: current,
                                       approvalMode: approvalMode, library: library, owner: owner,
                                       observeStandaloneOutcome: observeStandaloneOutcome, approve: approve)
@@ -298,6 +486,39 @@ private actor NativeExtensionsDisk {
 
     private nonisolated static var unavailable: NativeWorkspaceToolResult {
         .init(success: false, output: "Extension tool unavailable.")
+    }
+
+    /// Bytes left for skills that a model loads during one reply.
+    @MainActor private final class SkillRoom {
+        var bytes: Int
+        init(_ bytes: Int) { self.bytes = bytes }
+    }
+
+    /// Gives the model the text of one skill. It needs no approval: it reads only what the user offered the model,
+    /// and nothing in the text changes what the chat may do.
+    private func load(_ skill: NativeSkill, call: NativeExtensionToolCall, room: SkillRoom?,
+                      current: @MainActor @Sendable () -> Bool, library: NativeChatLibraryService?, owner: NativeChatRunOwner?,
+                      observeStandaloneOutcome: (@MainActor @Sendable (NativeExtensionToolCall, NativeChatToolOutcome?) -> Void)?)
+        async -> NativeWorkspaceToolResult {
+        guard current(), !Task.isCancelled else { return Self.unavailable }
+        let size = skill.instructions.utf8.count
+        let fits = NativeSkillLoadLimits.fits(skill.instructions) && size <= room?.bytes ?? .max
+        let result = NativeWorkspaceToolResult(success: fits, output: fits ? skill.instructions
+            : "The skill \(skill.name) is too long for this model. Go on without it, and tell the user that it did not fit.")
+        do {
+            let outcome = try NativeChatToolOutcome(status: fits ? .completed : .failed,
+                observedAtMilliseconds: NativeChatMessageRecord.milliseconds(Date()),
+                detail: fits ? "Loaded for this reply." : "Too long for this model.")
+            if let library, let owner {
+                let record = try await library.beginToolCall(owner: owner, callID: call.callID,
+                                                             toolName: NativeSkillUse.toolName, relativePath: skill.name)
+                guard record.outcome == nil else { return Self.unavailable }
+                _ = try await library.recordToolOutcome(owner: owner, callID: call.callID, outcome: outcome)
+            } else { observeStandaloneOutcome?(call, outcome) }
+        } catch { return Self.unavailable }
+        guard current() else { return Self.unavailable }
+        if fits { room?.bytes -= size }
+        return result
     }
 
     private func execute(_ call: NativeExtensionToolCall, configuration: NativeExtensionConfiguration,

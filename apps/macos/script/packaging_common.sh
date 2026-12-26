@@ -22,7 +22,7 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "510" ]] || packaging_fail "unexpected candidate build"
+  [[ "$FUSION_EXPECTED_BUILD" == "513" ]] || packaging_fail "unexpected candidate build"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&
      "$FUSION_GITHUB_OWNER" != *--* ]] || packaging_fail "invalid GitHub owner"
   [[ "$FUSION_UPDATE_FEED_URL" == "https://github.com/$FUSION_GITHUB_OWNER/fusion/releases/latest/download/fusion-macos-update.json" ]] || \

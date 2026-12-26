@@ -30,6 +30,7 @@ struct NativeChatGPTSettingsSection: View {
                 .foregroundStyle(connections.activeMergedRegistrationID == nil ? Color.secondary : Spectrum.success)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("chatGPT.connectionStatus")
+                .settingsAnchor(.chatGPT)
                 .accessibilityLabel(status)
                 .help(connections.status ?? status)
                 .contextMenu {
@@ -46,7 +47,7 @@ struct NativeChatGPTSettingsSection: View {
                 Button("Cancel Sign-in") { Task { await connections.cancelSignIn() } }
             } else {
                 Button("Continue with ChatGPT") { connections.connectMerged() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(!connections.canConnectMerged)
                     .accessibilityIdentifier("chatGPT.connect")
             }

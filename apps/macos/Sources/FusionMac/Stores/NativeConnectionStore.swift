@@ -85,6 +85,7 @@ final class NativeConnectionStore {
     private(set) var serverEndedAccount: NativeAccountKey?
     private(set) var hasError = false
     private(set) var diagnostics: [NativeAuthDiagnostic] = []
+    let ravenIdentity: NativeAccountRavenIdentityStore
     var isBusy: Bool { operationID != nil }
     var canReloadSavedAccounts: Bool { accountLoadFailed && !loaded && !isBusy }
     private var accountLoadFailed = false
@@ -126,6 +127,7 @@ final class NativeConnectionStore {
         self.handshakeClient = handshakeClient
         self.vault = vault
         self.metadata = metadata
+        ravenIdentity = NativeAccountRavenIdentityStore(cache: metadata as? any NativeRavenIdentityCaching)
         self.browser = browser ?? NativeBrowserAuthentication()
         self.installationID = installationID
         self.serverDefaults = serverDefaults
@@ -455,7 +457,7 @@ final class NativeConnectionStore {
                 if priorRetired {
                     finish(id, notice: "Account connected.")
                 } else {
-                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until its WorkOS session ends; a saved old credential may remain in Keychain.")
+                    finish(id, error: "Account connected, but cleanup of its previous session was not fully confirmed. Remote access may remain until that sign-in ends on the server; a saved old credential may remain in Keychain.")
                 }
                 chatSyncCompletion?(.approved)
                 if let deviceLinkCompletion {
@@ -508,9 +510,9 @@ final class NativeConnectionStore {
                 }
                 let cleanupSucceeded = cleanup.succeeded
                 if didTimeOut {
-                    finish(id, error: cleanupSucceeded ? "Sign-in timed out. Start again to get a fresh authorization request." : "Sign-in timed out. Remote cancellation was not confirmed; remote access may remain until its WorkOS session ends.")
+                    finish(id, error: cleanupSucceeded ? "Sign-in timed out. Start again to get a fresh authorization request." : "Sign-in timed out. Remote cancellation was not confirmed; remote access may remain until that sign-in ends on the server.")
                 } else if wasCancelled {
-                    finish(id, notice: cleanupSucceeded ? "Sign-in cancelled." : "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends.")
+                    finish(id, notice: cleanupSucceeded ? "Sign-in cancelled." : "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until that sign-in ends on the server.")
                 } else if let serverError = (error as? ConnectionError)?.serverSelectionMessage {
                     finish(id, error: serverError)
                 } else if cleanupSucceeded, let rateLimitMessage = Self.rateLimitMessage(for: error) {
@@ -522,7 +524,7 @@ final class NativeConnectionStore {
                 } else {
                     finish(id, error: cleanupSucceeded
                         ? "Could not connect securely. Check that this server supports Fusion native sign-in, then try again."
-                        : "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until its WorkOS session ends.")
+                        : "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until that sign-in ends on the server.")
                 }
                 if let chatSyncCompletion {
                     let message: String
@@ -623,13 +625,15 @@ final class NativeConnectionStore {
         guard !isBusy, let session = connected, let token = activeToken else { return }
         let id = begin(.signingOut)
         operationTask = Task {
-            let (localCleared, metadataCleared, remoteRevoked) = await retireForSignOut(session, token: token)
+            let (localCleared, metadataCleared, remoteRevoked, identityCleared) = await retireForSignOut(session, token: token)
             if !localCleared {
                 finish(id, error: "Disconnected, but the saved Keychain credential could not be removed. Retry removal when Keychain is available.")
             } else if !metadataCleared {
-                finish(id, error: "Credential removed locally, but the saved account list could not be updated. Remote revocation " + (remoteRevoked ? "was confirmed." : "was not confirmed; remote access may remain until its WorkOS session ends."))
+                finish(id, error: "Credential removed locally, but the saved account list could not be updated. Remote revocation " + (remoteRevoked ? "was confirmed." : "was not confirmed; remote access may remain until that sign-in ends on the server."))
+            } else if !identityCleared {
+                finish(id, error: "Signed out on this Mac, but Raven’s saved identity could not be removed.")
             } else if !remoteRevoked {
-                finish(id, notice: "Signed out locally. Remote revocation was not confirmed; remote access may remain until its WorkOS session ends.")
+                finish(id, notice: "Signed out locally. Remote revocation was not confirmed; remote access may remain until that sign-in ends on the server.")
             } else {
                 finish(id, notice: "Signed out of Fusion Mac. Your browser sign-in is unchanged.")
             }
@@ -655,17 +659,18 @@ final class NativeConnectionStore {
         }
         phase = .signingOut
         clearConnection()
-        let (localCleared, metadataCleared, remoteRevoked) = await retireForSignOut(session, token: token)
+        let (localCleared, metadataCleared, remoteRevoked, _) = await retireForSignOut(session, token: token)
         guard localCleared && metadataCleared else { throw ConnectionError.switchCleanupFailed }
         switchRevocationUnconfirmed = !remoteRevoked
         rememberServer(issuer, switched: true)
     }
 
     private func retireForSignOut(_ session: NativeSession, token: NativeAccessToken) async
-        -> (localCleared: Bool, metadataCleared: Bool, remoteRevoked: Bool) {
+        -> (localCleared: Bool, metadataCleared: Bool, remoteRevoked: Bool, identityCleared: Bool) {
         var localCleared = false
         var metadataCleared = false
         var remoteRevoked = false
+        let identityCleared = await ravenIdentity.forget(session.credentialKey)
         do {
             try await vault.remove(for: session.credentialKey)
             localCleared = true
@@ -677,7 +682,7 @@ final class NativeConnectionStore {
         }
         do { try await client.revoke(issuer: session.issuer, accessToken: token); remoteRevoked = true }
         catch { record(.sessionRevoke, error: error) }
-        return (localCleared, metadataCleared, remoteRevoked)
+        return (localCleared, metadataCleared, remoteRevoked, identityCleared)
     }
 
     /// Forgetting a saved record grants no remote authority and never uploads files.
@@ -689,9 +694,10 @@ final class NativeConnectionStore {
             do {
                 try await vault.remove(for: account.session.credentialKey)
                 credentialRemoved = true
+                await ravenIdentity.forget(account.session.credentialKey)
                 try await metadata.remove(key: account.key, matchingSessionId: account.session.sessionId)
                 accounts = try await metadata.load()
-                finish(id, notice: "Saved account removed from this Mac. Remote access may remain until its WorkOS session ends.")
+                finish(id, notice: "Saved account removed from this Mac. Remote access may remain until that sign-in ends on the server.")
             } catch {
                 if !credentialRemoved { record(.keychainRemove, error: error) }
                 finish(id, error: "Saved account could not be removed. No credential cleanup has been assumed.")
@@ -742,6 +748,7 @@ final class NativeConnectionStore {
         do { previousToken = try await vault.load(for: prior.session.credentialKey) }
         catch { succeeded = false }
         // Exact session key only: never erase the replacement or another account.
+        await ravenIdentity.forget(prior.session.credentialKey)
         do { try await vault.remove(for: prior.session.credentialKey) }
         catch { record(.keychainRemove, error: error); succeeded = false }
         if let previousToken {
@@ -753,6 +760,7 @@ final class NativeConnectionStore {
 
     private func clearConnection() {
         hostedSession?.invalidate()
+        ravenIdentity.bind(scope: nil, grantID: nil, support: nil, client: nil)
         hostedSession = nil
         connected = nil
         activeToken = nil
@@ -951,6 +959,7 @@ final class NativeConnectionStore {
                                       verifiedAccount: account.key))
         }
         clearConnection()
+        await ravenIdentity.forget(account.session.credentialKey)
         if let credentials {
             do { _ = try await vault.removeCredentials(credentials, for: account.session.credentialKey) }
             catch { record(.keychainRemove, error: error) }

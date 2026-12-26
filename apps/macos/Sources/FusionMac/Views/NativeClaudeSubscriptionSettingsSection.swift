@@ -12,7 +12,7 @@ struct NativeClaudeSubscriptionSettingsSection: View {
         NativeSubscriptionSettingsCard(title: "Claude Code",
                                        subtitle: "Runs Claude Code by Anthropic on your own Claude account. Fusion never sees your sign-in.",
                                        symbol: "person.crop.circle") {
-            connectionStatus
+            connectionStatus.settingsAnchor(.claudeCode)
         } action: {
             connectionAction
         } details: {
@@ -52,7 +52,7 @@ struct NativeClaudeSubscriptionSettingsSection: View {
                         .disabled(!subscription.canSubmitAuthorizationCode)
                         .onSubmit(submitAuthorizationCode)
                     Button("Finish Sign-in", action: submitAuthorizationCode)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .disabled(authorizationCode.isEmpty || !subscription.canSubmitAuthorizationCode)
                     if let message = subscription.authorizationCodeStatus {
                         Text(message).font(.caption).foregroundStyle(.secondary)
@@ -107,7 +107,7 @@ struct NativeClaudeSubscriptionSettingsSection: View {
             Button(subscription.savedSignInUnavailable ? "Sign in" : isFailed ? "Try Connecting Again" : "Connect Claude Code", systemImage: "person.crop.circle.badge.checkmark") {
                 subscription.connect(choice: choice)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.fusionProminent)
         } else if subscription.isConnecting {
             HStack {
                 Button("Cancel Sign-in") { Task { await subscription.cancel() } }

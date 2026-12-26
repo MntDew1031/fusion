@@ -12,7 +12,7 @@ struct NativeLinkedAgentsSettingsView: View {
     @FocusState private var isForgetFocused: Bool
 
     var body: some View {
-        Section("Linked agents") {
+        NativeSettingSection("Linked agents", .linkedAgents) {
             if !accountRavenAvailable {
                 Toggle(
                     "Show Raven in sidebar",
@@ -295,7 +295,7 @@ struct NativeRavenPairingSheet: View {
                         .accessibilityIdentifier("raven.pairing.codeField")
 
                     Button("Continue") { submitCode(offers: offers) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .disabled(NativeRavenControllerCrypto.normalizedCode(codeInput) == nil)
                         .accessibilityIdentifier("raven.pairing.submitCode")
                 }
@@ -480,7 +480,7 @@ struct NativeRavenPairingSheet: View {
             switch controller.pairingState {
             case .linked:
                 Button("Done") { close() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("raven.pairing.done")
             case .comparing:
@@ -492,7 +492,7 @@ struct NativeRavenPairingSheet: View {
                 Button("Words match") {
                     controller.confirmWords(matches: true)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.fusionProminent)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("raven.pairing.wordsMatch")
             case .failed:
@@ -504,7 +504,7 @@ struct NativeRavenPairingSheet: View {
                 Button("Start again") {
                     controller.startAgain()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.fusionProminent)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("raven.pairing.startAgain")
             default:
