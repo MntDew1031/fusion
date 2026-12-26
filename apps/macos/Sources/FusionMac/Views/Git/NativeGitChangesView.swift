@@ -363,7 +363,7 @@ struct NativeGitChangesView: View {
                         onFocus()
                         onMutate(mutationSelection)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .controlSize(.small)
                     .disabled(!canMutate(mutationSelection))
                     .help(action.help)
@@ -466,7 +466,7 @@ struct NativeGitChangesView: View {
         case .unsupportedRepository: "This repository uses a configuration that Fusion’s Git reader does not yet support."
         case .repositoryChanged: "The repository changed during the read. Refresh to check it again."
         case .unsupportedTool, .unavailable: "A supported Apple Git toolchain could not be started. Check the installed developer tools and try again."
-        case .accessRevoked, .leaseNotOwned: "Project access changed. Open the folder again to read its changes."
+        case .accessRevoked, .leaseNotOwned: "Project access changed. Open the Project again to read its changes."
         case .tooLarge: "The repository response exceeds the current Git reader limit."
         case .timedOut: "Git did not finish within the read time limit."
         case .cancelled: "The read was cancelled."

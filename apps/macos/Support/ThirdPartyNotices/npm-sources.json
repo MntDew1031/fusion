@@ -26,7 +26,12 @@
           "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
           "member": "package/src/secure-json-parse.ts (license header)"
         }
-      ]
+      ],
+      "upstreamLicense": {
+        "file": "ai-sdk-root-license.txt",
+        "sha256": "b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529",
+        "url": "https://raw.githubusercontent.com/vercel/ai/da5fbd2703c54dfbaea7ec725757da5b121beef0/LICENSE"
+      }
     },
     "@isaacs/ttlcache@2.1.5": {
       "url": "https://registry.npmjs.org/@isaacs/ttlcache/-/ttlcache-2.1.5.tgz",
@@ -56,7 +61,12 @@
         "LICENSE.md": "39248a57eaac37e120c65bae851c6382bf722fc87c3452bf6a245caef96db739"
       },
       "rootNotices": {},
-      "useDeclaredSPDX": true
+      "useDeclaredSPDX": true,
+      "upstreamLicense": {
+        "file": "workflow-root-license.txt",
+        "sha256": "1478317a3aa0506e6d2ed3b23b2c8b3f8d08af491c6f666325a1a4e2f9d59163",
+        "url": "https://raw.githubusercontent.com/vercel/workflow/3dde14d529d6fdbf9fe252b9f4e9dc1472fe7d66/LICENSE.md"
+      }
     },
     "lru-cache@11.5.2": {
       "url": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.2.tgz",
@@ -87,7 +97,12 @@
           "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
           "member": "package/src/secure-json-parse.ts (license header)"
         }
-      ]
+      ],
+      "upstreamLicense": {
+        "file": "ai-sdk-root-license.txt",
+        "sha256": "b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529",
+        "url": "https://raw.githubusercontent.com/vercel/ai/a917e151b77594a52055e4342aa0ce08ca61b728/LICENSE"
+      }
     },
     "@ai-sdk/provider-utils@5.0.81": {
       "url": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-5.0.81.tgz",
@@ -108,7 +123,12 @@
           "sha256": "e88d21e90cfc895c3bcbe534c940b42b5abff2dbed55e35ceb0adbd38d8919b3",
           "member": "package/src/secure-json-parse.ts (license header)"
         }
-      ]
+      ],
+      "upstreamLicense": {
+        "file": "ai-sdk-root-license.txt",
+        "sha256": "b4f9adb7c568904834d0dd6cc98d16c390d21ca32fc17ae7a267715269bd5529",
+        "url": "https://raw.githubusercontent.com/vercel/ai/8bc7652cdb13fc84722666eb93f45acd0d131eee/LICENSE"
+      }
     },
     "@workflow/serde@4.1.0": {
       "url": "https://registry.npmjs.org/@workflow/serde/-/serde-4.1.0.tgz",
@@ -119,7 +139,12 @@
         "LICENSE.md": "39248a57eaac37e120c65bae851c6382bf722fc87c3452bf6a245caef96db739"
       },
       "rootNotices": {},
-      "useDeclaredSPDX": true
+      "useDeclaredSPDX": true,
+      "upstreamLicense": {
+        "file": "workflow-root-license.txt",
+        "sha256": "1478317a3aa0506e6d2ed3b23b2c8b3f8d08af491c6f666325a1a4e2f9d59163",
+        "url": "https://raw.githubusercontent.com/vercel/workflow/4e435e03329c0b4f8dba9608e3fc6ea4058b67fa/LICENSE.md"
+      }
     },
     "lru-cache@11.5.3": {
       "url": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz",

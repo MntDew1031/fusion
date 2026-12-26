@@ -14,7 +14,7 @@ APP = Path(__file__).resolve().parent.parent
 SCRATCH = APP / ".build" / "update-feed-packaging-tests"
 OWNER = "fusion-dev"
 VERSION = "1.0.0"
-BUILD = "505"
+BUILD = "511"
 PLACEHOLDER = "FUSION_UPDATE_FEED_URL_BUILD_PLACEHOLDER"
 DEV_INPUT = "FUSION_DEVELOPER_UPDATE_FEED_URL"
 
@@ -181,27 +181,47 @@ class UpdateFeedPackagingTests(unittest.TestCase):
                                             profile=profile)
                     self.assertNotEqual(result.returncode, 0)
 
-    def test_manifest_uses_exact_github_versioned_asset_in_both_flavors(self):
+    def make_manifest(self, root, profile, *extra):
+        """Runs the script on a synthetic app and returns its result and the manifest's bytes, if any."""
+        plist = self.fixture(root)
+        bundle_plist = root / "Fusion.app/Contents/Info.plist"
+        bundle_plist.parent.mkdir(parents=True)
+        shutil.copy2(plist, bundle_plist)
+        self.assertEqual(self.stamp(root, bundle_plist, profile=profile).returncode, 0)
+        dmg = root / f"Fusion-{VERSION}.dmg"
+        dmg.write_bytes(b"synthetic-dmg")
+        before = bundle_plist.read_bytes()
+        env = {key: value for key, value in os.environ.items() if key != DEV_INPUT}
+        env["FUSION_RELEASE_PROFILE"] = profile
+        result = subprocess.run(["/bin/bash", str(root / "script/create_update_manifest.sh"),
+                                 "--app", str(bundle_plist.parent.parent), "--dmg", str(dmg),
+                                 "--release-notes", "Synthetic release", *extra],
+                                capture_output=True, text=True, env=env)
+        self.assertEqual((bundle_plist.read_bytes(), dmg.read_bytes()), (before, b"synthetic-dmg"))
+        manifest = root / "fusion-macos-update.json"
+        return result, manifest.read_bytes() if manifest.exists() else None
+
+    def test_manifest_points_at_the_release_of_its_track(self):
+        # The bytes are spelled out, so the Stable manifest cannot change by accident.
+        digest = "bf55618abcf4f76365c1784a970a08f5c650c6fc3ad8a613a042601c9a688b61"
         for profile in ("private", "public"):
-            with self.subTest(profile=profile), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
-                root = Path(temporary)
-                plist = self.fixture(root)
-                bundle_plist = root / "Fusion.app/Contents/Info.plist"
-                bundle_plist.parent.mkdir(parents=True)
-                shutil.copy2(plist, bundle_plist)
-                self.assertEqual(self.stamp(root, bundle_plist, profile=profile).returncode, 0)
-                dmg = root / f"Fusion-{VERSION}.dmg"
-                dmg.write_bytes(b"synthetic-dmg")
-                env = {key: value for key, value in os.environ.items() if key != DEV_INPUT}
-                env["FUSION_RELEASE_PROFILE"] = profile
-                result = subprocess.run(["/bin/bash", str(root / "script/create_update_manifest.sh"),
-                                         "--app", str(bundle_plist.parent.parent), "--dmg", str(dmg),
-                                         "--release-notes", "Synthetic release"],
-                                        capture_output=True, text=True, env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                manifest = json.loads((root / "fusion-macos-update.json").read_text())
-                self.assertEqual(manifest["dmg_url"],
-                                 f"https://github.com/{OWNER}/fusion/releases/download/fusion-{VERSION}-{BUILD}/Fusion-{VERSION}.dmg")
+            for extra, tag in (((), "fusion"), (("--track", "stable"), "fusion"), (("--track", "beta"), "fusion-beta")):
+                with self.subTest(profile=profile, extra=extra), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+                    result, manifest = self.make_manifest(Path(temporary), profile, *extra)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(manifest.decode(),
+                                     f'{{"version":"{VERSION}","build":{BUILD},'
+                                     f'"dmg_url":"https://github.com/{OWNER}/fusion/releases/download/{tag}-{VERSION}-{BUILD}/Fusion-{VERSION}.dmg",'
+                                     f'"dmg_sha256":"{digest}","dmg_size":13,"minimum_macos":"14.0",'
+                                     '"release_notes":"Synthetic release"}\n')
+
+    def test_manifest_refuses_another_track(self):
+        for extra in (("--track", "developer"), ("--track", "Beta"), ("--track", ""), ("--track",),
+                      ("--channel", "beta"), ("--track", "beta", "more")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+                result, manifest = self.make_manifest(Path(temporary), "public", *extra)
+                self.assertEqual(result.returncode, 64)
+                self.assertIsNone(manifest)
 
     def test_materialized_updater_resources_exclude_feed_inputs(self):
         self.assertNotIn("FUSION_DEVELOPER_UPDATE_PROFILE",

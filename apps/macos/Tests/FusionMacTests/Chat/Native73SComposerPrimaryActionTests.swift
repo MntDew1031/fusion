@@ -123,6 +123,111 @@ import XCTest
         }
     }
 
+    /// The chat pane next to Code can be 350 points wide. Anything wider is drawn under the Code pane.
+    func testMessageBoxAndSendStayInsideANarrowPane() async throws {
+        _ = NSApplication.shared
+        let suite = "FusionNarrowComposer-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = try ChatTransferFolderFixture()
+        defer { fixture.remove() }
+        let library = NativeChatLibraryService(ownerID: fixture.owner, profile: fixture.profile, storage: fixture.storage)
+        await library.load()
+        let project = try XCTUnwrap(NativeChatProjectReference.forFolder(URL(fileURLWithPath: "/tmp/Sample"), displayName: "Sample"))
+        // The Runbooks menu makes this row as full as it gets.
+        let extensionsFolder = try ProjectDirectoryFixture()
+        let extensions = NativeExtensionsStore(root: extensionsFolder.root, owner: fixture.owner, credentials: NarrowPaneCredentials())
+        await extensions.load()
+        try await extensions.save(NativeExtensionRunbook(name: "fixture", description: "Fixture",
+            steps: [.init(title: "One", instructions: "Do it.")], enabledProjectKeys: [project.key]))
+        library.extensions = extensions
+        let models = NativeModelConnectionStore(preferences: Native73SPreferences(), vault: Native73SVault(), catalog: Native73SCatalog())
+        await models.load()
+        let selection = NativeChatModelSelectionStore(defaults: defaults)
+        selection.load(local: models)
+        try selection.initializeLibrary(library)
+        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let workspace = WorkspaceStore(makeChatRuntime: { Native73SHeldRuntime() })
+        workspace.nativeCloseIsProtected = { true }
+        workspace.bindChatLibrary(library)
+        addTeardownBlock { @MainActor in if let drain = workspace.finishNativeClose() { _ = await drain.value } }
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        let captures = ProcessInfo.processInfo.environment["FUSION_NARROW_CAPTURES"]
+        for thread in [try await library.createThread(), try await library.createThread(project: project)] {
+            workspace.selectChat(threadID: thread.id)
+            let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+            for _ in 0..<200 where chat.selectedThreadID != thread.id { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(chat.selectedThreadID, thread.id)
+            chat.draft = "A synthetic message that is long enough to wrap in a narrow pane."
+            for width in [CGFloat(350), 400, 460, 520, 700] {
+                let view = Native73SChatPane(workspace: workspace, paneID: paneID)
+                    .environment(library).environment(models).environment(selection)
+                    .environment(codex).environment(claude).defaultAppStorage(defaults)
+                    .background(Spectrum.surface)
+                let controller = NSHostingController(rootView: view)
+                let needed = controller.sizeThatFits(in: CGSize(width: width, height: 620)).width
+                XCTAssertLessThanOrEqual(needed, width + 0.5, "The message box needs \(needed) points in a \(width) point pane")
+                guard let captures, captures.hasPrefix("/"), captures != "/" else { continue }
+                let host = NSHostingView(rootView: view.frame(width: width, height: 620))
+                let window = NSWindow(contentRect: .init(x: 0, y: 0, width: width, height: 620), styleMask: [.borderless], backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderFrontRegardless()
+                defer { window.close() }
+                for name in [NSAppearance.Name.aqua, .darkAqua] {
+                    window.appearance = NSAppearance(named: name)
+                    try await Task.sleep(for: .milliseconds(200))
+                    host.layoutSubtreeIfNeeded()
+                    let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                    host.cacheDisplay(in: host.bounds, to: bitmap)
+                    try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: captures)
+                        .appendingPathComponent("composer-\(thread.project == nil ? "plain" : "project")-\(Int(width))-\(name == .aqua ? "light" : "dark").png"))
+                }
+            }
+        }
+    }
+
+    /// In a narrow row the effort and a working route move to the tooltip, so the model name keeps the room.
+    func testANarrowRowLeavesTheRoomToTheModelName() {
+        var focus = FocusState<Bool>()
+        func width(route: String?, detail: String?, narrow: Bool) -> CGFloat {
+            let button = ChatModelPickerButton(title: "synthetic", route: route, detail: detail, isPresented: false,
+                                               isEnabled: true, focus: focus.projectedValue) {}
+                .environment(\.composerRowIsNarrow, narrow)
+            return NSHostingController(rootView: button).sizeThatFits(in: CGSize(width: 600, height: 40)).width
+        }
+        let nameOnly = width(route: nil, detail: nil, narrow: true)
+        XCTAssertEqual(nameOnly, width(route: nil, detail: nil, narrow: false), accuracy: 0.5)
+        XCTAssertEqual(width(route: "Home", detail: "High", narrow: true), nameOnly, accuracy: 0.5)
+        XCTAssertGreaterThan(width(route: "Home", detail: "High", narrow: false), nameOnly + 20)
+        XCTAssertGreaterThan(width(route: "Unavailable", detail: nil, narrow: true), nameOnly + 8, "A route that does not work still shows")
+        _ = focus
+    }
+
+    func testModelButtonShrinksAndNeverGrowsPastItsWords() {
+        var focus = FocusState<Bool>()
+        func button(_ title: String) -> some View {
+            ChatModelPickerButton(title: title, isPresented: false, isEnabled: true, focus: focus.projectedValue) {}
+        }
+        func width(_ title: String, in offered: CGFloat) -> CGFloat {
+            NSHostingController(rootView: button(title)).sizeThatFits(in: CGSize(width: offered, height: 40)).width
+        }
+        let long = "synthetic-model-with-a-very-long-name-that-never-ends"
+        // The shortened name can end a few points before the edge.
+        for (offered, limit) in [(CGFloat(600), CGFloat(200)), (120, 120)] {
+            XCTAssertLessThanOrEqual(width(long, in: offered), limit)
+            XCTAssertGreaterThan(width(long, in: offered), limit - 20)
+        }
+        XCTAssertLessThan(width("Small", in: 600), 100)
+        // With no room for a readable name, every model shows the same icon. A name that fits stays.
+        XCTAssertEqual(width(long, in: 60), width("another-model-with-a-long-name", in: 60), accuracy: 0.5)
+        XCTAssertLessThan(width(long, in: 60), 50)
+        XCTAssertGreaterThan(width(long, in: 90), ChatModelPickerButton.readableName + 20)
+        XCTAssertEqual(width("o3", in: 60), width("o3", in: 600), accuracy: 0.5)
+        _ = focus
+    }
+
     func testSixHostedChatPaneCapturesAtPointOneScale() async throws {
         guard let path = ProcessInfo.processInfo.environment["FUSION_73S_CAPTURES"],
               DisposableTestRoot.isCapturePath(path, prefix: "fusion-73s-") else {
@@ -303,4 +408,9 @@ private struct Native73SVault: NativeModelCredentialVault {
 
 private struct Native73SCatalog: NativeModelCatalog {
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] { [] }
+}
+
+private struct NarrowPaneCredentials: NativeMCPCredentialVault {
+    func load(for server: NativeMCPServer) async throws -> String? { nil }
+    func save(_ credential: String?, for server: NativeMCPServer) async throws {}
 }

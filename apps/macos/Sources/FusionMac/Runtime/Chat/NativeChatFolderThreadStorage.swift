@@ -208,6 +208,9 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         return (try Self.project(head, page.records), page.nextBefore)
     }
 
+    /// The saved heads as last read. They hold no message text.
+    func heads() -> [NativeChatFolderMetadata] { Array(metadata.values) }
+
     func messageCounts() -> [UUID: Int] { metadata.mapValues(\.messageCount) }
 
     func listFlags() -> (pinned: Set<UUID>, archived: Set<UUID>) {
@@ -567,7 +570,9 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             NativeChatFolderTransaction(id: message.id, messages: [message],
                 updatedAtMilliseconds: thread.updatedAtMilliseconds)
         }
-        let saved = try await store.create(metadata: NativeChatFolderMetadata(ownerID: owner, thread: thread),
+        var head = NativeChatFolderMetadata(ownerID: owner, thread: thread)
+        head.madeElsewhere = false
+        let saved = try await store.create(metadata: head,
             initialRecords: records, operationID: id)
         try accept(saved)
     }

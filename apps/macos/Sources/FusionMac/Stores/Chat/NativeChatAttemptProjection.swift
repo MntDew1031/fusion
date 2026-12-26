@@ -65,6 +65,7 @@ enum NativeChatAttemptProjection {
                 statuses.append([presentation.title, presentation.detail, presentation.failureDetails]
                     .compactMap { $0 }.joined(separator: "\n"))
             case .toolHistory(_, let rows): tools.append(contentsOf: rows)
+            case .skills(_, let uses): statuses.append(contentsOf: uses.map { "Skill: " + NativeSkillUseLine.label($0) })
             case .previousAttempts(_, let attempts): prior.append(contentsOf: attempts)
             }
         }

@@ -34,6 +34,8 @@ struct WorkspaceRootView: View {
     @State private var sidebarMotionDisabled = false
     @State private var sidebarRequestedVisibility: NavigationSplitViewVisibility = .all
     @State private var sidebarPresentationTask: Task<Void, Never>?
+    /// The last state set here. Only a change by the split view itself becomes a new request.
+    @State private var presentedSidebarVisibility: NavigationSplitViewVisibility = .all
     @State private var sidebarVisibilityBeforeFocus: NavigationSplitViewVisibility?
     @SceneStorage("nativeWorkspaceFocusField") private var savedFocusField = false
     @State private var contentTopInset: CGFloat = 0
@@ -62,6 +64,7 @@ struct WorkspaceRootView: View {
         sidebarPresentationTask?.cancel()
         sidebarPresentationTask = nil
         let isVisible = visibility != .detailOnly
+        presentedSidebarVisibility = visibility
         guard sidebarVisibility != visibility || sidebarContentVisible != isVisible else { return }
         let animation = FusionMotion.animation(entering: isVisible, reduceMotion: sidebarMotionDisabled)
         guard animation != nil else {
@@ -81,6 +84,8 @@ struct WorkspaceRootView: View {
             // Give a newly inserted sidebar one layout pass before revealing it.
             let delay: Duration = isVisible ? .milliseconds(17) : .seconds(FusionMotion.exitDuration)
             do { try await Task.sleep(for: delay) } catch { return }
+            // The wait can be over before a newer request cancels this one.
+            guard !Task.isCancelled else { return }
             if isVisible {
                 withAnimation(animation) { sidebarContentVisible = true }
             } else {
@@ -140,6 +145,9 @@ struct WorkspaceRootView: View {
                     }
                 }
                 presentationNoticeBanner
+                if let linkedPhones, settingsRouter?.activeWorkspaceID == ObjectIdentifier(workspace) {
+                    NativeLinkedLibraryNote(host: linkedPhones)
+                }
                 if let notice = linkedPhones?.runAdmissionNotice,
                    settingsRouter?.activeWorkspaceID == ObjectIdentifier(workspace) {
                     NativeDismissibleNoticeStrip(identity: "linked-phone-admission:\(notice)") {
@@ -243,6 +251,7 @@ struct WorkspaceRootView: View {
             workspace.applyFocusFieldVisibility = nil
             sidebarPresentationTask?.cancel()
             sidebarPresentationTask = nil
+            presentedSidebarVisibility = sidebarRequestedVisibility
             sidebarVisibility = sidebarRequestedVisibility
             sidebarContentVisible = sidebarVisibility != .detailOnly
         }
@@ -252,7 +261,8 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: savedFocusField) { _, active in workspace.setFocusFieldActive(active) }
         .onChange(of: sidebarVisibility) { _, visibility in
-            guard sidebarPresentationTask == nil, sidebarRequestedVisibility != visibility else { return }
+            guard sidebarPresentationTask == nil, presentedSidebarVisibility != visibility,
+                  sidebarRequestedVisibility != visibility else { return }
             sidebarRequestedVisibility = visibility
         }
         .onChange(of: sidebarRequestedVisibility) { _, visibility in
@@ -535,10 +545,24 @@ struct WorkspaceRootView: View {
         }
     }
 
+    private var ravenIdentity: NativeRavenIdentityPresentation {
+        ravenConnection?.ravenIdentity.presentation(for: ravenConnection?.connected?.credentialKey) ?? .standard
+    }
+
+    private var hasCachedRaven: Bool {
+        ravenConnection?.ravenIdentity.showsCachedIdentity(for: ravenConnection?.connected?.credentialKey) == true
+    }
+
+    private var showsAccountRaven: Bool {
+        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController else { return false }
+        return accountRavenController.offersAccountChat(pairedRavenIsLinked: ravenController?.isLinked == true,
+                                                        hasCachedIdentity: hasCachedRaven)
+    }
+
     private var showsSharedRaven: Bool {
-        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController,
-              accountRavenController.shouldShowInSidebar, !accountRavenController.showsLegacyChat,
-              accountRavenController.prefersAccountChat || ravenController?.isLinked != true else { return false }
+        guard showsAccountRaven, let accountRavenController,
+              !accountRavenController.showsLegacyChat ||
+                (hasCachedRaven && !accountRavenController.shouldShowInSidebar) else { return false }
         return accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey)
     }
 
@@ -548,7 +572,7 @@ struct WorkspaceRootView: View {
     }
 
     private var workspaceContextTitle: String {
-        if showsSharedRaven { return "Raven" }
+        if showsSharedRaven { return ravenIdentity.name }
         return toolbarChatPaneID.flatMap { workspace.chatStore(for: $0)?.selectedThreadID }
             .flatMap { chatServices.thread(id: $0)?.title }
             ?? workspace.projects?.selection?.displayName
@@ -565,10 +589,14 @@ struct WorkspaceRootView: View {
     private var workspaceNavigationTitle: some View {
         let title = workspaceContextTitle
         return HStack(spacing: 8) {
-            Image(systemName: "folder")
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .help(workspaceFolderName)
+            if showsSharedRaven {
+                NativeRavenIdentityAvatar(identity: ravenIdentity, size: 15)
+            } else {
+                Image(systemName: "folder")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .help(workspaceFolderName)
+            }
             Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(.primary)
@@ -767,14 +795,12 @@ struct WorkspaceRootView: View {
 
     private var destinationContent: some View {
         Group {
-            if workspace.isRavenSelected && !workspace.isPairedRavenSelected, let accountRavenController,
-               accountRavenController.shouldShowInSidebar,
-               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
+            if showsAccountRaven, let accountRavenController {
                 if accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey) {
-                    if accountRavenController.showsLegacyChat {
+                    if accountRavenController.showsLegacyChat && accountRavenController.shouldShowInSidebar {
                         NativeRavenChatView(controller: accountRavenController)
                     } else {
-                        NativeAccountRavenChatPane(controller: accountRavenController)
+                        NativeAccountRavenChatPane(controller: accountRavenController, identity: ravenIdentity)
                     }
                 } else {
                     ProgressView("Checking Cloud account…")
