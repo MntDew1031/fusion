@@ -146,6 +146,31 @@ final class WorkspaceComposerRecoveryTests: XCTestCase {
         XCTAssertNil(saved.scenes[0].composerDrafts.first?.threadID)
     }
 
+    func testReturningToTheFreshComposerDoesNotResumeItsEarlierSend() async throws {
+        let f = try await ComposerFixture.make()
+        addTeardownBlock { await f.close() }
+        let existing = try await f.library.createThread()
+        f.pane.select(threadID: nil)
+        f.pane.draft = "Retained fresh draft"
+        let revision = f.pane.draftRevision
+        await f.storage.holdCreate()
+        f.workspace.sendChat(from: f.pane.paneID)
+        try await eventually { await f.storage.isHeld() }
+        f.pane.select(threadID: existing.id)
+        f.pane.draft = "Draft in the existing chat"
+        XCTAssertTrue(f.workspace.canSubmitChat(from: f.pane.paneID))
+        f.pane.select(threadID: nil)
+        XCTAssertEqual(f.pane.draftRevision, revision)
+        XCTAssertEqual(f.pane.draft, "Retained fresh draft")
+        await f.storage.release()
+
+        try await eventually { f.workspace.canSubmitChat(from: f.pane.paneID) }
+        XCTAssertNil(f.pane.selectedThreadID)
+        XCTAssertEqual(f.pane.draft, "Retained fresh draft")
+        let calls = await f.runtime.count()
+        XCTAssertEqual(calls, 0)
+    }
+
     func testFailedDeletionKeepsExactOriginalDraftAndRestorationAnchor() async throws {
         let f = try await ComposerFixture.make()
         addTeardownBlock { await f.close() }

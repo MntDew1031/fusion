@@ -12,6 +12,7 @@ struct BrowserSettingsView: View {
             }
         }
         .accessibilityHint("Used when the browser address field contains search words instead of a web address.")
+        .settingsAnchor(.searchEngine)
 
         Picker("Website data", selection: Binding(
             get: { sitePreferences.dataMode(for: profileID) },
@@ -21,6 +22,7 @@ struct BrowserSettingsView: View {
                 Text(mode.title).tag(mode)
             }
         }
+        .settingsAnchor(.websiteData)
         Text("Private clears website cookies and storage when Fusion closes. Keep website data saves them for this browser profile. The choice applies to new tabs; close and reopen existing tabs to switch them. Agent access is never restored after restart.")
             .font(.caption)
             .foregroundStyle(.secondary)

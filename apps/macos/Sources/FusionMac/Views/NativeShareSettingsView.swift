@@ -100,7 +100,7 @@ struct NativeShareReviewSheet: View {
                 Spacer()
                 if created == nil {
                     Button(existing == nil ? "Create public link" : "Update snapshot and renew", action: publish)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .disabled(task != nil || !isCurrentReview || !didLoadLinks ||
                                   (existing != nil && !access.client.supportsManagement))
                 }
@@ -175,7 +175,7 @@ struct NativeHostedShareControls: View {
     @State private var task: Task<Void, Never>?
 
     var body: some View {
-        Section("Share links") {
+        NativeSettingSection("Share links", .sharing) {
             if supportsManagement {
                 Text("Links for this account from Mac and Cloud. To replace a Mac snapshot, open the chat’s export review and choose Share link.")
                     .font(.caption).foregroundStyle(.secondary)

@@ -18,7 +18,7 @@ final class SidebarCleanupSettingsTests: XCTestCase {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
         defer { fflush(stdout) }
-        for (tab, expectedLabel) in [("extensions", "Skills, tools & workflows"),
+        for (tab, expectedLabel) in [("extensions", "Tools & workflows"),
                                      ("folderAccess", "Manage folder access")] {
             let suite = "FusionSettings285-\(UUID())"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

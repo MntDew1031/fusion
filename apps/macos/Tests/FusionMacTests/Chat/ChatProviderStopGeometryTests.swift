@@ -113,7 +113,7 @@ final class ChatProviderStopGeometryTests: XCTestCase {
 
         let models = NativeModelConnectionStore(preferences: StopGeometryPreferences(), vault: StopGeometryVault(), catalog: StopGeometryCatalog())
         await models.load()
-        try await models.save(kind: .litellm, baseURL: "http://127.0.0.1:4000/v1", modelID: "SP-qwen3.8:27b", apiKeyUpdate: .unchanged)
+        try await models.save(kind: .litellm, baseURL: "http://127.0.0.1:4000/v1", modelID: "example-legacy-qwen3.8:27b", apiKeyUpdate: .unchanged)
         let suite = "FusionGeometry-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "fusion.native.monospacedComposer")
@@ -263,7 +263,7 @@ private actor StopGeometryVault: NativeModelCredentialVault {
 }
 
 private struct StopGeometryCatalog: NativeModelCatalog {
-    func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] { ["SP-qwen3.8:27b"] }
+    func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] { ["example-legacy-qwen3.8:27b"] }
 }
 private actor StopGeometryAccount: NativeCodexAccountConnecting {
     private final class Turn: @unchecked Sendable {

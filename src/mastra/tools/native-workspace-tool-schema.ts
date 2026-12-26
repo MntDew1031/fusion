@@ -61,7 +61,7 @@ export const nativeWorkspaceFullAccessInputSchemas = {
   trashPath: z.object({ path: fullAccessPathSchema }).strict(),
 };
 
-/** The exact first SP-qwen3.8 Local Worker range-read is deliberately more
+/** The exact first Qwen 3.8 Local Worker range-read is deliberately more
  * forgiving than the ordinary range tool. Some OpenAI-compatible Qwen tool
  * templates omit optional range controls or serialize their names with
  * underscores. This accepts only those two aliases, keeps the path schema and

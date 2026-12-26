@@ -8,7 +8,7 @@ import XCTest
 @MainActor
 final class NativePersistedContextProofTests: XCTestCase {
     private let endpoint = "http://127.0.0.1:31031/v1"
-    private let model = NativeQwenContextNegotiation.modelID
+    private let model = "example-legacy-qwen3.8:27b"
     private let target = 131_072
     private let key = "fixture-context-proof-key"
 
@@ -659,10 +659,10 @@ final class NativePersistedContextProofTests: XCTestCase {
 
 private struct PersistedContextCatalog: NativeModelCatalog {
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
-        [NativeQwenContextNegotiation.modelID]
+        ["example-legacy-qwen3.8:27b"]
     }
     func discoveredModels(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [NativeDiscoveredModel] {
-        [.init(id: NativeQwenContextNegotiation.modelID, contextAdvertisement: .advertised(131_072))]
+        [.init(id: "example-legacy-qwen3.8:27b", contextAdvertisement: .advertised(131_072))]
     }
 }
 

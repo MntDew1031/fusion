@@ -107,7 +107,7 @@ final class NativeChatReasoningPaneTests: XCTestCase {
     func testKnownQwenLoneClosingTagNeverFlashesReasoningAsAnswer() async throws {
         let runtime = ReasoningPaneRuntime()
         let provider = NativeLocalModelProvider(kind: .litellm, providerId: "litellm",
-            modelId: "SP-qwen3.8:27b", baseUrl: "http://127.0.0.1:4000/v1")
+            modelId: "example-legacy-qwen3.8:27b", baseUrl: "http://127.0.0.1:4000/v1")
         let pane = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: provider)
         pane.draft = "Fixture prompt"
         try await settle { pane.canSend }

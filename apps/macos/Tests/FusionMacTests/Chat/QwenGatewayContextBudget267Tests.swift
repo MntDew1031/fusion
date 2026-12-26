@@ -3,7 +3,7 @@ import XCTest
 
 final class QwenGatewayContextBudget267Tests: XCTestCase {
     private func measured(_ limit: Int, kind: NativeLocalProviderKind = .litellm,
-                          model: String = "SP-qwen3.8:27b") throws -> NativeModelContextCapacity {
+                          model: String = "example-legacy-qwen3.8:27b") throws -> NativeModelContextCapacity {
         let endpoint = "http://127.0.0.1:31031/v1"
         let proof = try NativeModelContextLiveProof(kind: kind, baseURL: endpoint, modelID: model,
             serverObservedInputTokens: limit - 8192, requestedOutputTokens: 8192,
@@ -25,14 +25,14 @@ final class QwenGatewayContextBudget267Tests: XCTestCase {
             XCTAssertFalse(NativeChatContextBudgetPolicy.fits(history: [],
                 prompt: String(repeating: "x", count: bytes + 1), budget: result.budget))
             XCTAssertTrue(capacity.hasLiveProof(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-                modelID: "SP-qwen3.8:27b", requestedOutputTokens: 8192))
+                modelID: "example-legacy-qwen3.8:27b", requestedOutputTokens: 8192))
             XCTAssertTrue(capacity.hasLiveProof(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-                modelID: "SP-qwen3.8:27b", requestedOutputTokens: 4096))
+                modelID: "example-legacy-qwen3.8:27b", requestedOutputTokens: 4096))
         }
     }
 
     func testOtherMeasuredRoutesKeepTheirExistingEstimate() throws {
-        for (kind, model) in [(NativeLocalProviderKind.custom, "SP-qwen3.8:27b"),
+        for (kind, model) in [(NativeLocalProviderKind.custom, "example-legacy-qwen3.8:27b"),
                               (.litellm, "other-model")] {
             let result = try NativeChatContextBudgetPolicy.resolve(measured(131072, kind: kind, model: model),
                 purpose: .conversation, providerMaximumOutputTokens: 8192)

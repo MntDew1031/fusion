@@ -48,7 +48,7 @@ import XCTest
 
     func testLocalOutputAllowanceDetailsRenderAtCompactWidth() async throws {
         _ = NSApplication.shared
-        let model = NativeChatModelOption(id: "SP-qwen3.8:27b", displayName: "SP-qwen3.8:27b")
+        let model = NativeChatModelOption(id: "example-legacy-qwen3.8:27b", displayName: "example-legacy-qwen3.8:27b")
         let presentation = ChatModelChooserPresentation(provider: .litellm,
             connection: .init(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
                 modelID: model.id, customContextLimit: 131_072),
@@ -171,7 +171,7 @@ import XCTest
             vault: ChooserVisualVault(), catalog: ChooserVisualCatalog())
         await local.load()
         try await local.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-            modelID: "SP-qwen3.8:27b", customContextLimit: 131_072, apiKeyUpdate: .unchanged)
+            modelID: "example-legacy-qwen3.8:27b", customContextLimit: 131_072, apiKeyUpdate: .unchanged)
         let selection = NativeChatModelSelectionStore(defaults: defaults)
         selection.load(local: local)
         let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
@@ -214,19 +214,19 @@ import XCTest
         }
         let root = URL(fileURLWithPath: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let rows: [NativeChatModelOption] = [.init(id: "SP-qwen3.8:27b", displayName: "SP-qwen3.8:27b"),
+        let rows: [NativeChatModelOption] = [.init(id: "example-legacy-qwen3.8:27b", displayName: "example-legacy-qwen3.8:27b"),
             .init(id: "local-coder/very-long-exact-model-identifier-with-quantization-q4_K_M", displayName: "Local coder with a deliberately long model name"),
             .init(id: "small-local-model", displayName: "Small local model")]
         for state in ["loaded", "stale", "empty", "failed", "configured", "loading"] {
             for scheme in [ColorScheme.dark, .light] {
                 let catalog: [NativeChatModelOption]? = ["failed", "configured"].contains(state) ? nil : state == "empty" ? [] : rows
                 let presentation = ChatModelChooserPresentation(provider: .litellm,
-                    connection: .init(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1", modelID: "SP-qwen3.8:27b", customContextLimit: 131_072),
-                    chosen: "SP-qwen3.8:27b", catalog: catalog, loading: state == "loading",
+                    connection: .init(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1", modelID: "example-legacy-qwen3.8:27b", customContextLimit: 131_072),
+                    chosen: "example-legacy-qwen3.8:27b", catalog: catalog, loading: state == "loading",
                     error: ["stale", "failed"].contains(state) ? NativeModelConnectionError.unreachable.localizedDescription : nil,
                     connected: true, credentialPending: false, credentialFailed: false)
                 let panel = ChatModelChooserPanel(provider: .constant(.litellm), destinations: [.litellm: presentation.destination],
-                    chosen: "SP-qwen3.8:27b", models: (catalog?.isEmpty == false ? catalog : nil) ?? [.init(id: "SP-qwen3.8:27b", displayName: "SP-qwen3.8:27b")],
+                    chosen: "example-legacy-qwen3.8:27b", models: (catalog?.isEmpty == false ? catalog : nil) ?? [.init(id: "example-legacy-qwen3.8:27b", displayName: "example-legacy-qwen3.8:27b")],
                     catalogIDs: Set((catalog ?? []).map(\.wireID)), presentation: presentation, canChoose: true, canRefresh: state != "loading",
                     choose: { _ in }, refresh: {}, settings: {}, scopeLabel: "This chat · running responses stay unchanged",
                     contextLimit: .constant("131072"), applyContext: {})
@@ -370,6 +370,6 @@ private struct ChooserVisualVault: NativeModelCredentialVault {
 }
 private struct ChooserVisualCatalog: NativeModelCatalog {
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
-        ["SP-qwen3.8:27b", "small-local-model"] + (1...50).map { "synthetic-coding-model-\($0)" }
+        ["example-legacy-qwen3.8:27b", "small-local-model"] + (1...50).map { "synthetic-coding-model-\($0)" }
     }
 }

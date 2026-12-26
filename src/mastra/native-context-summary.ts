@@ -1,3 +1,4 @@
+import { nativeLiteLLMQwenFamily } from "./native-qwen-model-family";
 import type { NativeTurnOutputBudget } from "./native-turn-output-budget";
 import { RequestContext } from "@mastra/core/request-context";
 import { combineReportedTokenUsage, reportedNativeTokenUsage } from "./native-token-usage";
@@ -9,13 +10,13 @@ import { NativeProviderResponseScope } from "./native-provider-response-scope";
 import { NativeContextError } from "./native-context-cycles";
 import type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 
-/** Preserve ordinary Qwen reasoning; disable it only for the two exact local
+/** Preserve ordinary Qwen reasoning; disable it only for the recognized local
  * LiteLLM summary routes whose output budget must contain replacement memory.
  * @ai-sdk/openai-compatible derives the provider-options namespace from the
  * portion of its configured provider name before the first dot. */
 export function qwenChatReasoningProviderOptions(provider: NativeProviderConfig, internalSummary = false) {
-  if (provider.kind !== "litellm" || (provider.modelId !== "SP-qwen3.8:27b"
-    && !(internalSummary && provider.modelId === "SP-qwen4:35b"))) return undefined;
+  const family = nativeLiteLLMQwenFamily(provider);
+  if (family !== "qwen3.8" && !(internalSummary && family === "qwen4")) return undefined;
   const providerOptionKey = provider.providerId.split(".", 1)[0].trim();
   return {
     [providerOptionKey]: { reasoning_format: "deepseek",

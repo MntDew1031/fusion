@@ -22,6 +22,9 @@ struct NativeDeviceLinkRelayLink: Equatable, Sendable {
 
 enum NativeDeviceLinkEvent: Equatable, Sendable {
     case ready
+    case presence(linkID: String, connected: Bool)
+    // Local notification when the shared stream reopens.
+    case presenceReset
     case claimed(id: String, linkID: String)
     case linked(id: String, linkID: String)
     case revoked(id: String, linkID: String)
@@ -126,11 +129,29 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     private let now: @Sendable () -> Date
     private let sessionRejected: @Sendable () async -> Void
     private var wireIssuer: NativeIssuer
+    private let supportsPresence: Bool
+    private let streamConfiguration: @Sendable () -> URLSessionConfiguration
+    private let presenceRefusal = PresenceRefusal()
+
+    /// Kept until the next handshake, so a server that refuses is not asked again every minute.
+    private final class PresenceRefusal: @unchecked Sendable {
+        private let lock = NSLock()
+        private var refused = false
+        var isRefused: Bool { lock.withLock { refused } }
+        func record() { lock.withLock { refused = true } }
+    }
+    private struct PresenceRefused: Error {}
+
+    var streamAction: String { supportsPresence ? "stream-presence" : "stream" }
 
     init(grant: NativeSessionGrant, transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
          authorize: @escaping @Sendable () throws -> Void, now: @escaping @Sendable () -> Date = { Date() },
+         supportsPresence: Bool = false,
+         streamConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral },
          sessionRejected: @escaping @Sendable () async -> Void = {}) {
         self.grant = grant
+        self.streamConfiguration = streamConfiguration
+        self.supportsPresence = supportsPresence
         self.transport = transport
         self.authorize = authorize
         self.now = now
@@ -170,13 +191,22 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
 #endif
 
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
+        if supportsPresence, !presenceRefusal.isRefused {
+            do { return try await receive(presence: true, event) }
+            catch is PresenceRefused { presenceRefusal.record() }
+        }
+        try await receive(presence: false, event)
+    }
+
+    private func receive(presence: Bool,
+                         _ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
         try checkAuthorization()
-        let request = makeRequest(action: "stream", accept: "text/event-stream")
+        let request = makeRequest(action: presence ? "stream-presence" : "stream", accept: "text/event-stream")
 #if FUSION_QA_DEVICE_LINK
         let config = CookieFreeNativeHTTPTransport.makeConfiguration(from: NativeDeviceLinkQA.sessionConfiguration(),
                                                                     requestTimeout: 25, resourceTimeout: 75)
 #else
-        let config = CookieFreeNativeHTTPTransport.makeConfiguration(from: .ephemeral, requestTimeout: 25,
+        let config = CookieFreeNativeHTTPTransport.makeConfiguration(from: streamConfiguration(), requestTimeout: 25,
                                                                     resourceTimeout: 75)
 #endif
         let session = URLSession(configuration: config, delegate: NativeHostedNoRedirect(), delegateQueue: nil)
@@ -192,6 +222,8 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         guard let response = response as? HTTPURLResponse, response.url == request.url else {
             throw NativeDeviceLinkRelayError.invalidResponse
         }
+        // A server can announce presence and still not know the request. The plain stream then opens at once.
+        if presence, [400, 404, 405, 501].contains(response.statusCode) { throw PresenceRefused() }
         if response.statusCode == 401 { await sessionRejected() }
         guard response.statusCode == 200 else {
             if response.mimeType?.lowercased() == "application/json" {
@@ -208,7 +240,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
               response.value(forHTTPHeaderField: "Cache-Control")?.lowercased() == "no-store" else {
             throw NativeDeviceLinkRelayError.invalidResponse
         }
-        var decoder = NativeDeviceLinkSSEDecoder()
+        var decoder = NativeDeviceLinkSSEDecoder(supportsPresence: presence)
         var framer = NativeHostedSSEByteFramer(maximumRecordBytes: 100_000)
         for try await byte in bytes {
             if let line = try framer.accept(byte), let value = try decoder.receive(line) {
@@ -397,6 +429,10 @@ struct NativeDeviceLinkSSEDecoder {
     private var eventName: String?
     private var payload: Data?
     private var ready = false
+    private let supportsPresence: Bool
+
+    init(supportsPresence: Bool = false) { self.supportsPresence = supportsPresence }
+
     var isComplete: Bool { ready && eventName == nil && payload == nil }
 
     mutating func receive(_ line: String) throws -> NativeDeviceLinkEvent? {
@@ -409,6 +445,14 @@ struct NativeDeviceLinkSSEDecoder {
                 guard !ready, fields.isEmpty else { throw NativeDeviceLinkRelayError.invalidResponse }
                 ready = true
                 return .ready
+            }
+            if eventName == "presence" {
+                guard supportsPresence, ready, Set(fields.keys) == ["linkId", "connected"],
+                      let linkID = fields["linkId"] as? String, DeviceLinkRelayWire.validLink(linkID),
+                      let value = fields["connected"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else {
+                    throw NativeDeviceLinkRelayError.invalidResponse
+                }
+                return .presence(linkID: linkID, connected: value.boolValue)
             }
             let expected: Set<String> = eventName == "frame" ? ["id", "linkId", "frame"] : ["id", "linkId"]
             guard ready, Set(fields.keys) == expected, let id = DeviceLinkRelayWire.eventID(fields["id"]),

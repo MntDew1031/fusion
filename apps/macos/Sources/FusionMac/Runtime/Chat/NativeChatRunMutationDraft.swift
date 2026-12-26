@@ -34,7 +34,7 @@ struct NativeChatResponseSnapshot: Sendable, Equatable, Encodable {
 enum NativeChatRunMutationDraft: Sendable {
     case tool(threadID: UUID, expectedThreadRevision: UInt64,
               record: NativeChatToolRecord, updatedAt: Date, expectedGeneration: UInt64)
-    case ordinary(NativeChatStorageMutation)
+    case ordinary(NativeChatStorageMutation, linkedPhoneOrigin: NativeLinkedPhoneOrigin? = nil)
     case checkpoint(
         threadID: UUID,
         expectedThreadRevision: UInt64,
@@ -45,11 +45,16 @@ enum NativeChatRunMutationDraft: Sendable {
     )
     case terminal(mutation: NativeChatStorageMutation, snapshot: NativeChatResponseSnapshot?)
 
+    var linkedPhoneOrigin: NativeLinkedPhoneOrigin? {
+        if case .ordinary(_, let origin) = self { return origin }
+        return nil
+    }
+
     var requiresPublicationGrant: Bool { kind == .completeExecution || kind == .recordToolHistory }
 
     var kind: NativeChatMutationKind {
         switch self {
-        case .ordinary(let mutation): mutation.kind
+        case .ordinary(let mutation, _): mutation.kind
         case .checkpoint: .checkpointResponse
         case .tool: .recordToolHistory
         case .terminal(let mutation, _): mutation.kind
@@ -58,7 +63,7 @@ enum NativeChatRunMutationDraft: Sendable {
 
     var threadID: UUID {
         switch self {
-        case .ordinary(let mutation), .terminal(let mutation, _): mutation.threadID
+        case .ordinary(let mutation, _), .terminal(let mutation, _): mutation.threadID
         case .checkpoint(let threadID, _, _, _, _, _): threadID
         case .tool(let threadID, _, _, _, _): threadID
         }
@@ -66,27 +71,27 @@ enum NativeChatRunMutationDraft: Sendable {
 
     var messageID: UUID? {
         switch self {
-        case .ordinary(let mutation), .terminal(let mutation, _): mutation.messageID
+        case .ordinary(let mutation, _), .terminal(let mutation, _): mutation.messageID
         case .checkpoint, .tool: nil
         }
     }
 
     var executionID: String? {
         switch self {
-        case .ordinary(let mutation), .terminal(let mutation, _): mutation.executionID
+        case .ordinary(let mutation, _), .terminal(let mutation, _): mutation.executionID
         case .checkpoint(_, _, let running, _, _, _): running.executionID
         case .tool(_, _, let record, _, _): record.executionID
         }
     }
 
     var syncAttachments: [NativeChatSyncAttachment]? {
-        if case .ordinary(let mutation) = self { return mutation.syncAttachments }
+        if case .ordinary(let mutation, _) = self { return mutation.syncAttachments }
         return nil
     }
 
     var expectedGeneration: UInt64 {
         switch self {
-        case .ordinary(let mutation), .terminal(let mutation, _): mutation.expectedGeneration
+        case .ordinary(let mutation, _), .terminal(let mutation, _): mutation.expectedGeneration
         case .checkpoint(_, _, _, _, _, let generation): generation
         case .tool(_, _, _, _, let generation): generation
         }
@@ -97,7 +102,13 @@ enum NativeChatRunMutationDraft: Sendable {
         case .tool(_, let revision, _, let date, _):
             guard revision > 0 else { throw NativeChatLibraryError.corrupt }
             _ = try NativeChatMessageRecord.milliseconds(date)
-        case .ordinary(let mutation):
+        case .ordinary(let mutation, let origin):
+            if let origin {
+                guard origin.threadID == mutation.threadID, mutation.messageID != nil,
+                      mutation.kind == .beginExecution || mutation.kind == .completeExecution else {
+                    throw NativeChatLibraryError.invalidMessage
+                }
+            }
             switch mutation {
             case .create(let thread, _):
                 guard NativeChatStorageMutation.admitsNewThread(thread) else {
@@ -159,8 +170,10 @@ enum NativeChatRunMutationDraft: Sendable {
                 kind: NativeChatMutationKind.recordToolHistory.rawValue, threadID: id,
                 expectedThreadRevision: revision, record: record,
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(date), expectedGeneration: generation))
-        case .ordinary(let mutation):
-            return try Self.canonicalMutationData(mutation, family: "ordinary", encoder: encoder)
+        case .ordinary(let mutation, let origin):
+            let bytes = try Self.canonicalMutationData(mutation, family: "ordinary", encoder: encoder)
+            guard let origin else { return bytes }
+            return try encoder.encode(LinkedPhonePayload(ordinaryMutation: bytes, origin: origin))
         case .checkpoint(let threadID, let revision, let running, let snapshot, let updatedAt, let generation):
             return try encoder.encode(CheckpointPayload(
                 draftSchemaVersion: 4,
@@ -181,6 +194,11 @@ enum NativeChatRunMutationDraft: Sendable {
                 encoder: encoder
             )
         }
+    }
+
+    private struct LinkedPhonePayload: Encodable {
+        let ordinaryMutation: Data
+        let origin: NativeLinkedPhoneOrigin
     }
 
     private struct ToolPayload: Encodable {

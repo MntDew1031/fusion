@@ -39,7 +39,7 @@ test("real Mastra keeps a structured HTTP 400 context rejection on Qwen ordinary
     const request: GenerateRequest = {
       type: "generate", requestId: `near_400_${workspace ? "workspace" : "ordinary"}`,
       prompt: "a".repeat(512), history: [],
-      provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+      provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
         baseUrl: `http://127.0.0.1:${address.port}/v1` },
       timeoutMs: 5_000, maxOutputTokens: 8_192, maxTurnOutputTokens: 32_768,
       contextPolicy: policy,
@@ -81,7 +81,7 @@ test("hypothesis: an HTTP 400 with a typed ContextWindowExceededError classifies
   assert(address && typeof address === "object");
   const request: GenerateRequest = {
     type: "generate", requestId: "typed_class_400", prompt: "a".repeat(512), history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5_000, maxOutputTokens: 8_192, maxTurnOutputTokens: 32_768,
     contextPolicy: policy,

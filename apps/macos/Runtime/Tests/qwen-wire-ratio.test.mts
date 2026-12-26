@@ -17,12 +17,18 @@ const smallPolicy = { version: 1 as const, capacityTokens: 1_000,
 const largePolicy = { ...smallPolicy, capacityTokens: 131_072, outputReserveTokens: 8_192 };
 const summaryPolicy = { ...smallPolicy, capacityTokens: 4_096, outputReserveTokens: 512 };
 
-test("exact route uses full serialized UTF-8 /3 while ordinary /4 and ceil boundaries remain", () => {
-  assert.equal(nativeWireEstimateRatio({ kind: "litellm", modelId: "SP-qwen3.8:27b" }), 3);
+test("recognized LiteLLM Qwen aliases use full serialized UTF-8 /3 while ordinary /4 and ceil boundaries remain", () => {
+  for (const modelId of ["example-legacy-qwen3.8:27b", "workbench/Fixture-Qwen3.8-27B", "qwen3.8:27b",
+    "example-legacy-qwen4:35b", "example_Qwen4:35b", "qwen4"]) {
+    assert.equal(nativeWireEstimateRatio({ kind: "litellm", modelId }), 3, modelId);
+  }
   for (const provider of [
-    { kind: "custom", modelId: "SP-qwen3.8:27b" },
-    { kind: "litellm", modelId: "other-model" },
-    { kind: "ollama", modelId: "SP-qwen3.8:27b" },
+    { kind: "custom", modelId: "example-legacy-qwen3.8:27b" },
+    { kind: "litellm", modelId: "local-gemma" },
+    { kind: "litellm", modelId: "opaqueqwen4" },
+    { kind: "litellm", modelId: "qwen3.80:27b" },
+    { kind: "litellm", modelId: "qwen4:35b-copy" },
+    { kind: "ollama", modelId: "example-legacy-qwen3.8:27b" },
   ]) assert.equal(nativeWireEstimateRatio(provider), 4);
   const body = JSON.stringify({ model: "synthetic", max_tokens: 64,
     messages: [{ role: "system", content: "System" }, { role: "user", content: "ok" }],
@@ -69,7 +75,7 @@ test("context policy without a turn lease still checks the final prepared body",
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address(); assert(address && typeof address === "object");
-  const model = createNativeProviderModel({ kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+  const model = createNativeProviderModel({ kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
     baseUrl: `http://127.0.0.1:${address.port}/v1` }, {
     contextPolicy: smallPolicy,
     prepareMessages: async () => [{ role: "user", content: "x".repeat(2_800) }],
@@ -123,7 +129,7 @@ test("exact Qwen full-body admission refuses a near request before POST; other m
   const address = server.address(); assert(address && typeof address === "object");
   const base: GenerateRequest = { type: "generate", requestId: "near_full_body",
     prompt: "a".repeat(362_396), history: [],
-    provider: { kind: "litellm", providerId: "litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` },
     timeoutMs: 5_000, maxOutputTokens: 8_192, maxTurnOutputTokens: 32_768, contextPolicy: largePolicy };
   let settled = 0;
@@ -155,7 +161,7 @@ test("internal Qwen summary preparation applies the same /3 limit before fetch",
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address(); assert(address && typeof address === "object");
-  const config = { kind: "litellm" as const, providerId: "litellm", modelId: "SP-qwen3.8:27b",
+  const config = { kind: "litellm" as const, providerId: "litellm", modelId: "example-legacy-qwen3.8:27b",
     baseUrl: `http://127.0.0.1:${address.port}/v1` };
   const input = "z".repeat(8_000);
   await assert.rejects(createNativeContextSummarizer(config, summaryPolicy)(input,

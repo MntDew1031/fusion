@@ -453,7 +453,7 @@ final class NativeLocalWorkerTaskCoordinator {
     /// Creates a task-private checkout and durable baseline evidence. No model,
     /// command shell, browser capability, or source-project write capability is
     /// created here.
-    func provision(projects: ProjectWindowStore, paneID: UUID, brief: String,
+    func provision(projects: ProjectWindowStore, paneID: UUID, modelID: String?, brief: String,
                    compactPlan: String, allowedPaths: [String], validationCommands: [String] = [],
                    approvalMode: String = "reviewed") async {
         guard owner == nil, runtimeOwner == nil, runtimeStartID == nil, quitHoldID == nil else { return }
@@ -490,11 +490,16 @@ final class NativeLocalWorkerTaskCoordinator {
             return
         }
 
+        guard let modelID, NativeLiteLLMQwenFamily.matching(modelID) == .qwen38 else {
+            errorMessage = "Choose a Qwen 3.8 model in LiteLLM settings before preparing a worker."
+            return
+        }
         do {
             let source = try await projects.makeLocalWorkerProvisioningSource(paneID: paneID)
             // Do not await between receiving the retained source lease and
             // constructing its owner. A revoked/late lease will fail closed.
             let request = NativeLocalWorkerProvisioningOperation.Request(
+                modelID: modelID,
                 brief: brief,
                 compactPlan: compactPlan,
                 allowedPaths: normalizedPaths,

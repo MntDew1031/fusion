@@ -10,8 +10,45 @@ enum SidebarChatDeletionCopy {
     }
 }
 
+struct SidebarProjectSharingMenu: View {
+    let state: NativeSettingsWorkspaceRouter.ProjectSharingMenuState
+    let busy: Bool
+    let setSharing: (Bool) -> Void
+    let openSettings: () -> Void
+
+    var body: some View {
+        if let checked = state.isChecked {
+            Toggle("Share with linked devices", isOn: Binding(get: { checked }, set: setSharing))
+                .disabled(state.action == nil || busy)
+        } else {
+            Button("Share with linked devices") {}
+                .disabled(true)
+        }
+        if let explanation = state.explanation {
+            Button(message(for: explanation)) {}
+                .disabled(true)
+            if explanation != .checking {
+                Button("Open Linked Phones Settings…", action: openSettings)
+            }
+        }
+    }
+
+    private func message(for explanation: NativeSettingsWorkspaceRouter.ProjectSharingMenuState.Explanation) -> String {
+        switch explanation {
+        case .checking: "Checking project sharing…"
+        case .unavailable: "Project sharing is currently unavailable."
+        case .unresolvedShares: "Some saved shares could not be matched to a folder."
+        case .ambiguousAccess: "Choose the remembered folder access in Settings."
+        case .needsRememberedAccess: "Remember this folder with agent access in Settings."
+        case .shareLimit: "The shared-project limit is reached."
+        }
+    }
+}
+
 struct SidebarRows: Equatable {
     var threads: [NativeChatThreadRecord] = []
+    var projectOrder: [String] = []
+    var knownProjects: [NativeChatProjectReference] = []
     var pinnedIDs: Set<UUID> = []
     var collapsedProjects: Set<String> = []
     var selectedProject: NativeChatProjectReference?
@@ -25,6 +62,10 @@ struct SidebarRows: Equatable {
         showsArchivedChats ? [] : threads.filter { pinnedIDs.contains($0.id) }
     }
     var unpinned: [NativeChatThreadRecord] { threads.filter { !pinnedIDs.contains($0.id) } }
+    var projectGroups: [NativeChatProjectGroup] {
+        NativeChatProjectGroup.groups(threads: unpinned, selected: selectedProject, order: projectOrder,
+                                      known: knownProjects, isSearch: hasSearchQuery)
+    }
 }
 
 @Observable @MainActor final class SidebarRowUpdates {
@@ -54,7 +95,11 @@ struct SidebarView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @Environment(NativeChatLibraryService.self) private var chats
+    @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @Environment(NativeDeviceServices.self) private var deviceServices: NativeDeviceServices?
+    @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+    @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
@@ -64,12 +109,16 @@ struct SidebarView: View {
 
     @State private var collapsedProjects: Set<String> = []
     @State private var rowUpdates = SidebarRowUpdates()
+    @State private var reorder = SidebarReorder()
     @State private var hoveredChat: UUID?
     @State private var hoveredProject: String?
     @State private var hoveredRail: String?
     @State private var isSearching = false
     @State private var portability: ChatPortabilityView.Request?
     @State private var showingLocalChatTrash = false
+    @State private var sharingResult: ProjectSharingResult?
+    @State private var sharingRefreshID = UUID()
+    @State private var sharingActionInProgress = false
     @FocusState private var focusedChatAction: UUID?
     @FocusState private var searchFocused: Bool
 
@@ -79,7 +128,8 @@ struct SidebarView: View {
         let isSearching = workspace.isSearchingArchivedChats
         let issue = workspace.archivedChatSearchIssue
         return SidebarRows(
-            threads: threads, pinnedIDs: chats.pinnedChatIDs, collapsedProjects: collapsedProjects,
+            threads: threads, projectOrder: chats.sidebarOrder.order.projects,
+            knownProjects: chats.sidebarOrder.order.listedProjects, pinnedIDs: chats.pinnedChatIDs, collapsedProjects: collapsedProjects,
             selectedProject: workspace.selectedChatProject, showsArchivedChats: workspace.showsArchivedChats,
             isSearching: isSearching, searchIssue: issue,
             showsNoMatches: workspace.canUseChatLibrary && threads.isEmpty && !isSearching && issue == nil &&
@@ -107,16 +157,50 @@ struct SidebarView: View {
                 .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
                 .font(.system(size: Spectrum.TypeSize.control))
                 .lineLimit(1)
+                .truncationMode(.tail)
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatTitle:" + thread.id.uuidString: $0] }
-            Spacer(minLength: 0)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             if chats.hasRunningResponse(threadID: thread.id) {
                 ProgressView().controlSize(.mini)
+                    .fixedSize()
                     .accessibilityLabel("Running: \(thread.title)")
             }
         }
         .padding(.horizontal, Spectrum.Space.sm)
         .frame(height: Spectrum.Metric.sidebarRow)
         .contentShape(Rectangle())
+    }
+
+    /// Search results and archived chats show the saved order but do not change it.
+    private func canReorder(_ rows: SidebarRows) -> Bool {
+        !rows.showsArchivedChats && !rows.hasSearchQuery && !workspace.isSelectingChats
+    }
+
+    private func move(_ item: SidebarItem, to target: SidebarItem, after: Bool) {
+        chats.sidebarOrder.update { $0.move(item, to: target, after: after) }
+    }
+
+    @ViewBuilder
+    private func moveActions(_ item: SidebarItem, among siblings: [SidebarItem]) -> some View {
+        if siblings.count > 1 {
+            Button("Move up") {
+                guard let place = siblings.firstIndex(of: item), place > 0 else { return }
+                move(item, to: siblings[place - 1], after: false)
+            }
+            .disabled(siblings.first == item)
+            Button("Move down") {
+                guard let place = siblings.firstIndex(of: item), place < siblings.count - 1 else { return }
+                move(item, to: siblings[place + 1], after: true)
+            }
+            .disabled(siblings.last == item)
+            Divider()
+        }
+    }
+
+    /// One list the user can put in order. Its chats move only within it.
+    private func chatRows(_ threads: [NativeChatThreadRecord], canReorder: Bool) -> some View {
+        let siblings = canReorder ? threads.map { SidebarItem.chat($0.id) } : []
+        return ForEach(threads) { thread in chatRow(thread, among: siblings) }
     }
 
     @ViewBuilder
@@ -138,7 +222,7 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func chatRow(_ thread: NativeChatThreadRecord) -> some View {
+    private func chatRow(_ thread: NativeChatThreadRecord, among siblings: [SidebarItem]) -> some View {
         let isCurrent = currentChatID == thread.id
         let lineage = ChatLineagePresentation(thread: thread,
             parent: thread.lineage.flatMap { chats.thread(id: $0.parentThreadID) })
@@ -152,11 +236,14 @@ struct SidebarView: View {
                 .accessibilityLabel("Select chat \(thread.title)")
                 .accessibilityValue(isSelected ? "Selected" : "Not selected")
             } else {
-                HStack(spacing: 0) {
+                let showsActions = hoveredChat == thread.id || focusedChatAction == thread.id
+                ZStack(alignment: .trailing) {
                     Button { workspace.selectChat(threadID: thread.id) } label: {
                         chatRowLabel(thread, isCurrent: isCurrent)
+                            .padding(.trailing, showsActions ? Spectrum.Metric.control : 0)
                     }
                     .buttonStyle(.plain)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .focusEffectDisabled()
                     .accessibilityHidden(true)
                     .overlay {
@@ -167,6 +254,7 @@ struct SidebarView: View {
                             select: { workspace.selectChat(threadID: thread.id) })
                     }
                     .contextMenu {
+                        moveActions(.chat(thread.id), among: siblings)
                         chatListActions(thread)
                         Button("Export chat…") { portability = .export(thread.id) }
                         Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
@@ -175,6 +263,7 @@ struct SidebarView: View {
                             .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
                     }
                     Menu {
+                        moveActions(.chat(thread.id), among: siblings)
                         chatListActions(thread)
                         Button("Export chat…") { portability = .export(thread.id) }
                         Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
@@ -187,11 +276,13 @@ struct SidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .foregroundStyle(Spectrum.secondary)
                     .focused($focusedChatAction, equals: thread.id)
                     .focusEffectDisabled()
                     .accessibilityLabel("Actions for \(thread.title)")
-                    .opacity(hoveredChat == thread.id || focusedChatAction == thread.id ? 1 : 0)
+                    .opacity(showsActions ? 1 : 0)
+                    .allowsHitTesting(showsActions)
                     .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredChat == thread.id || focusedChatAction == thread.id)
                 }
                 .onHover { hovering in
@@ -210,6 +301,10 @@ struct SidebarView: View {
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
         }
         .sidebarRowLayout()
+        .sidebarReorderHandle(.chat(thread.id), among: siblings, in: reorder) {
+            move(.chat(thread.id), to: $0.target, after: $0.after)
+        }
+        .sidebarReorderFrame(.chat(thread.id), in: reorder)
         .help(lineage?.text ?? thread.title)
     }
 
@@ -338,11 +433,15 @@ struct SidebarView: View {
             .disabled(!workspace.canCreateChat)
             .help("New chat outside any project (Command-N)")
 
-            if let accountRavenController, accountRavenController.shouldShowInSidebar,
-               accountRavenController.prefersAccountChat || ravenController?.isLinked != true {
-                let current = accountRavenController.presentationMatches(connection.connected?.credentialKey)
+            let credential = connection.connected?.credentialKey
+            let hasCachedRaven = connection.ravenIdentity.showsCachedIdentity(for: credential)
+            if let accountRavenController, accountRavenController.offersAccountChat(
+                pairedRavenIsLinked: ravenController?.isLinked == true, hasCachedIdentity: hasCachedRaven) {
+                let current = accountRavenController.presentationMatches(credential)
                 ravenRow(
-                    status: current ? accountRavenController.statusText : "Checking Cloud account",
+                    identity: connection.ravenIdentity.presentation(for: credential),
+                    status: hasCachedRaven && !accountRavenController.shouldShowInSidebar ? "Offline"
+                        : (current ? accountRavenController.statusText : "Checking Cloud account"),
                     presence: current ? accountRavenController.presenceStatus : .offline,
                     selected: workspace.isRavenSelected && !workspace.isPairedRavenSelected,
                     action: { workspace.selectRaven() }
@@ -365,15 +464,17 @@ struct SidebarView: View {
         .padding(.bottom, 1)
     }
 
-    private func ravenRow(status: String, presence: NativeRavenController.PresenceStatus,
+    private func ravenRow(identity: NativeRavenIdentityPresentation = .standard,
+                          status: String, presence: NativeRavenController.PresenceStatus,
                           selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: Spectrum.Space.sm) {
-                RavenMark(size: 15)
+                NativeRavenIdentityAvatar(identity: identity, size: 15)
                     .frame(width: 16, height: 16)
-                Text("Raven")
+                Text(verbatim: identity.name)
                     .font(.system(size: Spectrum.TypeSize.control, weight: selected ? .medium : .regular))
                     .foregroundStyle(Spectrum.text)
+                    .lineLimit(1)
                 Spacer(minLength: 0)
                 Text(status)
                     .font(.caption)
@@ -390,15 +491,118 @@ struct SidebarView: View {
         }
         .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.99))
         .padding(.horizontal, Spectrum.Space.sm)
-        .help("Open Raven (\(status))")
-        .accessibilityLabel("Raven, \(status)")
+        .help("Open \(identity.isolatedName) (\(status))")
+        .accessibilityLabel("\(identity.isolatedName), \(status)")
         .accessibilityIdentifier("sidebar.raven")
     }
 
-    private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool) -> some View {
+    private struct ProjectSharingRequest: Equatable {
+        let services: ObjectIdentifier
+        let host: ObjectIdentifier
+        let router: ObjectIdentifier
+        let snapshot: NativeDeviceLinkHost.ProjectSharingSnapshot
+        let availableProjects: [NativeDeviceLinkHost.ProjectChoice]
+        let rememberedRevisions: [ProjectGrantID: UInt64]
+        let refreshID: UUID
+    }
+
+    private struct ProjectSharingResult {
+        let request: ProjectSharingRequest
+        let lookup: NativeSettingsWorkspaceRouter.ProjectSharingMenuLookup?
+    }
+
+    private var projectSharingRequest: ProjectSharingRequest? {
+        guard workspace.canUseChatLibrary, !workspace.showsArchivedChats, !workspace.isSelectingChats,
+              !workspace.hasPendingConfirmation, let deviceServices, deviceServices.state == .ready,
+              deviceServices.chats === chats, workspace.chatLibrary === chats,
+              let services = deviceServices.projects, services.recoveryState == .idle,
+              let host = linkedPhones, let router = settingsRouter,
+              let snapshot = host.presentedProjectSharing, host.projectSharingSnapshot() == snapshot,
+              snapshot.profileID == deviceServices.profileID, snapshot.profileID == chats.ownerID else { return nil }
+        let revisions = Dictionary((workspace.projects?.remembered ?? []).map { ($0.id, $0.revision) },
+                                   uniquingKeysWith: max)
+        return .init(services: ObjectIdentifier(services), host: ObjectIdentifier(host), router: ObjectIdentifier(router),
+                     snapshot: snapshot, availableProjects: host.availableProjects, rememberedRevisions: revisions,
+                     refreshID: sharingRefreshID)
+    }
+
+    private func loadProjectSharingMenu(for request: ProjectSharingRequest?) async {
+        guard let request, let host = linkedPhones, let router = settingsRouter,
+              let services = deviceServices?.projects, projectSharingRequest == request else { return }
+        do {
+            let lookup = try await router.projectSharingMenuLookup(profileID: request.snapshot.profileID,
+                projectServices: services, host: host, isCurrent: { projectSharingRequest == request })
+            guard !Task.isCancelled, projectSharingRequest == request else { return }
+            sharingResult = .init(request: request, lookup: lookup)
+        } catch {
+            guard !Task.isCancelled, projectSharingRequest == request else { return }
+            sharingResult = .init(request: request, lookup: nil)
+        }
+    }
+
+    @ViewBuilder
+    private func projectSharingActions(_ project: NativeChatProjectReference) -> some View {
+        if linkedPhones != nil {
+            let request = projectSharingRequest
+            let result = sharingResult?.request == request ? sharingResult : nil
+            let state: NativeSettingsWorkspaceRouter.ProjectSharingMenuState =
+                if request == nil { .unavailable }
+                else if let result { result.lookup?.state(for: project.key) ?? .unavailable }
+                else { .checking }
+
+            SidebarProjectSharingMenu(state: state, busy: sharingActionInProgress, setSharing: { wantsSharing in
+                guard let request, let lookup = result?.lookup else { return }
+                applyProjectSharing(wantsSharing, for: project, request: request, lookup: lookup)
+            }, openSettings: {
+                settingsRouter?.requestSettingsTab(.account)
+                openWindow(id: FusionSettingsView.windowID)
+            })
+        }
+    }
+
+    private func applyProjectSharing(_ wantsSharing: Bool, for project: NativeChatProjectReference,
+                                     request: ProjectSharingRequest,
+                                     lookup: NativeSettingsWorkspaceRouter.ProjectSharingMenuLookup) {
+        let action: NativeSettingsWorkspaceRouter.ProjectSharingMenuState.Action = wantsSharing ? .share : .unshare
+        guard !sharingActionInProgress, lookup.state(for: project.key).action == action,
+              let host = linkedPhones, let router = settingsRouter, let services = deviceServices?.projects else { return }
+        let isCurrent: @MainActor () -> Bool = {
+            let order = chats.sidebarOrder.order
+            guard projectSharingRequest == request, order.removing[project.key] == nil,
+                  order.removed[project.key] == nil else { return false }
+            return workspace.selectedChatProject?.key == project.key || order.known[project.key] != nil ||
+                workspace.recentChats.contains { $0.project?.key == project.key }
+        }
+        guard isCurrent() else { return }
+        sharingActionInProgress = true
+        Task { @MainActor in
+            defer { sharingActionInProgress = false }
+            do {
+                if wantsSharing {
+                    guard let grantID = lookup.grantIDToShare(for: project.key) else { return }
+                    try await router.enableSidebarProjectShare(for: project, grantID: grantID,
+                        profileID: request.snapshot.profileID, projectServices: services, host: host, isCurrent: isCurrent)
+                } else {
+                    try await router.revokeFolderShares(for: project, profileID: request.snapshot.profileID,
+                                                         projectServices: services, host: host, isCurrent: isCurrent)
+                }
+            } catch {
+                if !workspace.isClosed, deviceServices?.profileID == request.snapshot.profileID,
+                   deviceServices?.projects === services {
+                    workspace.errorMessage = "Project sharing could not be changed. Review Linked Phones in Settings."
+                }
+            }
+            sharingRefreshID = UUID()
+        }
+    }
+
+    private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool,
+                            among siblings: [SidebarItem]) -> some View {
         return HStack(spacing: Spectrum.Space.xs) {
             Button {
-                if collapsedProjects.contains(group.id) {
+                if group.threads.isEmpty {
+                    workspace.openListedProject(group.project)
+                } else if collapsedProjects.contains(group.id) {
                     collapsedProjects.remove(group.id)
                 } else {
                     collapsedProjects.insert(group.id)
@@ -406,9 +610,9 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: Spectrum.Space.sm) {
                     HStack(spacing: Spectrum.Space.sm) {
-                        Image(systemName: isCurrent ? "folder.fill" : ProjectFileOrigin.thisMac.icon)
+                        Image(systemName: isCurrent ? "folder.fill" : "folder")
                             .frame(width: 14)
-                            .foregroundStyle(isCurrent ? Spectrum.accent : Spectrum.secondary)
+                            .foregroundStyle(isCurrent ? Spectrum.accent : Spectrum.closedProject)
                         Text(group.project.displayName)
                             .fontWeight(isCurrent ? .semibold : .regular)
                             .lineLimit(1)
@@ -417,11 +621,14 @@ struct SidebarView: View {
                     .foregroundStyle(Spectrum.text)
                     .font(.system(size: Spectrum.TypeSize.control))
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: Spectrum.TypeSize.caption))
-                        .foregroundStyle(Spectrum.secondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: expanded)
+                    // Without listed chats there is nothing to unfold; a click opens the Project.
+                    if !group.threads.isEmpty {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: Spectrum.TypeSize.caption))
+                            .foregroundStyle(Spectrum.secondary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: expanded)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -472,23 +679,39 @@ struct SidebarView: View {
                 workspace.createChat(in: group.project)
             }
             .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
+            if !isCurrent {
+                Button("Open Project", systemImage: "folder") { workspace.openListedProject(group.project) }
+                    .disabled(workspace.projects?.canChooseFolder != true || workspace.isSelectingChats)
+            }
+            Divider()
+            projectSharingActions(group.project)
+            moveActions(.project(group.id), among: siblings)
+            if chats.usesFolderStorage {
+                Button("Remove Project…", role: .destructive) { workspace.requestProjectRemoval(group.project) }
+                    .disabled(!workspace.canRemoveProjects)
+            }
         }
         .sidebarRowLayout()
+        .sidebarReorderHandle(.project(group.id), among: siblings, in: reorder) {
+            move(.project(group.id), to: $0.target, after: $0.after)
+        }
     }
 
     private func sectionLabel(_ title: String, showsChatActions: Bool = false) -> some View {
-        HStack {
-            Text(title)
-                .foregroundStyle(Spectrum.subtleText)
-                .font(.system(size: Spectrum.TypeSize.control))
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if showsChatActions { chatSectionActions }
-        }
-        .padding(.horizontal, Spectrum.Space.sm)
-        .padding(.top, Spectrum.Space.sm)
-        .frame(height: Spectrum.Metric.sidebarSectionHeight)
-        .sidebarRowLayout()
+        Text(title)
+            .foregroundStyle(Spectrum.subtleText)
+            .font(.system(size: Spectrum.TypeSize.control))
+            .accessibilityAddTraits(.isHeader)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .trailing) {
+                if showsChatActions {
+                    chatSectionActions.offset(x: Spectrum.Space.xs)
+                }
+            }
+            .padding(.horizontal, Spectrum.Space.sm)
+            .padding(.top, Spectrum.Space.sm)
+            .frame(height: Spectrum.Metric.sidebarSectionHeight)
+            .sidebarRowLayout()
     }
 
     private var chatSectionActions: some View {
@@ -510,6 +733,7 @@ struct SidebarView: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
         .foregroundStyle(Spectrum.subtleText)
         .accessibilityLabel("Chats")
         .accessibilityIdentifier("sidebar.chatLibraryActions")
@@ -520,7 +744,7 @@ struct SidebarView: View {
         let canChooseFolder = workspace.projects?.canChooseFolder == true
         return Button { workspace.openProject() } label: {
             Label {
-                Text("Open folder…")
+                Text("Open a Project")
                     .foregroundStyle(SidebarOpenFolderButtonStyle.titleColor)
             } icon: {
                 Image(systemName: "folder.badge.plus")
@@ -638,6 +862,7 @@ struct SidebarView: View {
     private func chatList(_ rows: SidebarRows) -> some View {
         let pinned = rows.pinned
         let unpinned = rows.unpinned
+        let canReorder = canReorder(rows)
         // On macOS the SwiftUI List uses an outline view. Its row-height delegate
         // can reenter AppKit's own update while the sidebar is being read via AX.
         return ScrollView {
@@ -645,20 +870,24 @@ struct SidebarView: View {
             VStack(alignment: .leading, spacing: 0) {
                 if !pinned.isEmpty {
                     sectionLabel("Pinned")
-                    ForEach(pinned) { thread in chatRow(thread) }
+                    chatRows(pinned, canReorder: canReorder)
                 }
                 if !rows.showsArchivedChats {
                     sectionLabel("Projects")
                     openFolderRow
-                    ForEach(NativeChatProjectGroup.groups(threads: unpinned, selected: rows.selectedProject)) { group in
+                    let groups = rows.projectGroups
+                    let siblings = canReorder ? groups.map { SidebarItem.project($0.id) } : []
+                    ForEach(groups) { group in
                         let expanded = !rows.collapsedProjects.contains(group.id)
-                        projectRow(group, expanded: expanded, isCurrent: rows.selectedProject?.key == group.id)
-                        if expanded {
-                            ForEach(group.threads) { thread in
-                                chatRow(thread)
+                        VStack(alignment: .leading, spacing: 0) {
+                            projectRow(group, expanded: expanded, isCurrent: rows.selectedProject?.key == group.id,
+                                       among: siblings)
+                            if expanded {
+                                chatRows(group.threads, canReorder: canReorder)
                                     .padding(.leading, 22)
                             }
                         }
+                        .sidebarReorderFrame(.project(group.id), in: reorder)
                     }
                 }
                 sectionLabel(rows.showsArchivedChats ? "Archived" : "Chats",
@@ -685,15 +914,19 @@ struct SidebarView: View {
                     .sidebarRowLayout()
                 }
                 if rows.showsArchivedChats {
-                    ForEach(rows.threads) { thread in chatRow(thread) }
+                    chatRows(rows.threads, canReorder: false)
                     if rows.threads.isEmpty && !rows.hasSearchQuery {
                         Text("No archived chats").font(.caption).foregroundStyle(Spectrum.secondary)
                             .sidebarRowLayout()
                     }
                 } else {
-                    ForEach(unpinned.filter { $0.project == nil }) { thread in chatRow(thread) }
+                    chatRows(unpinned.filter { $0.project == nil }, canReorder: canReorder)
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .coordinateSpace(.named(SidebarReorder.space))
+            .overlay(alignment: .topLeading) { SidebarLandingLine(reorder: reorder) }
+            .background { SidebarScrollProbe(reorder: reorder).accessibilityHidden(true) }
             .padding(.horizontal, Spectrum.Space.sm)
         }
         .background(Spectrum.sidebar)
@@ -703,6 +936,7 @@ struct SidebarView: View {
     var body: some View {
         let _ = chats.generation
         let archivedSearchKey = workspace.archivedChatSearchKey
+        let sharingRequest = projectSharingRequest
         HStack(spacing: 0) {
             iconRail
             VStack(spacing: 0) {
@@ -742,6 +976,9 @@ struct SidebarView: View {
         .task(id: archivedSearchKey) {
             await workspace.searchArchivedChats(key: archivedSearchKey)
         }
+        .task(id: sharingRequest) {
+            await loadProjectSharingMenu(for: sharingRequest)
+        }
         .alert("Rename Chat", isPresented: $workspace.isRenamingChat,
                presenting: workspace.pendingChatRename) { intent in
             TextField("Chat title", text: $workspace.chatRenameDraft)
@@ -749,6 +986,14 @@ struct SidebarView: View {
             Button("Cancel", role: .cancel) { workspace.cancelChatRename(intent.id) }
         } message: { intent in
             Text("Rename “\(intent.title)”.")
+        }
+        .confirmationDialog(workspace.pendingProjectRemoval?.title ?? "Remove Project?",
+                            isPresented: $workspace.isConfirmingProjectRemoval,
+                            titleVisibility: .visible, presenting: workspace.pendingProjectRemoval) { intent in
+            Button("Remove Project", role: .destructive) { workspace.confirmProjectRemoval(intent.id) }
+            Button("Cancel", role: .cancel) { workspace.cancelProjectRemoval(intent.id) }
+        } message: { intent in
+            Text(intent.message(syncsChats: chatSync?.enabled == true))
         }
         .confirmationDialog(chats.deletesChatsToTrash ? "Move chat to Trash?" : "Delete chat?",
                             isPresented: $workspace.isConfirmingChatDelete,

@@ -4,6 +4,7 @@
  * the authenticated bundled runtime advertises this exact accounting contract.
  */
 import { types } from "node:util";
+import { nativeLiteLLMQwenFamily } from "./native-qwen-model-family";
 import { CHAT_ATTACHMENT_LIMITS } from "../lib/chat-attachment-types";
 
 export const MAX_BODY_BYTES = 8 * 1024 * 1024; // 8 MiB = 8,388,608 UTF-8 bytes
@@ -18,7 +19,7 @@ export const WORKING_TARGET_RATIO = 0.8;
 export const BYTES_PER_TOKEN_ESTIMATE = 4;
 export type NativeWireEstimateRatio = 3 | 4;
 export function nativeWireEstimateRatio(provider: { kind: string; modelId: string }): NativeWireEstimateRatio {
-  return provider.kind === "litellm" && ["SP-qwen3.8:27b", "SP-qwen4:35b"].includes(provider.modelId) ? 3 : 4;
+  return nativeLiteLLMQwenFamily(provider) !== undefined ? 3 : 4;
 }
 export const EXPECTED_POLICY_VERSION = 1;
 export const EXPECTED_ACCOUNTING_POLICY = "estimated-openai-compatible-body-v1" as const;

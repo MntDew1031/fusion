@@ -1,3 +1,4 @@
+import { nativeLiteLLMQwenFamily } from "../../../src/mastra/native-qwen-model-family";
 import { NativeTurnOutputBudget } from "../../../src/mastra/native-turn-output-budget";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "../../../src/mastra/native-critical-state-witness";
 import { nativeWireEstimateRatio, type ContextBudgetPolicy } from "../../../src/mastra/native-context-budget";
@@ -17,8 +18,8 @@ import { nativeWorkspaceToolsFor } from "../../../src/mastra/tools/native-worksp
 import { nativeBrowserTools } from "../../../src/mastra/tools/native-browser-tools";
 import { nativeMemorySchema, nativeMemoryProviderInputSchemas, nativeMemoryResultSchema, validateNativeMemoryCall, NativeMemoryResultBudget, NATIVE_MEMORY_MAX_CALLS, type NativeMemory, type NativeMemoryExecute, type NativeMemoryToolName } from "../../../src/mastra/tools/native-memory-tool-schema";
 import { nativeMemoryTools } from "../../../src/mastra/tools/native-memory-tools";
-import { nativeExtensionsSchema, nativeExtensionInstructions, nativeExtensionTools, extensionToolId,
-  NativeExtensionToolCollector, NATIVE_EXTENSION_MAX_CALLS, type NativeExtensions, type NativeExtensionExecute } from "./native-extensions";
+import { nativeExtensionsSchema, nativeExtensionInstructions, nativeExtensionTools, nativeExtensionToolNames,
+  NativeExtensionToolCollector, NATIVE_EXTENSION_MAX_CALLS, NATIVE_SKILL_MAX_LOADS, type NativeExtensions, type NativeExtensionExecute } from "./native-extensions";
 import { nativeLocalChatAgent } from "../../../src/mastra/agents/native-local-chat-agent";
 import { nativeProviderConfigSchema, type NativeProviderConfig } from "../../../src/mastra/native-provider-config";
 import { nativeContextSummaryAgent } from "../../../src/mastra/agents/native-context-summary-agent";
@@ -462,7 +463,7 @@ export class NativeGrantedToolCollector {
     this.browserCollector = browser ? new NativeBrowserToolCollector(browser) : undefined;
     this.memoryCollector = memory ? new NativeMemoryToolCollector(memory) : undefined;
     this.extensionCollector = extensions ? new NativeExtensionToolCollector(extensions) : undefined;
-    this.extensionNames = extensions ? new Set(extensions.tools.map(extensionToolId)) : undefined;
+    this.extensionNames = extensions ? new Set(nativeExtensionToolNames(extensions)) : undefined;
   }
 
   receive(chunk: { type: string; payload?: unknown }) {
@@ -646,7 +647,7 @@ export async function generateNativeLocalResponse(
   if (browser && assistance) throw new Error("Browser tools cannot be combined with file assistance.");
   if (memory && (workspace || browser || assistance || isLocalWorker)) throw new Error("Memory tools require a dedicated chat grant.");
   if (extensions && (assistance || isLocalWorker || request.inferenceProfile === "context-summary")) throw new Error("Extensions require ordinary chat.");
-  if (extensions?.tools.length && typeof executeExtension !== "function") throw new Error("Extension host is unavailable.");
+  if (extensions && nativeExtensionToolNames(extensions).length && typeof executeExtension !== "function") throw new Error("Extension host is unavailable.");
   if (workspace) {
     if (assistance || typeof executeWorkspace !== "function") throw new Error("Workspace host is unavailable.");
     requestContext.set("native-workspace", workspace);
@@ -721,8 +722,7 @@ ${JSON.stringify({
   // read. Later steps retain the normal auto choice for task completion.
   const initialQwenWorkspaceTool = isLocalWorker
     && workspace !== undefined
-    && provider.kind === "litellm"
-    && provider.modelId === "SP-qwen3.8:27b"
+    && nativeLiteLLMQwenFamily(provider) === "qwen3.8"
     ? (workspace.tools.includes("readFileRange") ? "readFileRange" : workspace.tools.includes("readFile") ? "readFile" : undefined)
     : undefined;
   // The exact Qwen Local Worker route can receive a small bounded range, but a
@@ -740,7 +740,7 @@ ${JSON.stringify({
   const workspaceTools = workspace
     ? nativeWorkspaceToolsFor(workspace, initialQwenWorkspaceTool === "readFileRange" ? "bounded" : undefined)
     : undefined;
-  const extensionTools = extensions?.tools.length ? nativeExtensionTools(extensions, executeExtension!) : {};
+  const extensionTools = extensions && nativeExtensionToolNames(extensions).length ? nativeExtensionTools(extensions, executeExtension!) : {};
   const extensionNames = Object.keys(extensionTools);
   const normalStepTools = workspace || browser || memory || extensionNames.length ? {
     ...Object.fromEntries(activeWorkspaceTools.map((tool) => [tool, workspaceTools![tool]])),
@@ -791,7 +791,7 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     } : {}),
     // Mastra counts each LLM invocation as a step, including the final answer.
     maxSteps: ordinaryChat ? Infinity : workspace || browser || memory || extensionNames.length
-      ? (workspace ? NATIVE_WORKSPACE_MAX_CALLS : 0) + (browser ? NATIVE_BROWSER_MAX_CALLS : 0) + (memory ? NATIVE_MEMORY_MAX_CALLS : 0) + (extensionNames.length ? NATIVE_EXTENSION_MAX_CALLS : 0) + 1
+      ? (workspace ? NATIVE_WORKSPACE_MAX_CALLS : 0) + (browser ? NATIVE_BROWSER_MAX_CALLS : 0) + (memory ? NATIVE_MEMORY_MAX_CALLS : 0) + (extensionNames.length ? NATIVE_EXTENSION_MAX_CALLS + (extensions?.loadable?.length ? NATIVE_SKILL_MAX_LOADS : 0) : 0) + 1
       : 1,
     ...(workspace || browser || memory || extensionNames.length ? { toolCallConcurrency: 1 } : {}),
     eagerToolExecution: false,

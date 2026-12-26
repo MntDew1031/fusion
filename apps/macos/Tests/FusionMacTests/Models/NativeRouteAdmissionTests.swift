@@ -11,7 +11,7 @@ import XCTest
 @MainActor final class NativeRouteAdmissionTests: XCTestCase {
     /// Distinctive synthetic key for the end-to-end redaction search.
     nonisolated static let redactionKey = "fz305redact7Qx9Lm2Kp4Vn8Wb3"
-    private let model = NativeQwenContextNegotiation.modelID
+    private let model = "example-legacy-qwen3.8:27b"
     private let home = "http://10.253.21.10:31031/v1"
 
     func testRED3DiscoveryGatewayChangeBetweenCheckAndWriteSendsNoKeyBytes() async throws {
@@ -636,7 +636,7 @@ actor AdmissionVault: NativeModelCredentialVault {
 
 struct AdmissionCatalog: NativeModelCatalog {
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
-        [NativeQwenContextNegotiation.modelID]
+        ["example-legacy-qwen3.8:27b"]
     }
 }
 

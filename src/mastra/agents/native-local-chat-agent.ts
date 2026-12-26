@@ -1,3 +1,4 @@
+import { nativeLiteLLMQwenFamily } from "../native-qwen-model-family";
 import { Agent } from "@mastra/core/agent";
 import { z } from "zod";
 import { nativeProviderConfigSchema, type NativeProviderConfig } from "../native-provider-config";
@@ -35,8 +36,7 @@ export function nativeBrowserInstructions(browser: NativeBrowser): string {
 
 export function nativeWorkspaceInstructions(workspace: NativeWorkspace, browser?: NativeBrowser, provider?: NativeProviderConfig, isLocalWorker = false): string {
   const qwenLocalWorker = isLocalWorker
-    && provider?.kind === "litellm"
-    && provider.modelId === "SP-qwen3.8:27b"
+    && nativeLiteLLMQwenFamily(provider) === "qwen3.8"
     && workspace.tools.includes("readFileRange");
   const exposedWorkspaceTools = qwenLocalWorker
     ? workspace.tools.filter((name) => name !== "readFile")
@@ -113,8 +113,7 @@ Answer the user's request directly. ${memory ? nativeMemoryInstructions(memory) 
     const memory = requestContext.get("native-memory")
       ? nativeMemorySchema.parse(requestContext.get("native-memory")) : undefined;
     const qwenLocalWorker = requestContext.get("native-local-worker") === true
-      && provider.kind === "litellm"
-      && provider.modelId === "SP-qwen3.8:27b";
+      && nativeLiteLLMQwenFamily(provider) === "qwen3.8";
     const workspaceTools = workspace ? nativeWorkspaceToolsFor(workspace, qwenLocalWorker ? "bounded" : undefined) : undefined;
     const activeWorkspaceTools = qwenLocalWorker
       ? (workspace?.tools ?? []).filter((name) => name !== "readFile")

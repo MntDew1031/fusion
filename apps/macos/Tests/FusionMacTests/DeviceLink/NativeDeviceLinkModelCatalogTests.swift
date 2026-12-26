@@ -44,7 +44,12 @@ final class NativeDeviceLinkModelCatalogTests: XCTestCase {
         XCTAssertEqual(configuration.provider.baseUrl, endpoint)
         XCTAssertEqual(choices.choice(for: nil)?.modelID, first.id)
 
+        XCTAssertTrue(source.offers(configuration, profile: owner))
+        let otherServer = NativeLocalModelProvider(kind: configuration.provider.kind, providerId: configuration.provider.providerId,
+                                                   modelId: configuration.provider.modelId, baseUrl: "http://127.0.0.1:31080/v1")
+        XCTAssertFalse(source.offers(NativeModelConfiguration(provider: otherServer), profile: owner))
         try choices.updateCatalog([first], for: .llamacpp, routeID: route)
+        XCTAssertFalse(source.offers(configuration, profile: owner))
         XCTAssertThrowsError(try source.resolve(selected.id, profile: owner, refreshNetwork: false)) {
             XCTAssertEqual(($0 as? NativePhoneRunAdmissionError)?.reason, .modelUnavailable)
         }

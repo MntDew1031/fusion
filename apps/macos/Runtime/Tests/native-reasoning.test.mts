@@ -48,7 +48,7 @@ test("Qwen Home requests a separate reasoning channel and preserves unsignalled 
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const frame of [...deltas.map(delta => ({ delta, finish_reason: null })), { delta: {}, finish_reason: "stop" }]) {
       response.write(`data: ${JSON.stringify({ id: "qwen-home-fixture", object: "chat.completion.chunk",
-        created: 1, model: "SP-qwen3.8:27b", choices: [{ index: 0, ...frame }] })}\n\n`);
+        created: 1, model: "example-legacy-qwen3.8:27b", choices: [{ index: 0, ...frame }] })}\n\n`);
     }
     response.end("data: [DONE]\n\n");
   });
@@ -56,7 +56,7 @@ test("Qwen Home requests a separate reasoning channel and preserves unsignalled 
   context.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
   const address = server.address(); assert(address && typeof address !== "string");
   const request: GenerateRequest = { type: "generate", requestId: "qwen_home", prompt: "Fixture", history: [],
-    provider: { kind: "litellm", providerId: "local.litellm", modelId: "SP-qwen3.8:27b",
+    provider: { kind: "litellm", providerId: "local.litellm", modelId: "example-legacy-qwen3.8:27b",
       baseUrl: `http://127.0.0.1:${address.port}/v1` }, timeoutMs: 5000, maxOutputTokens: 128 };
   const run = async () => {
     let privateText = "", publicText = "";

@@ -664,7 +664,7 @@ private struct FileImporterGeometryModelCatalog: NativeModelCatalog {
         baseURL: String,
         apiKey: String?
     ) async throws -> [String] {
-        ["SP-qwen3.8:27b"]
+        ["example-legacy-qwen3.8:27b"]
     }
 }
 

@@ -8,6 +8,8 @@ final class NativeDeviceLinkAppBinding {
     typealias MakeWorkspace = @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore
     private var started = false
     private var observedProfile: LocalProfileID?
+    private weak var observedLibrary: NativeChatLibraryService?
+    private var libraryObservation = UUID()
     private weak var checkedHostedSession: NativeHostedSession?
     private var sharedMultiplexer: (binding: NativeDeviceLinkBinding, grantID: UUID, multiplexer: NativeDeviceLinkStreamMultiplexer)?
 
@@ -39,6 +41,32 @@ final class NativeDeviceLinkAppBinding {
             agentStop: agentStop, notifications: notifications, models: models, makeWorkspace: makeWorkspace)
     }
 
+    func watchLibrary(_ library: NativeChatLibraryService?, host: NativeDeviceLinkHost, router: NativeSettingsWorkspaceRouter) {
+        guard observedLibrary !== library else { return }
+        observedLibrary = library
+        libraryObservation = UUID()
+        if let library { observeLibrary(library, host: host, router: router, observation: libraryObservation) }
+    }
+
+    /// Tells the host that the list may be different. A running reply changes the library often, so
+    /// this looks again only after a pause. The host reads the list itself, and only for an open one.
+    private func observeLibrary(_ library: NativeChatLibraryService, host: NativeDeviceLinkHost,
+                                router: NativeSettingsWorkspaceRouter, observation: UUID) {
+        withObservationTracking {
+            _ = library.state
+            _ = library.threads
+            _ = library.archivedChatIDs
+            _ = router.linkedLibraryActivity(library)
+        } onChange: { [weak self, weak library, weak host, weak router] in
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, let library, let host, let router, self.libraryObservation == observation else { return }
+                self.observeLibrary(library, host: host, router: router, observation: observation)
+                host.libraryMayHaveChanged()
+            }
+        }
+    }
+
     private func observe(host: NativeDeviceLinkHost, raven: NativeRavenController?, deviceServices: NativeDeviceServices,
                          connection: NativeConnectionStore, router: NativeSettingsWorkspaceRouter,
                          quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
@@ -50,6 +78,7 @@ final class NativeDeviceLinkAppBinding {
             _ = connection.hostedSession?.advertisesDeviceLink
             _ = connection.hostedSession?.advertisesDeviceLinkRaven
             _ = connection.hostedSession?.canUseDeviceLinkRelay
+            _ = deviceServices.chats
             return deviceServices.state == .ready ? deviceServices.profileID : nil
         } onChange: { [weak self, weak host, weak raven, weak deviceServices, weak connection, weak router, weak quit, weak agentStop, weak notifications] in
             // Observation fires before the mutation, so read the whole settled
@@ -81,7 +110,39 @@ final class NativeDeviceLinkAppBinding {
                   deviceServices.profileID == profileID else { return .empty }
             return models.catalog(profile: profileID)
 #endif
-        }, start: { [weak host, weak deviceServices, weak router, weak quit, weak agentStop, weak notifications] request, isCurrent in
+        }, library: .init(isReady: { [weak deviceServices] in
+            guard let profileID, let deviceServices, deviceServices.state == .ready, deviceServices.profileID == profileID,
+                  let library = deviceServices.chats, library.isReady, library.usesFolderStorage else { return false }
+            return NativeLinkedLibraryConsent.wasExplained(to: profileID)
+        }, load: { [weak deviceServices, weak router] shared in
+            guard let profileID, let deviceServices, let router, deviceServices.state == .ready,
+                  deviceServices.profileID == profileID, let projects = deviceServices.projects,
+                  let library = deviceServices.chats else { return nil }
+            let sources = await router.linkedLibrarySources(profileID: profileID, projectServices: projects,
+                                                            library: library, sharedProjectIDs: shared)
+            guard deviceServices.state == .ready, deviceServices.profileID == profileID,
+                  deviceServices.projects === projects, deviceServices.chats === library else { return nil }
+            return sources
+        }, wasExplained: { profileID.map { NativeLinkedLibraryConsent.wasExplained(to: $0) } ?? true },
+           explain: { if let profileID { NativeLinkedLibraryConsent.markExplained(to: profileID) } },
+           historyVersion: { [weak deviceServices, weak quit] thread in
+               guard let profileID, let deviceServices, quit?.isQuitting == false,
+                     deviceServices.state == .ready, deviceServices.profileID == profileID,
+                     let library = deviceServices.chats, library.ownerID == profileID else { return nil }
+               return library.linkedHistoryVersion(threadID: thread)
+           }, readHistory: { [weak deviceServices, weak quit] thread, version, before in
+               guard let profileID, let deviceServices, quit?.isQuitting == false,
+                     deviceServices.state == .ready, deviceServices.profileID == profileID,
+                     let library = deviceServices.chats, library.ownerID == profileID else {
+                   throw NativeChatLibraryServiceError.staleSelection
+               }
+               let page = try await library.linkedHistoryPage(threadID: thread, version: version, before: before)
+               guard deviceServices.state == .ready, deviceServices.profileID == profileID,
+                     deviceServices.chats === library, quit?.isQuitting == false else {
+                   throw NativeChatLibraryServiceError.staleSelection
+               }
+               return page
+           }), start: { [weak host, weak deviceServices, weak router, weak quit, weak agentStop, weak notifications] request, isCurrent in
             guard let profileID, let deviceServices, let host, let router, let quit, let agentStop, let notifications,
                   deviceServices.state == .ready, deviceServices.profileID == profileID,
                   let projects = deviceServices.projects, let library = deviceServices.chats, !quit.isQuitting else {
@@ -93,6 +154,7 @@ final class NativeDeviceLinkAppBinding {
                     deviceServices.profileID == profileID && deviceServices.projects === projects && deviceServices.chats === library
             }
         })
+        watchLibrary(deviceServices.chats, host: host, router: router)
         raven?.bind(connection: connection)
         if observedProfile != profileID {
             observedProfile = profileID

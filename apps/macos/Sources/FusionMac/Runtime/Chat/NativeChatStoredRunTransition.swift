@@ -71,7 +71,7 @@ enum NativeChatStoredRunTransition {
                 terminalExecution: terminal, updatedAt: updatedAt)
             return try rebuilding(ended, revision: ended.revision, states: states)
 
-        case .ordinary(let mutation):
+        case .ordinary(let mutation, _):
             switch mutation {
             case .beginExecution(_, _, let message, let execution, let date, _, _):
                 let begun = try thread.beginningExecution(userMessage: message, execution: execution, updatedAt: date,
@@ -97,7 +97,7 @@ enum NativeChatStoredRunTransition {
     static func runRevision(_ draft: NativeChatRunMutationDraft) -> UInt64? {
         switch draft {
         case .tool(_, let revision, _, _, _), .checkpoint(_, let revision, _, _, _, _): return revision
-        case .ordinary(let mutation), .terminal(let mutation, _):
+        case .ordinary(let mutation, _), .terminal(let mutation, _):
             switch mutation {
             case .beginExecution(_, let revision, _, _, _, _, _), .startExecution(_, let revision, _, _, _),
                  .completeExecution(_, let revision, _, _, _, _, _),

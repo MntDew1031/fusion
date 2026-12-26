@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class NativeContextCapacityPresentationTests: XCTestCase {
-    private let model = "SP-qwen3.8:27b"
+    private let model = "example-legacy-qwen3.8:27b"
     private let endpoint = "http://127.0.0.1:31031/v1"
 
     func testUnverifiedChooserShowsActualPlanningBudgetAndTarget() {
@@ -58,14 +58,14 @@ final class NativeContextCapacityPresentationTests: XCTestCase {
 
     func testQwen4PickerOffersVerifyControlForExactAliasOnly() {
         let route = NativeModelConnection(kind: .litellm, baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.qwen4ModelID, customContextLimit: 131_072)
+            modelID: "example-legacy-qwen4:35b", customContextLimit: 131_072)
         let exact = ChatModelChooserPresentation(provider: .litellm,
-            connection: route, chosen: NativeQwenContextNegotiation.qwen4ModelID,
+            connection: route, chosen: "example-legacy-qwen4:35b",
             catalog: nil, loading: false, error: nil,
             connected: true, credentialPending: false, credentialFailed: false)
         XCTAssertTrue(exact.canVerifyContextCapacity)
         let unrelated = ChatModelChooserPresentation(provider: .litellm,
-            connection: route, chosen: "SP-qwen4:35b-copy",
+            connection: route, chosen: "example-legacy-qwen4:35b-copy",
             catalog: nil, loading: false, error: nil,
             connected: true, credentialPending: false, credentialFailed: false)
         XCTAssertFalse(unrelated.canVerifyContextCapacity)

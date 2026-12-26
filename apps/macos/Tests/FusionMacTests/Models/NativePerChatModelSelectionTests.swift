@@ -5,6 +5,58 @@ import XCTest
 @testable import FusionMac
 
 @MainActor final class NativePerChatModelSelectionTests: XCTestCase {
+    func testStoredLiteLLMAliasesKeepExactChoicesAcrossReload() async throws {
+        let f = try await PerChatSelectionFixture.make(recovery: true)
+        defer { f.remove() }
+        let a = f.key(f.a), b = f.key(f.b)
+        let legacy = "example-legacy-qwen3.8:27b"
+        let alternate = "workbench/Fixture-Qwen3.8-27B"
+        let ordinary = "local-gemma"
+        let preferences = PerChatMemoryPreferences()
+        let local = NativeModelConnectionStore(preferences: preferences, vault: PerChatEmptyVault())
+        await local.load()
+        try await local.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
+                             modelID: legacy, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
+        // The offline test host blocks cfprefsd. Use the store's sync seam
+        // to check the private suite's serialized state in this process.
+        let key = NativeChatModelSelectionStore.chatPreferencesKey
+        let selection = NativeChatModelSelectionStore(defaults: f.defaults, synchronize: {
+            f.defaults.data(forKey: key) != nil
+        })
+        selection.load(local: local)
+        try selection.initializeLibrary(f.library)
+        try selection.updateCatalog([legacy, alternate, ordinary].map { .init(id: $0, displayName: $0) },
+                                    for: .litellm, routeID: local.catalogRouteID(for: .litellm))
+        try selection.selectModel(legacy, local: local, chat: a)
+        try selection.selectModel(alternate, local: local, chat: b)
+        try selection.selectModel(ordinary, local: local)
+        let saved = try XCTUnwrap(f.defaults.data(forKey: key))
+        let snapshot = try XCTUnwrap(String(data: saved, encoding: .utf8))
+        XCTAssertTrue(snapshot.contains(legacy))
+        XCTAssertTrue(snapshot.contains("Fixture-Qwen3.8-27B"))
+        XCTAssertTrue(snapshot.contains(ordinary))
+
+        let reloadedLocal = NativeModelConnectionStore(preferences: preferences, vault: PerChatEmptyVault())
+        await reloadedLocal.load()
+        let restored = NativeChatModelSelectionStore(defaults: f.defaults)
+        restored.load(local: reloadedLocal)
+        XCTAssertEqual(reloadedLocal.connections.first { $0.kind == .litellm }?.modelID, legacy)
+        XCTAssertEqual(try restored.configuration(local: reloadedLocal, chat: a).provider.modelId, legacy)
+        XCTAssertEqual(try restored.configuration(local: reloadedLocal, chat: b).provider.modelId, alternate)
+        XCTAssertEqual(try restored.configuration(local: reloadedLocal).provider.modelId, ordinary)
+        XCTAssertEqual(f.defaults.data(forKey: key), saved)
+
+        for model in [legacy, alternate, "qwen3.8:27b"] {
+            XCTAssertEqual(NativeLiteLLMQwenFamily.matching(model), .qwen38, model)
+        }
+        for model in ["example-legacy-qwen4:35b", "example_Qwen4:35b", "qwen4"] {
+            XCTAssertEqual(NativeLiteLLMQwenFamily.matching(model), .qwen4, model)
+        }
+        for model in [ordinary, "opaqueqwen4", "qwen3.80:27b", "qwen4:35b-copy"] {
+            XCTAssertNil(NativeLiteLLMQwenFamily.matching(model), model)
+        }
+    }
+
     func testManualBranchUsesDefaultOnlyWhenSourceChoiceIsMissing() async throws {
         let fixture = try await PerChatSelectionFixture.make()
         try fixture.selection.initializeLibrary(fixture.library)

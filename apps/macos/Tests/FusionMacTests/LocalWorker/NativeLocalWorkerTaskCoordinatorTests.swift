@@ -224,7 +224,7 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
             try await fixture.models.save(
                 kind: .litellm,
                 baseURL: "http://127.0.0.1:31031/v1",
-                modelID: NativeLocalWorkerTaskStore.modelName,
+                modelID: LocalWorkerTestModel.id,
                 apiKeyUpdate: .replace("new-key-must-not-replace-admitted-snapshot")
             )
             XCTFail("A connection change cannot replace an admitted model snapshot")
@@ -237,7 +237,7 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
         try await fixture.models.save(
             kind: .litellm,
             baseURL: "http://127.0.0.1:31031/v1",
-            modelID: NativeLocalWorkerTaskStore.modelName,
+            modelID: LocalWorkerTestModel.id,
             apiKeyUpdate: .replace("replacement-allowed-after-runtime-start")
         )
     }
@@ -248,7 +248,7 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
         defer { fixture.remove() }
         let task = try await fixture.prepareTask()
         try await fixture.models.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-            modelID: NativeLocalWorkerTaskStore.modelName, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
+            modelID: LocalWorkerTestModel.id, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
         _ = try await fixture.models.measureQwenWorkerContext()
         XCTAssertEqual(try fixture.models.chatConfiguration(for: .litellm).contextCapacity?.source, .liveProven)
         await fixture.coordinator.startOrResume(projects: fixture.projects, models: fixture.models,
@@ -280,7 +280,7 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
         defer { fixture.remove() }
         let task = try await fixture.prepareTask()
         try await fixture.models.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-            modelID: NativeLocalWorkerTaskStore.modelName, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
+            modelID: LocalWorkerTestModel.id, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
         _ = try await fixture.models.measureQwenWorkerContext()
         await fixture.coordinator.startOrResume(projects: fixture.projects, models: fixture.models,
                                                 paneID: fixture.paneID, taskID: task.id)
@@ -305,12 +305,12 @@ final class NativeLocalWorkerTaskCoordinatorTests: XCTestCase {
         defer { fixture.remove() }
         let task = try await fixture.prepareTask()
         try await fixture.models.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-            modelID: NativeLocalWorkerTaskStore.modelName, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
+            modelID: LocalWorkerTestModel.id, customContextLimit: 131_072, apiKeyUpdate: .unchanged)
         _ = try await fixture.models.measureQwenWorkerContext()
         await fixture.coordinator.startOrResume(projects: fixture.projects, models: fixture.models,
                                                 paneID: fixture.paneID, taskID: task.id)
         try await fixture.models.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-            modelID: NativeLocalWorkerTaskStore.modelName, customContextLimit: 130_900, apiKeyUpdate: .unchanged)
+            modelID: LocalWorkerTestModel.id, customContextLimit: 130_900, apiKeyUpdate: .unchanged)
         _ = try await fixture.models.measureQwenWorkerContext()
         await driver.rejectContext()
         XCTAssertEqual(try fixture.models.chatConfiguration(for: .litellm).contextCapacity?.source, .liveProven)
@@ -698,7 +698,7 @@ private final class CoordinatorFixture {
 
         await models.load()
         try await models.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1",
-                              modelID: NativeLocalWorkerTaskStore.modelName,
+                              modelID: LocalWorkerTestModel.id,
                               apiKeyUpdate: .replace("local-worker-test-key"))
         let store = try NativeLocalWorkerTaskStore(
             rootURL: root.appendingPathComponent("local-worker/tasks", isDirectory: true)
@@ -903,7 +903,7 @@ private struct CoordinatorCatalog: NativeModelCatalog {
 private struct CoordinatorContextProof: NativeModelContextProbing {
     func prove(_ snapshot: NativeModelRunConfigurationSnapshot) async throws -> NativeModelContextLiveProof {
         try .init(kind: .litellm, baseURL: snapshot.connection.baseURL,
-                  modelID: NativeQwenContextNegotiation.modelID, serverObservedInputTokens: 122_880,
+                  modelID: "example-legacy-qwen3.8:27b", serverObservedInputTokens: 122_880,
                   requestedOutputTokens: 8_192, preservedBoundaryMarkers: true)
     }
 }

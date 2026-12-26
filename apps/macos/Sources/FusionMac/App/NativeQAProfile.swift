@@ -35,11 +35,8 @@ import FusionCore
     nonisolated static let modelID = "fusion-render328-fixture"
 #elseif FUSION_FAKE_MODEL_QA_PROFILE
     nonisolated static let modelID = "fusion-browser308-fixture"
-#elseif FUSION_VISUAL_QA_PROFILE
-    nonisolated static let modelID = ProcessInfo.processInfo.environment["FUSION_QA_78A_SCREEN"] == nil
-        ? "SP-qwen3.8:27b" : "local-example"
 #else
-    nonisolated static let modelID = "SP-qwen3.8:27b"
+    nonisolated static let modelID = "local-example"
 #endif
     nonisolated static let providerKind: NativeLocalProviderKind = .custom
     struct Disabled: LocalizedError {

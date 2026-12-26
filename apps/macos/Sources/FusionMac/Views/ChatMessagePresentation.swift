@@ -1,4 +1,5 @@
 import Foundation
+import FusionCore
 
 /// A deliberately small Markdown surface for model output. Parsing produces
 /// display values only. Web links require an explicit click; project links are
@@ -118,7 +119,14 @@ enum ChatMarkdownParser {
     private static let maximumTableBodyRows = 256
 
     private struct FenceOpening {
+        let length: Int
         let language: String?
+
+        /// At least as many backticks as the opening, so a longer fence can hold shorter ones.
+        func isClosed(by line: String) -> Bool {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return trimmed.count >= length && trimmed.allSatisfy { $0 == "`" }
+        }
     }
 
     private struct TableRow {
@@ -131,22 +139,44 @@ enum ChatMarkdownParser {
         character == "\n" || character == "\r\n" || character == "\r"
     }
 
+    /// A completed creator draft is reviewable text even when the rest of the reply is paged.
+    /// Only inspect bounded replies and honor enclosing fences so examples stay literal.
+    static func skillDraft(in source: String) -> (text: String, remainder: String)? {
+        guard source.utf8.count <= 256 * 1_024, source.contains(NativeSkill.draftLanguage) else { return nil }
+        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: isLineBreak)
+        var open: (index: Int, fence: FenceOpening)?
+        for (index, line) in lines.enumerated() {
+            if let current = open {
+                guard current.fence.isClosed(by: String(line)) else { continue }
+                if current.fence.language == NativeSkill.draftLanguage, index > current.index + 1 {
+                    let text = source[lines[current.index + 1].startIndex..<lines[index - 1].endIndex]
+                    let remainder = source[..<lines[current.index].startIndex] + source[line.endIndex...]
+                    return (String(text), remainder.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                open = nil
+            } else if let fence = fenceOpening(String(line)) {
+                open = (index, fence)
+            }
+        }
+        return nil
+    }
+
     /// Only complete block boundaries are promoted to Markdown while tokens
     /// are still arriving. The remainder stays literal until it is settled.
     static func stableStreamingPrefix(_ source: String) -> Substring {
         var lineStart = source.startIndex
         var stableEnd = lineStart
-        var insideFence = false
+        var openFence: FenceOpening?
         while let newline = source[lineStart...].firstIndex(where: isLineBreak) {
             let line = String(source[lineStart..<newline])
             let next = source.index(after: newline)
-            if insideFence {
-                if isClosingFence(line) {
-                    insideFence = false
+            if let fence = openFence {
+                if fence.isClosed(by: line) {
+                    openFence = nil
                     stableEnd = next
                 }
-            } else if fenceOpening(line) != nil {
-                insideFence = true
+            } else if let opening = fenceOpening(line) {
+                openFence = opening
             } else if line.trimmingCharacters(in: .whitespaces).isEmpty ||
                         (line.contains("]:") && referenceDefinition.firstMatch(
                             in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)
@@ -160,18 +190,18 @@ enum ChatMarkdownParser {
 
     static func provisionalStreamingTail(_ source: String) -> ChatStreamingTail {
         var lineStart = source.startIndex
-        var openFence: String.Index?
+        var openFence: (start: String.Index, fence: FenceOpening)?
         while let newline = source[lineStart...].firstIndex(where: isLineBreak) {
             let line = String(source[lineStart..<newline])
-            if openFence != nil {
-                if isClosingFence(line) { openFence = nil }
-            } else if fenceOpening(line) != nil {
-                openFence = lineStart
+            if let open = openFence {
+                if open.fence.isClosed(by: line) { openFence = nil }
+            } else if let opening = fenceOpening(line) {
+                openFence = (lineStart, opening)
             }
             lineStart = source.index(after: newline)
         }
-        if let openFence {
-            return .code(before: String(source[..<openFence]), source: String(source[openFence...]))
+        if let start = openFence?.start {
+            return .code(before: String(source[..<start]), source: String(source[start...]))
         }
         if source.contains("|"), let newline = source.lastIndex(where: isLineBreak) {
             let sourceLines = source[...newline].split(omittingEmptySubsequences: false, whereSeparator: isLineBreak)
@@ -210,7 +240,7 @@ enum ChatMarkdownParser {
             }
 
             if let opening = fenceOpening(lines[index]) {
-                guard let closing = ((index + 1)..<lines.count).first(where: { isClosingFence(lines[$0]) }) else {
+                guard let closing = ((index + 1)..<lines.count).first(where: { opening.isClosed(by: lines[$0]) }) else {
                     // An unterminated fence is malformed Markdown. Preserve it
                     // verbatim instead of hiding delimiters or inventing code.
                     let content = String(source[sourceLines[index].startIndex...])
@@ -223,7 +253,7 @@ enum ChatMarkdownParser {
                     blocks.append(.inertToolCall(content))
                 } else {
                     let (language, path) = ChatReviewedCodeBlock.fence(opening.language)
-                    if let path = path ?? ChatReviewedCodeBlock.precedingPath(index > 0 ? lines[index - 1] : nil) {
+                    if language != NativeSkill.draftLanguage, let path = path ?? ChatReviewedCodeBlock.precedingPath(index > 0 ? lines[index - 1] : nil) {
                         codePaths[blocks.count] = path
                     }
                     blocks.append(.code(language: language, content: content))
@@ -318,14 +348,14 @@ enum ChatMarkdownParser {
         let lines = source.components(separatedBy: .newlines)
         var definitions: [String: URL] = [:]
         var body: [String] = []
-        var inFence = false
+        var openFence: FenceOpening?
         for line in lines {
-            if inFence {
+            if let fence = openFence {
                 body.append(line)
-                if isClosingFence(line) { inFence = false }
+                if fence.isClosed(by: line) { openFence = nil }
                 continue
             }
-            if fenceOpening(line) != nil { inFence = true; body.append(line); continue }
+            if let opening = fenceOpening(line) { openFence = opening; body.append(line); continue }
             let range = NSRange(line.startIndex..<line.endIndex, in: line)
             if let match = referenceDefinition.firstMatch(in: line, range: range),
                let idRange = Range(match.range(at: 1), in: line),
@@ -340,14 +370,14 @@ enum ChatMarkdownParser {
         var rendered: [String] = []
         var sources: [ChatMarkdownDocument.Source] = []
         var describedImage = false
-        inFence = false
+        openFence = nil
         for line in body {
-            if inFence {
+            if let fence = openFence {
                 rendered.append(line)
-                if isClosingFence(line) { inFence = false }
+                if fence.isClosed(by: line) { openFence = nil }
                 continue
             }
-            if fenceOpening(line) != nil { inFence = true; rendered.append(line); continue }
+            if let opening = fenceOpening(line) { openFence = opening; rendered.append(line); continue }
             var rewritten = line
             let matches = referenceUse.matches(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line))
             for match in matches {
@@ -658,15 +688,12 @@ enum ChatMarkdownParser {
 
     private static func fenceOpening(_ line: String) -> FenceOpening? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("```") else { return nil }
-        let remainder = trimmed.dropFirst(3)
+        let length = trimmed.prefix(while: { $0 == "`" }).count
+        guard length >= 3 else { return nil }
+        let remainder = trimmed.dropFirst(length)
         guard !remainder.contains("`") else { return nil }
         let language = remainder.trimmingCharacters(in: .whitespaces)
-        return FenceOpening(language: language.isEmpty ? nil : language)
-    }
-
-    private static func isClosingFence(_ line: String) -> Bool {
-        line.trimmingCharacters(in: .whitespaces) == "```"
+        return FenceOpening(length: length, language: language.isEmpty ? nil : language)
     }
 
     private static func heading(_ line: String) -> (level: Int, content: String)? {
@@ -697,22 +724,22 @@ enum ChatMarkdownParser {
     /// Hides or completes the unfinished end of a reply, so markers do not show and then vanish.
     static func settledStreamingTail(_ text: String) -> String {
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: isLineBreak).map(String.init)
-        var insideFence = false
+        var openFence: FenceOpening?
         var start = 0
         for (index, line) in lines.enumerated() {
-            if insideFence {
-                if isClosingFence(line) { insideFence = false; start = index + 1 }
-            } else if fenceOpening(line) != nil {
-                insideFence = true
+            if let fence = openFence {
+                if fence.isClosed(by: line) { openFence = nil; start = index + 1 }
+            } else if let opening = fenceOpening(line) {
+                openFence = opening
             } else if line.trimmingCharacters(in: .whitespaces).isEmpty {
                 start = index + 1
             }
         }
-        if insideFence {
+        if let fence = openFence {
             // A closing fence that is still arriving is not code.
-            if let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty, last.count < 3,
+            if let last = lines.last?.trimmingCharacters(in: .whitespaces), !last.isEmpty, last.count < fence.length,
                last.allSatisfy({ $0 == "`" }) { lines.removeLast() }
-            return (lines + ["```"]).joined(separator: "\n")
+            return (lines + [String(repeating: "`", count: fence.length)]).joined(separator: "\n")
         }
         if let last = lines.last, start < lines.count,
            last.range(of: #"^\s*(?:[-=*+>#|`~:\s]|\d+[.)]?)+$"#, options: .regularExpression) != nil,

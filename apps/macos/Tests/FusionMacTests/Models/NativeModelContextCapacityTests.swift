@@ -107,13 +107,13 @@ final class NativeModelContextCapacityTests: XCTestCase {
         {
             "kind": "litellm",
             "baseURL": "http://127.0.0.1:31031/v1",
-            "modelID": "SP-qwen3.8:27b"
+            "modelID": "example-legacy-qwen3.8:27b"
         }
         """
         let connection = try JSONDecoder().decode(NativeModelConnection.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(connection.kind, .litellm)
         XCTAssertEqual(connection.baseURL, "http://127.0.0.1:31031/v1")
-        XCTAssertEqual(connection.modelID, "SP-qwen3.8:27b")
+        XCTAssertEqual(connection.modelID, "example-legacy-qwen3.8:27b")
         XCTAssertNil(connection.customContextLimit)
         XCTAssertNil(connection.advertisedContextLimit)
         XCTAssertEqual(connection.contextCapacity.limit, 16_384)
@@ -549,7 +549,7 @@ final class NativeModelContextCapacityTests: XCTestCase {
         let advertisedConn = NativeModelConnection(
             kind: .litellm,
             baseURL: "http://127.0.0.1:8000/v1",
-            modelID: "SP-qwen3.8:27b",
+            modelID: "example-legacy-qwen3.8:27b",
             customContextLimit: nil,
             advertisedContextLimit: 65_536
         )
@@ -620,7 +620,7 @@ final class NativeModelContextCapacityTests: XCTestCase {
         try await local.save(
             kind: .litellm,
             baseURL: "http://127.0.0.1:31031/v1",
-            modelID: "SP-qwen3.8:27b",
+            modelID: "example-legacy-qwen3.8:27b",
             customContextLimit: 65_536,
             advertisedContextLimit: 131_072,
             apiKeyUpdate: .unchanged
@@ -629,7 +629,7 @@ final class NativeModelContextCapacityTests: XCTestCase {
         let selection = NativeChatModelSelectionStore(defaults: defaults)
         selection.load(local: local)
         try selection.selectProvider(.litellm)
-        try selection.selectModel("SP-qwen3.8:27b", local: local)
+        try selection.selectModel("example-legacy-qwen3.8:27b", local: local)
 
         let workspace = WorkspaceStore()
         let chatFixture = try await PerChatSelectionFixture.make()
@@ -710,7 +710,7 @@ final class NativeModelContextCapacityTests: XCTestCase {
         let initialConnection = NativeModelConnection(
             kind: .litellm,
             baseURL: "http://127.0.0.1:8000/v1",
-            modelID: "SP-qwen3.8:27b",
+            modelID: "example-legacy-qwen3.8:27b",
             customContextLimit: 32_768,
             advertisedContextLimit: 65_536
         )
@@ -718,14 +718,14 @@ final class NativeModelContextCapacityTests: XCTestCase {
         draft.load(kind: .litellm, connections: [initialConnection])
 
         // A direct raw advertised integer has no current catalog witness.
-        XCTAssertEqual(draft.modelID, "SP-qwen3.8:27b")
+        XCTAssertEqual(draft.modelID, "example-legacy-qwen3.8:27b")
         XCTAssertEqual(draft.customContextLimit, 32_768)
         XCTAssertNil(draft.advertisedContextLimit)
         XCTAssertEqual(draft.contextLimitText, "32768")
 
         // 1. Reassigning the same exact ID preserves its values
-        draft.updateModelID("SP-qwen3.8:27b")
-        XCTAssertEqual(draft.modelID, "SP-qwen3.8:27b")
+        draft.updateModelID("example-legacy-qwen3.8:27b")
+        XCTAssertEqual(draft.modelID, "example-legacy-qwen3.8:27b")
         XCTAssertEqual(draft.customContextLimit, 32_768)
         XCTAssertNil(draft.advertisedContextLimit)
         XCTAssertEqual(draft.contextLimitText, "32768")

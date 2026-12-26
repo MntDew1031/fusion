@@ -41,6 +41,7 @@ struct NativeChatFolderMetadata: Codable, Equatable, Sendable, Identifiable {
         case schemaVersion, ownerID, id, revision, legacyTitle = "title", wideTitle, titleIsUserDefined
         case pinned, archived, createdAtMilliseconds, updatedAtMilliseconds, project, lineage
         case inheritedResponseContexts, messageCount, committedBytes, operationID, operationDigest
+        case madeElsewhere
     }
     var titleIsUserDefined: Bool
     var pinned: Bool
@@ -54,6 +55,9 @@ struct NativeChatFolderMetadata: Codable, Equatable, Sendable, Identifiable {
     var committedBytes: Int64
     var operationID: UUID?
     var operationDigest: Data?
+    /// True for a chat that came from another device through account sync, false for one made on this Mac.
+    /// Nil means unknown: a chat from before this mark, or one that an older version has saved since.
+    var madeElsewhere: Bool?
 
     init(ownerID: LocalProfileID, id: UUID = UUID(), revision: UInt64 = 1,
          title: String = "New Chat", titleIsUserDefined: Bool = false, pinned: Bool = false, archived: Bool = false,
@@ -111,11 +115,12 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
     let runRequestDigest: Data?
     let toolHistoryVersion: Int?
     let syncAttachmentsByMessageID: [UUID: [NativeChatSyncAttachment]]?
+    let linkedPhoneOrigin: NativeLinkedPhoneOrigin?
 
     private enum CodingKeys: String, CodingKey {
         case id, legacyMessages = "messages", wideMessages, executions, responseStates, toolRecords
         case updatedAtMilliseconds, automaticTitle, runReceipt, runRequestDigest, toolHistoryVersion
-        case syncAttachmentsByMessageID
+        case syncAttachmentsByMessageID, linkedPhoneOrigin
     }
 
     init(id: UUID = UUID(), messages: [NativeChatMessageRecord] = [],
@@ -123,7 +128,8 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
          toolRecords: [NativeChatToolRecord] = [], updatedAtMilliseconds: Int64, automaticTitle: String? = nil,
          runReceipt: NativeChatMutationReceipt? = nil, runRequestDigest: Data? = nil,
          toolHistoryVersion: Int? = nil,
-         syncAttachmentsByMessageID: [UUID: [NativeChatSyncAttachment]]? = nil) {
+         syncAttachmentsByMessageID: [UUID: [NativeChatSyncAttachment]]? = nil,
+         linkedPhoneOrigin: NativeLinkedPhoneOrigin? = nil) {
         self.id = id
         let wide = messages.filter(\.isHostedWide)
         wideMessages = wide.isEmpty ? nil : wide
@@ -134,6 +140,7 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
         self.runReceipt = runReceipt; self.runRequestDigest = runRequestDigest
         self.toolHistoryVersion = toolHistoryVersion
         self.syncAttachmentsByMessageID = syncAttachmentsByMessageID
+        self.linkedPhoneOrigin = linkedPhoneOrigin
     }
 }
 
@@ -372,6 +379,18 @@ actor NativeChatFolderStore {
         }
     }
 
+    /// Remote history never repairs the journal or follows workspace files.
+    func linkedHistoryPage(threadID: UUID, revision: UInt64, before: Int64?) throws -> NativeChatFolderPage {
+        try withRoot(readOnly: true) { root in
+            try withChat(root, threadID) { chat in
+                let head = try state(chat, threadID, repair: false, inspectOnly: true).metadata
+                guard head.revision == revision else { throw NativeChatLibraryError.staleThread }
+                let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
+                return try readPage(log, metadata: head, before: before, limit: 20, maximumScanBytes: 4_194_304)
+            }
+        }
+    }
+
     func snapshot(threadID: UUID) throws -> NativeChatFolderSnapshot {
         try withRoot { root in
             try withChat(root, threadID) { chat in
@@ -436,7 +455,7 @@ actor NativeChatFolderStore {
     func clonePrefix(sourceThreadID: UUID, target: NativeChatMessageRecord,
                      expectedSourceRevision: UInt64, metadata: NativeChatFolderMetadata,
                      submitted: NativeChatMessageRecord, operationID: UUID? = nil) throws -> NativeChatFolderSnapshot {
-        let bound = try bindPublication(metadata, operationID: operationID,
+        var bound = try bindPublication(metadata, operationID: operationID,
             intent: PublicationIntent(kind: "clone", metadata: unbound(metadata), sourceThreadID: sourceThreadID,
                 sourceRevision: expectedSourceRevision, target: target, submitted: submitted))
         return try withRoot { root in
@@ -445,6 +464,7 @@ actor NativeChatFolderStore {
                 let current = try state(source, sourceThreadID).metadata
                 guard current.revision == expectedSourceRevision else { throw NativeChatLibraryError.staleThread }
                 guard metadata.id != sourceThreadID else { throw NativeChatLibraryError.duplicateThreadID }
+                bound.madeElsewhere = current.madeElsewhere
                 let log = try IO.file(source, "messages.jsonl"); defer { Darwin.close(log) }
                 var cursor: Int64 = 0
                 var pending: [NativeChatMessageRecord] = []
@@ -479,7 +499,7 @@ actor NativeChatFolderStore {
         -> NativeChatFolderSnapshot {
         let additions = messages.map { NativeChatFolderTransaction(id: $0.id, messages: [$0],
             updatedAtMilliseconds: max($0.createdAtMilliseconds, metadata.updatedAtMilliseconds)) }
-        let bound = try bindPublication(metadata, operationID: operationID,
+        var bound = try bindPublication(metadata, operationID: operationID,
             intent: PublicationIntent(kind: "clone-through-message", metadata: unbound(metadata),
                 sourceThreadID: sourceThreadID, sourceRevision: expectedSourceRevision, target: target,
                 preservingSourceHistory: preservingSourceHistory ? true : nil),
@@ -490,6 +510,7 @@ actor NativeChatFolderStore {
                 let current = try state(source, sourceThreadID).metadata
                 guard current.revision == expectedSourceRevision else { throw NativeChatLibraryError.staleThread }
                 guard metadata.id != sourceThreadID else { throw NativeChatLibraryError.duplicateThreadID }
+                bound.madeElsewhere = current.madeElsewhere
                 let log = try IO.file(source, "messages.jsonl"); defer { Darwin.close(log) }
                 let sourceRolling = try contextFile(source, log: log, metadata: current)?.rolling
                 // A retried prompt is sent separately and must not also be in its summary.
@@ -549,6 +570,8 @@ actor NativeChatFolderStore {
 
     private func unbound(_ metadata: NativeChatFolderMetadata) -> NativeChatFolderMetadata {
         var copy = metadata; copy.operationID = nil; copy.operationDigest = nil
+        // The mark says where a chat came from. It is not part of what an operation asked for.
+        copy.madeElsewhere = nil
         return copy
     }
 
@@ -1064,10 +1087,11 @@ actor NativeChatFolderStore {
             if !exists, errno != ENOENT { throw IO.fail() }
             if !exists {
                 guard expectedLocalRevision == nil else { throw NativeChatLibraryError.staleThread }
-                let head = NativeChatFolderMetadata(ownerID: ownerID, id: incoming.chat.chatId,
+                var head = NativeChatFolderMetadata(ownerID: ownerID, id: incoming.chat.chatId,
                     title: incoming.chat.title, titleIsUserDefined: true, pinned: incoming.chat.pinned,
                     archived: incoming.chat.archived, createdAtMilliseconds: incoming.chat.createdAt,
                     updatedAtMilliseconds: incoming.chat.updatedAt)
+                head.madeElsewhere = true
                 var records = try syncTransactions(incoming.messages, updatedAt: incoming.chat.updatedAt).makeIterator()
                 _ = try publish(root, metadata: head, syncSnapshot: incoming,
                     authorizePublication: authorize, syncPublication: publication) { records.next() }
@@ -1104,10 +1128,11 @@ actor NativeChatFolderStore {
                         title: title, createdAt: incoming.chat.createdAt, updatedAt: incoming.chat.updatedAt,
                         pinned: incoming.chat.pinned, archived: incoming.chat.archived, summary: incoming.chat.summary),
                         messages: incoming.messages.map { $0.rebound(to: copyID) })
-                    let head = NativeChatFolderMetadata(ownerID: ownerID, id: copyID,
+                    var head = NativeChatFolderMetadata(ownerID: ownerID, id: copyID,
                         title: title, titleIsUserDefined: true, pinned: incoming.chat.pinned,
                         archived: incoming.chat.archived, createdAtMilliseconds: incoming.chat.createdAt,
                         updatedAtMilliseconds: incoming.chat.updatedAt)
+                    head.madeElsewhere = true
                     var copyInfo = stat()
                     if fstatat(root, copyID.uuidString, &copyInfo, AT_SYMLINK_NOFOLLOW) == 0 {
                         let saved = try withChat(root, copyID) {
@@ -2083,7 +2108,7 @@ actor NativeChatFolderStore {
     }
 
     private func encoded(_ transaction: NativeChatFolderTransaction, metadata: NativeChatFolderMetadata) throws -> Data {
-        try validate(transaction)
+        try validate(transaction, threadID: metadata.id)
         guard metadata.revision < UInt64.max else { throw NativeChatLibraryError.revisionOverflow }
         guard transaction.updatedAtMilliseconds >= metadata.createdAtMilliseconds else { throw NativeChatLibraryError.invalidTimestamp }
         let data = try encode(Envelope(schemaVersion: 1, ownerID: ownerID, threadID: metadata.id,
@@ -2091,7 +2116,7 @@ actor NativeChatFolderStore {
         return try NativeChatMultipartJournal.encode(data, id: transaction.id, maximumRecordBytes: Self.maximumRecordBytes)
     }
 
-    private func validate(_ transaction: NativeChatFolderTransaction) throws {
+    private func validate(_ transaction: NativeChatFolderTransaction, threadID: UUID? = nil) throws {
         if let version = transaction.toolHistoryVersion {
             guard version == 1 || version == 2 else { throw NativeChatLibraryError.unsupportedSchema }
             guard version == 2 || transaction.toolRecords.allSatisfy({ $0.review == nil }) else {
@@ -2102,6 +2127,18 @@ actor NativeChatFolderStore {
             guard receipt.mutationID.nonce == transaction.id, receipt.digestSchemaVersion == .currentV4,
                   transaction.runRequestDigest?.count == SHA256.byteCount else { throw NativeChatLibraryError.corrupt }
         } else if transaction.runRequestDigest != nil { throw NativeChatLibraryError.corrupt }
+        if let origin = transaction.linkedPhoneOrigin {
+            guard let receipt = transaction.runReceipt, let message = transaction.messages.first,
+                  transaction.messages.count == 1, receipt.messageID == message.id,
+                  let execution = transaction.executions.first,
+                  transaction.executions.count == 1, receipt.executionID == execution.executionID,
+                  (receipt.kind == .beginExecution && message.role == .user && execution.userMessageID == message.id)
+                  || (receipt.kind == .completeExecution && message.role == .assistant && execution.assistantMessageID == message.id) else {
+                throw NativeChatLibraryError.invalidMessage
+            }
+            try origin.validate(ownerID: ownerID, threadID: threadID ?? receipt.threadID)
+            guard receipt.threadID == origin.threadID else { throw NativeChatLibraryError.invalidMessage }
+        }
         if let title = transaction.automaticTitle { try validateTitle(title) }
         guard transaction.hasValidWideProjection,
               transaction.updatedAtMilliseconds >= 0, transaction.messages.count <= 2,
@@ -2131,7 +2168,7 @@ actor NativeChatFolderStore {
         guard value.schemaVersion == 1 else { throw NativeChatLibraryError.unsupportedSchema }
         guard value.ownerID == ownerID else { throw NativeChatLibraryError.wrongOwner }
         guard value.threadID == id, value.revision > 1 else { throw NativeChatLibraryError.corrupt }
-        try validate(value.transaction)
+        try validate(value.transaction, threadID: id)
         return value
     }
 
@@ -2245,13 +2282,15 @@ actor NativeChatFolderStore {
         return prompt
     }
 
-    private func readPage(_ log: Int32, metadata: NativeChatFolderMetadata, before: Int64?, limit: Int) throws -> NativeChatFolderPage {
+    private func readPage(_ log: Int32, metadata: NativeChatFolderMetadata, before: Int64?, limit: Int,
+                          maximumScanBytes: Int64? = nil) throws -> NativeChatFolderPage {
         guard (1...Self.recentRecordLimit).contains(limit) else { throw NativeChatLibraryError.invalidMessage }
         var cursor = before ?? metadata.committedBytes
         guard cursor >= 0, cursor <= metadata.committedBytes else { throw NativeChatLibraryError.staleThread }
         if cursor > 0 {
             guard try IO.read(log, offset: cursor - 1, count: 1).first == 10 else { throw NativeChatLibraryError.staleThread }
         }
+        let initialCursor = cursor
         var records: [NativeChatFolderTransaction] = []
         var scanned = 0
         var requiredUsers = Set<UUID>()
@@ -2262,6 +2301,12 @@ actor NativeChatFolderStore {
         var tools = Set<String>()
         while cursor > 0, scanned < limit || !requiredUsers.isEmpty || !requiredExecutions.isEmpty {
             let start = try previousStart(log, end: cursor)
+            if let maximumScanBytes, scanned >= 128 || initialCursor - start > maximumScanBytes {
+                guard scanned > 0, requiredUsers.isEmpty, requiredExecutions.isEmpty else {
+                    throw NativeChatLibraryError.documentTooLarge
+                }
+                break
+            }
             let (data, next) = try forwardLine(log, at: start, end: cursor)
             guard next == cursor else { throw NativeChatLibraryError.corrupt }
             let record = try decode(data, id: metadata.id).transaction
@@ -2283,7 +2328,8 @@ actor NativeChatFolderStore {
                     updatedAtMilliseconds: record.updatedAtMilliseconds, automaticTitle: record.automaticTitle,
                     runReceipt: record.runReceipt, runRequestDigest: record.runRequestDigest,
                     toolHistoryVersion: record.toolHistoryVersion,
-                    syncAttachmentsByMessageID: record.syncAttachmentsByMessageID))
+                    syncAttachmentsByMessageID: record.syncAttachmentsByMessageID,
+                    linkedPhoneOrigin: record.linkedPhoneOrigin))
             }
             guard tools.count <= NativeChatToolHistory.maximumRecordsPerThread,
                   messages.count <= NativeChatLibraryLimits.maximumMessagesPerThread else {

@@ -125,7 +125,7 @@ actor NativeLocalWorkerExecution {
     ) throws {
         let projectRevalidation = try suppliedRevalidation
             ?? activeTask.project.exactRevalidation(taskID: activeTask.id, revalidatedSelection)
-        guard activeTask.model == NativeLocalWorkerTaskStore.modelName,
+        guard NativeLiteLLMQwenFamily.matching(activeTask.model) == .qwen38,
               activeTask.phase == .running,
               activeTask.attempt > 0,
               !activeTask.requiresNativeSettlement,

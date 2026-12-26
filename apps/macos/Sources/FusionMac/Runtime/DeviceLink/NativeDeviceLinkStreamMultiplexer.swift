@@ -23,6 +23,7 @@ actor NativeDeviceLinkStreamMultiplexer {
     private var subscribers: [UUID: Subscriber] = [:]
     private var streamTask: Task<Void, Never>?
     private var streamReady = false
+    private var reportedPresence = false
     private var reopenStream = false
     private var dispatchingEvent = false
     private var inFlightDeliveryID: String?
@@ -68,11 +69,13 @@ actor NativeDeviceLinkStreamMultiplexer {
         try await upstream.acknowledge(id: id)
     }
 
-    private func ensureStreamStarted() {
+    private func ensureStreamStarted(resetPresence: Bool = false) {
         guard streamTask == nil, !subscribers.isEmpty else { return }
         let upstream = self.upstream
         streamReady = false
         streamTask = Task {
+            // A late subscriber can reopen the relay without ending the host's subscription.
+            if resetPresence { await self.notifySubscribers(.presenceReset) }
             let outcome: Result<Void, any Error>
             do {
                 try await upstream.receive { [weak self] event in
@@ -93,6 +96,7 @@ actor NativeDeviceLinkStreamMultiplexer {
         if case .ready = event {
             streamReady = true
         }
+        if case .presence = event { reportedPresence = true }
         let deliveryID = Self.deliveryID(for: event)
         inFlightDeliveryID = deliveryID
         inFlightShouldAck = false
@@ -102,6 +106,15 @@ actor NativeDeviceLinkStreamMultiplexer {
             inFlightShouldAck = false
         }
 
+        await notifySubscribers(event)
+        if let deliveryID, inFlightShouldAck {
+            inFlightShouldAck = false
+            try await upstream.acknowledge(id: deliveryID)
+        }
+        if reopenStream { throw ReopenStream() }
+    }
+
+    private func notifySubscribers(_ event: NativeDeviceLinkEvent) async {
         let ids = Array(subscribers.keys)
         for id in ids {
             guard let handler = subscribers[id]?.handler else { continue }
@@ -111,12 +124,6 @@ actor NativeDeviceLinkStreamMultiplexer {
                 failSubscriber(id, error: error)
             }
         }
-
-        if let deliveryID, inFlightShouldAck {
-            inFlightShouldAck = false
-            try await upstream.acknowledge(id: deliveryID)
-        }
-        if reopenStream { throw ReopenStream() }
     }
 
     private func requestReopen() {
@@ -146,13 +153,15 @@ actor NativeDeviceLinkStreamMultiplexer {
         streamTask = nil
         streamReady = false
         let requested = reopenStream
+        let resetPresence = reportedPresence
         reopenStream = false
+        reportedPresence = false
         switch outcome {
         case .failure(let error) where requested && (cancelled || error is ReopenStream):
-            ensureStreamStarted()
+            ensureStreamStarted(resetPresence: resetPresence)
             return
         case .success where requested:
-            ensureStreamStarted()
+            ensureStreamStarted(resetPresence: resetPresence)
             return
         default:
             break
@@ -172,7 +181,7 @@ actor NativeDeviceLinkStreamMultiplexer {
 
     private static func deliveryID(for event: NativeDeviceLinkEvent) -> String? {
         switch event {
-        case .ready: nil
+        case .ready, .presence, .presenceReset: nil
         case .claimed(let id, _), .linked(let id, _), .revoked(let id, _), .frame(let id, _, _): id
         }
     }

@@ -8,6 +8,20 @@ enum NativeModelContextCapacityProvenance: String, Codable, Sendable, Equatable 
     case fallback
 }
 
+/// Recognizes the same LiteLLM family suffixes as the bundled runtime.
+enum NativeLiteLLMQwenFamily {
+    case qwen38
+    case qwen4
+
+    static func matching(_ modelID: String?) -> Self? {
+        guard let modelID, NativeModelEndpoint.validModelID(modelID),
+              let match = modelID.firstMatch(of: #/(?i)(?:^|[./:_-])qwen(3\.8|4)(?:[-:][0-9]+(?:\.[0-9]+)?b)?$/#) else {
+            return nil
+        }
+        return match.1 == "3.8" ? .qwen38 : .qwen4
+    }
+}
+
 /// The only automatic long-context negotiation route currently admitted by Fusion.
 ///
 /// `NativeModelCatalogClient` obtains this value from a bounded successful GET of the
@@ -17,10 +31,8 @@ enum NativeModelContextCapacityProvenance: String, Codable, Sendable, Equatable 
 /// only after this exact provider, canonical local endpoint, model ID, and value bound
 /// are rechecked together. Model names are never used to infer a capacity.
 enum NativeQwenContextNegotiation {
-    static let modelID = "SP-qwen3.8:27b"
-    static let qwen4ModelID = "SP-qwen4:35b"
     static func supportsModel(_ modelID: String) -> Bool {
-        modelID == Self.modelID || modelID == qwen4ModelID
+        NativeLiteLLMQwenFamily.matching(modelID) != nil
     }
     /// A smaller target cannot improve the Local Worker’s conservative 16K
     /// policy and may not leave room for the fixed probe reservation.

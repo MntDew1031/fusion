@@ -5,7 +5,35 @@ import FusionCore
 import XCTest
 @testable import FusionMac
 
+enum LocalWorkerTestModel {
+    static let id = "fixture-qwen3.8:27b"
+}
+
+extension NativeLocalWorkerTaskStore {
+    func create(_ draft: Draft, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) throws -> Task {
+        try create(draft, modelID: LocalWorkerTestModel.id, now: now)
+    }
+}
+
 final class NativeLocalWorkerTaskStoreTests: XCTestCase {
+    func testSavedQwenAliasesKeepTheirExactWorkerModelIDs() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = try NativeLocalWorkerTaskStore(rootURL: fixture.root)
+        let legacy = "example-legacy-qwen3.8:27b"
+        let alternate = "workbench/Fixture-Qwen3.8-27B"
+        let old = try await store.create(fixture.draft(taskID: UUID()), modelID: legacy, now: 9)
+        let new = try await store.create(fixture.draft(taskID: UUID()), modelID: alternate, now: 10)
+        do {
+            _ = try await store.create(fixture.draft(taskID: UUID()), modelID: "local-gemma", now: 11)
+            XCTFail("An unrelated model should be rejected before making a durable task")
+        } catch NativeLocalWorkerTaskStore.StoreError.invalidTask {}
+        let reopened = try NativeLocalWorkerTaskStore(rootURL: fixture.root)
+        let tasks = try await reopened.tasks()
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0.model) }),
+                       [old.id: legacy, new.id: alternate])
+    }
+
     func testDormantCancellationPersistsWithoutCreatingRuntimeEvidence() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

@@ -5,7 +5,7 @@ final class NativeChatContextBudgetPolicyTests: XCTestCase {
 
     func test74NHistoricalProofAuthorizesRepartitionedVerifiedWindow() throws {
         let endpoint = "http://127.0.0.1:8080"
-        for modelID in ["SP-qwen3.8:27b", "SP-qwen4:35b"] {
+        for modelID in ["example-legacy-qwen3.8:27b", "example-legacy-qwen4:35b"] {
             let proof = try NativeModelContextLiveProof(kind: .litellm, baseURL: endpoint,
                 modelID: modelID, serverObservedInputTokens: 122_349,
                 requestedOutputTokens: 8_192, preservedBoundaryMarkers: true)
@@ -86,22 +86,22 @@ final class NativeChatContextBudgetPolicyTests: XCTestCase {
     func test74NRepartitionedProofStillRejectsWrongRouteAndInvalidOutput() throws {
         let endpoint = "http://127.0.0.1:8080"
         let proof = try NativeModelContextLiveProof(kind: .litellm, baseURL: endpoint,
-            modelID: "SP-qwen4:35b", serverObservedInputTokens: 122_349,
+            modelID: "example-legacy-qwen4:35b", serverObservedInputTokens: 122_349,
             requestedOutputTokens: 8_192, preservedBoundaryMarkers: true)
         let capacity = NativeModelContextCapacity(limit: 130_541, provenance: .manual)
-            .applying(liveProof: proof, kind: .litellm, baseURL: endpoint, modelID: "SP-qwen4:35b")
+            .applying(liveProof: proof, kind: .litellm, baseURL: endpoint, modelID: "example-legacy-qwen4:35b")
         XCTAssertTrue(capacity.hasLiveProof(kind: .litellm, baseURL: endpoint,
-            modelID: "SP-qwen4:35b", requestedOutputTokens: 32_768))
+            modelID: "example-legacy-qwen4:35b", requestedOutputTokens: 32_768))
         for output in [0, 63, 32_769, 130_541, Int.max] {
             XCTAssertFalse(capacity.hasLiveProof(kind: .litellm, baseURL: endpoint,
-                modelID: "SP-qwen4:35b", requestedOutputTokens: output))
+                modelID: "example-legacy-qwen4:35b", requestedOutputTokens: output))
         }
         XCTAssertFalse(capacity.hasLiveProof(kind: .litellm, baseURL: endpoint,
-            modelID: "SP-qwen3.8:27b", requestedOutputTokens: 32_768))
+            modelID: "example-legacy-qwen3.8:27b", requestedOutputTokens: 32_768))
         XCTAssertFalse(capacity.hasLiveProof(kind: .custom, baseURL: endpoint,
-            modelID: "SP-qwen4:35b", requestedOutputTokens: 32_768))
+            modelID: "example-legacy-qwen4:35b", requestedOutputTokens: 32_768))
         XCTAssertFalse(capacity.hasLiveProof(kind: .litellm, baseURL: "http://127.0.0.1:8081",
-            modelID: "SP-qwen4:35b", requestedOutputTokens: 32_768))
+            modelID: "example-legacy-qwen4:35b", requestedOutputTokens: 32_768))
     }
 
     func testKnownConversationCapacityReservesOneQuarterUpTo32K() throws {
@@ -173,7 +173,7 @@ final class NativeChatContextBudgetPolicyTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: "SP-qwen3.8:27b",
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 97_695,
             requestedOutputTokens: 32_565,
             preservedBoundaryMarkers: true
@@ -183,7 +183,7 @@ final class NativeChatContextBudgetPolicyTests: XCTestCase {
             liveProof: proof,
             kind: .litellm,
             baseURL: endpoint,
-            modelID: "SP-qwen3.8:27b"
+            modelID: "example-legacy-qwen3.8:27b"
         )
 
         let conservative = try NativeChatContextBudgetPolicy.resolve(manual, purpose: .conversation)

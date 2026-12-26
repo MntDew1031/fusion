@@ -163,7 +163,7 @@ struct ChatPortabilityView: View {
                 }
                 Button("Save Markdown…") { saveFolder(folderExport, markdown: true) }.disabled(isWorking)
                 Button("Save JSON…") { saveFolder(folderExport, markdown: false) }
-                    .buttonStyle(.borderedProminent).disabled(isWorking)
+                    .buttonStyle(.fusionProminent).disabled(isWorking)
             } else if let archive {
                 Button("Edit selection") { self.archive = nil }
                 if connection.hostedSession?.advertisesSharing == true,
@@ -179,14 +179,14 @@ struct ChatPortabilityView: View {
                     }
                 }
                 Button("Save Markdown…") { save(archive, markdown: true) }
-                Button("Save JSON…") { save(archive, markdown: false) }.buttonStyle(.borderedProminent)
+                Button("Save JSON…") { save(archive, markdown: false) }.buttonStyle(.fusionProminent)
             } else {
                 Button("Review export") { reviewExport() }.disabled(selected.isEmpty || isWorking)
             }
         case .restore:
             if let importedThread, archive != nil {
                 Button("Import as New Chat") { applyImport(importedThread) }
-                    .buttonStyle(.borderedProminent).disabled(isWorking)
+                    .buttonStyle(.fusionProminent).disabled(isWorking)
             }
         }
     }

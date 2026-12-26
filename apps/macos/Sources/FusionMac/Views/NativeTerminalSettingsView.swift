@@ -6,7 +6,7 @@ struct NativeTerminalSettingsView: View {
 
     var body: some View {
         Form {
-            Section("Shell setup") {
+            NativeSettingSection("Shell setup", .shellSetup) {
                 Picker("Shell setup", selection: Binding(
                     get: { settings.choice }, set: { settings.choose($0) }
                 )) {

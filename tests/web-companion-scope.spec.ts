@@ -104,7 +104,7 @@ test("companion marks only the running chat while the fixture reply is pending",
 });
 
 test("unavailable model indicator names its fixture model", async ({ page }) => {
-  const model = "SP-qwen3.8:27b";
+  const model = "example-legacy-qwen3.8:27b";
   await page.route("**/api/status**", (route) => route.fulfill({ json: {
     model, deploymentModelId: model, selectedModelId: model, models: [model], online: false, modelAvailable: false,
     reason: "model", message: "Synthetic raw provider detail",

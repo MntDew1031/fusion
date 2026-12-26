@@ -124,7 +124,7 @@ final class NativeChatContextPlannerTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 122_068,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -133,13 +133,13 @@ final class NativeChatContextPlannerTests: XCTestCase {
             liveProof: proof,
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID
+            modelID: "example-legacy-qwen3.8:27b"
         )
         let resolution = try NativeChatContextBudgetPolicy.resolve(capacity, purpose: .conversation)
         let provider = NativeLocalModelProvider(
             kind: .litellm,
             providerId: "litellm",
-            modelId: NativeQwenContextNegotiation.modelID,
+            modelId: "example-legacy-qwen3.8:27b",
             baseUrl: endpoint
         )
 
@@ -177,7 +177,7 @@ final class NativeChatContextPlannerTests: XCTestCase {
         let proof = try NativeModelContextLiveProof(
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID,
+            modelID: "example-legacy-qwen3.8:27b",
             serverObservedInputTokens: 32_768,
             requestedOutputTokens: 8_192,
             preservedBoundaryMarkers: true
@@ -186,7 +186,7 @@ final class NativeChatContextPlannerTests: XCTestCase {
             liveProof: proof,
             kind: .litellm,
             baseURL: endpoint,
-            modelID: NativeQwenContextNegotiation.modelID
+            modelID: "example-legacy-qwen3.8:27b"
         )
         let resolution = try NativeChatContextBudgetPolicy.resolve(capacity, purpose: .conversation)
 

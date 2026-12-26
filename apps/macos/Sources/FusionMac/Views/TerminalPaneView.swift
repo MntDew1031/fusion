@@ -238,7 +238,7 @@ struct TerminalPaneView: View {
     private var introduction: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Label(starting ? "Starting terminal…" : failedOwner ? "Terminal could not start" : directory == nil ? "Choose a project folder" : "Local terminal",
+                Label(starting ? "Starting terminal…" : failedOwner ? "Terminal could not start" : directory == nil ? "Open a Project" : "Local terminal",
                       systemImage: "terminal")
                     .font(.title3.weight(.semibold))
                 if starting {
@@ -247,7 +247,7 @@ struct TerminalPaneView: View {
                 } else if failedOwner {
                     Text("This pane retains the failed session until cleanup finishes. Use Stop or close the pane before starting another terminal.")
                 } else if directory == nil {
-                    Text("Open a project folder to choose where the shell starts, then select Start.")
+                    Text("Open a Project to choose where the shell starts, then select Start.")
                 } else {
                     Text("Select Start to open a local shell in this folder. Nothing runs until you start it.")
                 }
@@ -283,7 +283,7 @@ struct TerminalPaneView: View {
             if let profile = workspace.terminals.startupProfiles[paneID] {
                 Text("Imported startup: \(profile.name)").font(.headline)
                 Text("Shell: \(profile.shell)").font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                Text(workspace.terminalStartupProject.map { "Startup folder: \($0.directory.path)" } ?? "Choose a project folder before approving startup.")
+                Text(workspace.terminalStartupProject.map { "Startup folder: \($0.directory.path)" } ?? "Open a Project before approving startup.")
                     .font(.callout).textSelection(.enabled)
                 Text("Exact startup command").font(.caption)
                 Text(profile.command.isEmpty ? "(No startup command)" : profile.command)

@@ -93,7 +93,7 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-phone-subscription-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         let libraryURL = root.appendingPathComponent("History", isDirectory: true)
         for directory in [projectURL, libraryURL] {
