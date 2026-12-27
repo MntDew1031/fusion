@@ -95,17 +95,62 @@ final class NativeHTTPClientTests: XCTestCase {
         let foreign = try JSONSerialization.data(withJSONObject: object)
         let wrong = StubNativeHTTPTransport { request in NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: foreign) }
         do { _ = try await URLSessionNativeAuthClient(transport: wrong, now: { self.now }).refresh(session: session, credential: credential); XCTFail("Foreign session accepted") }
+        catch { XCTAssertTrue(error is NativeSessionIdentityMismatch) }
+
+        object.removeValue(forKey: "refreshToken")
+        object.removeValue(forKey: "refreshExpiresAt")
+        let incomplete = try JSONSerialization.data(withJSONObject: object)
+        let partial = StubNativeHTTPTransport { request in
+            NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: incomplete)
+        }
+        do { _ = try await URLSessionNativeAuthClient(transport: partial, now: { self.now }).refresh(session: session, credential: credential); XCTFail("Incomplete grant accepted") }
         catch { XCTAssertEqual(error as? NativeIdentityError, .invalidResponse) }
     }
 
     func testRefreshDenialUsesOnlyMachineCodeAndNeverServerErrorText() async throws {
         let issuer = try NativeIssuer("https://fusion.example")
         let token = try NativeAccessToken("fna1_" + String(repeating: "a", count: 43))
-        for (status, code, expected) in [(401, "session_revoked", NativeIdentityError.signedOut), (403, "access_denied", .signedOut), (400, "invalid_grant", .signedOut), (503, "backend_unavailable", .serverRejected)] {
+        for (status, code, expected) in [(401, "session_revoked", NativeIdentityError.signedOut), (403, "access_denied", .signedOut), (400, "invalid_grant", .serverRejected), (503, "backend_unavailable", .serverRejected)] {
             let data = try JSONSerialization.data(withJSONObject: ["protocolVersion": 1, "error": ["code": code, "message": "SECRET untrusted diagnostic", "retryable": false]])
             let transport = StubNativeHTTPTransport { request in NativeHTTPResult(statusCode: status, url: request.url!, mimeType: "application/json", data: data) }
             do { _ = try await URLSessionNativeAuthClient(transport: transport).session(issuer: issuer, accessToken: token); XCTFail("Denial accepted") }
             catch { XCTAssertEqual(error as? NativeIdentityError, expected); XCTAssertFalse(error.localizedDescription.contains("SECRET")) }
+        }
+    }
+
+    func testRefreshRefusalRequiresAnUnambiguousNonRetryableEnvelope() async throws {
+        let issuer = try NativeIssuer("https://fusion.example")
+        let session = try NativeSession(issuer: issuer, sessionId: UUID(),
+            account: NativeAccount(ownerId: "alice", displayName: "Alice", email: "alice@example.com"),
+            expiresAt: now.addingTimeInterval(120), capabilities: NativeCapability.allCases)
+        let credential = try NativeRefreshCredential("fnr1_" + String(repeating: "r", count: 43),
+                                                     expiresAt: now.addingTimeInterval(1800))
+        let cases: [(Int, String, Any, Any, NativeIdentityError)] = [
+            (400, "invalid_grant", "Already used", true, .serverRejected),
+            (401, "invalid_grant", "Already used", false, .serverRejected),
+            (400, "invalid_grant", 0, false, .serverRejected),
+            (401, "session_revoked", "Ended", true, .serverRejected),
+            (401, "session_revoked", "Ended", 0, .serverRejected),
+            (401, "session_revoked", 0, false, .serverRejected),
+            (400, "session_revoked", "Ended", false, .serverRejected),
+            (401, "session_revoked", "Ended", false, .signedOut),
+            (401, "session_expired", "Ended", false, .signedOut),
+            (403, "access_denied", "Denied", false, .signedOut),
+        ]
+        for (status, code, message, retryable, expected) in cases {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "protocolVersion": 1, "error": ["code": code, "message": message, "retryable": retryable]
+            ])
+            let transport = StubNativeHTTPTransport { request in
+                NativeHTTPResult(statusCode: status, url: request.url!, mimeType: "application/json", data: data)
+            }
+            let client = URLSessionNativeAuthClient(transport: transport, now: { self.now })
+            do {
+                _ = try await client.refresh(session: session, credential: credential)
+                XCTFail("Expected refresh failure")
+            } catch {
+                XCTAssertEqual(error as? NativeIdentityError, expected, "\(status) \(code)")
+            }
         }
     }
 
@@ -480,7 +525,7 @@ final class NativeHTTPClientTests: XCTestCase {
             NativeHTTPResult(statusCode: 200, url: request.url!, mimeType: "application/json", data: wrongIssuerSesData)
         }, now: { self.now })
         do { _ = try await wrongIssuerSesClient.session(issuer: issuer, accessToken: token); XCTFail("Accepted wrong session issuer") }
-        catch { XCTAssertEqual(error as? NativeIdentityError, .invalidProtocol) }
+        catch { XCTAssertTrue(error is NativeSessionIdentityMismatch) }
 
         // Direct NativeSession Codable decode ignores unknown strings and rejects duplicates/missing core/non-strings.
         let decoder = JSONDecoder()

@@ -690,10 +690,11 @@ final class NativeConnectionStoreTests: XCTestCase {
             try await metadata.upsert(stored)
             store.reconnect(stored)
             await store.waitForCurrentOperation()
-            XCTAssertTrue(store.hasError)
-            XCTAssertEqual(store.notice, expected)
-            XCTAssertFalse(store.notice?.contains(forbidden) == true)
-            XCTAssertNil(store.connected)
+            XCTAssertFalse(store.hasError)
+            XCTAssertNil(store.notice)
+            XCTAssertEqual(store.connected, session)
+            let saved = try await vault.loadCredentials(for: session.credentialKey)
+            XCTAssertEqual(saved, creds)
         }
 
         // 3. /auth/exchange returns 429 (with body, without body, and raw NativeAuthStatus.http(429)) — keeps bracketed diagnostic

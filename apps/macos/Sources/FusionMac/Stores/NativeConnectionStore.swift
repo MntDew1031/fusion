@@ -27,6 +27,7 @@ final class NativeConnectionStore {
         let issuer: NativeIssuer
         var needsChatSyncOptIn: Bool
         var verifiedAccount: NativeAccountKey?
+        var renewalStoppedSessionId: UUID? = nil
     }
 
     struct ServerSwitch: Identifiable {
@@ -42,10 +43,17 @@ final class NativeConnectionStore {
     }
 
     private static let serverSelectionKey = "fusion.native.serverSelection"
+    private static let renewalSignInMessage = "Fusion couldn’t renew this session. Sign in again to reconnect."
+    private static let renewalRetryPauses: [TimeInterval] = [10, 30, 90, 180, 300]
     private var serverSelection: ServerSelection?
     private(set) var pendingServerSwitch: ServerSwitch?
     var serverAddress: String { (connected?.issuer ?? serverSelection?.issuer)?.rawValue ?? "" }
     var canRestoreLegacySyncServer: Bool { loaded && phase == .idle && connected == nil && serverSelection == nil }
+
+    func requiresNewSignIn(for account: NativeStoredAccount) -> Bool {
+        serverSelection?.verifiedAccount == account.key &&
+            serverSelection?.renewalStoppedSessionId == account.session.sessionId
+    }
 
     func restoreLegacySyncServer(_ issuer: NativeIssuer) {
         guard canRestoreLegacySyncServer else { return }
@@ -103,11 +111,33 @@ final class NativeConnectionStore {
     @ObservationIgnored private var operationTask: Task<Void, Never>?
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
     @ObservationIgnored private var activeToken: NativeAccessToken?
+    @ObservationIgnored private var renewalRetry: RenewalRetry?
+    @ObservationIgnored private var refreshRefusals: RefreshRefusals?
+    @ObservationIgnored private var pendingRotation: PendingRotation?
+
+    private struct RenewalRetry: Equatable {
+        let account: NativeStoredAccount
+        let step: Int
+        let deadline: ContinuousClock.Instant
+    }
+
+    private struct RefreshRefusals {
+        let key: NativeCredentialKey
+        let credentials: NativeSessionCredentials
+        let firstAt: ContinuousClock.Instant
+        var count: Int
+    }
+
+    private struct PendingRotation {
+        let original: NativeSessionCredentials
+        let grant: NativeSessionGrant
+    }
     private var loaded = false
     @ObservationIgnored private var renewalLifecycle: NativeSessionRenewalLifecycle?
     @ObservationIgnored private var timedOutOperationID: UUID?
     @ObservationIgnored private var switchRevocationUnconfirmed = false
     @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private let renewalNow: @Sendable () -> ContinuousClock.Instant
     @ObservationIgnored private let sleep: @Sendable (TimeInterval) async throws -> Void
 
     init(
@@ -120,6 +150,7 @@ final class NativeConnectionStore {
         serverDefaults: UserDefaults? = nil,
         diagnosticLog: @escaping (NativeAuthDiagnostic) -> Void = { $0.log() },
         now: @escaping @Sendable () -> Date = { Date() },
+        renewalNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds(max(0, $0))) }
     ) {
         self.diagnosticLog = diagnosticLog
@@ -131,10 +162,14 @@ final class NativeConnectionStore {
         self.browser = browser ?? NativeBrowserAuthentication()
         self.installationID = installationID
         self.serverDefaults = serverDefaults
+        self.now = now; self.renewalNow = renewalNow; self.sleep = sleep
         if let data = serverDefaults?.data(forKey: Self.serverSelectionKey) {
             serverSelection = try? JSONDecoder().decode(ServerSelection.self, from: data)
+            if serverSelection?.renewalStoppedSessionId != nil {
+                serverEndedAccount = serverSelection?.verifiedAccount
+                notice = Self.renewalSignInMessage
+            }
         }
-        self.now = now; self.sleep = sleep
     }
 
 #if FUSION_QA_DEVICE_LINK
@@ -202,8 +237,10 @@ final class NativeConnectionStore {
                     rememberServer(restorable[0].session.issuer)
                 }
                 finish(id)
-                // Keep the last server, and never guess between its accounts.
-                if connected == nil, restorable.count == 1 { reconnect(restorable[0]) }
+                // Keep the last server and account selected, including a paused sign-in.
+                if connected == nil, serverSelection?.renewalStoppedSessionId == nil, restorable.count == 1 {
+                    reconnect(restorable[0])
+                }
             } catch {
                 accountLoadFailed = true
                 finish(id, error: "Saved accounts could not be read. Existing data has not been reset.")
@@ -267,7 +304,9 @@ final class NativeConnectionStore {
     }
 
     var chatSyncReadiness: ChatSyncReadiness {
-        Self.chatSyncReadiness(session: connected, hosted: hostedSession, busy: isBusy, now: now())
+        let readiness = Self.chatSyncReadiness(session: connected, hosted: hostedSession, busy: isBusy, now: now())
+        if (renewsAutomatically || renewalRetry != nil), case .expired = readiness { return .needsHostedCheck }
+        return readiness
     }
 
     static func chatSyncReadiness(session: NativeSession?, hosted: NativeHostedSession?,
@@ -562,16 +601,15 @@ final class NativeConnectionStore {
     }
 
     func reconnect(_ account: NativeStoredAccount) {
-        guard !isBusy else { return }
+        guard !isBusy, !requiresNewSignIn(for: account) else { return }
         pendingServerSwitch = nil
         if requestSwitch(to: account.session.issuer, action: .reconnect(account)) { return }
         reconnect(account, switchFrom: nil)
     }
 
     private func reconnect(_ account: NativeStoredAccount, switchFrom: NativeCredentialKey?) {
-        let id = begin(.reconnecting, clearConnection: switchFrom == nil)
+        let id = begin(.reconnecting, clearConnection: switchFrom == nil && connected?.credentialKey != account.session.credentialKey)
         operationTask = Task {
-            var savedCredentials: NativeSessionCredentials?
             do {
                 let issuer = account.session.issuer
                 if switchFrom != nil || serverSelection?.issuer != issuer {
@@ -584,45 +622,22 @@ final class NativeConnectionStore {
                         rememberServer(issuer)
                     }
                 }
-                savedCredentials = try await vault.loadCredentials(for: account.session.credentialKey)
-                guard let credentials = savedCredentials else { throw NativeIdentityError.signedOut }
                 try check(id)
-                if let refresh = credentials.refreshCredential, refresh.expiresAt > now() {
-                    // Account presence is presentation only; expired access grants no authority.
-                    retainAccount(NativeSessionGrant(session: account.session, accessToken: credentials.accessToken, refreshCredential: refresh))
-                    phase = .refreshing
-                }
-                let grant = try await verify(account, credentials: credentials, id: id, refresh: credentials.refreshCredential != nil)
-                install(grant)
-                finish(id, notice: "Account verified. Execution capabilities remain unavailable.")
+                await verifySavedAccount(account, id: id)
             } catch {
                 if Task.isCancelled || error is CancellationError {
-                    if switchFrom == nil || connected?.credentialKey != switchFrom { clearConnection() }
                     finish(id, notice: "Reconnect cancelled.")
-                }
-                else if let serverError = (error as? ConnectionError)?.serverSelectionMessage {
-                    finish(id, error: serverError)
-                }
-                else if error as? NativeIdentityError == .signedOut || savedCredentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true {
-                    await forgetDenied(account, credentials: savedCredentials)
-                    finish(id, error: "Signed out on this Mac. Sign in again")
-                }
-                else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
-                    clearConnection()
-                    finish(id, error: rateLimitMessage)
-                }
-                else if let savedCredentials, retryRenewal(error, session: account.session, credentials: savedCredentials) {
-                    finish(id, notice: "Session renewal is waiting for the server. Retrying automatically.")
                 } else {
-                    clearConnection()
-                    finish(id, error: "Saved session could not be verified. Check your connection or Keychain access, then reconnect.")
+                    finish(id, error: (error as? ConnectionError)?.serverSelectionMessage
+                           ?? "Saved session could not be verified. Check your connection, then reconnect.")
                 }
             }
         }
     }
 
     func signOut() {
-        guard !isBusy, let session = connected, let token = activeToken else { return }
+        guard !isBusy, let session = connected else { return }
+        let token = pendingRotation?.grant.accessToken ?? activeToken
         let id = begin(.signingOut)
         operationTask = Task {
             let (localCleared, metadataCleared, remoteRevoked, identityCleared) = await retireForSignOut(session, token: token)
@@ -654,9 +669,10 @@ final class NativeConnectionStore {
     }
 
     private func signOutForSwitch(from credential: NativeCredentialKey, to issuer: NativeIssuer) async throws {
-        guard let session = connected, session.credentialKey == credential, let token = activeToken else {
+        guard let session = connected, session.credentialKey == credential else {
             throw ConnectionError.invalidSession
         }
+        let token = pendingRotation?.grant.accessToken ?? activeToken
         phase = .signingOut
         clearConnection()
         let (localCleared, metadataCleared, remoteRevoked, _) = await retireForSignOut(session, token: token)
@@ -665,11 +681,17 @@ final class NativeConnectionStore {
         rememberServer(issuer, switched: true)
     }
 
-    private func retireForSignOut(_ session: NativeSession, token: NativeAccessToken) async
+    private func retireForSignOut(_ session: NativeSession, token: NativeAccessToken?) async
         -> (localCleared: Bool, metadataCleared: Bool, remoteRevoked: Bool, identityCleared: Bool) {
         var localCleared = false
         var metadataCleared = false
         var remoteRevoked = false
+        let revokeToken: NativeAccessToken?
+        if let token {
+            revokeToken = token
+        } else {
+            revokeToken = try? await vault.load(for: session.credentialKey)
+        }
         let identityCleared = await ravenIdentity.forget(session.credentialKey)
         do {
             try await vault.remove(for: session.credentialKey)
@@ -680,8 +702,10 @@ final class NativeConnectionStore {
         } catch {
             if !localCleared { record(.keychainRemove, error: error) }
         }
-        do { try await client.revoke(issuer: session.issuer, accessToken: token); remoteRevoked = true }
-        catch { record(.sessionRevoke, error: error) }
+        if let revokeToken {
+            do { try await client.revoke(issuer: session.issuer, accessToken: revokeToken); remoteRevoked = true }
+            catch { record(.sessionRevoke, error: error) }
+        }
         return (localCleared, metadataCleared, remoteRevoked, identityCleared)
     }
 
@@ -709,8 +733,8 @@ final class NativeConnectionStore {
         while let task = operationTask { await task.value }
     }
 
-    private enum ConnectionError: Error {
-        case invalidSession, missingCredential, missingChatSyncConsent, notFusionServer, switchCleanupFailed, differentReturningAccount
+    private enum ConnectionError: Error, Equatable {
+        case invalidSession, missingCredential, supersededAccount, missingChatSyncConsent, notFusionServer, switchCleanupFailed, differentReturningAccount
 
         var serverSelectionMessage: String? {
             switch self {
@@ -764,6 +788,9 @@ final class NativeConnectionStore {
         hostedSession = nil
         connected = nil
         activeToken = nil
+        renewalRetry = nil
+        refreshRefusals = nil
+        pendingRotation = nil
         sessionEndsAt = nil
         renewsAutomatically = false
         expiryTask?.cancel()
@@ -777,10 +804,13 @@ final class NativeConnectionStore {
     }
 
     private func install(_ grant: NativeSessionGrant) {
+        renewalRetry = nil
+        refreshRefusals = nil
+        pendingRotation = nil
         retainAccount(grant)
         serverEndedAccount = nil
         let account = grant.session.key
-        if serverSelection?.verifiedAccount != account {
+        if serverSelection?.verifiedAccount != account || serverSelection?.renewalStoppedSessionId != nil {
             saveServerSelection(.init(issuer: account.issuer,
                                       needsChatSyncOptIn: needsFreshChatSyncOptIn(for: account.issuer),
                                       verifiedAccount: account))
@@ -798,35 +828,11 @@ final class NativeConnectionStore {
     }
 
     private func checkRejectedSession(key: NativeCredentialKey, token: NativeAccessToken) {
-        guard !isBusy, let session = connected, session.credentialKey == key, activeToken == token else { return }
+        guard !isBusy, renewalRetry == nil, let session = connected,
+              session.credentialKey == key, activeToken == token else { return }
         let id = begin(.refreshing, clearConnection: false)
         let account = NativeStoredAccount(session: session)
-        operationTask = Task {
-            var credentials: NativeSessionCredentials?
-            do {
-                credentials = try await vault.loadCredentials(for: key)
-                try check(id)
-                guard let credentials, credentials.accessToken == token else { throw ConnectionError.invalidSession }
-                do {
-                    let verified = try await client.session(issuer: session.issuer, accessToken: token)
-                    try check(id)
-                    guard verified.credentialKey == key else { throw ConnectionError.invalidSession }
-                } catch let error as NativeIdentityError where error == .signedOut {
-                    try check(id)
-                    guard credentials.refreshCredential.map({ $0.expiresAt > now() }) == true else { throw error }
-                    let grant = try await verify(account, credentials: credentials, id: id, refresh: true)
-                    install(grant)
-                }
-                finish(id)
-            } catch {
-                if error as? NativeIdentityError == .signedOut {
-                    await forgetDenied(account, credentials: credentials)
-                    finish(id, error: "Signed out on this Mac. Sign in again")
-                } else {
-                    finish(id, error: "Could not check the saved session. Reconnect or try again.")
-                }
-            }
-        }
+        operationTask = Task { await verifySavedAccount(account, id: id, checkAccessFirst: true) }
     }
 
     private func schedule(_ grant: NativeSessionGrant, retryAfter: TimeInterval? = nil) {
@@ -855,117 +861,231 @@ final class NativeConnectionStore {
 
     /// Every trigger rechecks wall time; an expired access token is never sent for account access.
     func refreshIfNeeded() {
-        guard !isBusy, let session = connected, let token = activeToken else { return }
+        guard !isBusy else { return }
 #if FUSION_QA_DEVICE_LINK
-        guard session.expiresAt.timeIntervalSince(now()) <= 25 else { return }
+        guard let session = connected, let token = activeToken,
+              session.expiresAt.timeIntervalSince(now()) <= 25 else { return }
         requestDeviceLinkQASession(replacing: NativeSessionGrant(session: session, accessToken: token))
 #else
+        if let renewalRetry {
+            if renewalRetry.deadline <= renewalNow() { startRenewal(renewalRetry.account) }
+            return
+        }
+        guard let session = connected else { return }
         let canExtend = renewsAutomatically && (sessionEndsAt ?? session.expiresAt) > session.expiresAt
         guard session.expiresAt.timeIntervalSince(now()) <= (canExtend ? 60 : 0) else { return }
-        let id = begin(.refreshing, clearConnection: false)
-        operationTask = Task {
-            var credentials: NativeSessionCredentials?
-            do {
-                credentials = try await vault.loadCredentials(for: session.credentialKey)
-                try check(id)
-                guard let credentials else { throw ConnectionError.missingCredential }
-                guard credentials.accessToken == token else { throw ConnectionError.invalidSession }
-                guard let refresh = credentials.refreshCredential, refresh.expiresAt > now() else { throw NativeIdentityError.signedOut }
-                let grant = try await verify(NativeStoredAccount(session: session), credentials: credentials, id: id, refresh: true)
-                install(grant)
-                finish(id)
-            } catch {
-                if error as? NativeIdentityError == .signedOut ||
-                    (credentials?.accessToken == token && credentials?.refreshCredential.map({ $0.expiresAt <= now() }) == true) {
-                    await forgetDenied(NativeStoredAccount(session: session), credentials: credentials)
-                    finish(id, error: "Signed out on this Mac. Sign in again")
-                } else if let rateLimitMessage = Self.rateLimitMessage(for: error) {
-                    clearConnection()
-                    finish(id, error: rateLimitMessage)
-                } else if let credentials, retryRenewal(error, session: session, credentials: credentials) {
-                    finish(id, notice: "Session renewal is waiting for the server. Retrying automatically.")
-                } else {
-                    clearConnection()
-                    finish(id, error: "Session renewal could not be verified. Reconnect to check the saved account.")
-                }
-            }
-        }
+        startRenewal(NativeStoredAccount(session: session))
 #endif
     }
 
-    private func retryRenewal(_ error: Error, session: NativeSession, credentials: NativeSessionCredentials) -> Bool {
-        guard connected?.credentialKey == session.credentialKey, activeToken == credentials.accessToken,
-              let refresh = credentials.refreshCredential, refresh.expiresAt > now(),
-              [NativeIdentityError.transportUnavailable, .serverRejected].contains(error as? NativeIdentityError ?? .invalidResponse) else { return false }
-        schedule(NativeSessionGrant(session: session, accessToken: credentials.accessToken, refreshCredential: refresh), retryAfter: 10)
-        return true
+    private func startRenewal(_ account: NativeStoredAccount) {
+        let id = begin(.refreshing, clearConnection: false)
+        operationTask = Task { await verifySavedAccount(account, id: id) }
     }
 
-    private func verify(_ account: NativeStoredAccount, credentials: NativeSessionCredentials, id: UUID, refresh: Bool) async throws -> NativeSessionGrant {
-        let grant: NativeSessionGrant
-        if refresh, let credential = credentials.refreshCredential {
-            guard credential.expiresAt > now() else { throw NativeIdentityError.signedOut }
-            grant = try await client.refresh(session: account.session, credential: credential)
-        } else {
-            grant = NativeSessionGrant(session: try await client.session(issuer: account.session.issuer, accessToken: credentials.accessToken), accessToken: credentials.accessToken)
+    private func scheduleRenewalRetry(_ account: NativeStoredAccount, minimumDelay: TimeInterval) {
+        let lastStep = renewalRetry?.account.session.credentialKey == account.session.credentialKey ? renewalRetry?.step : nil
+        let step = min((lastStep ?? -1) + 1, Self.renewalRetryPauses.count - 1)
+        let delay = max(minimumDelay, Self.renewalRetryPauses[step])
+        let deadline = renewalNow().advanced(by: .seconds(delay))
+        let retry = RenewalRetry(account: account, step: step, deadline: deadline)
+        renewalRetry = retry
+        if connected == nil { connected = account.session }
+        armRenewalRetry(retry)
+    }
+
+    private func armRenewalRetry(_ retry: RenewalRetry, minimumDelay: TimeInterval = 0) {
+        expiryTask?.cancel()
+        let remaining = renewalNow().duration(to: retry.deadline).components
+        let delay = max(minimumDelay, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
+        let sleep = self.sleep
+        expiryTask = Task { [weak self] in
+            do { try await sleep(delay) } catch { return }
+            guard !Task.isCancelled, let self, self.renewalRetry == retry else { return }
+            if self.isBusy {
+                self.armRenewalRetry(retry, minimumDelay: 10)
+            } else if retry.deadline > self.renewalNow() {
+                self.armRenewalRetry(retry)
+            } else {
+                self.startRenewal(retry.account)
+            }
         }
-        var credentialWriteAttempted = false
-        var metadataWriteAttempted = false
+    }
+
+    private func recordRefreshRefusal(_ credentials: NativeSessionCredentials, key: NativeCredentialKey) -> Bool {
+        let receivedAt = renewalNow()
+        if let previous = refreshRefusals, previous.key == key, previous.credentials == credentials {
+            let count = min(previous.count + 1, 3)
+            refreshRefusals?.count = count
+            return count == 3 && previous.firstAt.duration(to: receivedAt) >= .seconds(120)
+        }
+        refreshRefusals = RefreshRefusals(key: key, credentials: credentials, firstAt: receivedAt, count: 1)
+        return false
+    }
+
+    private func verifySavedAccount(_ requested: NativeStoredAccount, id: UUID, checkAccessFirst: Bool = false) async {
+        var account = requested
+        var credentials: NativeSessionCredentials?
         do {
+            credentials = try await vault.loadCredentials(for: account.session.credentialKey)
             try check(id)
-            guard grant.session.credentialKey == account.session.credentialKey,
-                  grant.session.account.organizationId == account.session.account.organizationId,
-                  !grant.session.hasShareConsent, grant.session.expiresAt > now(),
-                  !refresh || grant.refreshCredential != nil else { throw ConnectionError.invalidSession }
-            if refresh {
-                credentialWriteAttempted = true
-                do { try await vault.saveCredentials(grant.credentials, for: grant.session.credentialKey) }
+            guard let credentials else { throw ConnectionError.missingCredential }
+
+            if let activeToken, credentials.accessToken != activeToken {
+                // A different process may have saved the next pair and its metadata.
+                accounts = try await metadata.load()
+                try check(id)
+                if let current = currentSnapshot(of: account) {
+                    account = current
+                } else if accounts.contains(where: { $0.key == account.key }) {
+                    throw ConnectionError.supersededAccount
+                } else {
+                    throw ConnectionError.invalidSession
+                }
+            }
+            if credentials.refreshCredential != nil {
+                if connected == nil || activeToken == nil {
+                    retainAccount(NativeSessionGrant(session: account.session, accessToken: credentials.accessToken,
+                                                     refreshCredential: credentials.refreshCredential))
+                }
+                phase = .refreshing
+            }
+
+            if checkAccessFirst, pendingRotation == nil, renewalRetry == nil, activeToken == credentials.accessToken,
+               account.session.expiresAt > now() {
+                do {
+                    let session = try await client.session(issuer: account.session.issuer, accessToken: credentials.accessToken)
+                    try check(id)
+                    guard session.credentialKey == account.session.credentialKey,
+                          session.account.organizationId == account.session.account.organizationId
+                    else { throw NativeSessionIdentityMismatch() }
+                    finish(id)
+                    return
+                } catch let error as NativeIdentityError where error == .signedOut && credentials.refreshCredential != nil {
+                    // A stale access token cannot establish that a renewable session ended.
+                    try check(id)
+                }
+            }
+            let grant = try await verify(account, credentials: credentials, id: id)
+            install(grant)
+            finish(id)
+        } catch {
+            if error is NativeSessionIdentityMismatch {
+                guard operationID == id, !Task.isCancelled else {
+                    finish(id, quietly: true)
+                    return
+                }
+                clearConnection()
+                finish(id, error: "The server returned a different session. Reconnect to the saved account.")
+                return
+            }
+            if error as? ConnectionError == .supersededAccount {
+                clearConnection()
+                finish(id)
+                return
+            }
+            if error as? NativeIdentityError == .signedOut, let credentials, !Task.isCancelled,
+               await forgetDenied(account, credentials: credentials) {
+                finish(id, error: "Signed out on this Mac. Sign in again")
+                return
+            }
+            var minimumDelay: TimeInterval = (Self.rateLimitMessage(for: error) != nil || error as? NativeIdentityError == .expired) ? 60 : 0
+            if error is NativeRefreshGrantRefused, !Task.isCancelled, let credentials {
+                if recordRefreshRefusal(credentials, key: account.session.credentialKey),
+                   await forgetDenied(account, credentials: credentials, renewalRefused: true) {
+                    finish(id, error: Self.renewalSignInMessage)
+                    return
+                }
+                minimumDelay = refreshRefusals?.count == 1 ? 30 : 90
+            }
+            scheduleRenewalRetry(currentSnapshot(of: account) ?? account, minimumDelay: minimumDelay)
+            finish(id, quietly: true)
+        }
+    }
+
+    private func currentSnapshot(of account: NativeStoredAccount) -> NativeStoredAccount? {
+        accounts.first {
+            $0.session.credentialKey == account.session.credentialKey &&
+                $0.session.account.organizationId == account.session.account.organizationId
+        }
+    }
+
+    private func verify(_ account: NativeStoredAccount, credentials: NativeSessionCredentials, id: UUID) async throws -> NativeSessionGrant {
+        let key = account.session.credentialKey
+        let grant: NativeSessionGrant
+        if let pending = pendingRotation, pending.grant.session.credentialKey == key,
+           pending.grant.session.account.organizationId == account.session.account.organizationId,
+           pending.original == credentials || pending.grant.credentials == credentials {
+            grant = pending.grant
+        } else {
+            pendingRotation = nil
+            if let refresh = credentials.refreshCredential {
+                guard refresh.expiresAt > now() else { throw NativeIdentityError.expired }
+                grant = try await client.refresh(session: account.session, credential: refresh)
+            } else {
+                guard account.session.expiresAt > now() else { throw NativeIdentityError.expired }
+                grant = NativeSessionGrant(session: try await client.session(issuer: account.session.issuer, accessToken: credentials.accessToken),
+                                           accessToken: credentials.accessToken)
+            }
+            guard credentials.refreshCredential == nil || grant.refreshCredential != nil
+            else { throw ConnectionError.invalidSession }
+            guard grant.session.credentialKey == key,
+                  grant.session.account.organizationId == account.session.account.organizationId
+            else { throw NativeSessionIdentityMismatch() }
+            guard !grant.session.hasShareConsent, grant.session.expiresAt > now()
+            else { throw ConnectionError.invalidSession }
+            if grant.refreshCredential != nil {
+                // Once the server rotates, the old pair may already be spent.
+                pendingRotation = PendingRotation(original: credentials, grant: grant)
+            }
+        }
+
+        try check(id)
+        if grant.refreshCredential != nil, credentials != grant.credentials {
+            let current = try await vault.loadCredentials(for: key)
+            try check(id)
+            guard current == credentials || current == grant.credentials else { throw ConnectionError.invalidSession }
+            if current != grant.credentials {
+                do { try await vault.saveCredentials(grant.credentials, for: key) }
                 catch { record(.keychainWrite, error: error); throw error }
                 try check(id)
             }
-            metadataWriteAttempted = true
-            guard try await metadata.replace(NativeStoredAccount(session: grant.session), expecting: account) else {
-                metadataWriteAttempted = false
-                accounts = try await metadata.load()
-                throw ConnectionError.invalidSession
-            }
-            try check(id)
-            accounts = try await metadata.load()
-            try check(id)
-            guard accounts.contains(NativeStoredAccount(session: grant.session)) else { throw ConnectionError.invalidSession }
-            return grant
-        } catch {
-            if refresh {
-                let client = self.client, vault = self.vault, metadata = self.metadata
-                await Task {
-                    do { try await client.revoke(issuer: grant.session.issuer, accessToken: grant.accessToken) }
-                    catch { self.record(.sessionRevoke, error: error) }
-                    if credentialWriteAttempted {
-                        do { _ = try await vault.removeCredentials(grant.credentials, for: grant.session.credentialKey) }
-                        catch { self.record(.keychainRemove, error: error) }
-                    }
-                    if metadataWriteAttempted { try? await metadata.restore(account, replacing: NativeStoredAccount(session: grant.session)) }
-                }.value
-            }
-            throw error
         }
+        let updated = NativeStoredAccount(session: grant.session)
+        _ = try await metadata.replace(updated, expecting: account)
+        try check(id)
+        accounts = try await metadata.load()
+        try check(id)
+        guard accounts.contains(updated) else {
+            if currentSnapshot(of: account) == nil && accounts.contains(where: { $0.key == account.key }) {
+                throw ConnectionError.supersededAccount
+            }
+            throw ConnectionError.invalidSession
+        }
+        return grant
     }
 
-    private func forgetDenied(_ account: NativeStoredAccount, credentials: NativeSessionCredentials?) async {
+    private func forgetDenied(_ account: NativeStoredAccount, credentials: NativeSessionCredentials,
+                              renewalRefused: Bool = false) async -> Bool {
+        hostedSession?.invalidate()
+        hostedSession = nil
+        do {
+            guard try await vault.removeCredentials(credentials, for: account.session.credentialKey) else { return false }
+        } catch {
+            record(.keychainRemove, error: error)
+        }
         serverEndedAccount = account.key
-        if serverSelection?.issuer == account.key.issuer, serverSelection?.verifiedAccount == nil {
+        if renewalRefused || (serverSelection?.issuer == account.key.issuer && serverSelection?.verifiedAccount == nil) {
             saveServerSelection(.init(issuer: account.key.issuer,
                                       needsChatSyncOptIn: needsFreshChatSyncOptIn(for: account.key.issuer),
-                                      verifiedAccount: account.key))
+                                      verifiedAccount: account.key,
+                                      renewalStoppedSessionId: renewalRefused ? account.session.sessionId : nil))
         }
         clearConnection()
         await ravenIdentity.forget(account.session.credentialKey)
-        if let credentials {
-            do { _ = try await vault.removeCredentials(credentials, for: account.session.credentialKey) }
-            catch { record(.keychainRemove, error: error) }
-        }
         try? await metadata.restore(nil, replacing: account)
         if let saved = try? await metadata.load() { accounts = saved }
+        return true
     }
 
     private static func rateLimitMessage(for error: Error) -> String? {
@@ -988,15 +1108,23 @@ final class NativeConnectionStore {
         diagnosticLog(diagnostic)
     }
 
-    private func finish(_ id: UUID, notice: String? = nil, error: String? = nil) {
+    private func finish(_ id: UUID, notice: String? = nil, error: String? = nil, quietly: Bool = false) {
         guard operationID == id else { return }
         operationID = nil
         operationTask = nil
         phase = .idle
         var message = error ?? notice
+        if message == nil, serverSelection?.renewalStoppedSessionId != nil {
+            message = Self.renewalSignInMessage
+        }
         if switchRevocationUnconfirmed {
             let warning = "Signed out of the previous server locally. Remote revocation was not confirmed."
             message = message.map { $0 + " " + warning } ?? warning
+        }
+        if quietly {
+            self.notice = message
+            hasError = false
+            return
         }
         self.notice = diagnostics.isEmpty ? message : (message ?? "Account operation failed.") + " " + diagnostics.map(\.message).joined(separator: " ")
         hasError = error != nil || !diagnostics.isEmpty

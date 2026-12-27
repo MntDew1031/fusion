@@ -67,6 +67,12 @@ struct NativeAuthRateLimitError: Error, LocalizedError, Equatable, Sendable {
     var errorDescription: String? { serverMessage ?? Self.fallbackMessage }
 }
 
+/// The refresh credential was refused. A lost rotation reply can produce this response.
+struct NativeRefreshGrantRefused: Error, Sendable {}
+
+/// A complete response identified a session other than the one being verified.
+struct NativeSessionIdentityMismatch: Error, Sendable {}
+
 /// Numeric response status plus a closed fallback for callers that do not opt in.
 private struct NativeHTTPResponseFailure: Error, Sendable {
     let status: Int
@@ -196,20 +202,23 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
     }
 
     func refresh(session: NativeSession, credential: NativeRefreshCredential) async throws -> NativeSessionGrant {
-        guard credential.expiresAt > now() else { throw NativeIdentityError.signedOut }
+        guard credential.expiresAt > now() else { throw NativeIdentityError.expired }
         let data = try await request(issuer: session.issuer, path: "/api/native/v1/auth/refresh", method: "POST", body: [
             "protocolVersion": 1, "sessionId": session.sessionId.uuidString.lowercased(), "refreshToken": credential.rawValue
         ])
-        let grant = try decodeGrant(data, issuer: session.issuer)
+        let grant = try decodeGrant(data)
+        guard grant.refreshCredential != nil else { throw NativeIdentityError.invalidResponse }
         guard grant.session.credentialKey == session.credentialKey,
-              grant.session.account.organizationId == session.account.organizationId,
-              grant.refreshCredential != nil else { throw NativeIdentityError.invalidResponse }
+              grant.session.account.organizationId == session.account.organizationId
+        else { throw NativeSessionIdentityMismatch() }
         return grant
     }
 
     func session(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeSession {
         let data = try await request(issuer: issuer, path: "/api/native/v1/session", method: "GET", token: accessToken)
-        return try decodeSession(json(data, keys: Self.sessionKeys), issuer: issuer)
+        let session = try decodeSession(json(data, keys: Self.sessionKeys))
+        guard session.issuer == issuer else { throw NativeSessionIdentityMismatch() }
+        return session
     }
 
     func cancel(start: NativeAuthStart, attempt: NativeAuthAttempt) async throws {
@@ -297,14 +306,14 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         if reportsStatus, result.statusCode != expectedStatus { throw NativeAuthStatus.http(result.statusCode) }
         guard !(300...399).contains(result.statusCode) else { throw NativeIdentityError.redirectRejected }
         if result.statusCode != expectedStatus {
-            if ["/api/native/v1/auth/refresh", "/api/native/v1/session"].contains(path),
-               [400, 401, 403].contains(result.statusCode), result.mimeType?.lowercased() == "application/json",
-               let object = try? json(result.data, keys: ["protocolVersion", "error"]),
-               let version = object["protocolVersion"] as? NSNumber, integerOne(version),
-               let error = object["error"] as? [String: Any], Set(error.keys) == ["code", "message", "retryable"],
-               let code = error["code"] as? String,
-               ["invalid_grant", "access_denied", "session_expired", "session_revoked"].contains(code) {
-                throw NativeIdentityError.signedOut
+            let isRefresh = path == "/api/native/v1/auth/refresh"
+            if isRefresh || path == "/api/native/v1/session" {
+                switch (result.statusCode, nonRetryableAuthCode(result)) {
+                case (400, "invalid_grant") where isRefresh: throw NativeRefreshGrantRefused()
+                case (401, "session_expired"), (401, "session_revoked"), (403, "access_denied"):
+                    throw NativeIdentityError.signedOut
+                default: break
+                }
             }
             throw NativeIdentityError.serverRejected
         }
@@ -320,6 +329,17 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
             }
         }
         return result.data
+    }
+
+    private func nonRetryableAuthCode(_ result: NativeHTTPResult) -> String? {
+        guard [400, 401, 403].contains(result.statusCode), result.mimeType?.lowercased() == "application/json",
+              let object = try? json(result.data, keys: ["protocolVersion", "error"]),
+              let version = object["protocolVersion"] as? NSNumber, integerOne(version),
+              let error = object["error"] as? [String: Any], Set(error.keys) == ["code", "message", "retryable"],
+              let code = error["code"] as? String, error["message"] is String,
+              let retryable = error["retryable"] as? NSNumber,
+              CFGetTypeID(retryable) == CFBooleanGetTypeID(), !retryable.boolValue else { return nil }
+        return code
     }
 
     private static let rateLimitMessagePaths: Set<String> = [
@@ -353,7 +373,7 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         }
         return trimmed
     }
-    private func decodeGrant(_ data: Data, issuer: NativeIssuer) throws -> NativeSessionGrant {
+    private func decodeGrant(_ data: Data, issuer: NativeIssuer? = nil) throws -> NativeSessionGrant {
         let base = Self.sessionKeys.union(["tokenType", "accessToken"])
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == base || Set(object.keys) == base.union(["refreshToken", "refreshExpiresAt"]),
@@ -368,8 +388,10 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
         } else if object["refreshToken"] != nil { throw NativeIdentityError.invalidResponse }
         return try NativeSessionGrant(session: session, accessToken: NativeAccessToken(token), refreshCredential: refresh)
     }
-    private func decodeSession(_ object: [String: Any], issuer: NativeIssuer) throws -> NativeSession {
-        try envelope(object, issuer: issuer)
+    private func decodeSession(_ object: [String: Any], issuer: NativeIssuer? = nil) throws -> NativeSession {
+        guard let origin = issuer ?? string(object, "issuer").flatMap({ try? NativeIssuer($0) })
+        else { throw NativeIdentityError.invalidProtocol }
+        try envelope(object, issuer: origin)
         guard let id = string(object, "sessionId").flatMap(UUID.init(uuidString:)),
               let account = object["account"] as? [String: Any],
               Set(account.keys).isSubset(of: ["ownerId", "displayName", "email", "organizationId"]),
@@ -377,7 +399,7 @@ struct URLSessionNativeAuthClient: NativeAuthClient {
               account["organizationId"] == nil || account["organizationId"] is NSNull || account["organizationId"] is String
         else { throw NativeIdentityError.invalidResponse }
         let capabilities = try decodeCapabilities(object, allowScope: true)
-        return try NativeSession(issuer: issuer, sessionId: id,
+        return try NativeSession(issuer: origin, sessionId: id,
             account: NativeAccount(ownerId: ownerId, displayName: name, email: email,
                                    organizationId: account["organizationId"] as? String),
             expiresAt: expiry(object, maximumLifetime: 900), capabilities: capabilities.identity,

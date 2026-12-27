@@ -50,7 +50,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         let f = try RefreshFixture(); defer { f.dispose() }
         await f.connect()
         _ = try await scheduledDelay(f.sleeper, at: 0)
-        await f.client.setFailures([.transportUnavailable])
+        await f.client.setFailures([NativeIdentityError.transportUnavailable])
         f.clock.advance(960)
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
@@ -58,11 +58,275 @@ final class NativeSessionRefreshTests: XCTestCase {
         XCTAssertFalse(f.store.notice?.localizedCaseInsensitiveContains("sign in again") == true)
         let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         XCTAssertEqual(saved, f.initial.credentials)
-        // Network return runs the same wall-clock check without waiting for the timer.
+        // Network return can drive the due retry before the timer runs.
+        f.clock.advance(10)
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
         let calls = await f.client.refreshCalls
         XCTAssertEqual(calls, 2)
+        XCTAssertEqual(f.store.connected?.expiresAt, f.clock.now().addingTimeInterval(900))
+    }
+
+    func testForeignRenewalIdentityDisconnectsWithoutRemovingSavedSignIn() async throws {
+        for field in ["issuer", "session", "owner", "organization"] {
+            let f = try RefreshFixture()
+            defer { f.dispose() }
+            await f.connect()
+            let original = f.initial.session
+            let serverAddress = f.store.serverAddress
+            let storedAccount = NativeStoredAccount(session: original)
+            f.clock.advance(960)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let accessEnd = f.clock.now().addingTimeInterval(900)
+            var account: [String: String] = [
+                "ownerId": original.account.ownerId, "displayName": original.account.displayName,
+                "email": original.account.email,
+            ]
+            if field == "owner" { account["ownerId"] = "foreign-owner" }
+            if field == "organization" { account["organizationId"] = "foreign-organization" }
+            let body = try JSONSerialization.data(withJSONObject: [
+                "protocolVersion": 1,
+                "issuer": field == "issuer" ? "https://foreign.example.test" : original.issuer.rawValue,
+                "sessionId": field == "session" ? UUID().uuidString : original.sessionId.uuidString,
+                "account": account, "capabilities": original.capabilities.map(\.rawValue),
+                "expiresAt": formatter.string(from: accessEnd),
+                "tokenType": "Bearer", "accessToken": "fna1_" + String(repeating: "b", count: 43),
+                "refreshToken": "fnr1_" + String(repeating: "s", count: 43),
+                "refreshExpiresAt": formatter.string(from: accessEnd.addingTimeInterval(900)),
+            ])
+            await f.client.useHTTPRefresh(SuccessfulRefreshTransport(body: body))
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+
+            XCTAssertNil(f.store.connected, "Accepted a different \(field)")
+            XCTAssertNil(f.store.hostedSession)
+            XCTAssertTrue(f.store.hasError)
+            XCTAssertEqual(f.store.accounts, [storedAccount])
+            XCTAssertEqual(f.store.serverAddress, serverAddress)
+            let savedAccounts = try await f.metadata.load()
+            XCTAssertEqual(savedAccounts, [storedAccount])
+            let saved = try await f.vault.loadCredentials(for: original.credentialKey)
+            XCTAssertTrue(saved == f.initial.credentials)
+            let revoked = await f.client.revoked
+            XCTAssertTrue(revoked.isEmpty)
+
+            f.clock.advance(300)
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+            let calls = await f.client.refreshCalls
+            XCTAssertEqual(calls, 1, "A foreign \(field) should stop automatic renewal")
+        }
+    }
+
+    func testLostRotationReplyThenInvalidGrantKeepsSavedSignInUntilServerReplays() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        f.clock.advance(960)
+        let original = f.initial.session
+        let accessEnd = f.clock.now().addingTimeInterval(900)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let reply = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1, "issuer": original.issuer.rawValue, "sessionId": original.sessionId.uuidString,
+            "account": ["ownerId": original.account.ownerId, "displayName": original.account.displayName,
+                        "email": original.account.email],
+            "capabilities": original.capabilities.map(\.rawValue), "expiresAt": formatter.string(from: accessEnd),
+            "tokenType": "Bearer", "accessToken": "fna1_" + String(repeating: "b", count: 43),
+            "refreshToken": "fnr1_" + String(repeating: "s", count: 43),
+            "refreshExpiresAt": formatter.string(from: accessEnd.addingTimeInterval(900))
+        ])
+        let oldGrantRefused = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1, "error": ["code": "invalid_grant", "message": "Already consumed", "retryable": false]
+        ])
+        let transport = LostRefreshReplyTransport(refusal: oldGrantRefused, reply: reply)
+        await f.client.useHTTPRefresh(transport)
+        for delay in [10.0, 30.0] {
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+            let saved = try await f.vault.loadCredentials(for: original.credentialKey)
+            XCTAssertEqual(saved, f.initial.credentials)
+            XCTAssertEqual(f.store.connected, original)
+            XCTAssertNil(f.store.serverEndedAccount)
+            f.clock.advance(delay)
+        }
+
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        let calls = await f.client.refreshCalls
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(f.store.connected?.expiresAt, accessEnd)
+    }
+
+    func testRepeatedClearInvalidGrantStopsRenewalAfterTwoMinutes() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        _ = try await scheduledDelay(f.sleeper, at: 0)
+        await f.client.useHTTPRefresh(try InvalidGrantTransport(retryable: false))
+        f.clock.advance(960)
+
+        for (index, delay) in [30.0, 90.0].enumerated() {
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+            XCTAssertEqual(f.store.connected, f.initial.session)
+            XCTAssertNil(f.store.notice)
+            let scheduled = try await scheduledDelay(f.sleeper, at: index + 1)
+            XCTAssertEqual(scheduled, delay)
+            f.clock.shiftWallTime(300)
+            f.clock.advance(delay - 1)
+            f.store.refreshIfNeeded() // Wake and network notifications must respect the pause.
+            await f.store.waitForCurrentOperation()
+            let calls = await f.client.refreshCalls
+            XCTAssertEqual(calls, index + 1)
+            f.clock.shiftWallTime(-300)
+            f.clock.advance(1)
+        }
+
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        XCTAssertNil(f.store.connected)
+        XCTAssertNil(f.store.hostedSession)
+        XCTAssertEqual(f.store.serverEndedAccount, f.initial.session.key)
+        XCTAssertEqual(f.store.notice, "Fusion couldn’t renew this session. Sign in again to reconnect.")
+        let revoked = await f.client.revoked
+        XCTAssertTrue(revoked.isEmpty)
+
+        f.clock.advance(300)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        let calls = await f.client.refreshCalls
+        XCTAssertEqual(calls, 3)
+    }
+
+    func testConfirmedRefusalStaysStoppedAcrossRestartWithStaleSavedData() async throws {
+        let preferences = try XCTUnwrap(RefreshDefaults(suiteName: UUID().uuidString))
+        let f = try RefreshFixture(serverDefaults: preferences); defer { f.dispose() }
+        await f.connect()
+        await f.client.useHTTPRefresh(try InvalidGrantTransport(retryable: false))
+        for delay in [960.0, 30.0, 90.0] {
+            f.clock.advance(delay)
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+        }
+
+        // Simulate persisted data remaining if the credential or metadata cleanup failed.
+        let account = NativeStoredAccount(session: f.initial.session)
+        try await f.metadata.upsert(account)
+        try await f.vault.saveCredentials(f.initial.credentials, for: f.initial.session.credentialKey)
+        let alternate = try NativeSession(issuer: account.key.issuer, sessionId: UUID(),
+            account: NativeAccount(ownerId: "other-owner", displayName: "Other Account", email: "other@example.test"),
+            expiresAt: f.clock.now().addingTimeInterval(900), capabilities: NativeCapability.allCases)
+        try await f.metadata.upsert(NativeStoredAccount(session: alternate))
+        try await f.vault.saveCredentials(f.initial.credentials, for: alternate.credentialKey)
+        let restarted = f.restartStore(serverDefaults: preferences)
+        restarted.loadAccounts()
+        await restarted.waitForCurrentOperation()
+        restarted.refreshIfNeeded()
+        await restarted.waitForCurrentOperation()
+        let calls = await f.client.refreshCalls
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(restarted.serverEndedAccount, account.key)
+        XCTAssertEqual(restarted.notice, "Fusion couldn’t renew this session. Sign in again to reconnect.")
+        XCTAssertNil(restarted.connected)
+
+        let fresh = try NativeSession(issuer: account.key.issuer, sessionId: UUID(), account: account.session.account,
+                                      expiresAt: f.clock.now().addingTimeInterval(900), capabilities: NativeCapability.allCases)
+        let refresh = try NativeRefreshCredential("fnr1_" + String(repeating: "t", count: 43),
+                                                  expiresAt: f.clock.now().addingTimeInterval(1800))
+        await f.client.setExchangeGrant(NativeSessionGrant(session: fresh, accessToken: f.initial.accessToken, refreshCredential: refresh))
+        restarted.connect(to: account.session.issuer.rawValue)
+        await restarted.waitForCurrentOperation()
+        XCTAssertEqual(restarted.connected, fresh)
+        XCTAssertNil(restarted.serverEndedAccount)
+    }
+
+    func testRetryableInvalidGrantUsesGrowingPausesWithoutAskingForSignIn() async throws {
+        let f = try RefreshFixture(refreshLifetime: 7200); defer { f.dispose() }
+        await f.connect()
+        _ = try await scheduledDelay(f.sleeper, at: 0)
+        await f.client.useHTTPRefresh(try InvalidGrantTransport(retryable: true))
+        f.clock.advance(960)
+
+        for (index, delay) in [10.0, 30.0, 90.0, 180.0, 300.0, 300.0].enumerated() {
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+            XCTAssertEqual(f.store.connected, f.initial.session)
+            XCTAssertNil(f.store.serverEndedAccount)
+            XCTAssertNil(f.store.notice)
+            let scheduled = try await scheduledDelay(f.sleeper, at: index + 1)
+            XCTAssertEqual(scheduled, delay)
+            f.clock.advance(delay)
+        }
+        let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
+        XCTAssertEqual(saved, f.initial.credentials)
+    }
+
+    func testAReplacementRefreshCredentialDoesNotInheritPreviousRefusals() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        await f.client.useHTTPRefresh(try InvalidGrantTransport(retryable: false))
+        f.clock.advance(960)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        f.clock.advance(30)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+
+        let replacement = try NativeSessionCredentials(
+            accessToken: NativeAccessToken("fna1_" + String(repeating: "d", count: 43)),
+            refreshCredential: NativeRefreshCredential("fnr1_" + String(repeating: "e", count: 43),
+                                                       expiresAt: f.clock.now().addingTimeInterval(1800))
+        )
+        try await f.vault.saveCredentials(replacement, for: f.initial.session.credentialKey)
+        f.clock.advance(90)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
+        XCTAssertEqual(saved, replacement)
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertNil(f.store.serverEndedAccount)
+        XCTAssertNil(f.store.notice)
+    }
+
+    func testWakeWithUnexpectedRenewalResponseKeepsAccountAndRetriesQuietly() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        _ = try await scheduledDelay(f.sleeper, at: 0)
+        await f.client.setFailures([NativeIdentityError.invalidResponse, NativeIdentityError.redirectRejected])
+        f.clock.advance(960)
+        XCTAssertEqual(f.store.chatSyncReadiness, .needsHostedCheck)
+        for delay in [10.0, 30.0] {
+            f.store.refreshIfNeeded()
+            await f.store.waitForCurrentOperation()
+            let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
+            XCTAssertEqual(saved, f.initial.credentials)
+            XCTAssertEqual(f.store.connected, f.initial.session)
+            XCTAssertNil(f.store.serverEndedAccount)
+            XCTAssertNil(f.store.notice)
+            XCTAssertFalse(f.store.hasError)
+            f.clock.advance(delay)
+        }
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        XCTAssertEqual(f.store.connected?.expiresAt, f.clock.now().addingTimeInterval(900))
+    }
+
+    func testRenewalRetriesAfterKeychainReadFailure() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        _ = try await scheduledDelay(f.sleeper, at: 0)
+        f.backend.failNextRead()
+        f.clock.advance(960)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertFalse(f.store.hasError)
+
+        guard f.store.connected != nil else { return }
+        _ = try await scheduledDelay(f.sleeper, at: 1)
+        f.clock.advance(10)
+        await f.sleeper.resume(at: 1)
+        _ = try await scheduledDelay(f.sleeper, at: 2)
         XCTAssertEqual(f.store.connected?.expiresAt, f.clock.now().addingTimeInterval(900))
     }
 
@@ -166,7 +430,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         XCTAssertEqual(f.store.connected?.expiresAt, f.clock.now().addingTimeInterval(900))
     }
 
-    func testConcurrentCredentialReplacementIsNeverRemovedAsDenial() async throws {
+    func testConcurrentCredentialReplacementRenewsWithTheSavedPair() async throws {
         let f = try RefreshFixture(); defer { f.dispose() }
         await f.connect()
         f.clock.advance(840)
@@ -177,12 +441,15 @@ final class NativeSessionRefreshTests: XCTestCase {
         let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         let metadata = try await f.metadata.load()
         XCTAssertEqual(saved, replacement.credentials)
-        XCTAssertEqual(metadata, [NativeStoredAccount(session: f.initial.session)])
-        XCTAssertNil(f.store.connected)
-        XCTAssertFalse(f.store.notice?.localizedCaseInsensitiveContains("sign in again") == true)
+        XCTAssertEqual(metadata, [NativeStoredAccount(session: replacement.session)])
+        XCTAssertEqual(f.store.connected, replacement.session)
+        let used = await f.client.lastRefreshInput
+        XCTAssertEqual(used, replacement.refreshCredential)
+        XCTAssertNil(f.store.serverEndedAccount)
+        XCTAssertFalse(f.store.hasError)
     }
 
-    func testCancellationRevokesOnlyUnpublishedRotatedGrant() async throws {
+    func testCancellingRefreshKeepsTheRotatedGrantForRetry() async throws {
         let f = try RefreshFixture(); defer { f.dispose() }
         await f.connect()
         let entered = expectation(description: "Cancellable refresh entered")
@@ -196,21 +463,29 @@ final class NativeSessionRefreshTests: XCTestCase {
         let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         let revoked = await f.client.revoked
         XCTAssertEqual(saved, f.initial.credentials)
-        XCTAssertEqual(revoked, [try NativeAccessToken("fna1_" + String(repeating: "b", count: 43))])
-        XCTAssertNil(f.store.connected)
+        XCTAssertTrue(revoked.isEmpty)
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        let renewedAccessEnd = f.clock.now().addingTimeInterval(900)
+        f.clock.advance(10)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        let calls = await f.client.refreshCalls
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(f.store.connected?.expiresAt, renewedAccessEnd)
     }
 
     func testOfflineLaunchRetainsRenewableAccountAndRetriesOnNetworkReturn() async throws {
         let f = try RefreshFixture(); defer { f.dispose() }
         try await f.metadata.upsert(NativeStoredAccount(session: f.initial.session))
         try await f.vault.saveCredentials(f.initial.credentials, for: f.initial.session.credentialKey)
-        await f.client.setFailures([.transportUnavailable])
+        await f.client.setFailures([NativeIdentityError.transportUnavailable])
         f.clock.advance(960)
         f.store.loadAccounts()
         await f.store.waitForCurrentOperation()
         XCTAssertEqual(f.store.connected, f.initial.session)
         XCTAssertEqual(f.store.sessionEndsAt, f.initial.refreshCredential?.expiresAt)
         XCTAssertFalse(f.store.notice?.localizedCaseInsensitiveContains("sign in again") == true)
+        f.clock.advance(10)
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
         let calls = await f.client.refreshCalls
@@ -261,8 +536,9 @@ final class NativeSessionRefreshTests: XCTestCase {
         await f.store.waitForCurrentOperation()
         let calls = await f.client.refreshCalls
         XCTAssertEqual(calls, 0)
-        XCTAssertNil(f.store.connected)
-        XCTAssertEqual(f.store.notice, "Signed out on this Mac. Sign in again")
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertNil(f.store.serverEndedAccount)
+        XCTAssertNil(f.store.notice)
     }
 
     func testRefreshCredentialIsSavedOnlyInKeychain() async throws {
@@ -295,7 +571,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         let other = NativeStoredAccount(session: otherSession)
         try await f.metadata.upsert(other)
         try await f.vault.saveCredentials(f.initial.credentials, for: otherSession.credentialKey)
-        await f.client.setFailures([.signedOut])
+        await f.client.setFailures([NativeIdentityError.signedOut])
         f.clock.advance(840)
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
@@ -309,7 +585,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         XCTAssertEqual(accounts, [other])
     }
 
-    func testExpiredRefreshCredentialCannotReconnect() async throws {
+    func testExpiredRefreshCredentialIsRetainedWithoutSendingIt() async throws {
         let f = try RefreshFixture(); defer { f.dispose() }
         let account = NativeStoredAccount(session: f.initial.session)
         try await f.metadata.upsert(account)
@@ -317,12 +593,13 @@ final class NativeSessionRefreshTests: XCTestCase {
         f.clock.advance(1801)
         f.store.reconnect(account)
         await f.store.waitForCurrentOperation()
-        XCTAssertNil(f.store.connected)
-        XCTAssertEqual(f.store.notice, "Signed out on this Mac. Sign in again")
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertNil(f.store.serverEndedAccount)
+        XCTAssertNil(f.store.notice)
         let calls = await f.client.refreshCalls
         let remaining = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         XCTAssertEqual(calls, 0, "An expired local grant must be rejected before an upstream request.")
-        XCTAssertNil(remaining)
+        XCTAssertEqual(remaining, f.initial.credentials)
     }
 
     func testReconnectRefreshesPastAccessExpiryWhileGrantRemainsValid() async throws {
@@ -364,7 +641,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         let f = try RefreshFixture(); defer { f.dispose() }
         await f.connect()
         _ = try await scheduledDelay(f.sleeper, at: 0)
-        await f.client.setFailures([.transportUnavailable])
+        await f.client.setFailures([NativeIdentityError.transportUnavailable])
         f.clock.advance(840)
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
@@ -419,7 +696,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         XCTAssertNil(afterCurrentCleanup)
     }
 
-    func testFailedRotatedCredentialWriteRevokesTheUnpublishedGrant() async throws {
+    func testFailedRotatedCredentialWriteRetriesSaveWithoutRefreshingOrRevoking() async throws {
         let f = try RefreshFixture(); defer { f.dispose() }
         await f.connect()
         f.backend.failNextWrite()
@@ -428,11 +705,69 @@ final class NativeSessionRefreshTests: XCTestCase {
         await f.store.waitForCurrentOperation()
         let revoked = await f.client.revoked
         let remaining = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
-        let expectedNewAccess = try NativeAccessToken("fna1_" + String(repeating: "b", count: 43))
-        XCTAssertEqual(revoked.last, expectedNewAccess)
-        XCTAssertEqual(remaining, f.initial.credentials, "Cleanup must not erase a credential pair that the failed write never replaced.")
+        XCTAssertTrue(revoked.isEmpty)
+        XCTAssertEqual(remaining, f.initial.credentials)
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertFalse(f.store.hasError)
+
+        let renewedAccessEnd = f.clock.now().addingTimeInterval(900)
+        f.clock.advance(10)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        let calls = await f.client.refreshCalls
+        let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
+        XCTAssertEqual(calls, 1)
+        XCTAssertNotEqual(saved?.accessToken, f.initial.accessToken)
+        XCTAssertEqual(f.store.connected?.expiresAt, renewedAccessEnd)
+    }
+
+    func testExplicitSignOutDuringSaveRetryRevokesTheRotatedAccess() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        f.backend.failNextWrite()
+        f.clock.advance(840)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        f.store.signOut()
+        await f.store.waitForCurrentOperation()
+        let revoked = await f.client.revoked
+        let saved = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
+        let accounts = try await f.metadata.load()
+        XCTAssertEqual(revoked, [try NativeAccessToken("fna1_" + String(repeating: "b", count: 43))])
+        XCTAssertNil(saved)
         XCTAssertNil(f.store.connected)
-        XCTAssertTrue(f.store.hasError)
+        XCTAssertTrue(accounts.isEmpty)
+    }
+
+    func testDefiniteRefusalInvalidatesHostedGrantEvenIfKeychainRemovalFails() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        await f.connect()
+        XCTAssertNotNil(f.store.hostedSession)
+        f.backend.failNextRemove()
+        await f.client.setFailures([NativeIdentityError.signedOut])
+        f.clock.advance(840)
+        f.store.refreshIfNeeded()
+        await f.store.waitForCurrentOperation()
+        XCTAssertNil(f.store.connected)
+        XCTAssertNil(f.store.hostedSession)
+        XCTAssertEqual(f.store.serverEndedAccount, f.initial.session.key)
+    }
+
+    func testRateLimitedReconnectKeepsSavedAccountAndSchedulesRetry() async throws {
+        let f = try RefreshFixture(); defer { f.dispose() }
+        let account = NativeStoredAccount(session: f.initial.session)
+        try await f.metadata.upsert(account)
+        try await f.vault.saveCredentials(f.initial.credentials, for: f.initial.session.credentialKey)
+        await f.client.setFailures([NativeAuthRateLimitError(serverMessage: nil)])
+        f.clock.advance(960)
+        f.store.reconnect(account)
+        await f.store.waitForCurrentOperation()
+        XCTAssertEqual(f.store.connected, f.initial.session)
+        XCTAssertFalse(f.store.hasError)
+        XCTAssertNil(f.store.notice)
+        guard f.store.connected != nil else { return }
+        let delay = try await scheduledDelay(f.sleeper, at: 0)
+        XCTAssertEqual(delay, 60)
     }
 
     private func scheduledDelay(_ sleeper: RefreshSleeper, at index: Int) async throws -> TimeInterval {
@@ -456,7 +791,7 @@ private final class RefreshFixture {
     let initial: NativeSessionGrant
     let store: NativeConnectionStore
 
-    init(refreshLifetime: TimeInterval = 1800) throws {
+    init(refreshLifetime: TimeInterval = 1800, serverDefaults: UserDefaults? = nil) throws {
         let resolved = try XCTUnwrap(realpath(NSTemporaryDirectory(), nil))
         let parent = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
         free(resolved)
@@ -473,7 +808,13 @@ private final class RefreshFixture {
         client = RefreshClient(initial: initial, clock: clock)
         let capturedClock = self.clock, capturedSleeper = self.sleeper
         store = NativeConnectionStore(client: client, vault: vault, metadata: metadata, browser: RefreshBrowser(client: client),
-            now: { capturedClock.now() }, sleep: { seconds in try await capturedSleeper.sleep(seconds) })
+            serverDefaults: serverDefaults, now: { capturedClock.now() }, renewalNow: { capturedClock.renewalNow() }, sleep: { seconds in try await capturedSleeper.sleep(seconds) })
+    }
+
+    func restartStore(serverDefaults: UserDefaults) -> NativeConnectionStore {
+        NativeConnectionStore(client: client, vault: vault, metadata: metadata, browser: RefreshBrowser(client: client),
+            serverDefaults: serverDefaults, now: { [clock] in clock.now() },
+            renewalNow: { [clock] in clock.renewalNow() }, sleep: { [sleeper] seconds in try await sleeper.sleep(seconds) })
     }
 
     func connect() async {
@@ -489,11 +830,27 @@ private final class RefreshFixture {
     }
 }
 
+private final class RefreshDefaults: UserDefaults, @unchecked Sendable {
+    private var selection: Data?
+    override func data(forKey defaultName: String) -> Data? { selection }
+    override func set(_ value: Any?, forKey defaultName: String) { selection = value as? Data }
+}
+
 private final class RefreshClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+    private var renewalTime = ContinuousClock.now
     func now() -> Date { lock.lock(); defer { lock.unlock() }; return value }
-    func advance(_ seconds: TimeInterval) { lock.lock(); defer { lock.unlock() }; value = value.addingTimeInterval(seconds) }
+    func renewalNow() -> ContinuousClock.Instant { lock.lock(); defer { lock.unlock() }; return renewalTime }
+    func advance(_ seconds: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        value = value.addingTimeInterval(seconds)
+        renewalTime = renewalTime.advanced(by: .seconds(seconds))
+    }
+    func shiftWallTime(_ seconds: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        value = value.addingTimeInterval(seconds)
+    }
 }
 
 private actor RefreshSleeper {
@@ -540,6 +897,8 @@ private final class RefreshMemoryKeychain: NativeKeychainBackend, @unchecked Sen
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var rejectNextWrite = false
+    private var rejectNextRead = false
+    private var rejectNextRemove = false
     var itemCount: Int { lock.lock(); defer { lock.unlock() }; return values.count }
     func failNextWrite() { lock.lock(); defer { lock.unlock() }; rejectNextWrite = true }
     func write(_ data: Data, account: String) throws {
@@ -547,8 +906,18 @@ private final class RefreshMemoryKeychain: NativeKeychainBackend, @unchecked Sen
         if rejectNextWrite { rejectNextWrite = false; throw NativeIdentityError.keychainUnavailable }
         values[account] = data
     }
-    func read(account: String) -> Data? { lock.lock(); defer { lock.unlock() }; return values[account] }
-    func remove(account: String) { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: account) }
+    func failNextRead() { lock.lock(); defer { lock.unlock() }; rejectNextRead = true }
+    func read(account: String) throws -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        if rejectNextRead { rejectNextRead = false; throw NativeIdentityError.keychainUnavailable }
+        return values[account]
+    }
+    func failNextRemove() { lock.lock(); defer { lock.unlock() }; rejectNextRemove = true }
+    func remove(account: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        if rejectNextRemove { rejectNextRemove = false; throw NativeIdentityError.keychainUnavailable }
+        values.removeValue(forKey: account)
+    }
 }
 
 private actor RefreshClient: NativeAuthClient {
@@ -556,15 +925,22 @@ private actor RefreshClient: NativeAuthClient {
     let clock: RefreshClock
     private var attempt: NativeAuthAttempt?
     private(set) var refreshCalls = 0
+    private(set) var lastRefreshInput: NativeRefreshCredential?
     private(set) var sessionCalls = 0
     private(set) var revoked: [NativeAccessToken] = []
-    private var failures: [NativeIdentityError] = []
+    private var failures: [any Error] = []
+    private var httpRefresh: URLSessionNativeAuthClient?
+    private var exchangeGrant: NativeSessionGrant?
+    func setExchangeGrant(_ grant: NativeSessionGrant) { exchangeGrant = grant }
+    func useHTTPRefresh(_ transport: any NativeHTTPTransport) {
+        httpRefresh = URLSessionNativeAuthClient(transport: transport, now: { [clock] in clock.now() })
+    }
     private var refreshEntered: XCTestExpectation?
     private var refreshContinuation: CheckedContinuation<Void, Never>?
     func holdRefresh(_ entered: XCTestExpectation) { refreshEntered = entered }
     func releaseRefresh() { refreshContinuation?.resume(); refreshContinuation = nil; refreshEntered = nil }
     init(initial: NativeSessionGrant, clock: RefreshClock) { self.initial = initial; self.clock = clock }
-    func setFailures(_ failures: [NativeIdentityError]) { self.failures = failures }
+    func setFailures(_ failures: [any Error]) { self.failures = failures }
     func capabilities(issuer: NativeIssuer) -> NativeCapabilityDescriptor {
         NativeCapabilityDescriptor(issuer: issuer, capabilities: NativeCapability.allCases, refreshSupported: true)
     }
@@ -582,10 +958,11 @@ private actor RefreshClient: NativeAuthClient {
             URLQueryItem(name: "issuer", value: attempt.issuer.rawValue), URLQueryItem(name: "code", value: String(repeating: "c", count: 43))]
         return callback.url!
     }
-    func exchange(start: NativeAuthStart, code: String, attempt: NativeAuthAttempt) -> NativeSessionGrant { initial }
+    func exchange(start: NativeAuthStart, code: String, attempt: NativeAuthAttempt) -> NativeSessionGrant { exchangeGrant ?? initial }
     func session(issuer: NativeIssuer, accessToken: NativeAccessToken) -> NativeSession { sessionCalls += 1; return initial.session }
     func refresh(session: NativeSession, credential: NativeRefreshCredential) async throws -> NativeSessionGrant {
         refreshCalls += 1
+        lastRefreshInput = credential
         if let refreshEntered {
             await withCheckedContinuation { continuation in
                 refreshContinuation = continuation
@@ -593,6 +970,7 @@ private actor RefreshClient: NativeAuthClient {
             }
         }
         if !failures.isEmpty { throw failures.removeFirst() }
+        if let httpRefresh { return try await httpRefresh.refresh(session: session, credential: credential) }
         guard session.credentialKey == initial.session.credentialKey, credential.expiresAt > clock.now() else { throw NativeIdentityError.signedOut }
         let renewed = try NativeSession(issuer: session.issuer, sessionId: session.sessionId, account: session.account,
             expiresAt: clock.now().addingTimeInterval(900), capabilities: session.capabilities)
@@ -601,6 +979,51 @@ private actor RefreshClient: NativeAuthClient {
     }
     func cancel(start: NativeAuthStart, attempt: NativeAuthAttempt) {}
     func revoke(issuer: NativeIssuer, accessToken: NativeAccessToken) { revoked.append(accessToken) }
+}
+
+private struct InvalidGrantTransport: NativeHTTPTransport {
+    let body: Data
+
+    init(retryable: Bool) throws {
+        body = try JSONSerialization.data(withJSONObject: [
+            "protocolVersion": 1, "error": ["code": "invalid_grant", "message": "Grant refused", "retryable": retryable]
+        ])
+    }
+
+    func send(_ request: URLRequest, maximumResponseBytes: Int) throws -> NativeHTTPResult {
+        NativeHTTPResult(statusCode: 400, url: request.url!, mimeType: "application/json", data: body)
+    }
+}
+
+private struct SuccessfulRefreshTransport: NativeHTTPTransport {
+    let body: Data
+
+    func send(_ request: URLRequest, maximumResponseBytes: Int) throws -> NativeHTTPResult {
+        NativeHTTPResult(statusCode: 200, url: try XCTUnwrap(request.url), mimeType: "application/json", data: body)
+    }
+}
+
+private actor LostRefreshReplyTransport: NativeHTTPTransport {
+    let refusal: Data
+    let reply: Data
+    private var attempts = 0
+    private var originalRequest: Data?
+
+    init(refusal: Data, reply: Data) {
+        self.refusal = refusal
+        self.reply = reply
+    }
+
+    func send(_ request: URLRequest, maximumResponseBytes: Int) throws -> NativeHTTPResult {
+        attempts += 1
+        if attempts == 1 {
+            originalRequest = request.httpBody
+            throw NativeIdentityError.transportUnavailable
+        }
+        guard let originalRequest, request.httpBody == originalRequest else { throw NativeIdentityError.invalidResponse }
+        return NativeHTTPResult(statusCode: attempts == 2 ? 400 : 200, url: request.url!,
+                                mimeType: "application/json", data: attempts == 2 ? refusal : reply)
+    }
 }
 
 @MainActor

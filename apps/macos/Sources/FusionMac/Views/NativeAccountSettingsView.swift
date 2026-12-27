@@ -35,7 +35,8 @@ struct NativeAccountSettingsView: View {
                     .onSubmit { connection.connect(to: serverAddress.wrappedValue) }
                     .accessibilityHint("Enter the HTTPS address of your Cloud server, not a sign-in URL.")
                 HStack {
-                    Button("Sign in using browser", systemImage: "person.crop.circle.badge.checkmark") {
+                    Button(connection.serverEndedAccount == nil ? "Sign in using browser" : "Sign in again",
+                           systemImage: "person.crop.circle.badge.checkmark") {
                         connection.connect(to: serverAddress.wrappedValue)
                     }
                     .disabled(connection.isBusy || serverAddress.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -179,8 +180,10 @@ struct NativeAccountSettingsView: View {
                         if connection.connected?.key == account.key {
                             Text("Connected").font(.caption).foregroundStyle(Spectrum.success)
                         } else {
-                            Button("Reconnect") { connection.reconnect(account) }
-                                .disabled(connection.isBusy)
+                            if !connection.requiresNewSignIn(for: account) {
+                                Button("Reconnect") { connection.reconnect(account) }
+                                    .disabled(connection.isBusy)
+                            }
                             Button("Remove", role: .destructive) { removal.request(account) }
                                 .disabled(connection.isBusy)
                         }
