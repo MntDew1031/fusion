@@ -116,7 +116,17 @@ final class NativeDeviceLinkSubscriptionWorkspaceTests: XCTestCase {
         let local = NativeModelConnectionStore(preferences: UserDefaultsNativeModelPreferences(defaults: defaults),
                                                vault: PhoneSubscriptionVault())
         await local.load()
-        let models = NativeChatModelSelectionStore(defaults: defaults)
+        let choicesFile = root.appendingPathComponent("Model choices.json")
+        let models = NativeChatModelSelectionStore(defaults: defaults, synchronize: {
+            // Flush into the fixture directory when the test sandbox blocks the preferences daemon.
+            guard let data = defaults.data(forKey: NativeChatModelSelectionStore.chatPreferencesKey) else { return false }
+            do {
+                try data.write(to: choicesFile, options: .atomic)
+                return try Data(contentsOf: choicesFile) == data
+            } catch {
+                return false
+            }
+        })
         models.load(local: local)
         let workspace = WorkspaceStore(makeChatRuntime: { PhoneUnusedLocalRuntime() },
             agentApprovalSettings: NativeAgentApprovalSettings(), chatApprovalPreferences: NativeChatApprovalPreferences(),
