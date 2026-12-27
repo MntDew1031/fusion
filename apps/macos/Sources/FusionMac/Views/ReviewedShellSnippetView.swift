@@ -23,7 +23,7 @@ struct ReviewedShellSnippetView: View {
                 Button("Cancel", action: cancel)
                 Spacer()
                 Button("Run", action: run)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .accessibilityIdentifier(confirmIdentifier)
             }
         }

@@ -111,7 +111,9 @@ final class NativeDeviceServices {
         } else {
             self.chatServiceFactory = { owner in
                 NativeChatLibraryService(ownerID: owner, profile: profile,
-                    storage: NativeChatFolderThreadStorage(rootURL: appRoot, owner: owner))
+                    storage: NativeChatFolderThreadStorage(rootURL: appRoot, owner: owner),
+                    sidebarOrder: NativeSidebarOrderStore(
+                        fileURL: appRoot.appendingPathComponent("sidebar/order.json")))
             }
         }
     }

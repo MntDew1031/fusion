@@ -93,7 +93,7 @@ struct ProjectTreeView: View {
                     }
                     .disabled(tree.isResetting || !tree.expanded.contains(.root))
                     Divider()
-                    Button("Choose Another Folder…", action: onChooseFolder)
+                    Button("Open Another Project…", action: onChooseFolder)
                 } label: {
                     Label("Project options", systemImage: "ellipsis")
                 }

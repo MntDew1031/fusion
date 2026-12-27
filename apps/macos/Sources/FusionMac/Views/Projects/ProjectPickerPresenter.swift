@@ -29,7 +29,7 @@ private struct ProjectConsentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Label("Open local folder", systemImage: "folder.badge.checkmark")
+            Label("Open a Project", systemImage: "folder.badge.checkmark")
                 .font(.title2.weight(.semibold))
             if let url = projects.consentURL {
                 Text(url.lastPathComponent).font(.headline)

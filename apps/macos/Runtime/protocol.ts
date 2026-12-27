@@ -19,7 +19,7 @@ import { validateChatAttachments } from "../../../src/lib/chat-attachments";
 import { NATIVE_TURN_OUTPUT_BUDGET } from "../../../src/mastra/native-turn-output-budget";
 import { nativeFileAssistanceSchema, nativeFileProposalSchema, NATIVE_FILE_TEXT_BYTES, NATIVE_FILE_TOOL_NAME, type NativeFileProposal } from "../../../src/mastra/tools/native-file-proposal-schema";
 import { MEMORY_GALAXY_LIMITS, parseMemoryGalaxyJSON } from "./memory-galaxy";
-import { nativeExtensionsSchema, validateNativeExtensionCall, NATIVE_EXTENSION_MAX_CALLS, NATIVE_EXTENSION_RESULT_BYTES, type NativeExtensions, type NativeExtensionCall, type NativeExtensionResult, type NativeExtensionExecute } from "./native-extensions";
+import { nativeExtensionsSchema, validateNativeExtensionCall, isNativeSkillCall, NATIVE_EXTENSION_MAX_CALLS, NATIVE_EXTENSION_RESULT_BYTES, NATIVE_SKILL_MAX_LOADS, NATIVE_SKILL_RESULT_BYTES, type NativeExtensions, type NativeExtensionCall, type NativeExtensionResult, type NativeExtensionExecute } from "./native-extensions";
 export { nativeFileAssistanceSchema };
 
 export const NATIVE_RUNTIME_PROTOCOL = "fusion.native-runtime" as const;
@@ -244,7 +244,7 @@ const memoryToolResultRequestSchema = nativeMemoryResultSchema.extend({
 const extensionToolResultRequestSchema = z.object({
   type: z.literal("extension-tool-result"), requestId: requestIdSchema,
   callId: nativeWorkspaceIDSchema, grantId: nativeWorkspaceIDSchema,
-  success: z.boolean(), output: z.string().refine(value => Buffer.byteLength(value, "utf8") <= NATIVE_EXTENSION_RESULT_BYTES),
+  success: z.boolean(), output: z.string().refine(value => Buffer.byteLength(value, "utf8") <= NATIVE_SKILL_RESULT_BYTES),
 }).strict();
 
 const toolApprovalRequestSchema = z.object({
@@ -613,6 +613,7 @@ type ActiveRun = {
   memoryCalls: number;
   extensions?: NativeExtensions;
   extensionCalls: number;
+  skillLoads: number;
   pendingExtension?: { call: NativeExtensionCall; resolve: (value: NativeExtensionResult) => void; reject: (reason: Error) => void };
   readContextBytes: number;
   toolResultBytes: number;
@@ -993,10 +994,13 @@ export class NativeRuntimeProtocol {
       if (!parsed.success || !active || active.stoppedBy || active.settling || !pending || !active.extensions
         || parsed.data.requestId !== active.requestId || parsed.data.callId !== pending.call.callId
         || parsed.data.grantId !== pending.call.grantId) return this.#invalid(requestId);
+      const isSkill = isNativeSkillCall(active.extensions, pending.call);
+      if (!isSkill && Buffer.byteLength(parsed.data.output, "utf8") > NATIVE_EXTENSION_RESULT_BYTES) return this.#invalid(requestId);
       active.pendingExtension = undefined;
       this.#renewGenerationIdle(active);
       pending.resolve({ success: parsed.data.success,
-        output: parsed.data.success ? parsed.data.output : "Extension tool unavailable." });
+        // Fusion writes the reason why a skill was not loaded. An extension's own error text stays out.
+        output: parsed.data.success || isSkill ? parsed.data.output : "Extension tool unavailable." });
       return;
     }
     if (record.type === "ping") {
@@ -1075,6 +1079,7 @@ export class NativeRuntimeProtocol {
       memoryCalls: 0,
       extensions: parsed.data.extensions,
       extensionCalls: 0,
+      skillLoads: 0,
       readContextBytes: 0,
       toolResultBytes: 0,
       remainingMs: parsed.data.timeoutMs,
@@ -1373,15 +1378,17 @@ export class NativeRuntimeProtocol {
 
   async #executeExtension(request: GenerateRequest, active: ActiveRun, call: NativeExtensionCall): Promise<NativeExtensionResult> {
     active.providerOutputObserved = true;
+    const isSkill = request.extensions !== undefined && isNativeSkillCall(request.extensions, call);
+    const isOverLimit = () => isSkill ? active.skillLoads >= NATIVE_SKILL_MAX_LOADS : active.extensionCalls >= NATIVE_EXTENSION_MAX_CALLS;
     if (this.#active !== active || active.stoppedBy || active.settling || active.contextSettled || this.#rejected || !request.extensions
       || active.pendingTool || active.pendingBrowser || active.pendingMemory || active.pendingExtension
-      || active.extensionCalls >= NATIVE_EXTENSION_MAX_CALLS) throw new Error("Extension call is not authorized.");
+      || isOverLimit()) throw new Error("Extension call is not authorized.");
     await validateNativeExtensionCall(request.extensions, call);
     if (this.#active !== active || active.stoppedBy || active.settling || active.contextSettled || this.#rejected
       || active.pendingTool || active.pendingBrowser || active.pendingMemory || active.pendingExtension
-      || active.extensionCalls >= NATIVE_EXTENSION_MAX_CALLS) throw new Error("Extension call is not authorized.");
+      || isOverLimit()) throw new Error("Extension call is not authorized.");
     const wireCall = { ...call, callId: randomUUID() };
-    active.extensionCalls += 1;
+    if (isSkill) active.skillLoads += 1; else active.extensionCalls += 1;
     let resolve!: (value: NativeExtensionResult) => void;
     let reject!: (reason: Error) => void;
     const result = new Promise<NativeExtensionResult>((yes, no) => { resolve = yes; reject = no; });

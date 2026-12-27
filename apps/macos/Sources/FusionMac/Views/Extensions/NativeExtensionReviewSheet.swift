@@ -28,7 +28,7 @@ private struct NativeExtensionReviewSheet: ViewModifier {
                         .keyboardShortcut(.cancelAction)
                     Spacer()
                     Button("Allow this call") { approval.resolve(review.id, approved: true) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                 }
             }
             .padding(20).frame(width: 490)

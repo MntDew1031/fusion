@@ -40,6 +40,40 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
         }
     }
 
+    func testPresenceEventsRequireNegotiationAndStrictFields() throws {
+        var decoder = try readyDecoder(supportsPresence: true)
+        _ = try decoder.receive("event: presence")
+        _ = try decoder.receive("data: {\"linkId\":\"\(relayLink)\",\"connected\":false}")
+        XCTAssertEqual(try decoder.receive(""), .presence(linkID: relayLink, connected: false))
+        _ = try decoder.receive("event: frame")
+        _ = try decoder.receive("data: {\"id\":\"\(delivery)\",\"linkId\":\"\(relayLink)\",\"frame\":\"YQ\"}")
+        XCTAssertEqual(try decoder.receive(""), .frame(id: delivery, linkID: relayLink, frame: "YQ"))
+
+        var beforeReady = NativeDeviceLinkSSEDecoder(supportsPresence: true)
+        _ = try beforeReady.receive("event: presence")
+        _ = try beforeReady.receive("data: {\"linkId\":\"\(relayLink)\",\"connected\":true}")
+        XCTAssertThrowsError(try beforeReady.receive(""))
+
+        var plain = try readyDecoder()
+        _ = try plain.receive("event: presence")
+        _ = try plain.receive("data: {\"linkId\":\"\(relayLink)\",\"connected\":true}")
+        XCTAssertThrowsError(try plain.receive(""))
+
+        for (event, data) in [
+            ("presence", "{\"linkId\":\"\(relayLink)\",\"connected\":1}"),
+            ("presence", "{\"linkId\":\"\(relayLink)\",\"connected\":true,\"id\":\"\(delivery)\"}"),
+            ("presence", "{\"linkId\":\"invalid\",\"connected\":true}"),
+            ("future", "{\"linkId\":\"\(relayLink)\",\"id\":\"\(delivery)\"}"),
+        ] {
+            var decoder = try readyDecoder(supportsPresence: true)
+            _ = try decoder.receive("event: " + event)
+            _ = try decoder.receive("data: " + data)
+            XCTAssertThrowsError(try decoder.receive("")) { error in
+                XCTAssertEqual(error as? NativeDeviceLinkRelayError, .invalidResponse)
+            }
+        }
+    }
+
     func testRelayWritesOnlyExpectedRoutingFieldsAndValidatesBinding() async throws {
         let grant = try makeGrant(scope: [.deviceLink])
         let expectedBinding = NativeDeviceLinkRelay(grant: grant, authorize: {}, now: now).binding.accountBinding
@@ -129,14 +163,18 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
 
     @MainActor
     func testHostedDeviceLinkRequiresPositiveNegotiationAndCurrentConsent() async throws {
-        let examples: [([String], Int, Bool)] = [
-            (["chat-run-v1", "models-v1"], 1, false),
-            (["device-link-v2", "future-service-v9"], 1, false),
-            (["device-link-v1", "future-service-v9"], 1, true),
-            (["device-link-v1"], 2, false),
+        let examples: [([String], Int, String?)] = [
+            (["chat-run-v1", "models-v1"], 1, nil),
+            (["device-link-v2", "future-service-v9"], 1, nil),
+            (["device-link-v1", "future-service-v9"], 1, "stream"),
+            (["device-link-v1", "device-link-presence-v1"], 1, "stream-presence"),
+            (["device-link-v1", "device-link-presence-v2"], 1, "stream"),
+            (["device-link-presence-v1"], 1, nil),
+            (["device-link-v1"], 2, nil),
         ]
         let consentCases: [Set<NativeHostedConsentScope>] = [[], [.deviceLink]]
-        for (capabilities, version, advertised) in examples {
+        for (capabilities, version, streamAction) in examples {
+            let advertised = streamAction != nil
             for scopes in consentCases {
                 let grant = try makeGrant(scope: scopes)
                 let payload = try JSONSerialization.data(withJSONObject: [
@@ -157,7 +195,7 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
                 XCTAssertEqual(hosted.advertisesDeviceLink, advertised)
                 let permitted = advertised && scopes.contains(.deviceLink)
                 XCTAssertEqual(hosted.canUseDeviceLinkRelay, permitted)
-                XCTAssertEqual(hosted.deviceLinkRelay() != nil, permitted)
+                XCTAssertEqual(hosted.deviceLinkRelay()?.streamAction, permitted ? streamAction : nil)
                 let requests = await transport.requests
                 let eventCalls = await events.calls
                 XCTAssertEqual(requests.count, 1)
@@ -173,6 +211,50 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
                     XCTAssertNil(hosted.deviceLinkRelay(), "An advertised endpoint still requires unexpired consent")
                 }
             }
+        }
+    }
+
+    func testPresenceIsRequestedOnlyWhenAnnouncedAndARefusalOpensThePlainStreamAtOnce() async throws {
+        let grant = try makeGrant(scope: [.deviceLink])
+        /// Opens the stream twice, as after the minute the server allows, and returns what was asked and received.
+        func open(announced: Bool, presenceStatus: Int) async throws
+            -> (actions: [String], events: [NativeDeviceLinkEvent], rejected: Int, errors: [any Error]) {
+            DeviceLinkStreamServer.reset(presenceStatus: presenceStatus)
+            let seen = DeviceLinkStreamLog()
+            let relay = NativeDeviceLinkRelay(grant: grant, authorize: {}, now: now, supportsPresence: announced,
+                streamConfiguration: {
+                    let configuration = URLSessionConfiguration.ephemeral
+                    configuration.protocolClasses = [DeviceLinkStreamServer.self]
+                    return configuration
+                }, sessionRejected: { await seen.reject() })
+            var errors: [any Error] = []
+            for _ in 1...2 {
+                do { try await relay.receive { await seen.append($0) } } catch { errors.append(error) }
+            }
+            return (DeviceLinkStreamServer.actions, await seen.events, await seen.rejections, errors)
+        }
+
+        let plain = try await open(announced: false, presenceStatus: 400)
+        XCTAssertEqual(plain.actions, ["stream", "stream"], "A server that announces nothing is never asked")
+        XCTAssertEqual(plain.events, [.ready, .ready])
+
+        for status in [400, 404] {
+            let refused = try await open(announced: true, presenceStatus: status)
+            XCTAssertEqual(refused.actions, ["stream-presence", "stream", "stream"], "Asked once, then plain at once")
+            XCTAssertEqual(refused.events, [.ready, .ready])
+            XCTAssertEqual(refused.rejected, 0)
+            XCTAssertTrue(refused.errors.isEmpty, "The link must not notice the refusal: \(refused.errors)")
+        }
+
+        let answered = try await open(announced: true, presenceStatus: 200)
+        XCTAssertEqual(answered.actions, ["stream-presence", "stream-presence"])
+
+        // An ended sign-in or a busy server is not a refusal of presence.
+        for status in [401, 409, 429, 503] {
+            let other = try await open(announced: true, presenceStatus: status)
+            XCTAssertEqual(other.actions, ["stream-presence", "stream-presence"])
+            XCTAssertEqual(other.errors.count, 2)
+            XCTAssertEqual(other.rejected, status == 401 ? 2 : 0)
         }
     }
 
@@ -210,8 +292,8 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
         }
     }
 
-    private func readyDecoder() throws -> NativeDeviceLinkSSEDecoder {
-        var decoder = NativeDeviceLinkSSEDecoder()
+    private func readyDecoder(supportsPresence: Bool = false) throws -> NativeDeviceLinkSSEDecoder {
+        var decoder = NativeDeviceLinkSSEDecoder(supportsPresence: supportsPresence)
         _ = try decoder.receive("event: ready")
         _ = try decoder.receive("data: {}")
         XCTAssertEqual(try decoder.receive(""), .ready)
@@ -265,4 +347,36 @@ private final class DeviceLinkTestSecretRecord: NativeDeviceLinkSecretStorage, @
     func load() throws -> Data? { lock.withLock { record } }
     func save(_ data: Data) throws { lock.withLock { record = data } }
     func delete() throws { lock.withLock { record = nil } }
+}
+
+private actor DeviceLinkStreamLog {
+    private(set) var events: [NativeDeviceLinkEvent] = []
+    private(set) var rejections = 0
+    func append(_ event: NativeDeviceLinkEvent) { events.append(event) }
+    func reject() { rejections += 1 }
+}
+
+/// Answers the stream requests in this process. Nothing reaches a network.
+private final class DeviceLinkStreamServer: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var status = 200
+    nonisolated(unsafe) private static var asked: [String] = []
+    static var actions: [String] { lock.withLock { asked } }
+    static func reset(presenceStatus: Int) { lock.withLock { status = presenceStatus; asked = [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let action = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "action" }?.value ?? ""
+        let status = Self.lock.withLock { Self.asked.append(action); return action == "stream-presence" ? Self.status : 200 }
+        let headers = status == 200 ? ["Content-Type": "text/event-stream", "Cache-Control": "no-store"]
+            : ["Content-Type": "application/json"]
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)
+        else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((status == 200 ? "event: ready\ndata: {}\n\n" : "{}").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

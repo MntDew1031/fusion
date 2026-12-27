@@ -241,7 +241,7 @@ struct FusionMacApp: App {
 
         Window(FusionSettingsView.windowTitle, id: FusionSettingsView.windowID) {
             FusionSettingsView(browserProfileID: deviceServices.profileID?.rawValue.uuidString.lowercased(),
-                modelUsage: deviceServices.chats?.modelUsage, extensions: deviceServices.chats?.extensions)
+                modelUsage: deviceServices.chats?.modelUsage, extensions: deviceServices.chats?.extensions, chats: deviceServices.chats)
                 .environment(settingsRouter)
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
                 .environment(linkedPhones)

@@ -53,14 +53,25 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         case runBusy = "run_busy"
         case modelUnavailable = "model_unavailable"
         case startExpired = "start_expired"
+        /// Only for a start that names a chat. Older devices do not know it.
+        case chatUnavailable = "chat_unavailable"
     }
 
     case listProjects(requestId: String)
     case projects(requestId: String, projects: [Project], supportsModels: Bool = false)
+    /// The answer to a request that asks for the library list. Its features say what this computer offers.
+    case catalogOffer(requestId: String, projects: [Project], features: [String])
+    case catalog(NativeLinkedCatalogMessage)
+    case history(NativeLinkedHistoryMessage)
     case computerName(name: String)
     case listModels(requestId: String)
     case models(requestId: String, models: [Model], defaultModelId: String?)
     case start(runId: String, chatId: String, projectId: String, mode: NativeDeviceLinkMode, prompt: String, modelId: String? = nil)
+    /// A start that continues a chat of this computer from the library list.
+    case startInChat(runId: String, chatId: String, projectId: String, threadId: String, mode: NativeDeviceLinkMode,
+                     prompt: String, modelId: String? = nil)
+    case startProjectless(runId: String, chatId: String, threadId: String, mode: NativeDeviceLinkMode,
+                          prompt: String, modelId: String? = nil)
     case started(runId: String)
     case reply(runId: String, text: String)
     case stop(runId: String)
@@ -77,7 +88,9 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
 
     var originatesFromPhone: Bool {
         switch self {
-        case .listProjects, .listModels, .start, .stop, .decision: true
+        case .listProjects, .listModels, .start, .startInChat, .startProjectless, .stop, .decision: true
+        case .catalog(let message): message.originatesFromDevice
+        case .history(let message): message.originatesFromDevice
         default: false
         }
     }
@@ -112,6 +125,19 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             fields = [string("type", "projects"), try id("requestId", requestId),
                       "\"projects\":[" + entries.joined(separator: ",") + "]"]
             if supportsModels { fields.append("\"features\":[\"models\"]") }
+        case .catalogOffer(let requestId, let projects, let features):
+            try Wire.requireCatalogOffer(requestId, features: features)
+            guard projects.count <= 48 else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            let entries = try projects.map { project in
+                try "{" + id("id", project.id) + "," + text("name", project.name, 96) + "}"
+            }
+            fields = [string("type", "projects"), try id("requestId", requestId),
+                      "\"projects\":[" + entries.joined(separator: ",") + "]",
+                      "\"features\":[" + features.map(Wire.quoted).joined(separator: ",") + "]"]
+        case .catalog(let message):
+            return try message.json()
+        case .history(let message):
+            return try message.json()
         case .computerName(let name):
             guard NativeDeviceLinkNames.normalizedComputerName(name) == name else {
                 throw NativeDeviceLinkWireError.invalidEnvelope
@@ -135,6 +161,17 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         case .start(let runId, let chatId, let projectId, let mode, let prompt, let modelId):
             fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId),
                       try id("projectId", projectId), string("mode", mode.rawValue), try text("prompt", prompt, 16_384)]
+            if let modelId { fields.append(try id("modelId", modelId)) }
+        case .startInChat(let runId, let chatId, let projectId, let threadId, let mode, let prompt, let modelId):
+            try Wire.requireUUID(threadId)
+            fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId),
+                      try id("projectId", projectId), string("threadId", threadId), string("mode", mode.rawValue),
+                      try text("prompt", prompt, 16_384)]
+            if let modelId { fields.append(try id("modelId", modelId)) }
+        case .startProjectless(let runId, let chatId, let threadId, let mode, let prompt, let modelId):
+            try Wire.requireUUID(threadId)
+            fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId),
+                      try id("threadId", threadId), string("mode", mode.rawValue), try text("prompt", prompt, 16_384)]
             if let modelId { fields.append(try id("modelId", modelId)) }
         case .started(let runId):
             fields = [string("type", "started"), try id("runId", runId)]
@@ -176,7 +213,10 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             let requestId = try id("requestId")
             let supportsModels = fields["features"] != nil
             try keys(supportsModels ? ["requestId", "projects", "features"] : ["requestId", "projects"])
-            if supportsModels {
+            let offer = supportsModels && Wire.isExtendedProjectProbe(requestId) ? fields["features"] as? [String] : nil
+            if let offer {
+                try Wire.requireCatalogOffer(requestId, features: offer)
+            } else if supportsModels {
                 guard Wire.isModelDiscoveryRequest(requestId), fields["features"] as? [String] == ["models"] else {
                     throw NativeDeviceLinkWireError.invalidEnvelope
                 }
@@ -188,6 +228,7 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
                 try Wire.requireKeys(row, ["id", "name"])
                 return try Project(id: Wire.id(row["id"]), name: Wire.text(row["name"], limit: 96))
             }
+            if let offer { return .catalogOffer(requestId: requestId, projects: projects, features: offer) }
             return .projects(requestId: requestId, projects: projects, supportsModels: supportsModels)
         case "computerName":
             try keys(["name"])
@@ -214,10 +255,24 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             return body
         case "start":
             let hasModel = fields["modelId"] != nil
-            let base: Set<String> = ["runId", "chatId", "projectId", "mode", "prompt"]
-            try keys(hasModel ? base.union(["modelId"]) : base)
+            let hasThread = fields["threadId"] != nil
+            let hasProject = fields["projectId"] != nil
+            let base: Set<String> = ["runId", "chatId", "mode", "prompt"]
+            guard hasProject || hasThread else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            try keys(base.union(hasModel ? ["modelId"] : []).union(hasThread ? ["threadId"] : [])
+                .union(hasProject ? ["projectId"] : []))
             guard let raw = fields["mode"] as? String, let mode = NativeDeviceLinkMode(rawValue: raw) else {
                 throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            if hasThread {
+                let threadID = try id("threadId")
+                try Wire.requireUUID(threadID)
+                if !hasProject {
+                    return try .startProjectless(runId: id("runId"), chatId: id("chatId"), threadId: threadID, mode: mode,
+                                                 prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
+                }
+                return try .startInChat(runId: id("runId"), chatId: id("chatId"), projectId: id("projectId"), threadId: threadID,
+                                        mode: mode, prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
             }
             return try .start(runId: id("runId"), chatId: id("chatId"), projectId: id("projectId"),
                               mode: mode, prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
@@ -253,7 +308,11 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             }
             return try .error(runId: id("runId"), code: code)
         default:
-            throw NativeDeviceLinkWireError.invalidEnvelope
+            if let message = try NativeLinkedHistoryMessage.parse(type: type, fields: fields) { return .history(message) }
+            guard let message = try NativeLinkedCatalogMessage.parse(type: type, fields: fields) else {
+                throw NativeDeviceLinkWireError.invalidEnvelope
+            }
+            return .catalog(message)
         }
     }
 }
@@ -263,12 +322,38 @@ enum NativeDeviceLinkWire {
     static let maximumModels = 200
     static let maximumModelsBodyBytes = 64_000
 
-    static func isModelDiscoveryRequest(_ id: String) -> Bool {
-        let prefix = "models-v1_"
-        guard id.hasPrefix(prefix) else { return false }
-        let request = String(id.dropFirst(prefix.count))
-        guard let uuid = UUID(uuidString: request), uuid.uuidString.lowercased() == request else { return false }
-        let components = request.split(separator: "-")
+    static func isModelDiscoveryRequest(_ id: String) -> Bool { isRequest(id, prefix: "models-v1_") }
+
+    static let projectlessProbe = "projectless-v1_"
+    static let projectlessFeature = "projectless-reply-v1"
+
+    static func isHistoryRequest(_ id: String) -> Bool {
+        isRequest(id, prefix: NativeLinkedHistoryMessage.discoveryPrefix) || isHistoryOriginRequest(id)
+    }
+
+    static func isHistoryOriginRequest(_ id: String) -> Bool {
+        isRequest(id, prefix: NativeLinkedHistoryMessage.originDiscoveryPrefix)
+    }
+
+    static func isExtendedProjectProbe(_ id: String) -> Bool {
+        isCatalogRequest(id) || isRequest(id, prefix: projectlessProbe) || isHistoryRequest(id)
+    }
+
+    /// A device ignores features that it does not know, so later steps can add some.
+    static func requireCatalogOffer(_ requestID: String, features: [String]) throws {
+        guard isExtendedProjectProbe(requestID),
+              (1...16).contains(features.count), features.contains("models"),
+              Set(features).count == features.count else { throw NativeDeviceLinkWireError.invalidEnvelope }
+        try features.forEach(requireID)
+    }
+
+    static func isRequest(_ id: String, prefix: String) -> Bool {
+        id.hasPrefix(prefix) && isUUIDv4(String(id.dropFirst(prefix.count)))
+    }
+
+    static func isUUIDv4(_ value: String) -> Bool {
+        guard let uuid = UUID(uuidString: value), uuid.uuidString.lowercased() == value else { return false }
+        let components = value.split(separator: "-")
         return components[2].first == "4" && components[3].first.map { "89ab".contains($0) } == true
     }
 

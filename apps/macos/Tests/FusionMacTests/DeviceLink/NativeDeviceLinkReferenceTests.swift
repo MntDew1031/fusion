@@ -177,6 +177,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
 
     func testRetainedDamagedFrameDoesNotBlockAuthenticatedSuccessors() async throws {
         let clock = ReferenceClock()
+        clock.holdReceiveReplay = true
         clock.fixedNow = clock.now
         let relay = try ReferenceRunRelay()
         relay.fixtureClock = clock
@@ -207,12 +208,14 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         clock.fixedNow = try XCTUnwrap(clock.fixedNow) + 600_001
         try relay.sendPhone(.listProjects(requestId: "past-damaged"), linkID: link)
         try relay.sendPhone(.listProjects(requestId: "after-recovery"), linkID: link)
+        try await finishReceiveWait(host, relay, vault, clock, at: 1)
         try await waitUntil("both authenticated successors work") {
             relay.sent[link]?.suffix(2) == [.projects(requestId: "past-damaged", projects: []),
                                            .projects(requestId: "after-recovery", projects: [])]
         }
         XCTAssertEqual(host.phones.first(where: { $0.id == link })?.connectionStatus, .online)
         XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 4)
+        try await waitUntil("the two successors and covered damaged row are acknowledged") { relay.retainedPhoneIDs.isEmpty }
         XCTAssertTrue(relay.retainedPhoneIDs.isEmpty, "Superseded retained delivery still consumes relay capacity")
     }
 
@@ -261,6 +264,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
 
     func testRepeatedDamagedBytesUseOneCounterAndNeverForcePairAgain() async throws {
         let clock = ReferenceClock()
+        clock.holdReceiveReplay = true
         clock.fixedNow = clock.now
         let relay = try ReferenceRunRelay()
         relay.fixtureClock = clock
@@ -284,10 +288,13 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         relay.deliverPhoneFrame(damaged, linkID: link)
         relay.deliverPhoneFrame(damaged, linkID: link)
         try relay.sendPhone(.listProjects(requestId: "good"), linkID: link)
+        try await waitUntil("the three original deliveries have been inspected") { relay.deliveredFrames == 3 }
+        try await finishReceiveWait(host, relay, vault, clock, at: 1)
         try await waitUntil("good frame answered") {
             relay.sent[link]?.contains(.projects(requestId: "good", projects: [])) == true
         }
-        try await waitUntil("three deliveries handled") { relay.deliveredFrames == 3 }
+        XCTAssertEqual(relay.deliveredFrames, 3, "Expiry does not require relay redelivery")
+        try await waitUntil("the successor and both damaged copies are acknowledged") { relay.retainedPhoneIDs.isEmpty }
         XCTAssertTrue(relay.retainedPhoneIDs.isEmpty, "Both copies used the one skipped counter")
         XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, 3)
 
@@ -297,6 +304,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
 
     func testLeftoverOutsideAnyGapStaysQueuedWithoutForcingPairAgain() async throws {
         let clock = ReferenceClock()
+        clock.holdReceiveReplay = true
         clock.fixedNow = clock.now
         let relay = try ReferenceRunRelay()
         relay.fixtureClock = clock
@@ -342,6 +350,7 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
         let damaged = (lost.first == "A" ? "B" : "A") + String(lost.dropFirst())
         let covered = nextRelay.deliverPhoneFrame(damaged, linkID: link)
         try nextRelay.sendPhone(.listProjects(requestId: "after"), linkID: link)
+        try await finishReceiveWait(reopened, nextRelay, vault, clock, at: 2)
         try await waitUntil("later gap recovers") {
             nextRelay.sent[link]?.contains(.projects(requestId: "after", projects: [])) == true
         }
@@ -356,6 +365,19 @@ final class NativeDeviceLinkReferenceTests: XCTestCase {
             reopened.phones.first(where: { $0.id == link })?.connectionStatus == .needsPairing
         }
         XCTAssertEqual(nextRelay.retainedPhoneIDs.count, 4)
+    }
+
+    private func finishReceiveWait(_ host: NativeDeviceLinkHost, _ relay: ReferenceRunRelay,
+                                   _ vault: ReferenceKeyStore, _ clock: ReferenceClock, at counter: UInt64) async throws {
+        let originalIDs = relay.retainedPhoneIDs
+        let link = relay.firstLink
+        try await waitUntil("the newer phone frames are held") { clock.waitingForReceiveReplay }
+        XCTAssertEqual((try persistedLink(vault, linkID: link)["receiveCounter"] as? NSNumber)?.uint64Value, counter)
+        XCTAssertEqual(relay.retainedPhoneIDs, originalIDs)
+        clock.holdReceiveReplay = false
+        try await waitUntil("the resend notice appears after the receive wait") {
+            host.statusMessage == "A phone message may need to be sent again."
+        }
     }
 
     /// Each round is long enough apart to count toward the repair advisory.
@@ -1262,11 +1284,19 @@ private final class ReferenceClock {
     private var generation = 0
     private var waitingCount = 0
     var holdReplyFlushes = false
+    var holdReceiveReplay = false
+    private(set) var waitingForReceiveReplay = false
     var fixedNow: Int64?
     var now: Int64 { fixedNow ?? Int64(Date().timeIntervalSince1970 * 1_000) }
     var waiting: Bool { waitingCount > 0 }
 
     func sleep(_ duration: Duration) async throws {
+        if duration == .seconds(30), holdReceiveReplay {
+            waitingForReceiveReplay = true
+            defer { waitingForReceiveReplay = false }
+            while holdReceiveReplay { try await Task.sleep(for: .milliseconds(15)) }
+            return
+        }
         if duration == .milliseconds(1600) {
             while holdReplyFlushes { try await Task.sleep(for: .milliseconds(15)) }
         }

@@ -54,6 +54,7 @@ struct ChatMessageContentView: View {
     var verifiesPastedCitations = false
     /// Text a synced Raven model wrote. An attached file can steer it, so it follows the stricter rules.
     var isRavenReply = false
+    @Environment(\.skillDraftReviewer) private var skillDraftReviewer
     @Environment(\.memoryCitationOwner) private var memoryCitationOwner
     @State private var verifiedCitation: NativeMemoryCitationReceipt?
     @State private var verifiedCitationSource: String?
@@ -129,7 +130,20 @@ struct ChatMessageContentView: View {
 
     private var content: some View {
         Group {
-            if usesPages {
+            if !isStreaming, !isRavenReply, let reviewer = skillDraftReviewer,
+               let draft = ChatMarkdownParser.skillDraft(in: source) {
+                VStack(alignment: .leading, spacing: 12) {
+                    NativeSkillDraftCard(text: draft.text) { reviewer.draft = .init(skill: $0) }
+                    if !draft.remainder.isEmpty {
+                        if usesPages {
+                            ChatMessagePages(source: draft.remainder)
+                        } else {
+                            finishedView(finishedDocument(draft.remainder))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if usesPages {
                 ChatMessagePages(source: source, followsStream: isStreaming)
             } else if usesStreamingMarkup {
                 let stableSource = parsedSource.flatMap {
@@ -236,7 +250,8 @@ struct ChatMessageContentView: View {
         }
     }
 
-    private func finishedDocument() -> ChatMarkdownDocument {
+    private func finishedDocument(_ remainder: String? = nil) -> ChatMarkdownDocument {
+        let source = remainder ?? source
         if isRavenReply { return ChatMarkdownParser.parse(source, links: .ravenReply) }
         let parsed = ChatMarkdownParser.parse(source, allowProjectFileLinks: onOpenProjectFile != nil)
         return (showMemoryCitations || verifiesPastedCitations) && source.contains("[Memory: ")

@@ -386,6 +386,39 @@ final class NativeConnectionStoreTests: XCTestCase {
         XCTAssertFalse(hosted.isRunning)
     }
 
+    func testSignOutRemovesOnlyTheActiveRavenIdentityFromDisk() async throws {
+        let login = try ConnectionFixture()
+        let folder = try RavenIdentityFixture.directory()
+        let metadata = NativeAccountMetadataStore(rootURL: folder.root)
+        // The wire reports expiry at millisecond precision. Use a stable wire timestamp
+        // when exercising metadata readback against a real file.
+        let expiresAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 600)
+        let original = login.grant.session
+        let session = try NativeSession(issuer: original.issuer, sessionId: original.sessionId, account: original.account,
+                                        expiresAt: expiresAt, capabilities: original.capabilities)
+        await login.client.setGrant(.init(session: session, accessToken: login.grant.accessToken))
+        let store = NativeConnectionStore(client: login.client, handshakeClient: ScopedFeaturesHandshake(),
+            vault: login.vault, metadata: metadata, browser: login.browser, installationID: TestInstallationID(value: nil))
+        store.connect(to: login.issuer.rawValue)
+        await store.waitForCurrentOperation()
+        let scope = try XCTUnwrap(store.connected?.credentialKey, store.notice ?? "The synthetic sign-in should complete")
+        let other = try RavenIdentityFixture.grant(owner: "other").session.credentialKey
+        let png = try RavenIdentityFixture.png()
+        let entry = NativeRavenIdentityCacheEntry(identity: RavenIdentityFixture.profile(name: "Juniper", png: png), picture: png)
+        try await metadata.saveRavenIdentity(entry, for: scope, lease: .init())
+        try await metadata.saveRavenIdentity(entry, for: other, lease: .init())
+        store.ravenIdentity.bind(scope: scope, grantID: nil, support: nil, client: nil)
+        try await RavenIdentityFixture.wait { store.ravenIdentity.presentation(for: scope).picture != nil }
+        store.signOut()
+        await store.waitForCurrentOperation()
+        XCTAssertNil(store.connected)
+        XCTAssertEqual(store.ravenIdentity.presentation(for: scope).name, "Raven")
+        let removed = try await metadata.readRavenIdentity(for: scope)
+        let retained = try await metadata.readRavenIdentity(for: other)
+        XCTAssertNil(removed)
+        XCTAssertEqual(retained?.picture, png)
+    }
+
     func testSharingRequiresExplicitConsentAndDoesNotReplaceSavedAccountOrVaultGrant() async throws {
         let fixture = try ConnectionFixture()
         fixture.store.connect(to: fixture.issuer.rawValue)
@@ -709,7 +742,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         await fixture.client.failCancellation()
         fixture.store.connect(to: fixture.issuer.rawValue)
         await fixture.store.waitForCurrentOperation()
-        XCTAssertEqual(fixture.store.notice, "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until its WorkOS session ends. Diagnostic: [transactionCancel status unavailable].")
+        XCTAssertEqual(fixture.store.notice, "Connection failed. Credential cleanup could not be confirmed; do not use this saved session. Remote access may remain until that sign-in ends on the server. Diagnostic: [transactionCancel status unavailable].")
         let writes = await fixture.vault.saveCount
         XCTAssertEqual(writes, 0)
     }
@@ -732,7 +765,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         fixture.store.connect(to: fixture.issuer.rawValue)
         await fixture.store.waitForCurrentOperation()
         XCTAssertEqual(fixture.store.notice,
-            "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [transactionCancel HTTP 429].")
+            "Sign-in cancelled locally. Remote cancellation could not be confirmed; remote access may remain until that sign-in ends on the server. Diagnostic: [transactionCancel HTTP 429].")
         XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .transactionCancel, status: .http(429))])
         XCTAssertNil(fixture.store.connected)
         XCTAssertTrue(fixture.store.accounts.isEmpty)
@@ -746,7 +779,7 @@ final class NativeConnectionStoreTests: XCTestCase {
         fixture.store.signOut()
         await fixture.store.waitForCurrentOperation()
         XCTAssertEqual(fixture.store.notice,
-            "Signed out locally. Remote revocation was not confirmed; remote access may remain until its WorkOS session ends. Diagnostic: [sessionRevoke HTTP 503].")
+            "Signed out locally. Remote revocation was not confirmed; remote access may remain until that sign-in ends on the server. Diagnostic: [sessionRevoke HTTP 503].")
         XCTAssertEqual(fixture.store.diagnostics, [.init(stage: .sessionRevoke, status: .http(503))])
         XCTAssertNil(fixture.store.connected)
         let credential = try await fixture.vault.load(for: fixture.grant.session.credentialKey)

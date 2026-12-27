@@ -257,7 +257,7 @@ enum NativeRavenAttachmentPreparation {
         throw NativeRavenAttachmentProblem.pictureTooLarge
     }
 
-    private static func redrawn(_ image: CGImage, longest: Int?, keepsAlpha: Bool) -> CGImage? {
+    static func redrawn(_ image: CGImage, longest: Int?, keepsAlpha: Bool) -> CGImage? {
         let scale = longest.map { min(1, Double($0) / Double(max(image.width, image.height))) } ?? 1
         let width = max(1, Int(Double(image.width) * scale)), height = max(1, Int(Double(image.height) * scale))
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -273,7 +273,7 @@ enum NativeRavenAttachmentPreparation {
         return context.makeImage()
     }
 
-    private static func encode(_ image: CGImage, as type: UTType, quality: Double?) -> Data? {
+    static func encode(_ image: CGImage, as type: UTType, quality: Double?) -> Data? {
         let data = NSMutableData()
         guard let output = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(output, image, quality.map { [kCGImageDestinationLossyCompressionQuality: $0] as CFDictionary })

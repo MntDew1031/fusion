@@ -9,7 +9,7 @@ struct NativeDiagnosticsSettingsView: View {
 
     var body: some View {
         Form {
-            Section("CLI compatibility") {
+            NativeSettingSection("CLI compatibility", .cliDiagnostics) {
                 if cliRecords.isEmpty {
                     Text("No CLI compatibility diagnostics in this app session.")
                         .foregroundStyle(.secondary)
@@ -24,7 +24,7 @@ struct NativeDiagnosticsSettingsView: View {
                     }
                 }
             }
-            Section("Claude workspace rejections") {
+            NativeSettingSection("Claude workspace rejections", .workspaceRejections) {
                 if records.isEmpty {
                     Text("No rejected Claude workspace frames in this app session.")
                         .foregroundStyle(.secondary)
@@ -43,7 +43,7 @@ struct NativeDiagnosticsSettingsView: View {
                     }
                 }
             }
-            Section("Invalid model tool calls") {
+            NativeSettingSection("Invalid model tool calls", .invalidToolCalls) {
                 if invalidToolCalls.isEmpty {
                     Text("No invalid model tool calls in this app session.")
                         .foregroundStyle(.secondary)

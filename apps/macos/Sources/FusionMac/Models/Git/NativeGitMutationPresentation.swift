@@ -221,7 +221,7 @@ struct NativeGitMutationPresentation: Equatable, Sendable {
                     "doc.badge.exclamationmark", .warning)
         case .accessRevoked, .leaseNotOwned:
             return ("Project access changed",
-                    "Open the project folder again before staging or unstaging files.",
+                    "Open the Project again before staging or unstaging files.",
                     "folder.badge.questionmark", .failure)
         case .unsupportedRepository:
             return ("Repository update is not supported",

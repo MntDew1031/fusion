@@ -204,6 +204,10 @@ final class WorkspaceTerminalStore {
         return renderer.state != .exited
     }
 
+    func hasActiveSession(projectKey: String) -> Bool {
+        terminalsForUpdate(capture()).contains { $0.initialProject?.project?.key == projectKey }
+    }
+
     func terminalsForUpdate(_ receipt: Receipt) -> [WorkspaceTerminalRegistry.Binding] {
         guard matches(receipt) else { return [] }
         return receipt.registry?.bindings.filter {

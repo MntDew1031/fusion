@@ -219,7 +219,7 @@ struct LocalProjectEditorContent: View {
         if let pane = workspace.projects?.editors.pane(paneID: paneID) {
             NativeEditorPaneView(workspace: workspace, pane: pane)
         } else {
-            ContentUnavailableView("Open a project", systemImage: "folder", description: Text("Choose a folder to start coding."))
+            ContentUnavailableView("Open a Project", systemImage: "folder", description: Text("Choose a folder to start coding."))
         }
     }
 }
@@ -319,11 +319,11 @@ struct ProjectBrowsingPaneView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Label("Project files", systemImage: "folder")
                     .font(.system(size: 13, weight: .medium))
-                Text("Choose a folder to browse its files. Project access stays under your control.")
+                Text("Open a Project to browse its files. You choose the folder it works in, and access stays under your control.")
                     .font(.system(size: 12))
                     .foregroundStyle(Spectrum.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Choose Folder…") { workspace.openProject() }
+                Button("Open a Project") { workspace.openProject() }
                     .disabled(workspace.projects?.canChooseFolder != true || workspace.hasPendingConfirmation)
                     .frame(minHeight: 32)
             }
@@ -354,9 +354,9 @@ enum LocalProjectPanePresentation: Equatable {
 
     static func notice(for phase: ProjectWindowStore.Phase) -> String? {
         switch phase {
-        case .opening: "Opening folder…"
+        case .opening: "Opening Project…"
         case .acknowledging: "Preparing read-only folder access…"
-        case .closing: "Cancelling folder opening…"
+        case .closing: "Cancelling…"
         case .forgetting: "Updating saved access…"
         case .recoveringProfile: "Closing local folders for profile recovery…"
         case .profileRecoveryFailed: "Local folders are paused. Use Retry Reload above to continue."

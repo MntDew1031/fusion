@@ -276,7 +276,7 @@ struct NativeMemoryGalaxyView: View {
                 ContentUnavailableView(store.vaultName == nil ? "No vault chosen" : "Vault access released",
                     systemImage: "folder.badge.questionmark",
                     description: Text("Choose a local folder to browse Markdown notes in Galaxy and edit supported notes in Vault."))
-                Button("Choose vault…", action: chooseVault).buttonStyle(.borderedProminent)
+                Button("Choose vault…", action: chooseVault).buttonStyle(.fusionProminent)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         case .loading:
             VStack(spacing: 12) {
@@ -290,7 +290,7 @@ struct NativeMemoryGalaxyView: View {
             VStack(spacing: 12) {
                 ContentUnavailableView("Galaxy unavailable", systemImage: "exclamationmark.triangle",
                     description: Text(error.message))
-                Button("Choose vault…", action: chooseVault).buttonStyle(.borderedProminent)
+                Button("Choose vault…", action: chooseVault).buttonStyle(.fusionProminent)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

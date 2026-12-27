@@ -90,7 +90,7 @@ struct NativeAgentMutationReviewView: View {
                     .disabled(isSavingDecision)
                     .help("Decline this change and let the agent respond")
                 Button("Apply change") { decide(true) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(isSavingDecision)
                     .accessibilityIdentifier("agentReview.applyChange")

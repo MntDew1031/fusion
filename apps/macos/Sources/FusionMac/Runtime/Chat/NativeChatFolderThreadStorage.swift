@@ -208,6 +208,23 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         return (try Self.project(head, page.records), page.nextBefore)
     }
 
+    func linkedHistoryPage(threadID: UUID, revision: UInt64, before: Int64?) async throws
+        -> (NativeChatThreadRecord, Int64?, [UUID: NativeLinkedPhoneOrigin]) {
+        guard let head = metadata[threadID], head.revision == revision else { throw NativeChatLibraryError.staleThread }
+        let result = try await store.linkedHistoryPage(threadID: threadID, revision: revision, before: before)
+        guard metadata[threadID]?.revision == revision else { throw NativeChatLibraryError.staleThread }
+        var origins: [UUID: NativeLinkedPhoneOrigin] = [:]
+        for transaction in result.records {
+            if let origin = transaction.linkedPhoneOrigin, let id = transaction.runReceipt?.messageID {
+                guard origins.updateValue(origin, forKey: id) == nil else { throw NativeChatLibraryError.corrupt }
+            }
+        }
+        return (try Self.project(head, result.records), result.nextBefore, origins)
+    }
+
+    /// The saved heads as last read. They hold no message text.
+    func heads() -> [NativeChatFolderMetadata] { Array(metadata.values) }
+
     func messageCounts() -> [UUID: Int] { metadata.mapValues(\.messageCount) }
 
     func listFlags() -> (pinned: Set<UUID>, archived: Set<UUID>) {
@@ -463,6 +480,7 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
                    draft: NativeChatRunMutationDraft, fence: NativeWorkspacePublicationFence?) async throws
         -> NativeChatStorageMutationResult {
         guard owner == self.owner else { throw NativeChatLibraryError.wrongOwner }
+        try draft.linkedPhoneOrigin?.validate(ownerID: owner, threadID: draft.threadID)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         var request = try draft.canonicalData()
         request.append(try encoder.encode(mutationID))
@@ -501,7 +519,7 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             }
         }
         let archivedPrompt: NativeChatMessageRecord?
-        if case .ordinary(.beginExecution(_, _, let message, _, _, _, _)) = draft,
+        if case .ordinary(.beginExecution(_, _, let message, _, _, _, _), _) = draft,
            let sourceID = message.previousAttemptMessageID,
            !original.messages.contains(where: { $0.id == sourceID }) {
             archivedPrompt = try await archivedRetryPrompt(threadID: draft.threadID, revision: revision, promptID: sourceID)
@@ -540,7 +558,7 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             runReceipt: receipt, runRequestDigest: requestDigest, toolHistoryVersion: next.toolHistory?.formatVersion,
             syncAttachmentsByMessageID: draft.messageID.flatMap { id in
                 (draft.kind == .beginExecution ? draft.syncAttachments : nil).map { [id: $0] }
-            })
+            }, linkedPhoneOrigin: draft.linkedPhoneOrigin)
         let saved = try await store.append(threadID: draft.threadID, transaction: transaction,
             expectedRevision: revision, publicationFence: fence)
         do {
@@ -567,7 +585,9 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             NativeChatFolderTransaction(id: message.id, messages: [message],
                 updatedAtMilliseconds: thread.updatedAtMilliseconds)
         }
-        let saved = try await store.create(metadata: NativeChatFolderMetadata(ownerID: owner, thread: thread),
+        var head = NativeChatFolderMetadata(ownerID: owner, thread: thread)
+        head.madeElsewhere = false
+        let saved = try await store.create(metadata: head,
             initialRecords: records, operationID: id)
         try accept(saved)
     }

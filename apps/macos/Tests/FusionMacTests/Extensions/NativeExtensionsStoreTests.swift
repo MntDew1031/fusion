@@ -64,9 +64,9 @@ final class NativeExtensionsStoreTests: XCTestCase {
                                   .init(name: "missing", description: "Unavailable", available: false)]
             $0.allowedToolNames = ["allowed", "missing"]
         }
-        let skill = NativeExtensionSkill(name: "fixture-skill", description: "Test scope", instructions: "Fixture guidance.",
-            enabledProjectKeys: [project.key])
-        try await store.save(skill)
+        let skill = NativeSkill(name: "fixture-skill", description: "Test scope", instructions: "Fixture guidance.",
+            use: .always, projectKeys: [project.key])
+        try await store.save(skill, replacing: nil)
         let binding = try XCTUnwrap(store.binding(project: project, provider: .custom, allowsTools: true, isCurrent: { true }))
         XCTAssertEqual(binding.configuration.tools.map(\.toolName), ["allowed"])
         XCTAssertEqual(binding.configuration.skills.map(\.name), [skill.name])
@@ -88,15 +88,15 @@ final class NativeExtensionsStoreTests: XCTestCase {
         let root = try ProjectDirectoryFixture()
         let store = NativeExtensionsStore(root: root.root, owner: LocalProfileID(), credentials: ExtensionTestCredentials())
         await store.load()
-        let skill = NativeExtensionSkill(name: "fixture", description: "Description", instructions: "Instructions")
-        try await store.save(skill)
+        let skill = NativeSkill(name: "fixture", description: "Description", instructions: "Instructions")
+        try await store.save(skill, replacing: nil)
         var stale = skill
         stale.description = "Stale description"
-        do { try await store.delete(.skill(stale)); XCTFail("Stale delete accepted") }
-        catch NativeExtensionsError.changed {}
-        XCTAssertEqual(store.catalog.skills, [skill])
-        try await store.delete(.skill(skill))
-        XCTAssertTrue(store.catalog.skills.isEmpty)
+        do { try await store.delete(stale); XCTFail("Stale delete accepted") }
+        catch NativeExtensionsError.skillsChanged {}
+        XCTAssertEqual(store.skills, [skill])
+        try await store.delete(skill)
+        XCTAssertTrue(store.skills.isEmpty)
     }
 }
 

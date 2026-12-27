@@ -303,22 +303,40 @@ public struct NativeChatPortableConversation: Codable, Equatable, Sendable {
     }
 
     public static func sanitize(_ value: String) -> String {
+        redactSensitiveText(value, includesPersonalIdentifiers: true)
+    }
+
+    /// Paired devices receive visible conversation text with credential material
+    /// and private citation locators removed. Ordinary emails and code stay intact.
+    public static func sanitizeLinkedHistoryText(_ value: String) -> String {
+        redactSensitiveText(value, includesPersonalIdentifiers: false)
+    }
+
+    private static func redactSensitiveText(_ value: String, includesPersonalIdentifiers: Bool) -> String {
         var text = value
         // The hosted sanitizer uses ECMAScript word boundaries and whitespace.
         let word = #"[A-Za-z0-9_]"#
         let boundary = #"(?-i:(?:(?<!\#(word))(?=\#(word))|(?<=\#(word))(?!\#(word))))"#
         let spaces = #"\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"#
-        let patterns: [(String, String)] = [
-            (#"(?is)-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"#, "[private key omitted]"),
+        let personalFields = includesPersonalIdentifiers ? #"|account(?:[_-]?(?:id|email))?|user[_-]?email"# : ""
+        let additionalCredentialFields = includesPersonalIdentifiers ? ""
+            : #"|(?:api|auth|id|session)[_-]?token|(?:private|signing)[_-]?key"#
+        let unterminatedPEM = includesPersonalIdentifiers ? "" : #"|\z"#
+        var patterns: [(String, String)] = [
+            (#"(?is)-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END (?:RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----\#(unterminatedPEM))"#, "[private key omitted]"),
             (#"(?i)\[(?:File|Symbol|Terminal|Web|Artifact):[\#(spaces)]*cite_[A-Za-z0-9_-]{16,48}/(?:file|terminal|web|artifact)_[A-Za-z0-9_-]{8,48}\|[^\]\r\n]{1,280}\]"#, "[private citation omitted]"),
             (#"(?i)\#(boundary)cite_[A-Za-z0-9_-]{16,48}/(?:file|terminal|web|artifact)_[A-Za-z0-9_-]{8,48}\#(boundary)"#, "[private citation omitted]"),
             (#"(?i)\#(boundary)Bearer[\#(spaces)]+[A-Za-z0-9._~+/=-]{8,}"#, "Bearer [redacted]"),
             (#"(?i)\#(boundary)Basic[\#(spaces)]+[A-Za-z0-9+/]+={0,2}"#, "Basic [redacted]"),
             (#"(?i)\#(boundary)([a-z][a-z0-9+.-]{1,20}://)[^\#(spaces)/@:]+:[^\#(spaces)/@]+@"#, "$1[credentials-redacted]@"),
-            (#"(?i)\#(boundary)(api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|authorization|account(?:[_-]?(?:id|email))?|user[_-]?email)\#(boundary)["']?[\#(spaces)]*[:=][\#(spaces)]*(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^\#(spaces),;"']+)"#, "$1=[redacted]"),
+            (#"(?i)\#(boundary)(api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|authorization\#(personalFields)\#(additionalCredentialFields))\#(boundary)["']?[\#(spaces)]*[:=][\#(spaces)]*(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^\#(spaces),;"']+)"#, "$1=[redacted]"),
             (#"\#(boundary)(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16})\#(boundary)"#, "[credential omitted]"),
-            (#"(?i)\#(boundary)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\#(boundary)"#, "[email omitted]"),
         ]
+        if includesPersonalIdentifiers {
+            patterns.append((#"(?i)\#(boundary)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\#(boundary)"#, "[email omitted]"))
+        } else {
+            patterns.append((#"\#(boundary)(?:github_pat_[A-Za-z0-9_]{22,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\#(boundary)"#, "[credential omitted]"))
+        }
         for (pattern, replacement) in patterns {
             text = text.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
         }

@@ -203,6 +203,28 @@ final class ChatMessagePresentationTests: XCTestCase {
         XCTAssertEqual(content, "let token = \"**not emphasis**\"\nprint(token)")
     }
 
+    func testALongerFenceHoldsShorterOnes() throws {
+        let inner = "# Release notes\n\n```sh\ngit log\n```\n\nThen [link][1] stays."
+        for ticks in ["````", "``````"] {
+            let source = "Here is the draft:\n\n\(ticks)markdown\n\(inner)\n\(ticks)\n\nAfter"
+            let document = ChatMarkdownParser.parse(source)
+            XCTAssertEqual(document.blocks.count, 3)
+            guard case .code(let language, let content) = document.blocks[1] else { return XCTFail("Expected one code block") }
+            XCTAssertEqual(language, "markdown")
+            XCTAssertEqual(content, inner)
+
+            // While it arrives, nothing inside the block is treated as finished.
+            let arriving = String(source.prefix(upTo: try XCTUnwrap(source.range(of: "\n\nThen")).upperBound)) + "\n"
+            XCTAssertEqual(ChatMarkdownParser.stableStreamingPrefix(arriving), "Here is the draft:\n\n")
+            guard case .code(_, let raw) = ChatMarkdownParser.provisionalStreamingTail(arriving) else { return XCTFail("Expected open code") }
+            XCTAssertTrue(raw.hasPrefix(ticks))
+            XCTAssertTrue(ChatMarkdownParser.settledStreamingTail(arriving).hasSuffix("\n" + ticks))
+        }
+        // A closing fence may be longer than its opening, never shorter.
+        XCTAssertEqual(ChatMarkdownParser.parse("```\na\n````\nb").blocks.count, 2)
+        XCTAssertEqual(ChatMarkdownParser.parse("````\na\n```").visibleText, "````\na\n```")
+    }
+
     func testUnterminatedFenceAndMalformedInlineRemainVisible() throws {
         let unterminated = "Before\n```swift\nlet value = **raw"
         let document = ChatMarkdownParser.parse(unterminated)

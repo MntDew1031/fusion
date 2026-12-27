@@ -1064,6 +1064,46 @@ final class ProjectWindowStore {
         }
     }
 
+    /// Closes the open Project in this window. Its folder and saved access stay.
+    func closeSelection() async {
+        guard selection != nil, canChooseFolder, let operation = beginOperation() else { return }
+        defer { endOperation(operation.id) }
+        filePreview?.closePreview()
+        editors.detachSources()
+        phase = .forgetting
+        defer { if isCurrent(operation.epoch) { phase = .idle } }
+        try? await access.closeWindow(windowID)
+        guard isCurrent(operation.epoch) else { return }
+        selection = nil
+        for tree in Array(trees.values) {
+            guard isCurrent(operation.epoch) else { return }
+            await tree.setContext(nil, leaseProvider: nil)
+        }
+    }
+
+    func hasSavedAccess(to project: NativeChatProjectReference) async -> Bool {
+        ((try? await access.rememberedGrants(for: project)) ?? []).isEmpty == false
+    }
+
+    /// Forgets every saved approval for one Project's folder.
+    func forgetAccess(to project: NativeChatProjectReference) async {
+        let failure = "“\(project.displayName)” was removed, but its saved folder access could not be forgotten. Its files have not been changed."
+        guard canChooseFolder, let operation = beginOperation() else { errorMessage = failure; return }
+        defer { endOperation(operation.id) }
+        phase = .forgetting
+        defer { if isCurrent(operation.epoch) { phase = .idle } }
+        do {
+            // One call forgets a whole family of approvals, so ask again after each.
+            while let record = try await access.rememberedGrants(for: project).first { try await access.forget(record) }
+        } catch {
+            if isCurrent(operation.epoch) {
+                noteProfileConflict(error)
+                errorMessage = failure
+            }
+        }
+        await loadRecents()
+    }
+
     private func sameSavedProjectAuthority(_ lhs: ProjectGrantRecord,
                                            _ rhs: ProjectGrantRecord) -> Bool {
         lhs.ownerID == rhs.ownerID && lhs.mode == rhs.mode &&
@@ -1383,12 +1423,12 @@ final class ProjectWindowStore {
     }
 
     private static func message(_ error: Error) -> String {
-        if error is CancellationError || error as? ProjectError == .cancelled { return "Opening the folder was cancelled." }
+        if error is CancellationError || error as? ProjectError == .cancelled { return "Opening the Project was cancelled." }
         if let error = error as? ProjectError { return error.localizedDescription }
         if error as? ProjectAccessError == .cleanupFailed {
             return "A saved folder may still be remembered. Review saved projects and use Forget Access."
         }
-        return "The folder could not be opened. Your previous project is still selected. No project files were changed."
+        return "The Project could not be opened. Your previous Project is still selected. No project files were changed."
     }
 
     private static func restorationMessage(

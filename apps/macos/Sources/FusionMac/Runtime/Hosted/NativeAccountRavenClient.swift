@@ -193,19 +193,25 @@ extension NativeAccountRavenServing {
 
 /// One grant and one issuer for its entire lifetime. Configuration injection permits
 /// URLProtocol fixtures using HTTPS URLs; it never relaxes the production origin policy.
-struct NativeAccountRavenClient: NativeAccountRavenServing {
+struct NativeAccountRavenClient: NativeAccountRavenServing, NativeAccountRavenIdentityServing {
     private let grant: NativeSessionGrant
     private let transport: any NativeHTTPTransport
     private let configuration: URLSessionConfiguration
     private let transferConfiguration: URLSessionConfiguration
     private let publication: NativeMemoryVault.ImportPublication
     let supportsPrivacy: Bool
+    let supportsIdentity: Bool
+    private let onIdentityVersion: @Sendable (String) -> Void
+    private let onIdentityAuthorizationDenied: @Sendable () -> Void
 
     init(grant: NativeSessionGrant,
          transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
          streamConfiguration: URLSessionConfiguration = .ephemeral,
          publication: NativeMemoryVault.ImportPublication? = nil,
          supportsPrivacy: Bool = false,
+         supportsIdentity: Bool = false,
+         onIdentityVersion: @escaping @Sendable (String) -> Void = { _ in },
+         onIdentityAuthorizationDenied: @escaping @Sendable () -> Void = {},
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.grant = grant
         self.transport = transport
@@ -215,6 +221,9 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
             requestTimeout: NativeRavenFileTransfer.idleTimeout, resourceTimeout: NativeRavenFileTransfer.totalTimeout)
         self.publication = publication ?? .init(lease: .init(), deadline: grant.session.expiresAt, now: now)
         self.supportsPrivacy = supportsPrivacy
+        self.supportsIdentity = supportsIdentity
+        self.onIdentityVersion = onIdentityVersion
+        self.onIdentityAuthorizationDenied = onIdentityAuthorizationDenied
     }
 
     func privacy() async throws -> NativeAccountRavenPrivacyReview {
@@ -579,7 +588,79 @@ struct NativeAccountRavenClient: NativeAccountRavenServing {
             guard result.url == request.url else { throw NativeAccountRavenError.invalidResponse }
             try Self.status(result.statusCode, data: result.data, retryAfter: result.retryAfter)
             guard result.mimeType == "application/json" else { throw NativeAccountRavenError.invalidResponse }
+            if supportsIdentity, ["agents", "privacy", "thread"].contains(String(path.prefix { $0 != "?" })),
+               let version = result.ravenIdentityVersion, NativeAccountRavenIdentity.validVersion(version) {
+                onIdentityVersion(version)
+            }
             return result.data
+        }
+    }
+
+    func identity() async throws -> NativeAccountRavenIdentity {
+        try await receiveIdentity(request(path: "identity"))
+    }
+
+    func changeIdentity(_ change: NativeRavenIdentityChange, version: String) async throws -> NativeAccountRavenIdentity {
+        guard NativeAccountRavenIdentity.validVersion(version) else { throw NativeAccountRavenError.invalidResponse }
+        return try await receiveIdentity(request(path: "identity", body: change.body(version: version)))
+    }
+
+    func identityPicture(_ picture: NativeAccountRavenIdentity.Picture) async throws -> Data {
+        guard picture.id.utf8.count == 36, UUID(uuidString: picture.id) != nil,
+              (1...NativeAccountRavenIdentity.maximumPictureBytes).contains(picture.size) else {
+            throw NativeAccountRavenError.invalidResponse
+        }
+        var request = try request(path: "identity-picture?id=" + picture.id)
+        request.setValue("image/png", forHTTPHeaderField: "Accept")
+        let result = try await identityResponse(request, limit: NativeAccountRavenIdentity.maximumPictureBytes)
+        guard result.mimeType == "image/png", result.data.count == picture.size else { throw NativeAccountRavenError.invalidResponse }
+        return result.data
+    }
+
+    func uploadIdentityPicture(_ png: Data, version: String) async throws -> NativeAccountRavenIdentity {
+        guard !png.isEmpty, png.count <= NativeAccountRavenIdentity.maximumUploadBytes,
+              NativeAccountRavenIdentity.validVersion(version) else { throw NativeAccountRavenError.invalidResponse }
+        var request = try request(path: "identity-picture")
+        request.httpMethod = "POST"
+        request.httpBody = png
+        request.setValue("image/png", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(png.count), forHTTPHeaderField: "Content-Length")
+        request.setValue(version, forHTTPHeaderField: NativeAccountRavenIdentity.expectedVersionHeader)
+        return try await receiveIdentity(request)
+    }
+
+    private func receiveIdentity(_ request: URLRequest) async throws -> NativeAccountRavenIdentity {
+        let result = try await identityResponse(request, limit: 8_192)
+        guard result.mimeType == "application/json" else { throw NativeAccountRavenError.invalidResponse }
+        let identity = try Self.decode(NativeAccountRavenIdentity.self, result.data)
+        guard identity.isValid else { throw NativeAccountRavenError.invalidResponse }
+        return identity
+    }
+
+    private func identityResponse(_ request: URLRequest, limit: Int) async throws -> NativeHTTPResult {
+        guard supportsIdentity else { throw NativeRavenIdentityError.unavailable }
+        try publication.active {}
+        let result = try await transport.send(request, maximumResponseBytes: limit)
+        return try publication.active {
+            guard result.url == request.url, result.data.count <= limit else { throw NativeAccountRavenError.invalidResponse }
+            if result.statusCode == 200 { return result }
+            if result.statusCode == 401 || result.statusCode == 403 { onIdentityAuthorizationDenied() }
+            let code = Self.refusalCode(in: result.data)
+            // An older server routes an unknown Raven operation to invalid_request.
+            if request.url?.lastPathComponent == "identity",
+               result.statusCode == 404 || (result.statusCode == 400 && code == "invalid_request") {
+                throw NativeRavenIdentityError.serverWithoutIdentity
+            }
+            switch (result.statusCode, code) {
+            case (409, "stale_version"): throw NativeRavenIdentityError.changedElsewhere
+            case (400, "invalid_name"): throw NativeRavenIdentityError.invalidName
+            case (404, _) where request.url?.lastPathComponent == "identity-picture": throw NativeRavenIdentityError.pictureMissing
+            case (413, _): throw NativeRavenIdentityError.pictureTooLarge
+            case (422, "picture_unreadable"): throw NativeRavenIdentityError.invalidPicture
+            case (503, "attachments_unavailable"): throw NativeRavenIdentityError.pictureUnavailable
+            case (429, _): throw NativeRavenIdentityError.rateLimited
+            default: throw NativeAccountRavenError.server(status: result.statusCode, code: "request_failed")
+            }
         }
     }
 

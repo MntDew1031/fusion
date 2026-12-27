@@ -35,6 +35,18 @@ final class NativeDeviceLinkScreenshotTests: XCTestCase {
             }, size: .init(width: 440, height: 392), name: "linked-phones-words-\(suffix)",
                 scheme: scheme, appearance: appearance, output: output)
 
+            try await capture(pairingPreview {
+                NativeLinkedLibraryPairingText(host: host, offerID: "preview")
+                NativeLinkedPhonePairingOfferView(qrImage: qr, code: "QAPERF", offerSuffix: "QA0000", expiresAt: expiresAt)
+            }, size: .init(width: 440, height: 560), name: "linked-library-pairing-\(suffix)",
+                scheme: scheme, appearance: appearance, output: output)
+
+            for width in [420, 900] {
+                try await capture(NativeDismissibleNoticeStrip(identity: "preview") { NativeLinkedLibraryNoteLabel() },
+                    size: .init(width: width, height: 90), name: "linked-library-note-\(width)-\(suffix)",
+                    scheme: scheme, appearance: appearance, output: output)
+            }
+
             try await capture(PhoneRunWithMacDraftPreview(),
                 size: .init(width: 760, height: 260), name: "linked-phones-running-\(suffix)",
                 scheme: scheme, appearance: appearance, output: output)

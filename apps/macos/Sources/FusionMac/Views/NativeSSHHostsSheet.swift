@@ -230,6 +230,7 @@ struct NativeSSHHostsSheet: View {
                 isEnrolling = true
             }
             .disabled(task != nil)
+            .settingsAnchor(.sshHosts)
         }
     }
 

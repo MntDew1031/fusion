@@ -1985,6 +1985,39 @@ test("extension tool call uses authenticated host broker and ignores provider ca
   harness.runtime.close();
 });
 
+test("a loaded skill may be long, a refused one says why, and an extension keeps its smaller limit", async () => {
+  const extensions = { version: 1 as const, grantId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", skills: [], tools: [{
+    serverId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", serverName: "demo-server", toolName: "list",
+    description: "List", inputSchema: { type: "object" },
+  }], loadable: [{ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "house-tone", description: "Any text" }] };
+  const long = "\u65e5".repeat(40_000);
+  const harness = createHarness(async (_request, _signal, delta, _workspace, _browser, _progress, _settled, _witness, _route, _memory, executeExtension) => {
+    const load = () => executeExtension!({ callId: "provider", grantId: extensions.grantId, serverId: extensions.grantId,
+      toolName: "useSkill", arguments: { name: "house-tone" } });
+    assert.deepEqual(await load(), { success: true, output: long });
+    assert.deepEqual(await load(), { success: false, output: "Too long for this model." });
+    await load(); await load();
+    await assert.rejects(load(), /not authorized/);
+    await executeExtension!({ callId: "provider", grantId: extensions.grantId, serverId: extensions.tools[0].serverId, toolName: "list", arguments: {} });
+    await delta("unsafe");
+    return { text: "unsafe", finishReason: "stop" };
+  });
+  send(harness, request({ extensions }));
+  const seen = new Set<unknown>();
+  const answer = async (success: boolean, output: string) => {
+    const call = await waitForPayload(harness, value => value.type === "extension-tool-call" && !seen.has(value.callId));
+    seen.add(call.callId);
+    send(harness, { type: "extension-tool-result", requestId: call.requestId, callId: call.callId, grantId: call.grantId, success, output });
+    return call;
+  };
+  assert.equal((await answer(true, long)).toolName, "useSkill");
+  await answer(false, "Too long for this model.");
+  await answer(true, "a"); await answer(true, "b");
+  assert.equal((await answer(true, "x".repeat(16_385))).toolName, "list");
+  assert.equal((await waitForPayload(harness, value => value.type === "failure")).code, "invalid-request");
+  harness.runtime.close();
+});
+
 test("extension result with a different grant rejects the session", async () => {
   const extensions = { version: 1 as const, grantId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", skills: [], tools: [{
     serverId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", serverName: "demo-server", toolName: "list",

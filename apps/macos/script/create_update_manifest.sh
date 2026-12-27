@@ -7,10 +7,17 @@ source "$app_root/script/packaging_common.sh"
 freeze_packaging_contract
 
 usage() {
-  printf 'Usage: %s --app /absolute/Fusion.app --dmg /absolute/Fusion-X.Y.Z.dmg --release-notes TEXT\n' "${0##*/}" >&2
+  printf 'Usage: %s --app /absolute/Fusion.app --dmg /absolute/Fusion-X.Y.Z.dmg --release-notes TEXT [--track stable|beta]\n' "${0##*/}" >&2
 }
 
-[[ $# -eq 6 && "$1" == --app && "$3" == --dmg && "$5" == --release-notes ]] || {
+[[ ( $# -eq 6 || ( $# -eq 8 && "$7" == --track ) ) && "$1" == --app && "$3" == --dmg && "$5" == --release-notes ]] || {
+  usage
+  exit 64
+}
+# The track only chooses the release the DMG is downloaded from. The app is the same.
+track=stable
+[[ $# -eq 6 ]] || track="$8"
+[[ "$track" == stable || "$track" == beta ]] || {
   usage
   exit 64
 }
@@ -47,20 +54,23 @@ manifest="$(/usr/bin/dirname "$dmg")/$expected_manifest_leaf"
 assert_exact_child_path "$(/usr/bin/dirname "$dmg")" "$manifest" "$expected_manifest_leaf"
 assert_new_path "$manifest"
 
-/usr/bin/python3 - "$manifest" "$version" "$build" "$FUSION_EFFECTIVE_UPDATE_FEED_URL" "$FUSION_RELEASE_PROFILE" "$FUSION_GITHUB_OWNER" "$dmg_sha256" "$dmg_size" "$minimum_macos" "$release_notes" <<'PY'
+/usr/bin/python3 - "$manifest" "$version" "$build" "$FUSION_EFFECTIVE_UPDATE_FEED_URL" "$FUSION_RELEASE_PROFILE" "$FUSION_GITHUB_OWNER" "$dmg_sha256" "$dmg_size" "$minimum_macos" "$release_notes" "$track" <<'PY'
 import json
 import os
 import re
 import sys
 
-path, version, build, feed_url, profile, owner, digest, size, minimum_macos, release_notes = sys.argv[1:]
+path, version, build, feed_url, profile, owner, digest, size, minimum_macos, release_notes, track = sys.argv[1:]
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
     raise SystemExit("invalid version")
 if not re.fullmatch(r"[1-9][0-9]{0,8}", build):
     raise SystemExit("invalid build")
 if profile not in ("private", "public") or feed_url != f"https://github.com/{owner}/fusion/releases/latest/download/fusion-macos-update.json":
     raise SystemExit("feed does not match the configured GitHub owner")
-dmg_url = f"https://github.com/{owner}/fusion/releases/download/fusion-{version}-{build}/Fusion-{version}.dmg"
+if track not in ("stable", "beta"):
+    raise SystemExit("invalid track")
+tag = f"fusion-beta-{version}-{build}" if track == "beta" else f"fusion-{version}-{build}"
+dmg_url = f"https://github.com/{owner}/fusion/releases/download/{tag}/Fusion-{version}.dmg"
 if not re.fullmatch(r"[a-f0-9]{64}", digest) or not re.fullmatch(r"[1-9][0-9]{0,11}", size):
     raise SystemExit("invalid DMG metadata")
 if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", minimum_macos):

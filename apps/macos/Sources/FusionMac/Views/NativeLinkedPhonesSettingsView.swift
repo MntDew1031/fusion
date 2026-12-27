@@ -23,6 +23,7 @@ struct NativeLinkedPhonesSettingsView: View {
                 Toggle("Allow linked phones", isOn: Binding(get: { host.isEnabled }, set: { host.setEnabled($0) }))
                     .disabled(host.isEnabling || !canEnableLinking)
                     .accessibilityIdentifier("settings.linkedPhones.allow")
+                    .settingsAnchor(.linkedPhones)
                 if host.isEnabling {
                     ProgressView("Requesting consent…")
                         .controlSize(.small)
@@ -87,7 +88,7 @@ struct NativeLinkedPhonesSettingsView: View {
                 if host.availableProjects.isEmpty {
                     Text("Remember a project with agent access to add it here.")
                         .foregroundStyle(Spectrum.secondary)
-                    Button("Open folder…", systemImage: "folder.badge.plus") {
+                    Button("Open a Project", systemImage: "folder.badge.plus") {
                         onOpenFolder?()
                     }
                     .disabled(!canOpenFolder || onOpenFolder == nil)
@@ -99,6 +100,18 @@ struct NativeLinkedPhonesSettingsView: View {
                     }, set: {
                         host.setProjectAllowed(project.id, allowed: $0)
                     }))
+                }
+                if let snapshot = host.projectSharingSnapshot() {
+                    ForEach(host.unavailableSharedProjects) { project in
+                        LabeledContent("\(project.name) (unavailable)") {
+                            Button("Stop sharing") {
+                                _ = try? host.revokeSavedProjectShares([project.id], matching: snapshot)
+                            }
+                            .accessibilityLabel("Stop sharing \(project.name)")
+                        }
+                        .accessibilityHint("This saved project is currently unavailable for linked devices.")
+                        .help("This saved project is currently unavailable for linked devices.")
+                    }
                 }
             }
 
@@ -480,7 +493,7 @@ private struct NativeLinkedPhoneRow: View {
                         .focused($focusedControl, equals: .cancelRename)
                         .fusionKeyboardFocusRing(isFocused: focusedControl == .cancelRename, cornerRadius: Spectrum.Radius.sm)
                     Button("Save") { saveName() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .controlSize(.small)
                         .disabled(editingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .focusEffectDisabled()
@@ -548,6 +561,9 @@ struct NativeLinkedPhonePairingSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("settings.linkedPhones.pairing.replacingPhone")
             }
+            if let offerID {
+                NativeLinkedLibraryPairingText(host: host, offerID: offerID)
+            }
             pairingContent
             HStack {
                 Spacer()
@@ -559,6 +575,13 @@ struct NativeLinkedPhonePairingSheet: View {
         .padding(Spectrum.Space.xl)
         .frame(width: 440)
         .accessibilityIdentifier("settings.linkedPhones.pairingSheet")
+    }
+
+    private var offerID: String? {
+        switch host.pairingState {
+        case .offer(let offer), .comparing(let offer): offer.id
+        default: nil
+        }
     }
 
     private var isLinked: Bool {
@@ -772,7 +795,7 @@ struct NativeLinkedPhoneCheckWordsView: View {
                 Button("They don’t match", role: .cancel, action: onMismatch)
                     .accessibilityIdentifier("settings.linkedPhones.wordsMismatch")
                 Button("They match", action: onMatch)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(isConfirmed)
                     .accessibilityIdentifier("settings.linkedPhones.wordsMatch")
             }

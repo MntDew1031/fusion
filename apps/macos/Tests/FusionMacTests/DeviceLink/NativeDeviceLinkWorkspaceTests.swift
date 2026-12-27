@@ -11,13 +11,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-phone-router-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         let libraryURL = root.appendingPathComponent("library", isDirectory: true)
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -150,13 +150,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-78q-update-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("test", isDirectory: true)
         let libraryURL = root.appendingPathComponent("library", isDirectory: true)
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
         }
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -273,10 +273,10 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-linked-phones-open-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
 
         let owner = LocalProfileID()
         let budget = ProjectResourceBudget()
@@ -322,7 +322,7 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertTrue(host.availableProjects.isEmpty)
         XCTAssertTrue(router.canManageFolderAccess)
 
-        // Run the exact action wired to the Linked phones empty-state "Open folder…" button.
+        // Run the exact action wired to the Linked phones empty-state "Open a Project" button.
         let view = NativeLinkedPhonesSettingsView(
             host: host,
             canOpenFolder: router.canManageFolderAccess,
@@ -331,7 +331,7 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertTrue(view.canOpenFolder)
         view.onOpenFolder?()
         XCTAssertTrue(projects.isChoosingFolder)
-        XCTAssertTrue(projects.rememberAccess, "Linked phones Open folder flow must default Remember this project on")
+        XCTAssertTrue(projects.rememberAccess, "Linked phones Open a Project flow must default Remember this project on")
 
         let request = try XCTUnwrap(projects.requestID)
         projects.pickerCompleted(.success([projectURL]), request: request)
@@ -353,9 +353,9 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             .appendingPathComponent("fusion-device-link-workspace-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
         let libraryURL = root.appendingPathComponent("Chat library", isDirectory: true)
-        addTeardownBlock { try FileManager.default.trashItem(at: root, resultingItemURL: nil) }
         for directory in [projectURL, libraryURL] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                     attributes: [.posixPermissions: 0o700])
@@ -471,6 +471,429 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertEqual(saved.messages.map(\.text), [prompt, LinkedPhoneWorkspaceRuntime.answer])
     }
 
+    // MARK: - A chat from the library list
+
+    func testRouterContinuesOnlyAListedChatOfTheNamedProject() async throws {
+        let f = try await makeNamedChats()
+        let made = try await f.makeListedChat(project: f.reference)
+        let elsewhere = try await f.makeListedChat(project: XCTUnwrap(NativeChatProjectReference.forFolder(
+            URL(fileURLWithPath: "/synthetic/other", isDirectory: true), displayName: "Other")))
+        let projectless = try await f.makeListedChat(project: nil)
+        let archived = try await f.makeListedChat(project: f.reference)
+        try await f.library.setListFlag(threadID: archived.id, revision: XCTUnwrap(f.library.thread(id: archived.id)?.revision),
+                                        flag: .archived, value: true)
+        let count = f.library.threads.count
+
+        for (name, thread) in [("unknown", UUID()), ("other project", elsewhere.id), ("no project", projectless.id),
+                               ("archived", archived.id)] {
+            await f.expect(.chatUnavailable, name) { _ = try await f.start(thread) }
+        }
+        // The project comes first, also when the chat is unknown.
+        for thread in [made.id, UUID()] {
+            await f.expect(.projectUnavailable, "unknown project") { _ = try await f.start(thread, project: UUID()) }
+        }
+        XCTAssertEqual(f.library.threads.count, count, "No replacement chat is made")
+        XCTAssertTrue(f.workspaces.list.isEmpty)
+
+        let first = try await f.start(made.id)
+        XCTAssertEqual(first.threadID, made.id)
+        await f.expect(.runBusy, "while a run is prepared") { _ = try await f.start(made.id, link: "second-link") }
+        try first.begin()
+        await f.runtime.releaseReply()
+        _ = try await collect(first.events)
+        // Another linked device goes on in the same chat.
+        let second = try await f.start(made.id, link: "second-link")
+        XCTAssertEqual(second.threadID, made.id)
+        XCTAssertEqual(f.workspaces.list.count, 1)
+        try second.begin()
+        _ = try await collect(second.events)
+        f.router.endPhoneChatAccess(.link("first-link"))
+        XCTAssertFalse(try XCTUnwrap(f.workspaces.list.first).isClosed, "The second device used the chat last")
+        f.router.endPhoneChatAccess(.link("second-link"))
+        XCTAssertTrue(try XCTUnwrap(f.workspaces.list.first).isClosed)
+    }
+
+    func testProjectlessPhoneReplyUsesOriginalThreadWithoutProjectAccess() async throws {
+        let model = try await makeNamedChatModels([.init(id: "synthetic-phone", displayName: "Synthetic phone")])
+        let f = try await makeNamedChats(models: model, allowsProjectless: true)
+        let original = try await f.makeListedChat(project: nil)
+        let unrelated = try await f.makeListedChat(project: f.reference)
+        try model.models.initializeLibrary(f.library)
+        let key = NativeChatModelSelectionKey(ownerID: f.owner, threadID: original.id)
+        try model.models.selectProvider(.llamacpp, for: key)
+        try model.models.selectModel("synthetic-phone", local: model.local, chat: key)
+        let initial = f.library.threads.map(\.id).sorted { $0.uuidString < $1.uuidString }
+
+        for id in ["first", "second"] {
+            let handle = try await f.startProjectless(original.id, link: id)
+            XCTAssertEqual(handle.threadID, original.id)
+            XCTAssertNil(f.workspaces.list.last?.projects?.selection)
+            try handle.begin()
+            await f.runtime.releaseReply()
+            let result = try await collect(handle.events)
+            XCTAssertTrue(result.contains { if case .finished(.complete) = $0 { true } else { false } })
+            XCTAssertFalse(result.contains { if case .approval = $0 { true } else { false } })
+        }
+        XCTAssertEqual(f.library.threads.map(\.id).sorted { $0.uuidString < $1.uuidString }, initial)
+        let saved = try XCTUnwrap(f.library.thread(id: original.id))
+        XCTAssertEqual(saved.messages.map(\.role), [.user, .assistant, .user, .assistant])
+        XCTAssertTrue(f.library.thread(id: unrelated.id)?.messages.isEmpty == true)
+        XCTAssertEqual(f.workspaces.list.count, 2)
+        XCTAssertTrue(f.workspaces.list.allSatisfy(\.isClosed))
+        let requests = await f.runtime.requests
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            XCTAssertNil(request.workspace)
+            XCTAssertNil(request.fileAssistance)
+            XCTAssertNil(request.memory)
+            XCTAssertNil(request.browserBinding)
+            XCTAssertNil(request.extensionBinding)
+            XCTAssertTrue(request.attachments.isEmpty)
+        }
+        XCTAssertEqual(f.resolved.count, 0)
+    }
+
+    func testProjectlessPhoneReplyRefusesStaleBusyAndProjectThreads() async throws {
+        let model = try await makeNamedChatModels([.init(id: "synthetic-phone", displayName: "Synthetic phone")])
+        let f = try await makeNamedChats(models: model, allowsProjectless: true)
+        let valid = try await f.makeListedChat(project: nil)
+        let moved = try await f.makeListedChat(project: f.reference)
+        try model.models.initializeLibrary(f.library)
+        let key = NativeChatModelSelectionKey(ownerID: f.owner, threadID: valid.id)
+        try model.models.selectProvider(.llamacpp, for: key)
+        try model.models.selectModel("synthetic-phone", local: model.local, chat: key)
+        let archived = try await f.makeListedChat(project: nil)
+        try await f.library.setListFlag(threadID: archived.id, revision: archived.revision, flag: .archived, value: true)
+        for id in [moved.id, archived.id, UUID()] {
+            await f.expect(.chatUnavailable, "not an available projectless thread") { _ = try await f.startProjectless(id) }
+        }
+        await f.expect(.approvalModeForbidden, "tools-free mode required") {
+            _ = try await f.startProjectless(valid.id, mode: .fullAccessV2)
+        }
+        let held = try await f.startProjectless(valid.id)
+        await f.expect(.runBusy, "already reserved") { _ = try await f.startProjectless(valid.id, link: "other-link") }
+        try await f.library.setListFlag(threadID: valid.id, revision: valid.revision, flag: .archived, value: true)
+        XCTAssertThrowsError(try held.begin())
+        XCTAssertTrue(f.workspaces.list.allSatisfy(\.isClosed))
+        let requests = await f.runtime.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testLibrarySourcesResolveOnlySharedFolders() async throws {
+        let f = try await makeNamedChats()
+        let made = try await f.makeListedChat(project: f.reference)
+        let empty = try await f.library.createThread(project: f.reference)
+        let shared = await f.router.linkedLibrarySources(profileID: f.owner, projectServices: f.services, library: f.library,
+                                                         sharedProjectIDs: [f.projectID])
+        let sources = try XCTUnwrap(shared)
+        XCTAssertEqual(sources.projects.map(\.reference.key), [f.reference.key])
+        XCTAssertNotNil(sources.projects.first?.lastUsedAtMilliseconds)
+        let head = try XCTUnwrap(sources.chatHeads.first { $0.id == made.id })
+        XCTAssertEqual(head.madeElsewhere, false)
+        XCTAssertEqual(sources.projects.first?.lastUsedAtMilliseconds, head.updatedAtMilliseconds)
+        XCTAssertFalse(sources.chatHeads.contains { $0.id == empty.id })
+        XCTAssertTrue(sources.activityByThreadID.isEmpty)
+        f.resolved.count = 0
+        let none = await f.router.linkedLibrarySources(profileID: f.owner, projectServices: f.services, library: f.library,
+                                                       sharedProjectIDs: [])
+        XCTAssertEqual(none?.projects.count, 0)
+        XCTAssertEqual(f.resolved.count, 0, "A folder that is not shared is not looked up")
+    }
+
+    func testANamedChatKeepsItsSavedModelOrIsRefused() async throws {
+        let fixture = try await makeNamedChatModels([.init(id: "fixture-a", displayName: "Fixture A"),
+                                                     .init(id: "fixture-b", displayName: "Fixture B")])
+        let models = fixture.models
+        let f = try await makeNamedChats(models: fixture)
+        let made = try await f.makeListedChat(project: f.reference)
+        try models.initializeLibrary(f.library)
+        let key = NativeChatModelSelectionKey(ownerID: f.owner, threadID: made.id)
+        try models.selectProvider(.llamacpp, for: key)
+        try models.selectModel("fixture-b", local: fixture.local, chat: key)
+
+        let handle = try await f.start(made.id)
+        XCTAssertEqual(handle.modelName, "Fixture B", "The chat's own model, not the default")
+        handle.stop()
+        f.router.endPhoneChatAccess(.link("first-link"))
+
+        try models.updateCatalog([.init(id: "fixture-a", displayName: "Fixture A")], for: .llamacpp, routeID: fixture.route)
+        await f.expect(.modelUnavailable, "its model is gone") { _ = try await f.start(made.id) }
+        XCTAssertEqual(models.choice(for: key)?.modelID, "fixture-b", "The saved choice stays")
+    }
+
+    func testANamedChatIsRefusedWithoutAModelList() async throws {
+        let f = try await makeNamedChats(bindsModels: false)
+        let made = try await f.makeListedChat(project: f.reference)
+        await f.expect(.modelUnavailable, "no model list") { _ = try await f.start(made.id) }
+        let requests = await f.runtime.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    /// Full access of one device never reaches the next device in the same chat, in either order.
+    func testEachDeviceOnlyHasItsOwnAccessInASharedChat() async throws {
+        let f = try await makeNamedChats()
+        let made = try await f.makeListedChat(project: f.reference)
+        var earlier: [NativeWorkspaceRunBinding] = []
+
+        for (round, device) in ["full", "asks", "full", "asks"].enumerated() {
+            let mayDoAll = device == "full"
+            await f.runtime.holdReplies()
+            let handle = try await f.start(made.id, link: device, mode: mayDoAll ? .fullAccessV2 : .askForApproval)
+            XCTAssertEqual(f.workspaces.list.count, 1, "The chat keeps its workspace")
+            let approvals = PhoneApprovals(handle)
+            try handle.begin()
+            let binding = try await f.binding(round)
+            XCTAssertEqual(binding.configuration.allowsOutsidePaths == true, mayDoAll)
+            for (index, old) in earlier.enumerated() {
+                let late = await old.create("late-\(round)-\(index).txt")
+                XCTAssertFalse(late.success, "An earlier run cannot use this one's access")
+                XCTAssertFalse(f.fileExists("late-\(round)-\(index).txt"))
+            }
+            XCTAssertEqual(approvals.asked, 0)
+
+            if mayDoAll {
+                let made = await binding.create("full-\(round).txt")
+                XCTAssertTrue(made.success, made.output)
+                XCTAssertEqual(approvals.asked, 0)
+            } else {
+                approvals.answer = false
+                let declined = await binding.create("declined-\(round).txt")
+                XCTAssertFalse(declined.success)
+                XCTAssertFalse(f.fileExists("declined-\(round).txt"))
+                XCTAssertEqual(approvals.asked, 1, "The second device is asked")
+                // The first device is unlinked while the second one's run goes on.
+                f.router.endPhoneChatAccess(.link("full"))
+                approvals.answer = true
+                for name in ["allowed-\(round).txt", "again-\(round).txt"] {
+                    let allowed = await binding.create(name)
+                    XCTAssertTrue(allowed.success, allowed.output)
+                    XCTAssertTrue(f.fileExists(name))
+                }
+                XCTAssertEqual(approvals.asked, 3, "One answer allows one action")
+            }
+            XCTAssertFalse(try XCTUnwrap(f.workspaces.list.first).isClosed)
+            await f.runtime.releaseReply()
+            let finish = try await approvals.finish()
+            XCTAssertEqual(finish, .complete)
+            earlier.append(binding)
+        }
+        f.router.endPhoneChatAccess(.link("asks"))
+        XCTAssertTrue(try XCTUnwrap(f.workspaces.list.first).isClosed)
+        // Every write kept its records in this test's own folders, not in those of the installed app.
+        let opened = open(f.folder.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(opened, 0)
+        defer { close(opened) }
+        let identity = try ProjectDescriptorIdentity.read(opened).fileIdentity
+        let saved = try await f.checkpoints.list(project: .init(profileID: f.owner, rootIdentity: identity))
+        XCTAssertEqual(saved.count, 6, "One checkpoint for each file")
+        XCTAssertTrue(saved.allSatisfy(\.isVerified))
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: f.recovery.path).isEmpty)
+    }
+
+    func testFileChangesKeepTheirRecoveryRecordsInApplicationSupportByDefault() {
+        let access = NativeAgentWorkspaceAccessStore(approvalSettings: NativeAgentApprovalSettings())
+        guard case .applicationSupport = access.recoveryLocation else { return XCTFail("The default changed") }
+    }
+
+    /// Answers a run's questions the way its device would.
+    @MainActor private final class PhoneApprovals {
+        var answer = false
+        private(set) var asked = 0
+        private var reason: NativeDeviceLinkBody.FinishReason?
+
+        init(_ handle: NativePhoneRunHandle) {
+            Task { @MainActor [self] in
+                for await event in handle.events {
+                    switch event {
+                    case .approval(let id, _): asked += 1; handle.decide(id, answer)
+                    case .finished(let value): reason = value
+                    case .reply, .approvalEnded: break
+                    }
+                }
+            }
+        }
+
+        func finish() async throws -> NativeDeviceLinkBody.FinishReason {
+            for _ in 0..<400 {
+                if let reason { await Task.yield(); return reason }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw NativeRuntimeError.timedOut
+        }
+    }
+
+    private struct NamedChatModels {
+        let models: NativeChatModelSelectionStore
+        let local: NativeModelConnectionStore
+        let route: UUID
+        let bind: @MainActor (WorkspaceStore) -> Void
+    }
+
+    private func makeNamedChatModels(_ options: [NativeChatModelOption]) async throws -> NamedChatModels {
+        let suite = "FusionNamedChatModel-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let local = NativeModelConnectionStore(preferences: PerChatMemoryPreferences(), vault: NamedChatVault())
+        await local.load()
+        try await local.save(kind: .llamacpp, baseURL: "http://127.0.0.1:31079/v1",
+                             modelID: XCTUnwrap(options.first).id, apiKeyUpdate: .unchanged)
+        // This fixture only checks model choices within one offline test process.
+        let models = NativeChatModelSelectionStore(defaults: defaults, synchronize: { true })
+        models.load(local: local)
+        try models.selectProvider(.llamacpp)
+        let route = try XCTUnwrap(local.catalogRouteID(for: .llamacpp))
+        try models.updateCatalog(options, for: .llamacpp, routeID: route)
+        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
+                                                 openBrowser: { _ in XCTFail("Unexpected browser launch"); return false })
+        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
+                                                   openBrowser: { _ in XCTFail("Unexpected browser launch"); return false })
+        return .init(models: models, local: local, route: route,
+                     bind: { $0.bindChatModels(models, local: local, codex: codex, claude: claude, chatGPT: nil) })
+    }
+
+    @MainActor private final class NamedChatWorkspaces { var list: [WorkspaceStore] = [] }
+    @MainActor private final class ResolvedFolders { var count = 0 }
+
+    @MainActor private struct NamedChats {
+        let owner: LocalProfileID
+        let library: NativeChatLibraryService
+        let services: NativeProjectServices
+        let router: NativeSettingsWorkspaceRouter
+        let reference: NativeChatProjectReference
+        let projectID: String
+        let runtime: LinkedPhoneWorkspaceRuntime
+        let workspaces: NamedChatWorkspaces
+        let resolved: ResolvedFolders
+        let folder: URL
+        let checkpoints: NativeProjectCheckpointStore
+        let recovery: URL
+        let run: (NativePhoneRunRequest) async throws -> NativePhoneRunHandle
+
+        func makeListedChat(project: NativeChatProjectReference?) async throws -> NativeChatThreadRecord {
+            let chat = try await library.createThread(project: project)
+            return try await library.rename(threadID: chat.id, expectedRevision: chat.revision, title: "Saved fixture chat")
+        }
+
+        func fileExists(_ name: String) -> Bool {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path)
+        }
+
+        /// The project access that the model got for one run.
+        func binding(_ index: Int) async throws -> NativeWorkspaceRunBinding {
+            for _ in 0..<400 {
+                let bindings = await runtime.bindings
+                if bindings.count > index { return bindings[index] }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw NativeRuntimeError.timedOut
+        }
+
+        func start(_ thread: UUID, project: UUID? = nil, link: String = "first-link",
+                   mode: NativeDeviceLinkMode = .askForApproval) async throws -> NativePhoneRunHandle {
+            try await run(.init(id: UUID().uuidString.lowercased(), chatID: "chat-" + link,
+                                projectID: project?.uuidString.lowercased() ?? projectID, mode: mode,
+                                prompt: "Go on", threadID: thread, linkID: link, namesChat: true))
+        }
+
+        func startProjectless(_ thread: UUID, link: String = "first-link",
+                              mode: NativeDeviceLinkMode = .askForApproval) async throws -> NativePhoneRunHandle {
+            try await run(.init(id: UUID().uuidString.lowercased(), chatID: "chat-" + link, projectID: nil,
+                                mode: mode, prompt: "Go on", threadID: thread, linkID: link, namesChat: true))
+        }
+
+        func expect(_ code: NativeDeviceLinkBody.ErrorCode, _ name: String, _ start: () async throws -> Void) async {
+            do {
+                try await start()
+                XCTFail("\(name) must be refused")
+            } catch {
+                XCTAssertEqual((error as? NativePhoneRunAdmissionError)?.reason, code, name)
+            }
+        }
+    }
+
+    private func makeNamedChats(models: NamedChatModels? = nil, bindsModels: Bool = true,
+                                allowsProjectless: Bool = false) async throws -> NamedChats {
+        var fixture = models
+        if fixture == nil, bindsModels {
+            fixture = try await makeNamedChatModels([.init(id: "synthetic-phone", displayName: "Synthetic phone")])
+        }
+        let bindModels = fixture?.bind
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("fusion-named-chats-\(UUID())", isDirectory: true)
+        let projectURL = root.appendingPathComponent("Synthetic project", isDirectory: true)
+        let libraryURL = root.appendingPathComponent("library", isDirectory: true)
+        for directory in [root, projectURL, libraryURL] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let owner = LocalProfileID(), budget = ProjectResourceBudget()
+        let access = ProjectAccessService(storage: ProjectGrantStorage(rootURL: root.appendingPathComponent("grants"), budget: budget),
+                                          bookmarks: PhoneRouterBookmarks(project: projectURL), budget: budget, profileID: owner)
+        _ = try await access.loadProfile()
+        let window = UUID()
+        let selection = try await access.prepareSelection(pickerURL: projectURL, windowID: window, requestID: UUID(),
+                                                          persistence: .rememberedWithAgentReading)
+        _ = try await access.publishSelection(selection)
+        try await access.acknowledgeSelection(selection)
+        addTeardownBlock { try await access.closeWindow(window) }
+        let grants = try await access.rememberedGrants()
+        let record = try XCTUnwrap(grants.first)
+        let reference = try XCTUnwrap(NativeChatProjectReference.forFolder(projectURL, displayName: record.displayName))
+        let services = NativeProjectServices(profileID: owner, budget: budget, access: access,
+            readerFactory: { _ in RecoveryReaderStub(label: "named-chats", gates: RecoveryTestGates()) })
+        let library = NativeChatLibraryService(ownerID: owner, profile: LinkedPhoneWorkspaceProfile(owner: owner),
+            storage: NativeChatFolderThreadStorage(rootURL: libraryURL, owner: owner))
+        await library.load()
+        XCTAssertEqual(library.state, .ready)
+        let resolved = ResolvedFolders(), workspaces = NamedChatWorkspaces()
+        let runtime = LinkedPhoneWorkspaceRuntime(allowsProjectless: allowsProjectless)
+        let router = NativeSettingsWorkspaceRouter(activateForNotification: {}, resolvePhoneProjectReference: { grant in
+            resolved.count += 1
+            guard grant == record else { throw NativePhoneRunAdmissionError(.projectUnavailable) }
+            return reference
+        })
+        let host = NativeDeviceLinkHost(storage: PhoneRouterUnusedSecretStorage())
+        let quit = NativeQuitCoordinator(present: { _, _ in XCTFail("This fixture never requests application quit") })
+        let stop = NativeAgentRunStopCoordinator()
+        let notifications = NativeChatNotificationCoordinator(center: NativeInertChatNotificationCenter(),
+            isActive: { true }, isEnabled: { _ in false })
+        let provider = NativeLocalModelProvider(kind: .ollama, providerId: "ollama", modelId: "synthetic-phone",
+                                                baseUrl: "http://127.0.0.1:3410")
+        let checkpoints = NativeProjectCheckpointStore(rootURL: root.appendingPathComponent("checkpoints", isDirectory: true))
+        let recovery = root.appendingPathComponent("recovery", isDirectory: true)
+        let makeWorkspace: @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore = { library, services in
+            let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatProvider: provider,
+                agentApprovalSettings: NativeAgentApprovalSettings(), chatApprovalPreferences: NativeChatApprovalPreferences(),
+                isLinkedPhoneWorkspace: true)
+            workspace.nativeCloseIsProtected = { true }
+            workspace.nativeCompositionIsClear = { true }
+            workspace.configureAgentLeases(projectServices: services)
+            let configure = workspace.chatAccess.configure
+            workspace.chatAccess.configure = { access in
+                configure(access)
+                access.checkpointStore = checkpoints
+                access.recoveryLocation = .custom(recovery)
+            }
+            for access in workspace.chatAccess.all { workspace.chatAccess.configure(access) }
+            bindModels?(workspace)
+            workspace.bindChatLibrary(library)
+            workspace.projects = services.makeWindow()
+            workspaces.list.append(workspace)
+            return workspace
+        }
+        addTeardownBlock { @MainActor in
+            router.endPhoneChatAccess(.all)
+            for workspace in workspaces.list { _ = await workspace.finishNativeClose()?.value }
+        }
+        return .init(owner: owner, library: library, services: services, router: router, reference: reference,
+                     projectID: record.id.rawValue.uuidString.lowercased(), runtime: runtime, workspaces: workspaces,
+                     resolved: resolved, folder: projectURL, checkpoints: checkpoints, recovery: recovery, run: { request in
+            try await router.startPhoneRun(request, profileID: owner, projectServices: services, library: library, host: host,
+                quit: quit, agentStop: stop, notifications: notifications, makeWorkspace: makeWorkspace, isCurrent: { true })
+        })
+    }
+
     private func collect(_ stream: AsyncStream<NativePhoneRunEvent>) async throws -> [NativePhoneRunEvent] {
         try await withThrowingTaskGroup(of: [NativePhoneRunEvent].self) { group in
             group.addTask {
@@ -486,6 +909,13 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
             guard let events = try await group.next() else { throw NativeRuntimeError.cancelled }
             return events
         }
+    }
+}
+
+private struct NamedChatVault: NativeModelCredentialVault {
+    func load(kind: NativeLocalProviderKind, endpoint: String) async throws -> String? { nil }
+    func save(_ value: String?, kind: NativeLocalProviderKind, endpoint: String) async throws {
+        XCTFail("Unexpected fixture credential write")
     }
 }
 
@@ -544,14 +974,32 @@ private struct PhoneRouterUnusedSecretStorage: NativeDeviceLinkSecretStorage {
     func delete() throws { }
 }
 
+private extension NativeWorkspaceRunBinding {
+    func create(_ name: String) async -> NativeWorkspaceToolResult {
+        await handler(.init(callID: UUID().uuidString.lowercased(), grantID: configuration.grantId, toolName: "createFile",
+                            arguments: .init(path: name, text: "synthetic")), .unmanaged)
+    }
+}
+
 private actor LinkedPhoneWorkspaceRuntime: LegacyPreparedTestRuntime {
     static let answer = "The synthetic project is ready."
     private(set) var requests: [NativeRuntimeGenerateRequest] = []
+    private(set) var bindings: [NativeWorkspaceRunBinding] = []
     private var pending: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation?
     private var replyReleased = false
+    private let allowsProjectless: Bool
+
+    init(allowsProjectless: Bool = false) { self.allowsProjectless = allowsProjectless }
 
     nonisolated func events(for request: NativeRuntimeGenerateRequest) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
-        AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.unsafeCapabilities) }
+        guard allowsProjectless, request.provider.modelId == "synthetic-phone", request.workspace == nil,
+              request.fileAssistance == nil, request.memory == nil, request.browserBinding == nil,
+              request.extensionBinding == nil, request.attachments.isEmpty else {
+            return AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.unsafeCapabilities) }
+        }
+        return AsyncThrowingStream { continuation in
+            Task { await respond(to: request, binding: nil, continuation: continuation) }
+        }
     }
 
     nonisolated func events(for request: NativeRuntimeGenerateRequest,
@@ -563,17 +1011,20 @@ private actor LinkedPhoneWorkspaceRuntime: LegacyPreparedTestRuntime {
             return events(for: request)
         }
         return AsyncThrowingStream { continuation in
-            Task { await respond(to: request, continuation: continuation) }
+            Task { await respond(to: request, binding: workspaceBinding, continuation: continuation) }
         }
     }
 
-    private func respond(to request: NativeRuntimeGenerateRequest,
+    private func respond(to request: NativeRuntimeGenerateRequest, binding: NativeWorkspaceRunBinding?,
                          continuation: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation) {
         requests.append(request)
+        if let binding { bindings.append(binding) }
         continuation.yield(.accepted)
         pending = continuation
         publishReplyIfReady()
     }
+
+    func holdReplies() { replyReleased = false }
 
     func releaseReply() {
         replyReleased = true

@@ -515,6 +515,8 @@ private struct Galaxy264AXResult: Sendable {
                 diagnostic: "Named \(name) role \(node.role) AXPress \(action.rawValue)",
                 unavailableStatus: action == .success ? nil : action)
         }
+        // The green button holds a macOS menu that needs the Accessibility permission. Skip only its inside.
+        if read(element, kAXSubroleAttribute as CFString).1 as? String == kAXFullScreenButtonSubrole { continue }
         let (childrenStatus, childrenValue) = read(element, kAXChildrenAttribute as CFString)
         if failure(childrenStatus) {
             return .init(complete: false, node: nil, pressed: false,

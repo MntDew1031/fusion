@@ -23,13 +23,16 @@ struct NativeHTTPResult: Sendable {
     let mimeType: String?
     let data: Data
     let retryAfter: String?
+    let ravenIdentityVersion: String?
 
-    init(statusCode: Int, url: URL, mimeType: String?, data: Data, retryAfter: String? = nil) {
+    init(statusCode: Int, url: URL, mimeType: String?, data: Data, retryAfter: String? = nil,
+         ravenIdentityVersion: String? = nil) {
         self.statusCode = statusCode
         self.url = url
         self.mimeType = mimeType
         self.data = data
         self.retryAfter = retryAfter
+        self.ravenIdentityVersion = ravenIdentityVersion
     }
 }
 
@@ -135,7 +138,8 @@ final class CookieFreeNativeHTTPTransport: NativeHTTPTransport, @unchecked Senda
             }
             try Task.checkCancellation()
             return NativeHTTPResult(statusCode: response.statusCode, url: url, mimeType: response.mimeType, data: data,
-                                    retryAfter: response.value(forHTTPHeaderField: "Retry-After"))
+                                    retryAfter: response.value(forHTTPHeaderField: "Retry-After"),
+                                    ravenIdentityVersion: response.value(forHTTPHeaderField: NativeAccountRavenIdentity.versionHeader))
         } catch is CancellationError {
             throw CancellationError()
         } catch let failure as NativeHTTPResponseFailure {

@@ -208,6 +208,7 @@ import XCTest
 
         try await assertDestinationContentBelowTitlebar(window: window, axWindow: axWindow, workspace: workspace,
                                                          phase: "windowed")
+        try await assertShowIsKeptWhenAHideEnds(window: window, axWindow: axWindow)
 
         raiseTitlebarFixture(window, axWindow: axWindow)
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -259,6 +260,25 @@ import XCTest
         _ = AXUIElementSetAttributeValue(application, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
         window.makeKeyAndOrderFront(nil)
+    }
+
+    /// "Show" can arrive in the same turn in which a hide ends. The end of the hide must not replace it.
+    private func assertShowIsKeptWhenAHideEnds(window: NSWindow, axWindow: AXUIElement) async throws {
+        let accessory = try XCTUnwrap(window.titlebarAccessoryViewControllers.first {
+            $0 is WorkspaceSidebarAccessory
+        } as? WorkspaceSidebarAccessory)
+        for round in 1...5 {
+            accessory.setSidebarVisible(true)
+            try await Task.sleep(for: .milliseconds(500))
+            accessory.setSidebarVisible(false)
+            try await Task.sleep(for: .milliseconds(60))
+            // Holds the main thread until the hide is due, so both run in one turn.
+            usleep(250_000)
+            accessory.setSidebarVisible(true)
+            try await Task.sleep(for: .milliseconds(700))
+            raiseTitlebarFixture(window, axWindow: axWindow)
+            XCTAssertNotNil(try findSidebarToggle(label: "Hide Sidebar", windowTitle: window.title), "Round \(round)")
+        }
     }
 
     private func assertDestinationContentBelowTitlebar(window: NSWindow, axWindow: AXUIElement, workspace: WorkspaceStore,

@@ -156,6 +156,22 @@ struct NativeDeviceLinkModelCatalogSource {
         return Self.shareableName(name) ? name : nil
     }
 
+    /// Whether linked devices could pick exactly this model on this connection.
+    func offers(_ configuration: NativeModelConfiguration, profile: LocalProfileID) -> Bool {
+        let snapshot = availableEntries(profile: profile)
+        let offered = Set(NativeDeviceLinkHost.ModelCatalog(models: snapshot.entries.map(\.model),
+                                                            defaultModelID: snapshot.defaultID).models.map(\.id))
+        return snapshot.entries.contains { entry in
+            guard offered.contains(entry.model.id), entry.route.provider == configuration.provider.kind,
+                  entry.option.id.utf8.elementsEqual(configuration.provider.modelId.utf8) else { return false }
+            switch entry.route {
+            case .local(let connection): return connection.baseURL == configuration.provider.baseUrl
+            case .codex(let reference): return codexAccount(reference)?.chatAdmissionID == configuration.subscriptionConnectionID
+            case .claude: return claude.chatAdmissionID == configuration.subscriptionConnectionID
+            }
+        }
+    }
+
     func resolve(_ id: String, profile: LocalProfileID, refreshNetwork: Bool) throws
         -> (configuration: NativeModelConfiguration, name: String) {
         let unavailable = NativePhoneRunAdmissionError(.modelUnavailable,

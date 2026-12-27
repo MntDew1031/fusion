@@ -266,7 +266,7 @@ struct LocalWorkerPaneView: View {
                                                             paneID: paneID, taskID: task.id)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .controlSize(.small)
                     .disabled(coordinator.activeTaskID != nil || coordinator.isStartingRuntime || workspace.projects?.selection == nil)
                     .accessibilityIdentifier("localWorker.start.\(task.id.uuidString)")
@@ -723,7 +723,7 @@ struct LocalWorkerPaneView: View {
             Button("Verify Preserved Tasks") {
                 Task { await coordinator.recoverLegacyDeviceIdentity() }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.fusionProminent)
             .accessibilityIdentifier("localWorker.verifyPreservedTasks")
         }
     }

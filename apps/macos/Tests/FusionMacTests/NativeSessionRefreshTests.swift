@@ -74,7 +74,10 @@ final class NativeSessionRefreshTests: XCTestCase {
         XCTAssertFalse(source.contains("LabeledContent(\"Expires\""))
         XCTAssertFalse(source.contains("session.expiresAt.formatted"), "The access deadline is not the session end.")
         let app = try String(contentsOf: root.appendingPathComponent("Sources/FusionMac/App/FusionMacApp.swift"))
-        XCTAssertTrue(app.contains(".task { connection.startSessionRenewal() }"))
+        // Renewal starts with the window, after the rule for remembered consent is in place.
+        let start = try XCTUnwrap(app.range(of: "                connection.startSessionRenewal()\n            }\n"))
+        let task = try XCTUnwrap(app.range(of: "            .task {\n", options: .backwards, range: app.startIndex..<start.lowerBound))
+        XCTAssertTrue(app[task.upperBound..<start.lowerBound].contains("connection.rememberedConsent = {"))
     }
 
     func testWakeNotificationRefreshesExpiredAccessWithoutWaitingForTimer() async throws {
@@ -259,7 +262,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         let calls = await f.client.refreshCalls
         XCTAssertEqual(calls, 0)
         XCTAssertNil(f.store.connected)
-        XCTAssertEqual(f.store.notice, "Signed out, sign in again")
+        XCTAssertEqual(f.store.notice, "Signed out on this Mac. Sign in again")
     }
 
     func testRefreshCredentialIsSavedOnlyInKeychain() async throws {
@@ -297,7 +300,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         f.store.refreshIfNeeded()
         await f.store.waitForCurrentOperation()
         XCTAssertNil(f.store.connected)
-        XCTAssertEqual(f.store.notice, "Signed out, sign in again")
+        XCTAssertEqual(f.store.notice, "Signed out on this Mac. Sign in again")
         let removed = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         let preserved = try await f.vault.loadCredentials(for: otherSession.credentialKey)
         let accounts = try await f.metadata.load()
@@ -315,7 +318,7 @@ final class NativeSessionRefreshTests: XCTestCase {
         f.store.reconnect(account)
         await f.store.waitForCurrentOperation()
         XCTAssertNil(f.store.connected)
-        XCTAssertEqual(f.store.notice, "Signed out, sign in again")
+        XCTAssertEqual(f.store.notice, "Signed out on this Mac. Sign in again")
         let calls = await f.client.refreshCalls
         let remaining = try await f.vault.loadCredentials(for: f.initial.session.credentialKey)
         XCTAssertEqual(calls, 0, "An expired local grant must be rejected before an upstream request.")

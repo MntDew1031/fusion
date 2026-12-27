@@ -209,6 +209,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     var prefersAccountChat: Bool {
         shouldShowInSidebar && (availability != .noAgent || (!usesLegacyThread && history != nil))
     }
+    func offersAccountChat(pairedRavenIsLinked: Bool, hasCachedIdentity: Bool) -> Bool {
+        if shouldShowInSidebar { return prefersAccountChat || !pairedRavenIsLinked }
+        return hasCachedIdentity
+    }
     func presentationMatches(_ current: NativeCredentialKey?) -> Bool { scope == current }
     var agentChoices: [NativeRavenAgentChoice] { agents.map { .init(id: $0.id, name: $0.name) } }
     var statusText: String {

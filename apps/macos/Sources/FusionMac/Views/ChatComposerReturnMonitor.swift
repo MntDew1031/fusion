@@ -6,17 +6,19 @@ import SwiftUI
 struct ChatComposerReturnMonitor: NSViewRepresentable {
     let isActive: () -> Bool
     var onFocus: () -> Void = {}
+    /// True when an open list above the message box used the key.
+    var listKey: (NativeSkillSlashList.Key) -> Bool = { _ in false }
     let send: () -> Void
 
     func makeNSView(context: Context) -> MarkerView {
         let view = MarkerView()
         view.setAccessibilityElement(false)
-        view.configure(isActive: isActive, onFocus: onFocus, send: send)
+        view.configure(isActive: isActive, onFocus: onFocus, listKey: listKey, send: send)
         return view
     }
 
     func updateNSView(_ view: MarkerView, context: Context) {
-        view.configure(isActive: isActive, onFocus: onFocus, send: send)
+        view.configure(isActive: isActive, onFocus: onFocus, listKey: listKey, send: send)
         view.scheduleScrollerUpdate()
     }
 
@@ -26,11 +28,14 @@ struct ChatComposerReturnMonitor: NSViewRepresentable {
         private var monitor: Any?
         private var isActive: () -> Bool = { false }
         private var onFocus: () -> Void = {}
+        private var listKey: (NativeSkillSlashList.Key) -> Bool = { _ in false }
         private var send: () -> Void = {}
         private var scrollerUpdateScheduled = false
 
-        func configure(isActive: @escaping () -> Bool, onFocus: @escaping () -> Void = {}, send: @escaping () -> Void) {
+        func configure(isActive: @escaping () -> Bool, onFocus: @escaping () -> Void = {},
+                       listKey: @escaping (NativeSkillSlashList.Key) -> Bool = { _ in false }, send: @escaping () -> Void) {
             self.isActive = isActive
+            self.listKey = listKey
             self.onFocus = onFocus
             self.send = send
         }
@@ -121,8 +126,16 @@ struct ChatComposerReturnMonitor: NSViewRepresentable {
             // composer's responder before AppKit handles its next keystroke.
             editor.isAutomaticDashSubstitutionEnabled = false
             editor.isAutomaticQuoteSubstitutionEnabled = false
-            guard event.keyCode == 36 || event.keyCode == 76 else { return event }
             let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+            let key: NativeSkillSlashList.Key? = switch event.keyCode {
+            case 126: .up
+            case 125: .down
+            case 53: .escape
+            case 36, 76: .return
+            default: nil
+            }
+            if modifiers.isEmpty, let key, !(key == .return && event.isARepeat), listKey(key) { return nil }
+            guard key == .return else { return event }
             guard modifiers == WorkspaceShortcut.composerSend.appKitModifiers ||
                   modifiers == WorkspaceShortcut.send.appKitModifiers else { return event }
             // Consume blocked/empty Returns too: Shift-Return is the explicit

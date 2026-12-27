@@ -215,6 +215,15 @@ actor ProjectAccessService {
         return document.grants
     }
 
+    /// An approval whose folder can no longer be found cannot be matched. It stays
+    /// listed in Folder access, where the user can forget it.
+    func rememberedGrants(for project: NativeChatProjectReference) async throws -> [ProjectGrantRecord] {
+        try await rememberedGrants().filter { record in
+            guard let url = try? bookmarks.resolve(record.bookmark).url else { return false }
+            return NativeChatProjectReference.forFolder(url, displayName: record.displayName)?.key == project.key
+        }
+    }
+
     func selectedGrant(windowID: UUID) -> ProjectSelectionContext? { windows[windowID] }
 
     func prepareSelection(pickerURL: URL, windowID: UUID, requestID: UUID,

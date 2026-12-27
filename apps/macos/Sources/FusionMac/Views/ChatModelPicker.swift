@@ -199,13 +199,14 @@ struct ChatModelPicker: View {
         let modelTitle = self.modelTitle
         let localRouteLabel = self.localRouteLabel
         let connectionTitle = self.connectionTitle
+        let effort = provider.isSubscription ? selection.reasoningEffort(for: chatKey) : nil
         let presentation = self.presentation
         let routeDescription = localRouteLabel.map { "\($0), " } ?? ""
         let activityDescription = isResponding ? ", response running" : ""
         let modelDescription = "\(modelTitle), \(connectionTitle), \(routeDescription)\(presentation.destination), \(presentation.status)\(activityDescription)"
         return VStack(alignment: .leading, spacing: 2) {
             ChatModelPickerButton(title: modelTitle, route: localRouteLabel,
-                detail: provider.isSubscription ? selection.reasoningEffort(for: chatKey) : nil,
+                detail: effort,
                 isPresented: showsChooser, isEnabled: !disabled && selection.isLoaded, focus: $triggerFocused) {
                 showsChooser.toggle()
             }
@@ -213,7 +214,7 @@ struct ChatModelPicker: View {
             .accessibilityLabel("Model and connection for the next message")
             .accessibilityValue(Text(verbatim: modelDescription))
             .accessibilityIdentifier("chat.modelChooser")
-            .help("\(chosen) · \(connectionTitle) · \(presentation.destination). \(presentation.detail) Running responses keep their original model.")
+            .help("\(chosen.isEmpty || modelTitle == chosen ? modelTitle : "\(modelTitle) (\(chosen))")\(effort.map { " · \($0)" } ?? "")\(localRouteLabel.map { " · \($0)" } ?? "") · \(connectionTitle) · \(presentation.destination). \(presentation.detail) Running responses keep their original model.")
             .sheet(isPresented: $showsChooser) {
                 chooserSheet
             }
@@ -586,6 +587,24 @@ struct ChatModelPicker: View {
 }
 
 
+/// As wide as its content up to a maximum, and narrower when there is less room.
+private struct ShrinkableWidth: ViewModifier {
+    let maximum: CGFloat
+    func body(content: Content) -> some View { Sizing(maximum: maximum) { content } }
+
+    private struct Sizing: Layout {
+        let maximum: CGFloat
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            guard let content = subviews.first else { return .zero }
+            let width = min(maximum, content.sizeThatFits(.unspecified).width, proposal.width ?? .infinity)
+            return content.sizeThatFits(.init(width: width, height: proposal.height))
+        }
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
+        }
+    }
+}
+
 /// The composer model selector is shared by ordinary chats and the Raven catalog.
 struct ChatModelPickerButton: View {
     let title: String
@@ -598,32 +617,19 @@ struct ChatModelPickerButton: View {
 
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var hovered = false
+    @Environment(\.composerRowIsNarrow) private var isNarrow
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Spectrum.Space.xs) {
-                Text(title).foregroundStyle(Spectrum.text).lineLimit(1)
-                if let route {
-                    Text(route)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .foregroundStyle(Spectrum.secondary)
-                        .accessibilityIdentifier("chat.modelRoute")
-                }
-                if let detail {
-                    Text(detail).foregroundStyle(Spectrum.secondary).fixedSize()
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9))
-                    .foregroundStyle(Spectrum.secondary)
-                    .rotationEffect(.degrees(isPresented ? 180 : 0))
-                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isPresented)
-                    .accessibilityHidden(true)
+            // A few letters say nothing, so a name with no room becomes an icon. The tooltip has the full name.
+            ViewThatFits(in: .horizontal) {
+                row(.whole)
+                row(.shortened)
+                row(.icon)
             }
             .font(.system(size: Spectrum.TypeSize.control))
             .padding(.horizontal, Spectrum.Space.sm)
-            .frame(maxWidth: 200)
-            .fixedSize(horizontal: true, vertical: false)
+            .modifier(ShrinkableWidth(maximum: 200))
             .frame(height: Spectrum.Metric.control)
             .background(hovered && isEnabled ? Spectrum.composerControlHover : .clear,
                         in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
@@ -636,5 +642,48 @@ struct ChatModelPickerButton: View {
         .fusionKeyboardFocusRing(isFocused: focus.wrappedValue, cornerRadius: Spectrum.Radius.md)
         .onHover { hovered = $0 }
         .disabled(!isEnabled)
+    }
+
+    private enum Name { case whole, shortened, icon }
+    /// The least width in which the start of a model name can be recognized.
+    static let readableName: CGFloat = 52
+
+    private func row(_ name: Name) -> some View {
+        HStack(spacing: Spectrum.Space.xs) {
+            switch name {
+            case .whole:
+                Text(title).foregroundStyle(Spectrum.text).lineLimit(1)
+            case .shortened:
+                Text(title).foregroundStyle(Spectrum.text).lineLimit(1)
+                    .frame(minWidth: Self.readableName, idealWidth: Self.readableName, maxWidth: .infinity, alignment: .leading)
+            case .icon:
+                Image(systemName: "cpu").font(.system(size: 14)).foregroundStyle(Spectrum.secondary)
+            }
+            if isNarrow {
+                // The tooltip has the route and the effort. A route that does not work still shows here.
+                if let route, !["Home", "Tailscale"].contains(route) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(Spectrum.warning)
+                        .accessibilityLabel(route)
+                        .accessibilityIdentifier("chat.modelRoute")
+                }
+            } else if let route {
+                Text(route)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("chat.modelRoute")
+            }
+            if !isNarrow, let detail {
+                Text(detail).foregroundStyle(Spectrum.secondary).fixedSize()
+            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9))
+                .foregroundStyle(Spectrum.secondary)
+                .rotationEffect(.degrees(isPresented ? 180 : 0))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isPresented)
+                .accessibilityHidden(true)
+        }
     }
 }

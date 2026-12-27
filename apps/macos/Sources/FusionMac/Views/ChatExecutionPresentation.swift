@@ -235,12 +235,15 @@ enum NativeChatTranscriptItem: Identifiable, Equatable, Sendable {
         case message(UUID)
         case execution(String)
         case toolHistory(String)
+        case skills(String)
         case inheritedResponse(UUID)
         case previousAttempts(UUID)
     }
 
     case message(NativeChatPaneMessage, metadata: ChatAssistantExecutionPresentation?)
     case toolHistory(id: String, rows: [ChatToolRowPresentation])
+    /// The skills a reply was given, shown under it.
+    case skills(id: String, uses: [NativeSkillUse])
     case terminal(id: String, presentation: ChatTerminalExecutionPresentation)
     case unfinished(id: ID, presentation: ChatUnfinishedResponsePresentation)
     case previousAttempts(id: UUID, attempts: [ChatPreviousAttemptPresentation])
@@ -249,6 +252,7 @@ enum NativeChatTranscriptItem: Identifiable, Equatable, Sendable {
         switch self {
         case .message(let message, _): .message(message.id)
         case .toolHistory(let id, _): .toolHistory(id)
+        case .skills(let id, _): .skills(id)
         case .terminal(let id, _): .execution(id)
         case .unfinished(let id, _): id
         case .previousAttempts(let id, _): .previousAttempts(id)
@@ -276,7 +280,9 @@ enum NativeChatTranscriptPresenter {
         })
         let snapshots = Dictionary(uniqueKeysWithValues: thread.responseStates.map { ($0.executionID, $0) })
         let inherited = Dictionary(uniqueKeysWithValues: thread.inheritedResponseContexts.map { ($0.userMessageID, $0) })
-        let toolsByExecution = Dictionary(grouping: thread.toolHistory?.records ?? [], by: \.executionID)
+        let toolsByExecution = Dictionary(grouping: (thread.toolHistory?.records ?? []).filter { !$0.isSkillUse }, by: \.executionID)
+        let skillsByExecution = Dictionary(grouping: (thread.toolHistory?.records ?? []).filter(\.isSkillUse), by: \.executionID)
+            .mapValues(NativeSkillUse.named).filter { !$0.value.isEmpty }
         let executionsByUser = Dictionary(grouping: thread.executions, by: \.userMessageID)
 
         var result: [NativeChatTranscriptItem] = []
@@ -299,6 +305,9 @@ enum NativeChatTranscriptPresenter {
                     toolRecords: toolsByExecution[execution.executionID] ?? [])
             }
             result.append(.message(message, metadata: metadata))
+            if let execution = completedByAssistantID[record.id], let uses = skillsByExecution[execution.executionID] {
+                result.append(.skills(id: execution.executionID, uses: uses))
+            }
 
             if record.role == .user {
                 for execution in executionsByUser[record.id] ?? [] {
@@ -323,6 +332,9 @@ enum NativeChatTranscriptPresenter {
                     result.append(.unfinished(id: .execution(execution.executionID), presentation: partial))
                 } else {
                     result.append(.terminal(id: execution.executionID, presentation: presentation))
+                }
+                if let uses = skillsByExecution[execution.executionID] {
+                    result.append(.skills(id: execution.executionID, uses: uses))
                 }
             } else if record.role == .user, let context = inherited[record.id] {
                 result.append(.unfinished(id: .inheritedResponse(record.id),

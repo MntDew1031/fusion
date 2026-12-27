@@ -50,6 +50,9 @@ enum SidebarCleanupAXError: Error {
                 if matches.count == limit { return matches }
             }
         }
+        // macOS keeps its own window menu inside the green button, and reading that menu needs the
+        // Accessibility permission. The button itself is still checked above.
+        if try read(element, kAXSubroleAttribute) as? String == kAXFullScreenButtonSubrole { continue }
         if let children = try read(element, kAXChildrenAttribute) as? [AXUIElement] {
             queue.append(contentsOf: children.map { ($0, depth + 1) })
         }

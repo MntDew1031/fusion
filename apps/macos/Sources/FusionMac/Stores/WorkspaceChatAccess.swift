@@ -24,6 +24,11 @@ final class WorkspaceChatAccess {
     var reviewOwner: NativeAgentWorkspaceAccessStore? {
         all.first { $0.pendingReview != nil || $0.pendingCommandReview != nil || $0.pendingExternalActionReview != nil }
     }
+    /// Chats with a question that a person has to answer.
+    var chatsAwaitingReview: Set<UUID> {
+        Set(sessions.filter { $0.value.pendingReview != nil || $0.value.pendingCommandReview != nil ||
+            $0.value.pendingExternalActionReview != nil }.map(\.key.threadID))
+    }
     var isBusy: Bool {
         all.contains { $0.pendingReview != nil || $0.pendingCommandReview != nil || $0.pendingExternalActionReview != nil || $0.isApplying }
     }

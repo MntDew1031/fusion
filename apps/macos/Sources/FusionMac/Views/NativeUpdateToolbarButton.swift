@@ -16,7 +16,7 @@ struct NativeUpdateProblemLabel: View {
         let link = Link(destination: url) {
             Text(problem.downloadTitle)
                 .underline()
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(Spectrum.accent)
         }
         .buttonStyle(.link)
         .accessibilityIdentifier("fusion.update.download")
@@ -55,7 +55,7 @@ struct NativeUpdateToolbarButton: View {
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 22, height: 22)
-                .background(Spectrum.wordmarkAccent, in: Circle())
+                .background(Spectrum.updateButton, in: Circle())
                 .frame(width: Spectrum.Metric.railControl, height: Spectrum.Metric.railControl)
                 .contentShape(Rectangle())
         }
@@ -94,7 +94,7 @@ struct NativeUpdateToolbarButton: View {
                 }
                 Button("Restart to update") { updates.restartToUpdate() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.fusionProminent)
                     .disabled(!updates.canRestartToUpdate)
                     .accessibilityIdentifier("fusion.update.restart")
                     .frame(maxWidth: .infinity, alignment: .trailing)

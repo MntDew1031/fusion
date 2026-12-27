@@ -21,4 +21,5 @@ struct NativeChatLogicalHistoryPage: Equatable, Sendable {
     let chunk: NativeChatThreadRecord
     let earlier: NativeChatLogicalHistoryPageCursor?
     let hasNewerMessages: Bool
+    var phoneOrigins: [UUID: NativeLinkedPhoneOrigin] = [:]
 }

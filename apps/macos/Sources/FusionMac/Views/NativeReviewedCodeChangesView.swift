@@ -186,7 +186,7 @@ struct NativeReviewedCodeChangesView: View {
                 } else if applied == nil {
                     let count = rows.filter(\.willApply).count
                     Button("Apply \(count) \(count == 1 ? "file" : "files")", action: apply)
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fusionProminent)
                         .disabled(count == 0 || busy || isSyntheticQA)
                         .accessibilityIdentifier("chat.code.applyFiles")
                 }

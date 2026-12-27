@@ -5,6 +5,7 @@ import FusionCore
 protocol ProjectAccessServing: Sendable {
     func loadProfile() async throws -> LocalProfileID
     func rememberedGrants() async throws -> [ProjectGrantRecord]
+    func rememberedGrants(for project: NativeChatProjectReference) async throws -> [ProjectGrantRecord]
     func prepareSelection(pickerURL: URL, windowID: UUID, requestID: UUID,
                           persistence: ProjectGrantPersistence) async throws -> ProjectSelectionContext
     func prepareRememberedSelection(project: NativeChatProjectReference, grantID: ProjectGrantID?, windowID: UUID,
@@ -20,6 +21,7 @@ protocol ProjectAccessServing: Sendable {
 }
 
 extension ProjectAccessServing {
+    func rememberedGrants(for project: NativeChatProjectReference) async throws -> [ProjectGrantRecord] { [] }
     func prepareRememberedSelection(project: NativeChatProjectReference, grantID: ProjectGrantID?, windowID: UUID,
                                    requestID: UUID) async throws -> ProjectSelectionContext {
         throw ProjectAccessError.grantUnavailable
