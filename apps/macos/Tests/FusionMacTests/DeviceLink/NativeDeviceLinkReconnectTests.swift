@@ -743,6 +743,8 @@ final class NativeDeviceLinkReconnectTests: XCTestCase {
     /// Presses the item of the real AppKit menu that the sidebar's view produces. No click is simulated.
     func testTheMenuItemSharesAndUnsharesOnlyItsOwnFolderAndShowsTheCheckMark() async throws {
         guard #available(macOS 14.4, *) else { throw XCTSkip("NSHostingMenu needs macOS 14.4") }
+        // NSMenu dispatches through NSApplication, which the app normally creates before displaying a menu.
+        _ = NSApplication.shared
         let access = RecoveryAccessStub(gates: RecoveryTestGates())
         let owner = access.profile
         let first = try shareGrant(owner: owner), second = try shareGrant(owner: owner)
