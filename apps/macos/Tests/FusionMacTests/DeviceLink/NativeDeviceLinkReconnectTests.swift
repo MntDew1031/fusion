@@ -1455,8 +1455,23 @@ final class NativeDeviceLinkReconnectTests: XCTestCase {
             default: XCTFail("Unexpected \(body)")
             }
         }
+        print("REPEATS \(f.exactRepeats) ORDER \(order)")
+        XCTAssertLessThanOrEqual(f.exactRepeats, 1, "One dropped connection repeats at most one frame")
+        // The dropped connection can cost one chat its turn. Its text then goes with the next one.
         let start = order.prefix(4)
-        XCTAssertTrue(zip(start, start.dropFirst()).allSatisfy { $0 != $1 }, "Chats take turns: \(order)")
+        XCTAssertLessThanOrEqual(zip(start, start.dropFirst()).filter { $0 == $1 }.count, 1, "Chats take turns: \(order)")
+    }
+
+    func testAFrameWhoseAnswerWasLostGoesAgainUnchanged() async throws {
+        let f = try await makeReplies(chats: ["a"])
+        defer { f.host.disconnectFixture() }
+        f.relay.failAfterAccepting([NativeDeviceLinkRelayError.transportUnavailable])
+        f.runs.reply("a", "once"); f.runs.finish("a")
+        try await waitUntil("the run ends") { try f.opened().contains(.finished(runId: "a", reason: .complete)) }
+
+        XCTAssertEqual(f.exactRepeats, 1)
+        XCTAssertEqual(try f.opened(), [.started(runId: "a"), .reply(runId: "a", text: "once"),
+                                        .finished(runId: "a", reason: .complete)])
     }
 
     func testAStopIsNotDelayedByAnotherLongChat() async throws {
@@ -2395,15 +2410,23 @@ final class NativeDeviceLinkReconnectTests: XCTestCase {
         let sendPhone: (NativeDeviceLinkBody) -> Void
 
         /// What the phone reads. A gap, a repeat or a wrong order fails here.
+        /// The Mac sends the same frame again when the connection ends before it learns that the relay
+        /// took it. The phone skips that exact repeat by its receipt, so only a direct repeat is skipped here.
         func opened() throws -> [NativeDeviceLinkBody] {
-            try relay.sentFrames(for: linkID).map {
+            try distinctFrames().enumerated().map { index, frame in
                 guard case .message(let body) = try NativeDeviceLinkEnvelope.open(
-                    $0.1, expectedCounter: $0.0, now: clock.now, material: material) else {
+                    frame, expectedCounter: UInt64(index + 1), now: clock.now, material: material) else {
                     throw NativeDeviceLinkWireError.invalidEnvelope
                 }
                 return body
             }
         }
+
+        func distinctFrames() -> [String] {
+            relay.sentFrames(for: linkID).reduce(into: []) { if $0.last != $1.1 { $0.append($1.1) } }
+        }
+
+        var exactRepeats: Int { relay.sentFrames(for: linkID).count - distinctFrames().count }
 
         /// Like `opened`, but reads everything now, and counts what is too old instead of failing.
         func phoneReads() throws -> (text: [String: String], ends: [String: NativeDeviceLinkBody.FinishReason], expired: Int) {
@@ -4412,6 +4435,9 @@ private final class ReconnectMockRelay: NativeDeviceLinkRelaying, @unchecked Sen
     }
     var waitingSends: Int { lock.withLock { heldSends } }
     func refuseNextSends(_ errors: [any Error]) { lock.withLock { refusals = errors } }
+    private var unseenAnswers: [any Error] = []
+    /// The relay takes these frames, but the Mac does not learn it.
+    func failAfterAccepting(_ errors: [any Error]) { lock.withLock { unseenAnswers = errors } }
     private var minute: (limit: Int, start: Int64, now: Int64, used: Int)?, overLimit = 0
     /// The real relay counts accepted messages of both ends in a fixed minute.
     func limitPerMinute(_ limit: Int, now: Int64) { lock.withLock { minute = (limit, now, now, 0) } }
@@ -4444,6 +4470,7 @@ private final class ReconnectMockRelay: NativeDeviceLinkRelaying, @unchecked Sen
                 keptForPhone = kept + 1
             }
             rawFrames.append((linkID, frame))
+            if !unseenAnswers.isEmpty { throw unseenAnswers.removeFirst() }
             if lostAnswers > 0 {
                 lostAnswers -= 1
                 holding = true
