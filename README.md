@@ -10,7 +10,13 @@
 
 A local-first agent for local models.
 
-<img src="docs/images/fusion-demo.gif" alt="Fusion reads project files, reviews a change, and opens the browser and Side Chat" width="880">
+### A shopping-list fix
+
+Ask Fusion to remove a duplicate, review the proposed edit, then follow up in Side Chat.
+
+<img src="docs/images/fusion-demo.gif" alt="Full Fusion window showing a duplicate milk question, approval, result, and a follow-up in the docked Side Chat." width="880">
+
+<sub>Mac Beta 525</sub>
 
 ## What it does
 
@@ -19,15 +25,27 @@ A local-first agent for local models.
 - Grant access to a project folder and approve tool calls and terminal commands as needed.
 - Optionally connect Codex or Claude Code through your own account.
 
-| Tool approval | Side Chat | Model settings |
-| --- | --- | --- |
-| <img src="docs/images/fusion-mac-approval.png" alt="Trail-Distance review awaiting approval to append km to the return value in trail_distance.py, with both lines visible" width="290"> | <img src="docs/images/fusion-mac-side-chat.png" alt="Temporary Side Chat in Trail-Distance explains that trail_distance.py now returns labels such as 4.2 km" width="290"> | <img src="docs/images/fusion-mac-models.png" alt="Fusion Models form showing the OpenAI compatible provider, loopback home address, and exact model ID" width="290"> |
+### Workspace
+
+Keep your project conversation on the left and a temporary Side Chat on the right.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/fusion-mac-hero-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/fusion-mac-hero-light.png">
-  <img src="docs/images/fusion-mac-hero-light.png" alt="The Trail-Distance project chat shows the request and confirms that trail_distance.py now returns labels with km" width="880">
+  <img src="docs/images/fusion-mac-hero-light.png" alt="Full Fusion workspace with Shopping-List on the left and the Side Chat tab on the right." width="880">
 </picture>
+
+### Diff review
+
+Review the changed lines in shopping.py before choosing Apply change.
+
+<img src="docs/images/fusion-mac-approval.png" alt="Full Fusion workspace behind the shopping.py review, with both changed lines and Apply change visible." width="880">
+
+### Side Chat
+
+Ask a follow-up in the right panel while the main conversation stays open.
+
+<img src="docs/images/fusion-mac-side-chat.png" alt="Full Fusion window with both conversations and the Side Chat answer about the saved list." width="880">
 
 ## Downloads
 
