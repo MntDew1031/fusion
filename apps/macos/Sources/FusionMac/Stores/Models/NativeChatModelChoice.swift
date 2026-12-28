@@ -60,15 +60,18 @@ struct NativeChatModelChoice: Codable, Equatable, Sendable {
     var maximumTurnOutputTokens: Int? = nil
     var reasoningEffort: String? = nil
     var codexConnection: NativeCodexConnectionReference? = nil
+    var connectionID: UUID? = nil
 
     init(provider: NativeLocalProviderKind, endpoint: String?, modelID: String?,
          manualContextLimit: Int? = nil, lastReportedContextLimit: Int? = nil,
-         maximumTurnOutputTokens: Int? = nil, reasoningEffort: String? = nil, codexConnection: NativeCodexConnectionReference? = nil) {
+         maximumTurnOutputTokens: Int? = nil, reasoningEffort: String? = nil,
+         codexConnection: NativeCodexConnectionReference? = nil, connectionID: UUID? = nil) {
         self.provider = provider; self.endpoint = endpoint; self.modelID = modelID
         self.manualContextLimit = manualContextLimit; self.lastReportedContextLimit = lastReportedContextLimit
         self.maximumTurnOutputTokens = maximumTurnOutputTokens
         self.reasoningEffort = reasoningEffort
         self.codexConnection = provider == .codex ? codexConnection ?? .managedCodex : codexConnection
+        self.connectionID = connectionID
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -78,7 +81,7 @@ struct NativeChatModelChoice: Codable, Equatable, Sendable {
             lhs.lastReportedContextLimit == rhs.lastReportedContextLimit &&
             lhs.maximumTurnOutputTokens == rhs.maximumTurnOutputTokens &&
             lhs.reasoningEffort.map { Data($0.utf8) } == rhs.reasoningEffort.map { Data($0.utf8) } &&
-            lhs.codexConnection == rhs.codexConnection
+            lhs.codexConnection == rhs.codexConnection && lhs.connectionID == rhs.connectionID
     }
 
     func validate() throws {
@@ -91,12 +94,17 @@ struct NativeChatModelChoice: Codable, Equatable, Sendable {
             throw NativeModelConnectionError.preferencesUnavailable
         }
         if provider.isSubscription {
-            guard endpoint == nil, manualContextLimit == nil, lastReportedContextLimit == nil,
+            guard connectionID == nil, endpoint == nil, manualContextLimit == nil, lastReportedContextLimit == nil,
                   maximumTurnOutputTokens == nil else {
                 throw NativeModelConnectionError.preferencesUnavailable
             }
         } else if let endpoint {
-            guard try NativeModelEndpoint.canonicalBaseURL(endpoint, kind: provider) == endpoint else {
+            let canonical = if connectionID == nil {
+                try NativeModelEndpoint.canonicalBaseURL(endpoint, kind: provider)
+            } else {
+                try NativeNamedModelEndpoint.canonical(endpoint, type: .init(legacyKind: provider))
+            }
+            guard canonical == endpoint else {
                 throw NativeModelConnectionError.preferencesUnavailable
             }
         }

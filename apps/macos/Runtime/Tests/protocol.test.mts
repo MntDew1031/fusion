@@ -1432,6 +1432,34 @@ test("authenticated Anthropic generation requires a nonempty key before dispatch
   }
 });
 
+test("authenticated named generation preserves the connection marker and refuses a foreign route", async () => {
+  const provider = { kind: "anthropic", namedAdapter: "anthropic-compatible",
+    providerId: "0cf53ecd-7002-4ef8-a37a-4a388d4c8b32", modelId: "fixture",
+    baseUrl: "http://127.0.0.1:31442/v1" } as const;
+  const valid = createHarness(async (incoming, _signal, onText) => {
+    assert.deepEqual(incoming.provider, provider);
+    await onText("Fixture ready.");
+    return { text: "Fixture ready.", finishReason: "stop" };
+  });
+  send(valid, request({ provider }));
+  assert.equal((await waitForPayload(valid, value => value.type === "result")).text, "Fixture ready.");
+  valid.runtime.close();
+  for (const [forged, code] of [
+    [{ ...provider, providerId: "anthropic" }, "invalid-request"],
+    [{ ...provider, namedAdapter: "openai-compatible" }, "invalid-request"],
+    [{ ...provider, baseUrl: "http://outer.example.test/v1" }, "invalid-endpoint"],
+    [{ ...provider, networkRoute: { path: "home", gatewayMAC: "00:11:22:33:44:55",
+      fallbackBaseURL: "http://100.64.0.30/v1" } }, "invalid-request"],
+  ] as const) {
+    const rejected = createHarness(async () => {
+      assert.fail("Invalid named route reached dispatch.");
+    });
+    send(rejected, { ...request(), provider: forged });
+    assert.equal((await waitForPayload(rejected, value => value.type === "failure")).code, code);
+    rejected.runtime.close();
+  }
+});
+
 test("bounded decoder discards an oversized frame and recovers at the next newline", () => {
   const decoder = new BoundedJsonLineDecoder(8);
   assert.deepEqual(decoder.feed("12345"), []);

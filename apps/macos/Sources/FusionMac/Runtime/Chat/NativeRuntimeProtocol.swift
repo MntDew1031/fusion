@@ -454,19 +454,21 @@ struct NativeLocalModelProvider: Codable, Equatable, Sendable {
     let providerId: String
     let modelId: String
     let baseUrl: String
+    let namedAdapter: NativeNamedModelConnectionType?
 
     // Only NativeRuntimeWireProvider encodes the one-request route lease.
     private(set) var networkRoute: NativeModelNetworkRoute? = nil
-    private enum CodingKeys: String, CodingKey { case kind, providerId, modelId, baseUrl }
+    private enum CodingKeys: String, CodingKey { case kind, providerId, modelId, baseUrl, namedAdapter }
 
     init(kind: NativeLocalProviderKind, providerId: String, modelId: String, baseUrl: String,
-         networkRoute: NativeModelNetworkRoute? = nil) {
+         networkRoute: NativeModelNetworkRoute? = nil, namedAdapter: NativeNamedModelConnectionType? = nil) {
         self.kind = kind; self.providerId = providerId; self.modelId = modelId
         self.baseUrl = baseUrl; self.networkRoute = networkRoute
+        self.namedAdapter = namedAdapter
     }
 
     var withoutNetworkRoute: Self {
-        .init(kind: kind, providerId: providerId, modelId: modelId, baseUrl: baseUrl)
+        .init(kind: kind, providerId: providerId, modelId: modelId, baseUrl: baseUrl, namedAdapter: namedAdapter)
     }
 
     static let developerDefault = NativeLocalModelProvider(
@@ -633,7 +635,7 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
         if let apiKey, !NativeModelEndpoint.validAPIKey(apiKey) {
             throw NativeRuntimeError.invalidRequest("The model API key is invalid.")
         }
-        if provider.kind == .anthropic && apiKey == nil {
+        if provider.kind == .anthropic && provider.namedAdapter == nil && apiKey == nil {
             throw NativeRuntimeError.invalidRequest("An Anthropic API key is required.")
         }
         if let criticalStateExpectation {
@@ -781,9 +783,15 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
 
     private static func isValidProvider(_ provider: NativeLocalModelProvider) -> Bool {
         if provider.kind.isSubscription {
-            return provider.providerId == provider.kind.rawValue && provider.baseUrl.isEmpty && NativeModelEndpoint.validModelID(provider.modelId)
+            return provider.namedAdapter == nil && provider.providerId == provider.kind.rawValue &&
+                provider.baseUrl.isEmpty && NativeModelEndpoint.validModelID(provider.modelId)
         }
-        if let fixed = provider.kind.publicAPIEndpoint {
+        if let adapter = provider.namedAdapter {
+            guard adapter.legacyKind == provider.kind,
+                  UUID(uuidString: provider.providerId)?.uuidString.lowercased() == provider.providerId,
+                  (try? NativeNamedModelEndpoint.canonical(provider.baseUrl, type: adapter)) == provider.baseUrl,
+                  provider.networkRoute?.fallbackBaseURL == nil else { return false }
+        } else if let fixed = provider.kind.publicAPIEndpoint {
             guard provider.networkRoute == nil, provider.baseUrl == fixed else { return false }
         }
         guard (1...80).contains(provider.providerId.count),
@@ -798,7 +806,8 @@ struct NativeRuntimeGenerateRequest: Equatable, Sendable {
               components.host != nil,
               components.user == nil, components.password == nil,
               components.query == nil, components.fragment == nil else { return false }
-        return (try? NativeModelEndpoint.canonicalBaseURL(provider.baseUrl, kind: provider.kind, allowTailscaleName: provider.networkRoute?.path == .tailscale)) != nil
+        return provider.namedAdapter != nil ||
+            (try? NativeModelEndpoint.canonicalBaseURL(provider.baseUrl, kind: provider.kind, allowTailscaleName: provider.networkRoute?.path == .tailscale)) != nil
     }
 }
 
@@ -1534,9 +1543,11 @@ private struct NativeRuntimeWireProvider: Encodable {
     let baseUrl: String
     let apiKey: String?
     let networkRoute: NativeModelNetworkRoute?
+    let namedAdapter: NativeNamedModelConnectionType?
     init(_ provider: NativeLocalModelProvider, apiKey: String?) {
         kind = provider.kind; providerId = provider.providerId; modelId = provider.modelId
         baseUrl = provider.baseUrl; self.apiKey = apiKey; networkRoute = provider.networkRoute
+        namedAdapter = provider.namedAdapter
     }
 }
 

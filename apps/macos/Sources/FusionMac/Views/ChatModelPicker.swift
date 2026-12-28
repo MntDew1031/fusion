@@ -20,6 +20,7 @@ struct ChatModelPicker: View {
     @State private var reasoningIntent: ChatModelReasoningIntent?
     @State private var choiceError: String?
     @State private var replacementNotice: String?
+    @State private var dismissedNotice: String?
     @State private var requestedMissingProjectCatalog: ProjectCatalogScope?
 
     private struct ProjectCatalogScope: Hashable {
@@ -43,7 +44,14 @@ struct ChatModelPicker: View {
         if case .chatGPTRegistration = codexReference { return true }
         return false
     }
-    private var connectionTitle: String { provider == .codex && usesUnifiedChatGPT ? "ChatGPT" : provider.displayName }
+    private var namedID: UUID? { selection.choice(for: chatKey)?.connectionID }
+    private var namedRecord: NativeNamedModelConnection? {
+        namedID.flatMap { local.named?.connection($0) }
+    }
+    private var connectionTitle: String {
+        if !provider.isSubscription, local.named != nil { return namedRecord?.name ?? "Choose a connection" }
+        return provider == .codex && usesUnifiedChatGPT ? "ChatGPT" : provider.displayName
+    }
     private var chatGPTGeneration: UUID? {
         guard case .chatGPTRegistration(let id) = codexReference else { return nil }
         return chatGPT?.catalogGeneration(for: id)
@@ -69,6 +77,9 @@ struct ChatModelPicker: View {
 
     private var chosen: String { selection.modelID(for: provider, local: local, chat: chatKey) ?? "" }
     private var options: [NativeChatModelOption] {
+        if !provider.isSubscription, local.named != nil {
+            return namedRecord?.models.filter(\.isVisible).map { .init(id: $0.id, displayName: $0.name) } ?? []
+        }
         guard provider.isSubscription else {
             return local.hasUnavailablePreferences ? [] : selection.options(for: provider, local: local, chat: chatKey)
         }
@@ -85,6 +96,9 @@ struct ChatModelPicker: View {
     private var routeAvailable: Bool { selection.routeAvailable(for: chatKey, local: local) }
     private var manualModel: Bool { selection.isManualModel(for: chatKey, local: local) }
     private var unavailableModel: Bool {
+        if !provider.isSubscription, local.named != nil {
+            return !chosen.isEmpty && namedRecord?.option(chosen) == nil
+        }
         guard routeAvailable, !chosen.isEmpty else { return false }
         if provider == .custom { return selection.isUnavailableModel(for: chatKey, local: local) }
         return catalog.map { rows in !rows.contains { $0.id.utf8.elementsEqual(chosen.utf8) } } ?? false
@@ -102,6 +116,17 @@ struct ChatModelPicker: View {
         }
     }
     private var selectionProblem: String? {
+        if !provider.isSubscription, local.named != nil, namedID != nil {
+            guard let record = namedRecord else { return NativeNamedModelRouteError.missing.errorDescription }
+            guard record.isEnabled else { return NativeNamedModelRouteError.disabled.errorDescription }
+            guard selection.choice(for: chatKey)?.endpoint == record.baseURL else {
+                return "This connection’s address changed. Choose it again to continue."
+            }
+            guard provider == record.runtimeKind else {
+                return "This connection’s type changed. Choose it again to continue."
+            }
+            if unavailableModel { return NativeNamedModelRouteError.modelMissing.errorDescription }
+        }
         if selection.choices(for: chatKey) == nil { return "This chat has no saved model choice. Choose a connection before sending." }
         if provider == .codex, usesUnifiedChatGPT, !signedIn { return nil }
         if !routeAvailable {
@@ -166,6 +191,13 @@ struct ChatModelPicker: View {
     }
 
     private func resolvedDestination(for kind: NativeLocalProviderKind, connection: NativeModelConnection?) -> String {
+        if !kind.isSubscription, local.named != nil {
+            guard let record = namedRecord else { return "No connection selected" }
+            if let active = effectiveConfiguration?.provider {
+                return ChatModelChooserPresentation.endpointDescription(active.baseUrl, kind: kind, route: active.networkRoute?.path)
+            }
+            return record.baseURL
+        }
         guard !kind.isSubscription, let connection else {
             return ChatModelChooserPresentation.destination(provider: kind, connection: connection)
         }
@@ -179,11 +211,21 @@ struct ChatModelPicker: View {
     }
     private var modelTitle: String {
         if local.hasUnavailablePreferences && !provider.isSubscription { return "Connection unavailable" }
+        if !provider.isSubscription, local.named != nil, namedRecord?.isEnabled == false { return "Connection off" }
         if unavailableModel { return "Model unavailable" }
         let title = options.first { $0.id.utf8.elementsEqual(chosen.utf8) }?.displayName ?? (chosen.isEmpty ? "Choose a model" : chosen)
         return NativeProviderAutomaticModel.title(provider: provider, modelID: chosen, fallback: title)
     }
     private var localRouteLabel: String? {
+        if !provider.isSubscription, let namedID, let decision = local.namedAwayDecision(namedID),
+           let record = namedRecord, NativeAwayRouting.isHomeAddress(record.baseURL) {
+            switch decision.route {
+            case .home: return "Home"
+            case .tailscale: return "Tailscale"
+            case .ask, .unavailable: return "Unavailable"
+            case .tailscaleDown: return "Tailscale isn’t connected"
+            }
+        }
         guard !provider.isSubscription,
               let saved = local.connections.first(where: { $0.kind == provider }),
               NativeAwayRouting.isHomeAddress(saved.baseURL) else { return nil }
@@ -219,12 +261,16 @@ struct ChatModelPicker: View {
                 chooserSheet
             }
             if let replacementNotice {
-                Text(replacementNotice)
-                    .font(.caption2)
-                    .foregroundStyle(Spectrum.secondary)
-                    .lineLimit(1)
-                    .help(replacementNotice)
-                    .accessibilityIdentifier("chat.modelReplacementNotice")
+                HStack(spacing: Spectrum.Space.xs) {
+                    Text(replacementNotice)
+                        .lineLimit(1)
+                        .help(replacementNotice)
+                        .accessibilityIdentifier("chat.modelReplacementNotice")
+                    Button("Dismiss", systemImage: "xmark") { self.replacementNotice = nil }
+                        .buttonStyle(.borderless).labelStyle(.iconOnly)
+                }
+                .font(.caption2)
+                .foregroundStyle(Spectrum.secondary)
             }
             if provider == .codex, isChatGPTChoice, activeCodex?.isConnected == true {
                 HStack(spacing: Spectrum.Space.xs) {
@@ -270,13 +316,15 @@ struct ChatModelPicker: View {
                         chooseReasoning: provider.isSubscription ? applyReasoning : nil,
                         manualSelection: manualModel, unavailableSelection: unavailableModel,
                         manualState: { selection.customModelState(for: chatKey, local: local, typedID: $0) },
-                        chooseManual: { choose($0, manualEntry: true) })
+                        chooseManual: { choose($0, manualEntry: true) },
+                        namedRecords: local.named?.records, selectedNamedID: namedID,
+                        canChooseNamed: !disabled && selection.isLoaded, chooseNamed: chooseNamed)
                     if let id = currentSubscriptionDefaultID {
                         Button("Use current default") { choose(id) }
                             .disabled(disabled || loading)
                             .padding(.horizontal, Spectrum.Space.lg)
                     }
-                    if !routeAvailable {
+                    if !routeAvailable && (provider.isSubscription || local.named == nil) {
                         if provider == .codex && usesUnifiedChatGPT {
                             Button("Open ChatGPT settings", action: showSettings).padding(.horizontal, Spectrum.Space.lg)
                         } else {
@@ -285,10 +333,19 @@ struct ChatModelPicker: View {
                                 .padding(.horizontal, Spectrum.Space.lg)
                         }
                     }
-                    if let error = choiceError ?? selection.errorMessage {
-                        Text(error).font(.caption).foregroundStyle(Spectrum.warning)
-                            .padding(.horizontal, Spectrum.Space.lg)
-                            .fusionErrorShake(trigger: errorShakeCount)
+                    if let error = choiceError ?? selection.errorMessage ??
+                        (!provider.isSubscription && local.named != nil && namedID != nil ? selectionProblem : nil),
+                       dismissedNotice != error {
+                        HStack(alignment: .top) {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(Spectrum.warning)
+                            Spacer(minLength: 6)
+                            Button("Dismiss", systemImage: "xmark") { dismissedNotice = error }
+                                .buttonStyle(.borderless).labelStyle(.iconOnly)
+                                .accessibilityIdentifier("chat.named.dismissNotice")
+                        }
+                        .padding(.horizontal, Spectrum.Space.lg)
                     }
                     HStack {
                         Spacer()
@@ -385,7 +442,8 @@ struct ChatModelPicker: View {
                 if persistCatalogObservations { selection.clearCatalog(.claude) }
                 if claude.hasLoadedModels { updateClaude() }
             }
-            else if mayDiscover, ProcessInfo.processInfo.environment["FUSION_QA_SKIP_AUTOMATIC_MODEL_CATALOG"] != "1" {
+            else if local.named == nil, mayDiscover,
+                    ProcessInfo.processInfo.environment["FUSION_QA_SKIP_AUTOMATIC_MODEL_CATALOG"] != "1" {
                 await refresh(onlyIfUnchecked: true)
             }
         }
@@ -422,6 +480,20 @@ struct ChatModelPicker: View {
     }
 
     var body: some View { subscriptionLifecycle }
+
+    private func chooseNamed(_ connectionID: UUID, _ modelID: String) {
+        guard !disabled else { return }
+        do {
+            try selection.selectNamedModel(connectionID: connectionID, modelID: modelID, local: local, chat: chatKey)
+            choiceError = nil
+            dismissedNotice = nil
+            resetContextDraft()
+            showsChooser = false
+        } catch {
+            dismissedNotice = nil
+            choiceError = error.localizedDescription
+        }
+    }
 
     private func changeProvider(_ value: NativeLocalProviderKind) {
         pendingChoice = nil; replacementNotice = nil

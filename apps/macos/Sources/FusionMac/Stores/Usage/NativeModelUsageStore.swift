@@ -15,6 +15,7 @@ import Observation
         let digest: String?
         let modelID: String
         let route: String
+        let providerKind: NativeLocalProviderKind?
         let estimate: Int
     }
 
@@ -26,19 +27,22 @@ import Observation
     @ObservationIgnored private let persistence: NativeModelUsagePersistence
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let timeZone: TimeZone
+    @ObservationIgnored private let namedConnections: Bool
     @ObservationIgnored private let storeID = UUID()
     @ObservationIgnored private var reservations: [UUID: Pending] = [:]
     @ObservationIgnored private var writeTail: Task<Void, Never>?
     @ObservationIgnored private var isLoading = false
 
     init(rootURL: URL, ownerID: LocalProfileID, now: @escaping () -> Date = Date.init,
-         timeZone: TimeZone = .autoupdatingCurrent) {
+         timeZone: TimeZone = .autoupdatingCurrent, namedConnections: Bool = false) {
         record = NativeModelUsageRecord(ownerID: ownerID)
         self.now = now
         self.timeZone = timeZone
+        self.namedConnections = namedConnections
         monthKey = NativeModelUsageMonth.key(for: now(), timeZone: timeZone)
         dayKey = NativeModelUsageMonth.dayKey(for: now(), timeZone: timeZone)
-        persistence = NativeModelUsagePersistence(rootURL: rootURL, ownerID: ownerID)
+        persistence = NativeModelUsagePersistence(rootURL: rootURL, ownerID: ownerID,
+            namedConnections: namedConnections)
     }
 
     var policy: NativeModelUsagePolicy { record.policy }
@@ -133,7 +137,8 @@ import Observation
 
     /// The durable estimate and replay receipt are committed before the caller dispatches.
     func reserve(modelID: String, route: String, estimatedInputTokens: Int,
-                 requestID: String? = nil, createdAt: Date? = nil) throws -> Reservation {
+                 requestID: String? = nil, createdAt: Date? = nil,
+                 providerKind: NativeLocalProviderKind? = nil) throws -> Reservation {
         try checkAdmission(estimatedInputTokens: estimatedInputTokens)
         guard NativeModelUsageRecord.validIdentifier(modelID), NativeModelUsageRecord.validIdentifier(route, route: true),
               (0...NativeModelUsageRecord.maximumCount).contains(estimatedInputTokens) else {
@@ -158,28 +163,36 @@ import Observation
         } else if createdAt != nil { throw NativeModelUsageError.invalid }
         let estimate = max(1, estimatedInputTokens)
         let day = NativeModelUsageMonth.dayKey(for: now(), timeZone: timeZone)
-        try Self.addReservation(&updated.months, key: monthKey, modelID: modelID, route: route, estimate: estimate)
-        try Self.addReservation(&updated.days, key: day, modelID: modelID, route: route, estimate: estimate)
+        try Self.addReservation(&updated.months, key: monthKey, modelID: modelID, route: route,
+                                estimate: estimate, namedConnections: namedConnections)
+        try Self.addReservation(&updated.days, key: day, modelID: modelID, route: route,
+                                estimate: estimate, namedConnections: namedConnections)
         updated.months.sort { $0.month < $1.month }
         if updated.months.count > 24 { updated.months.removeFirst() }
         try publish(updated)
         let reservation = Reservation(id: UUID(), storeID: storeID)
         reservations[reservation.id] = Pending(month: monthKey, day: day, digest: digest,
-                                               modelID: modelID, route: route, estimate: estimate)
+                                               modelID: modelID, route: route, providerKind: providerKind,
+                                               estimate: estimate)
         let retained = Set(updated.months.map(\.month))
         reservations = reservations.filter { retained.contains($0.value.month) }
         return reservation
     }
 
     private static func addReservation(_ periods: inout [NativeModelUsageMonth], key: String,
-                                       modelID: String, route: String, estimate: Int) throws {
+                                       modelID: String, route: String, estimate: Int, namedConnections: Bool) throws {
         if !periods.contains(where: { $0.month == key }) { periods.append(.init(month: key)) }
         let period = periods.firstIndex { $0.month == key }!
-        if !periods[period].rows.contains(where: { $0.modelID == modelID && $0.route == route }) {
-            guard periods[period].rows.count < 128 else { throw NativeModelUsageError.capacity }
+        let row: Int
+        if let existing = periods[period].rows.firstIndex(where: {
+            matches($0, modelID: modelID, route: route, namedConnections: namedConnections)
+        }) {
+            row = existing
+        } else {
+            guard namedConnections || periods[period].rows.count < 128 else { throw NativeModelUsageError.capacity }
+            row = periods[period].rows.count
             periods[period].rows.append(.init(modelID: modelID, route: route))
         }
-        let row = periods[period].rows.firstIndex { $0.modelID == modelID && $0.route == route }!
         periods[period].rows[row].requests += 1
         periods[period].rows[row].estimatedRequests += 1
         periods[period].rows[row].estimatedInputTokens += estimate
@@ -222,7 +235,12 @@ import Observation
         let costCount = costReportingRequests ?? count
         let output = reportedOutputTokens.flatMap { (0...NativeModelUsageRecord.maximumCount).contains($0) && (1...count).contains(outputCount) ? $0 : nil }
         let total = reportedTotalTokens.flatMap { (0...NativeModelUsageRecord.maximumCount).contains($0) && (1...count).contains(totalCount) ? $0 : nil }
-        let cost = reportedCostMicros.flatMap { pending.route == "openrouter" && (0...NativeModelUsageRecord.maximumCount).contains($0) && (1...count).contains(costCount) ? $0 : nil }
+        let namedCost = namedConnections && NativeModelUsageRecord.isConnectionRoute(pending.route) &&
+            pending.providerKind == .openrouter
+        let cost = reportedCostMicros.flatMap {
+            (pending.route == "openrouter" || namedCost) &&
+                (0...NativeModelUsageRecord.maximumCount).contains($0) && (1...count).contains(costCount) ? $0 : nil
+        }
         guard reported != nil || output != nil || total != nil || cost != nil || (validAdditional && additionalReportedRequests > 0) ||
               (validEstimated && additionalEstimatedRequests > 0) else { await flush(); return }
         change(pending) { row in
@@ -253,6 +271,7 @@ import Observation
             if let cost {
                 row.reportedCostMicros = (row.reportedCostMicros ?? 0) + cost
                 row.costReportingRequests = (row.costReportingRequests ?? 0) + costCount
+                if namedCost { row.reportedCostProvider = .openrouter }
             }
         }
         await flush()
@@ -272,19 +291,28 @@ import Observation
 
     private func change(_ pending: Pending, removeReplay: Bool = false, update: (inout NativeModelUsageRow) -> Void) {
         var updated = record
-        Self.changePeriod(&updated.months, key: pending.month, pending: pending, update: update)
-        Self.changePeriod(&updated.days, key: pending.day, pending: pending, update: update)
+        Self.changePeriod(&updated.months, key: pending.month, pending: pending,
+                          namedConnections: namedConnections, update: update)
+        Self.changePeriod(&updated.days, key: pending.day, pending: pending,
+                          namedConnections: namedConnections, update: update)
         if removeReplay, let digest = pending.digest { updated.replayEntries.removeAll { $0.digest == digest } }
         do { try publish(updated) }
         catch { errorMessage = NativeModelUsageError.unavailable.localizedDescription }
     }
 
     private static func changePeriod(_ periods: inout [NativeModelUsageMonth], key: String,
-                                     pending: Pending, update: (inout NativeModelUsageRow) -> Void) {
+                                     pending: Pending, namedConnections: Bool, update: (inout NativeModelUsageRow) -> Void) {
         guard let period = periods.firstIndex(where: { $0.month == key }),
-              let row = periods[period].rows.firstIndex(where: { $0.modelID == pending.modelID && $0.route == pending.route }) else { return }
+              let row = periods[period].rows.firstIndex(where: {
+                  matches($0, modelID: pending.modelID, route: pending.route, namedConnections: namedConnections)
+              }) else { return }
         update(&periods[period].rows[row])
         periods[period].rows.removeAll { $0.requests == 0 }
+    }
+
+    private static func matches(_ row: NativeModelUsageRow, modelID: String, route: String,
+                                namedConnections: Bool) -> Bool {
+        row.route == route && (namedConnections ? row.modelID.utf8.elementsEqual(modelID.utf8) : row.modelID == modelID)
     }
 
     private func prune(_ updated: inout NativeModelUsageRecord) {
@@ -302,7 +330,7 @@ import Observation
 
     private func publish(_ updated: NativeModelUsageRecord) throws {
         var next = updated
-        next.version = 2
+        next.version = namedConnections ? 3 : 2
         prune(&next)
         guard next.isValid, record.revision < UInt64.max else { throw NativeModelUsageError.capacity }
         let previousRevision = record.revision

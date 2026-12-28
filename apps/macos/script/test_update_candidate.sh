@@ -63,6 +63,20 @@ updater_relaunch() {
   [[ "${mode:-}" != launch-failure || "$build" != "$new_build" ]]
 }
 updater_trash_work() { printf 'trash-work\n' >> "$case_root/events"; }
+updater_native() {
+  case "$1" in
+    --complete-work)
+      [[ "$#" -eq 4 && "$2" == "$case_root/work" && "$3" == "$version" && "$4" == "$new_build" ]] || return 1
+      [[ "$(packaging_plist_value "$FUSION_INSTALL_PATH/Contents/Info.plist" CFBundleVersion)" == "$new_build" ]] || return 1
+      printf 'complete-work\n' >> "$case_root/events"
+      ;;
+    --clean-completed)
+      [[ "$#" -eq 1 && ! -e "$case_root/Applications/.fusion-install.lock" ]] || return 1
+      printf 'clean-completed\n' >> "$case_root/events"
+      ;;
+    *) return 1 ;;
+  esac
+}
 eval "$(declare -f swap_validated_directories_atomically | /usr/bin/sed '1s/swap_validated_directories_atomically/fixture_real_swap/')"
 swap_validated_directories_atomically() {
   fixture_real_swap "$@" || return
@@ -154,7 +168,7 @@ for mode in success retention-failure launch-failure post-swap-failure post-swap
   old_identity="$(atomic_publication_identity "$scratch/atomic-publication" "$FUSION_INSTALL_PATH")"
   if (updater_publish_locked "$case_root/work" "$version" "$new_build" "$case_root/paired-backup" '') > "$case_root/result.log" 2>&1; then
     [[ "$mode" == success ]] || { cat "$case_root/result.log"; exit 1; }
-    [[ "$(cat "$case_root/events")" == "$(printf 'profile-after-swap\nregister\nretention\nlaunch-%s\ntrash-work' "$new_build")" ]] || exit 1
+    [[ "$(cat "$case_root/events")" == "$(printf 'profile-after-swap\nregister\nretention\ncomplete-work\nlaunch-%s\nclean-completed' "$new_build")" ]] || exit 1
     [[ "$(packaging_plist_value "$FUSION_INSTALL_PATH/Contents/Info.plist" CFBundleVersion)" == "$new_build" ]] || exit 1
   else
     [[ "$mode" != success ]] || { cat "$case_root/result.log"; exit 1; }

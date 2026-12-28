@@ -60,6 +60,7 @@ struct FusionSettingsView: View {
     }
 
     @AppStorage("fusion.native.monospacedComposer") private var monospacedComposer = false
+    @AppStorage("fusion.homeBrief.enabled") private var homeBriefEnabled = false
     @AppStorage(ChatThinkingView.defaultExpansionKey) private var expandsChatReasoning = false
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
     @AppStorage(NativeAppIcon.storageKey) private var appIcon = NativeAppIcon.galaxy
@@ -233,6 +234,13 @@ struct FusionSettingsView: View {
                 Section("Chat") {
                     Toggle("Expand reasoning by default", isOn: $expandsChatReasoning)
                         .settingsAnchor(.reasoning)
+                }
+                Section("Home") {
+                    Toggle("Daily Brief", isOn: $homeBriefEnabled)
+                        .accessibilityIdentifier("settings.general.homeBrief.enabled")
+                        .settingsAnchor(.homeBrief)
+                    Text("Shows Home on this Mac. Turning it off leaves server schedules as they are.")
+                        .foregroundStyle(.secondary)
                 }
                 Section("Keyboard shortcuts") {
                     Button(showingKeyboardShortcuts ? "Hide keyboard shortcuts" : "Show keyboard shortcuts") {
@@ -684,7 +692,7 @@ private extension NativeSettingsTab {
         case .connectedServers: "server remote SSH hosts"
         case .notifications: "permissions alerts approvals replies"
         case .diagnostics: "CLI compatibility workspace rejections"
-        case .general: "app preferences appearance theme icon chat keyboard shortcuts browser updates version"
+        case .general: "app preferences appearance theme icon chat home morning brief keyboard shortcuts browser updates version"
         }
     }
 

@@ -343,7 +343,11 @@ updater_apply_cleanup() {
   if [[ "$status" -ne 0 && "$restored" == true ]] && (installer_require_stopped); then
     updater_relaunch || printf 'Could not relaunch Fusion; open it manually.\n' >&2
   fi
-  updater_trash_work || printf 'Updater staging retained; move it to Trash manually.\n' >&2
+  if [[ "$status" -eq 0 ]]; then
+    updater_native --clean-completed || printf 'Completed updater staging retained for a later launch.\n' >&2
+  else
+    updater_trash_work || printf 'Updater staging retained; move it to Trash manually.\n' >&2
+  fi
   [[ "$restored" == true ]] || printf 'Exact rollback could not be proven; retained paths require manual inspection.\n' >&2
   exit "$status"
 }
@@ -386,6 +390,11 @@ updater_publish_locked() {
     updater_with_reason profile updater_verify_scoped_backup "$backup" || packaging_fail "post-swap private-root preservation check failed"
   }
   installer_before_lock_release() {
+    # Publication and retention have verified the installed candidate. Persist
+    # its exact identity before relaunch so the next launch can resume cleanup.
+    # Cleanup failure must never roll back an otherwise successful update.
+    updater_native --complete-work "$work" "$version" "$build" ||
+      printf 'Could not record completed staging; retained for inspection.\n' >&2
     updater_failure_reason=profile
     updater_release_profile_locks || packaging_fail "could not release profile locks"
     updater_failure_reason=relaunch

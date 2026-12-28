@@ -671,7 +671,8 @@ enum NativeModelEndpoint {
     static func validAPIKey(_ value: String) -> Bool {
         (1...1000).contains(value.utf8.count) && value.utf8.allSatisfy { (33...126).contains($0) }
     }
-    static func canonicalBaseURL(_ input: String, kind: NativeLocalProviderKind, allowTailscaleName: Bool = false) throws -> String {
+    static func canonicalBaseURL(_ input: String, kind: NativeLocalProviderKind,
+                                 allowTailscaleName: Bool = false, allowPublicHTTPS: Bool = false) throws -> String {
         guard !kind.isSubscription else { throw NativeModelConnectionError.invalidEndpoint }
         // Reject controls before trimming; URL parsers can otherwise silently remove them.
         guard input.utf16.count <= 500, !input.unicodeScalars.contains(where: {
@@ -700,7 +701,10 @@ enum NativeModelEndpoint {
         }
         if host.hasSuffix("."), NativeAwayRouting.isLocalDNSHost(host) { host.removeLast() }
         guard isLocalHost(host) || NativeAwayRouting.isLocalDNSHost(host)
-                || (allowTailscaleName && NativeAwayRouting.isTailscaleHost(host)) else { throw NativeModelConnectionError.invalidEndpoint }
+                || (allowTailscaleName && NativeAwayRouting.isTailscaleHost(host))
+                || (allowPublicHTTPS && scheme == "https" && isPublicEndpointHost(host)) else {
+            throw NativeModelConnectionError.invalidEndpoint
+        }
         let path = c.percentEncodedPath
         let pathAllowed = Set("/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-")
         guard path.allSatisfy({ pathAllowed.contains($0) }), !path.contains("//"),
@@ -717,6 +721,18 @@ enum NativeModelEndpoint {
         c.path = canonicalPath
         guard let result = c.string, result.utf16.count <= 500 else { throw NativeModelConnectionError.invalidEndpoint }
         return result
+    }
+
+    private static func isPublicEndpointHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 253 else { return false }
+        var address = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &address) }) == 1 || host.contains(":") { return true }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count > 1 else { return false }
+        return labels.allSatisfy { label in
+            guard (1...63).contains(label.utf8.count), label.first != "-", label.last != "-" else { return false }
+            return label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
     }
     private static func isLocalHost(_ host: String) -> Bool {
         if host == "localhost" || host.hasSuffix(".localhost") {

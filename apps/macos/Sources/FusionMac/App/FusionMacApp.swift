@@ -19,10 +19,10 @@ struct FusionMacApp: App {
 #else
     @State private var chatGPTConnections: NativeChatGPTConnectionStore? = NativeChatGPTConnectionStore()
     @State private var connection = NativeConnectionStore(serverDefaults: .standard)
-    @State private var modelConnections = NativeModelConnectionStore()
+    @State private var modelConnections = NativeModelConnectionStore.production()
     @State private var subscriptions = NativeCodexSubscriptionStore()
     @State private var claudeSubscription = NativeClaudeSubscriptionStore()
-    @State private var deviceServices = NativeDeviceServices(sshPTYRecords: .live)
+    @State private var deviceServices = NativeDeviceServices(sshPTYRecords: .live, namedModelUsage: true)
 #endif
     @State private var vaultSync = NativeVaultSyncDriver()
     @State private var chatSync = NativeChatSyncDriver()

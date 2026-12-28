@@ -11,7 +11,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
     case shellSetup
     case sshHosts
     case cloudServer, syncChats, linkedPhones, linkedAgents, sharing, citationReceipts, savedAccounts
-    case appearance, accentColor, monospacedComposer, reasoning, keyboardShortcuts, appIcon, searchEngine, websiteData
+    case appearance, accentColor, monospacedComposer, reasoning, homeBrief, keyboardShortcuts, appIcon, searchEngine, websiteData
     case updateProfile, automaticUpdates, checkForUpdates
     case notificationPermission, completedReplies, pendingApprovals
     case cliDiagnostics, workspaceRejections, invalidToolCalls
@@ -29,7 +29,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .shellSetup: .terminal
         case .sshHosts: .connectedServers
         case .cloudServer, .syncChats, .linkedPhones, .linkedAgents, .sharing, .citationReceipts, .savedAccounts: .account
-        case .appearance, .accentColor, .monospacedComposer, .reasoning, .keyboardShortcuts, .appIcon,
+        case .appearance, .accentColor, .monospacedComposer, .reasoning, .homeBrief, .keyboardShortcuts, .appIcon,
              .searchEngine, .websiteData, .updateProfile, .automaticUpdates, .checkForUpdates: .general
         case .notificationPermission, .completedReplies, .pendingApprovals: .notifications
         case .cliDiagnostics, .workspaceRejections, .invalidToolCalls: .diagnostics
@@ -69,6 +69,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .accentColor: "Accent color"
         case .monospacedComposer: "Use monospaced composer text"
         case .reasoning: "Expand reasoning by default"
+        case .homeBrief: "Daily Brief"
         case .keyboardShortcuts: "Keyboard shortcuts"
         case .appIcon: "App icon"
         case .searchEngine: "Search engine"
@@ -116,6 +117,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .accentColor: "colour theme highlight tint button blue violet purple magenta pink orange green teal graphite gray"
         case .monospacedComposer: "font typing code message box text"
         case .reasoning: "thinking show steps chat"
+        case .homeBrief: "daily morning brief good news weather Raven cards updates"
         case .keyboardShortcuts: "keys hotkey commands"
         case .appIcon: "Dock logo picture galaxy drops"
         case .searchEngine: "browser Google DuckDuckGo web"

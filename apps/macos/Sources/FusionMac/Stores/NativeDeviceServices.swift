@@ -55,6 +55,7 @@ final class NativeDeviceServices {
     @ObservationIgnored private let profileStore: any NativeDeviceProfileProviding
     @ObservationIgnored private let chatServiceFactory: ChatServiceFactory
     @ObservationIgnored private let bindsLocalCitationStore: Bool
+    @ObservationIgnored private let namedModelUsage: Bool
     @ObservationIgnored private let sshPTYRecords: NativeSSHPTYRecordStore?
     @ObservationIgnored private var didSweepSSHPTYRecords = false
     @ObservationIgnored private var startupTask: Task<Void, Never>?
@@ -72,9 +73,11 @@ final class NativeDeviceServices {
         chatStorage: (any NativeChatThreadStoring)? = nil,
         chatServiceFactory: ChatServiceFactory? = nil,
         presentationStorage: (any WorkspacePresentationStoring)? = nil,
-        sshPTYRecords: NativeSSHPTYRecordStore? = nil
+        sshPTYRecords: NativeSSHPTYRecordStore? = nil,
+        namedModelUsage: Bool = false
     ) {
         self.sshPTYRecords = sshPTYRecords
+        self.namedModelUsage = namedModelUsage
         let appRoot = rootURL ?? FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -202,7 +205,8 @@ final class NativeDeviceServices {
                 let worker = retainedLocalWorker ?? NativeLocalWorkerTaskCoordinator(rootURL: appRoot)
                 retainedLocalWorker = worker
                 if chatServices.modelUsage == nil {
-                    let usage = NativeModelUsageStore(rootURL: appRoot, ownerID: owner)
+                    let usage = NativeModelUsageStore(rootURL: appRoot, ownerID: owner,
+                        namedConnections: namedModelUsage)
                     await usage.load()
                     chatServices.modelUsage = usage
                 }

@@ -3107,8 +3107,8 @@ final class WorkspaceStore {
         }
     }
 
-    /// Retain Send for three seconds, or an explicit Retry until known cleanup
-    /// settles. Stop All, input changes and authority changes cancel either intent.
+    /// Retain an explicit Send or Retry until known cleanup settles. Stop All,
+    /// input changes and authority changes cancel either intent.
     /// No durable prompt or provider request exists until all captured inputs
     /// still match and ordinary Send admission succeeds on the main actor.
     private func queueChatSend(_ chat: NativeChatPaneStore, paneID: UUID, retry: Bool = false, replyID: UUID? = nil) {
@@ -3167,21 +3167,29 @@ final class WorkspaceStore {
             _ = access.approvalMode; _ = self.browsers.agentSession
         } onChange: { invalidation.cancel() }
         queuedChatSends[sendKey] = intent
-        chat.queuedSendMessage = retry
+        let queuedMessage = retry
             ? "Retry queued — retrying in this chat once cleanup finishes."
             : "Queued — sending once this turn finishes cleanup. Edit the draft to cancel."
+        let draftSession = retry ? nil : presentationSession
+        if draftSession != nil { recordPresentation() }
+        chat.queuedSendMessage = draftSession == nil ? queuedMessage : "Saving this message before sending…"
         intent.task = Task { [weak self, weak chat, weak library] in
             guard let self, let chat, let library else { return }
             defer {
                 if self.queuedChatSends[sendKey]?.id == intent.id { self.queuedChatSends[sendKey] = nil }
             }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            let draftSaved = await draftSession?.flush() ?? true
             while self.queuedChatSends[sendKey]?.id == intent.id {
                 guard !Task.isCancelled, !intent.invalidation.isCancelled, sourceIsCurrent() else {
                     chat.queuedSendMessage = chat.selectedThreadID == threadID && chat.selectionGeneration == generation
                         ? "Queued Send canceled because its draft, chat, or access changed. Your draft is kept." : nil
                     return
                 }
+                guard draftSaved else {
+                    chat.queuedSendMessage = "The queued message couldn’t be saved. Your draft is kept; nothing was sent."
+                    return
+                }
+                if chat.queuedSendMessage != queuedMessage { chat.queuedSendMessage = queuedMessage }
                 if retry ? (!chat.isRunning && library.canStartRun(threadID: threadID)) : chat.canSend {
                     // Remove the reservation before synchronous admission. A
                     // second click cannot consume it or publish another prompt.
@@ -3207,10 +3215,6 @@ final class WorkspaceStore {
                 guard library.canMutate, library.runtimeCleanupState(threadID: threadID) != .ownershipUnknown,
                       chat.errorMessage != NativeChatLibraryServiceError.terminalPersistenceFailed.localizedDescription else {
                     chat.queuedSendMessage = "Cleanup could not be confirmed. Your draft is kept; nothing was sent."
-                    return
-                }
-                guard retry || ContinuousClock.now < deadline else {
-                    chat.queuedSendMessage = "Cleanup is taking longer. Your draft is kept; send again when ready."
                     return
                 }
                 do { try await Task.sleep(for: .milliseconds(20)) }

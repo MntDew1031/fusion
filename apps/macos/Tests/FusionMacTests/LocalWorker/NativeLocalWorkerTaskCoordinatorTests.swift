@@ -903,7 +903,7 @@ private struct CoordinatorCatalog: NativeModelCatalog {
 private struct CoordinatorContextProof: NativeModelContextProbing {
     func prove(_ snapshot: NativeModelRunConfigurationSnapshot) async throws -> NativeModelContextLiveProof {
         try .init(kind: .litellm, baseURL: snapshot.connection.baseURL,
-                  modelID: "example-legacy-qwen3.8:27b", serverObservedInputTokens: 122_880,
+                  modelID: LocalWorkerTestModel.id, serverObservedInputTokens: 122_880,
                   requestedOutputTokens: 8_192, preservedBoundaryMarkers: true)
     }
 }

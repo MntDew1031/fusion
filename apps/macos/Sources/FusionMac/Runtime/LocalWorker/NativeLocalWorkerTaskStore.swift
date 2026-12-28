@@ -995,6 +995,7 @@ actor NativeLocalWorkerTaskStore {
         let worktree: WorktreeSnapshot
         let scopeSnapshot: ScopeSnapshot
         let model: String
+        let modelRoute: NativeLocalWorkerModelRoute?
         var phase: Phase
         var attempt: Int
         var nextReceiptSequence: Int
@@ -1026,7 +1027,7 @@ actor NativeLocalWorkerTaskStore {
             NativeLocalWorkerTaskStore.isSettledCompletionFromTaskHistory(self)
         }
 
-        fileprivate static func make(draft: Draft, modelID: String, now: Int64,
+        fileprivate static func make(draft: Draft, modelID: String, modelRoute: NativeLocalWorkerModelRoute?, now: Int64,
                                      canonicalDevice: dev_t? = nil) throws -> Task {
             let commands = try zip(draft.validationCommands, draft.validationCommandIDs ?? draft.validationCommands.map { _ in UUID().uuidString.lowercased() })
                 .map { try ValidationCommand(id: $0.1, command: $0.0) }
@@ -1035,7 +1036,7 @@ actor NativeLocalWorkerTaskStore {
                  brief: draft.brief, compactPlan: draft.compactPlan, allowedPaths: draft.allowedPaths,
                  validationCommands: commands, project: draft.project,
                  worktree: worktree, scopeSnapshot: draft.scope,
-                 model: modelID, phase: .ready, attempt: 0, nextReceiptSequence: 1,
+                 model: modelID, modelRoute: modelRoute, phase: .ready, attempt: 0, nextReceiptSequence: 1,
                  cancelRequestedAtMilliseconds: 0, requiresNativeSettlement: false,
                  terminalReason: "", receipts: [], handoff: .empty, resumeCheckpoint: nil,
                  finalization: nil, terminalEvidence: nil)
@@ -1052,7 +1053,8 @@ actor NativeLocalWorkerTaskStore {
                   Set(validationCommands.map(\.id)).count == validationCommands.count,
                   scopeSnapshot.toolNames.contains("runCommand") == !validationCommands.isEmpty,
                   !scopeSnapshot.toolNames.contains("runCommand") || scopeSnapshot.approvalMode == "fullAccess",
-                  NativeLiteLLMQwenFamily.matching(model) == .qwen38, attempt >= 0, nextReceiptSequence > 0,
+                  NativeLiteLLMQwenFamily.matching(model) == .qwen38, modelRoute?.isValid ?? true,
+                  attempt >= 0, nextReceiptSequence > 0,
                   cancelRequestedAtMilliseconds >= 0,
                   terminalReason.isEmpty || validText(terminalReason, maximum: 4096),
                   receipts.count <= maximumReceiptsPerTask else {
@@ -1307,7 +1309,8 @@ actor NativeLocalWorkerTaskStore {
         return document.tasks
     }
 
-    func create(_ draft: Draft, modelID: String, now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) throws -> Task {
+    func create(_ draft: Draft, modelID: String, modelRoute: NativeLocalWorkerModelRoute? = nil,
+                now: Int64 = Int64(Date().timeIntervalSince1970 * 1_000)) throws -> Task {
         // Once a journal has been explicitly rebound, normalize every newly
         // persisted source/checkout device witness to the original reserved
         // device. Future APFS device renumberings can then relax exactly the
@@ -1316,6 +1319,7 @@ actor NativeLocalWorkerTaskStore {
         let task = try Task.make(
             draft: draft,
             modelID: modelID,
+            modelRoute: modelRoute,
             now: now,
             canonicalDevice: authorizedDeviceRebind?.priorDevice
         )

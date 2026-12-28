@@ -46,6 +46,14 @@ struct WorkspaceRootView: View {
     @State private var chatStorageIsLow = false
     @State private var workspaceErrorShakeCount = 0
     @State private var savedDraftDiscardConfirmation: WorkspaceSavedDraftDiscardConfirmation?
+    @AppStorage("fusion.homeBrief.enabled") private var homeBriefEnabled = false
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @AppStorage(NativeHomeBriefDeveloper.enabledKey) private var homeBriefPreviewEnabled = false
+    @AppStorage(NativeHomeBriefDeveloper.scenarioKey) private var homeBriefScenario = HomeBriefScenario.firstStart
+#endif
+    @State private var homeBrief: NativeHomeBrief?
+    @State private var homeBriefPresented = false
+    @State private var homeRavenScrollAnchor = NativeHomeRavenScrollAnchor()
 
     init(workspace: WorkspaceStore? = nil, memoryVaults: NativeMemoryGalaxyBookmarks? = nil) {
         _workspace = State(initialValue: workspace ?? WorkspaceStore(agentApprovalSettings: .shared, chatApprovalPreferences: .shared))
@@ -95,14 +103,16 @@ struct WorkspaceRootView: View {
         }
     }
 
-    var body: some View {
+    var body: some View { observeDailyBrief(in: workspaceContent) }
+
+    private var workspaceContent: some View {
         let reviewWorkspace = !workspace.hasScheduledAgentReview
             ? settingsRouter?.phoneReviewWorkspace(in: workspace) ?? workspace : workspace
         let reviewAccess = reviewWorkspace.agentAccess
         let reviewID = reviewAccess.pendingReview?.id
             ?? reviewAccess.pendingCommandReview?.id
             ?? reviewAccess.pendingExternalActionReview?.id
-        NavigationSplitView(columnVisibility: $sidebarVisibility) {
+        return NavigationSplitView(columnVisibility: $sidebarVisibility) {
             SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) })
                 .opacity(sidebarContentVisible ? 1 : 0)
                 .allowsHitTesting(sidebarContentVisible)
@@ -221,7 +231,7 @@ struct WorkspaceRootView: View {
                 chatDeletionBanner
 
             } content: {
-                destinationContent
+                workspaceDetail
             }
             .task(id: deviceServices.profileID) {
                 if let profileID = deviceServices.profileID { memoryVaults.load(profileID) }
@@ -566,6 +576,103 @@ struct WorkspaceRootView: View {
         return accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey)
     }
 
+    private func observeDailyBrief<Content: View>(in content: Content) -> some View {
+        content
+            .onChange(of: homeBriefEnabled) { _, enabled in
+                if !enabled { resetHomeBrief() }
+            }
+            .onChange(of: ravenConnection?.serverAddress) { _, _ in resetHomeBrief() }
+            .onChange(of: ravenConnection?.connected?.credentialKey.account) { _, _ in resetHomeBrief() }
+            .onChange(of: ravenConnection?.hostedSession?.accountRavenGrantID) { _, _ in rebindHomeBrief() }
+            .onChange(of: ravenConnection?.hostedSession?.advertisesAccountRaven) { _, _ in rebindHomeBrief() }
+            .onChange(of: accountRavenController?.agents) { _, _ in
+                if homeBriefEnabled, homeBrief?.usesHostedAuthority == true { homeBrief?.updateManagedNodes(homeBriefNodes) }
+            }
+            .onChange(of: showsAccountRaven) { _, _ in leaveHomeBrief() }
+            .onChange(of: workspace.destination) { _, _ in leaveHomeBrief() }
+            .onChange(of: workspace.focusedChatThreadID) { _, _ in leaveHomeBrief() }
+#if DEBUG && !FUSION_RELEASE_BUILD
+            .onChange(of: homeBriefPreviewEnabled) { _, _ in resetHomeBrief() }
+            .onChange(of: homeBriefScenario) { _, scenario in homeBrief?.selectScenario(scenario) }
+#endif
+    }
+
+    private var workspaceDetail: some View {
+        destinationContent
+            .opacity(showsHomeBrief ? 0 : 1)
+            .allowsHitTesting(!showsHomeBrief)
+            .accessibilityHidden(showsHomeBrief)
+            .disabled(showsHomeBrief)
+            .overlay {
+                if showsHomeBrief, let homeBrief {
+                    NativeHomeBriefView(model: homeBrief, backTitle: workspace.isRavenSelected ? "Back to Raven" : "Back",
+                                        onSignIn: openAccountForHomeBrief, onBack: leaveHomeBrief)
+                }
+            }
+    }
+
+    private var showsHomeBrief: Bool { homeBriefEnabled && homeBriefPresented && homeBrief != nil }
+
+    private var homeBriefNodes: [HomeBriefManagedNode] {
+        guard homeBriefEnabled, let controller = accountRavenController,
+              controller.presentationMatches(ravenConnection?.connected?.credentialKey) else { return [] }
+        return controller.agents.compactMap { agent in
+            guard agent.status == .online, let id = UUID(uuidString: agent.id) else { return nil }
+            return HomeBriefManagedNode(id: id, name: agent.name)
+        }
+    }
+
+    private func openHomeBrief() {
+        guard homeBriefEnabled, !homeBriefPresented else { return }
+        homeRavenScrollAnchor.capture()
+        if homeBrief == nil {
+            let credential = ravenConnection?.connected?.credentialKey
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if homeBriefPreviewEnabled, let credential {
+                homeBrief = .forDeveloper(scenario: homeBriefScenario, issuer: credential.account.issuer.rawValue,
+                                          ownerID: credential.account.ownerId)
+            }
+#endif
+            if homeBrief == nil {
+                let client = ravenConnection?.hostedSession?.homeBriefClient()
+                let initialScenario: HomeBriefScenario
+                if client != nil { initialScenario = .checking }
+                else if (ravenConnection?.serverAddress ?? "").isEmpty { initialScenario = .noServer }
+                else if credential == nil { initialScenario = .signIn }
+                else if ravenConnection?.hostedSession?.handshake != nil { initialScenario = .unavailable }
+                else { initialScenario = .offlineEmpty }
+                homeBrief = NativeHomeBrief(client: client, managedNodes: homeBriefNodes, initialScenario: initialScenario)
+            }
+        }
+        homeBriefPresented = true
+    }
+
+    private func rebindHomeBrief() {
+        guard homeBriefEnabled, let homeBrief, homeBrief.usesHostedAuthority,
+              ravenConnection?.connected != nil else { return }
+        let client = ravenConnection?.hostedSession?.homeBriefClient()
+        homeBrief.rebind(client: client, managedNodes: homeBriefNodes)
+    }
+
+    private func leaveHomeBrief() {
+        guard homeBriefPresented else { return }
+        homeBriefPresented = false
+        homeBrief?.leaveReader()
+        homeRavenScrollAnchor.restore()
+    }
+
+    private func openAccountForHomeBrief() {
+        leaveHomeBrief()
+        settingsRouter?.requestSettingsTab(.account)
+        openWindow(id: FusionSettingsView.windowID)
+    }
+
+    private func resetHomeBrief() {
+        leaveHomeBrief()
+        homeBrief?.invalidate()
+        homeBrief = nil
+    }
+
     private var toolbarChatPaneID: UUID? {
         guard !showsSharedRaven else { return nil }
         return visibleToolbarPaneIDs.first { workspace.chatStore(for: $0) != nil }
@@ -623,6 +730,10 @@ struct WorkspaceRootView: View {
             ToolbarSpacer(.flexible, placement: .primaryAction)
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            if homeBriefEnabled && !showsHomeBrief {
+                Button("Home", systemImage: "house", action: openHomeBrief)
+                    .accessibilityIdentifier("homeBrief.open")
+            }
             WorkspaceChatActions(workspace: workspace, paneID: paneID, chat: chat,
                                  localWorker: deviceServices.localWorker, chatFirst: true) {
                 if workspace.isSummaryPanelCollapsed && ConversationSummaryCard.canShowInWorkPanel(workspace: workspace) {
@@ -793,15 +904,21 @@ struct WorkspaceRootView: View {
         })
     }
 
+    @ViewBuilder
+    private func accountRavenContent(_ controller: NativeAccountRavenController) -> some View {
+        if controller.showsLegacyChat && controller.shouldShowInSidebar {
+            NativeRavenChatView(controller: controller)
+        } else {
+            NativeAccountRavenChatPane(controller: controller, identity: ravenIdentity)
+        }
+    }
+
     private var destinationContent: some View {
         Group {
             if showsAccountRaven, let accountRavenController {
                 if accountRavenController.presentationMatches(ravenConnection?.connected?.credentialKey) {
-                    if accountRavenController.showsLegacyChat && accountRavenController.shouldShowInSidebar {
-                        NativeRavenChatView(controller: accountRavenController)
-                    } else {
-                        NativeAccountRavenChatPane(controller: accountRavenController, identity: ravenIdentity)
-                    }
+                    accountRavenContent(accountRavenController)
+                        .environment(\.homeRavenScrollAnchor, homeBriefEnabled ? homeRavenScrollAnchor : nil)
                 } else {
                     ProgressView("Checking Cloud account…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

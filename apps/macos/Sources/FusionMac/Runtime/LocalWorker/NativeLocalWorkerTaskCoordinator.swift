@@ -455,7 +455,7 @@ final class NativeLocalWorkerTaskCoordinator {
     /// created here.
     func provision(projects: ProjectWindowStore, paneID: UUID, modelID: String?, brief: String,
                    compactPlan: String, allowedPaths: [String], validationCommands: [String] = [],
-                   approvalMode: String = "reviewed") async {
+                   approvalMode: String = "reviewed", modelRoute: NativeLocalWorkerModelRoute? = nil) async {
         guard owner == nil, runtimeOwner == nil, runtimeStartID == nil, quitHoldID == nil else { return }
         refreshGeneration = UUID()
         guard let store, let privateParent else {
@@ -491,7 +491,7 @@ final class NativeLocalWorkerTaskCoordinator {
         }
 
         guard let modelID, NativeLiteLLMQwenFamily.matching(modelID) == .qwen38 else {
-            errorMessage = "Choose a Qwen 3.8 model in LiteLLM settings before preparing a worker."
+            errorMessage = "Choose a local Qwen 3.8 model before preparing a worker."
             return
         }
         do {
@@ -506,7 +506,8 @@ final class NativeLocalWorkerTaskCoordinator {
                 validationCommands: normalizedCommands,
                 scope: .init(toolNames: ["readFile", "readFileRange", "createFile", "replaceFile", "editFile"]
                     + (normalizedCommands.isEmpty ? [] : ["runCommand"]),
-                             approvalMode: approvalMode)
+                             approvalMode: approvalMode),
+                modelRoute: modelRoute
             )
             let operation = NativeLocalWorkerProvisioningOperation(
                 store: store, sourceLease: source.lease, privateParent: privateParent, request: request)
@@ -643,7 +644,9 @@ final class NativeLocalWorkerTaskCoordinator {
             diagnosticStage = "admitting-local-qwen"
             // Fence route edits through admission; a provider rejection may
             // withdraw the pending token before the runtime's atomic claim.
-            let modelReservation = try models.reserveLocalWorkerRunConfiguration(for: .litellm)
+            let modelReservation = try models.reserveLocalWorkerRunConfiguration(for: .litellm,
+                                                                                  namedRoute: task.modelRoute,
+                                                                                  modelID: task.model)
             defer { models.releaseLocalWorkerRunConfiguration(modelReservation) }
             let capturedConfiguration = modelReservation.snapshot.configuration
             try await driver.prepareAndStart(
@@ -683,7 +686,11 @@ final class NativeLocalWorkerTaskCoordinator {
             runtimeStartID = nil
             diagnosticStage = "not-started"
             if errorMessage == nil {
-                errorMessage = "Fusion could not start this Local Worker. The selected project was not changed."
+                if error as? NativeModelConnectionError == .notConfigured {
+                    errorMessage = "This task’s model connection is unavailable. Restore it or prepare a new task."
+                } else {
+                    errorMessage = "Fusion could not start this Local Worker. The selected project was not changed."
+                }
             }
             await refresh(clearError: false)
         }

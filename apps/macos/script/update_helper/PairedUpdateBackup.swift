@@ -525,6 +525,236 @@ enum PairedUpdateBackup {
         _ = try PairedFS.check(renameatx_np(parent, PairedFS.leaf(work), destination, target, UInt32(RENAME_EXCL)), "could not move updater staging to Trash")
         _ = try PairedFS.check(fsync(destination), "sync Trash"); _ = try PairedFS.check(fsync(parent), "sync staging parent")
     }
+    private static func temporaryRoot() throws -> String {
+        let data = try command(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"])
+        guard let text = String(data: data, encoding: .utf8),
+              let resolved = realpath(text.trimmingCharacters(in: .whitespacesAndNewlines), nil)
+        else { throw PairedFailure("could not resolve temporary root") }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    private static func requireUnmounted(_ work: String) throws {
+        var mounts: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&mounts, MNT_NOWAIT)
+        guard count > 0, let mounts else { throw PairedFailure("could not inspect mounted filesystems") }
+        for index in 0..<Int(count) {
+            let point = withUnsafePointer(to: &mounts[index].f_mntonname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            guard point != work && !point.hasPrefix(work + "/") else {
+                throw PairedFailure("updater staging is still mounted")
+            }
+        }
+    }
+
+    private static func validateWork(_ work: String, _ root: String) throws -> GuardIdentity {
+        guard PairedFS.parent(work) == root, PairedFS.matches(PairedFS.leaf(work), workPattern) else {
+            throw PairedFailure("refusing to remove an unrecognized updater staging path")
+        }
+        let directory = try PairedFS.descriptor(work); defer { close(directory) }
+        let info = try PairedFS.statFD(directory)
+        try PairedFS.owned(info, directory: true, privateMode: true)
+        try requireUnmounted(work)
+        let names = Set(try PairedFS.entries(directory))
+        guard names.isSubset(of: ["update.dmg", "Fusion.app", "Updater", "mount"]) else {
+            throw PairedFailure("updater staging contains unrecognized entries")
+        }
+        if names.contains("mount") {
+            let mount = try PairedFS.descriptor(work + "/mount"); defer { close(mount) }
+            try PairedFS.owned(PairedFS.statFD(mount), directory: true)
+            guard try PairedFS.statFD(mount).st_dev == info.st_dev, try PairedFS.entries(mount).isEmpty else {
+                throw PairedFailure("updater mount directory is not empty")
+            }
+        }
+        // Validate the complete tree before deleting anything. Bundle symlinks
+        // are unlinked by removeTree; they are never traversed.
+        func validateTree(_ fd: Int32) throws {
+            for name in try GuardFS.names(fd) {
+                let child = try GuardFS.statAt(fd, name)
+                guard child.st_uid == getuid(), child.st_dev == info.st_dev else {
+                    throw PairedFailure("updater entry ownership or volume changed")
+                }
+                if GuardFS.dir(child) {
+                    let next = try PairedFS.check(openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "open updater entry")
+                    defer { close(next) }
+                    guard try GuardFS.id(GuardFS.statFD(next)) == GuardFS.id(child) else {
+                        throw PairedFailure("updater entry identity changed")
+                    }
+                    try validateTree(next)
+                } else if !(GuardFS.file(child) && child.st_nlink == 1) && !GuardFS.link(child) {
+                    throw PairedFailure("unexpected updater entry type")
+                }
+            }
+        }
+        try validateTree(directory)
+        return GuardFS.id(info)
+    }
+
+    private static func discardWork(_ work: String, temporary: String? = nil,
+                                    expected: GuardIdentity? = nil, entries: [String: [UInt64]]) throws {
+        let root = try temporary ?? temporaryRoot()
+        let identity = try validateWork(work, root)
+        guard expected == nil || expected == identity else { throw PairedFailure("completed staging identity changed") }
+        try GuardFS.directory(root) {
+            try InstallerRetention.removeTree($0, PairedFS.leaf(work), identity, validateEntry: { relative, info in
+                guard entries[relative] == PairedFS.identity(info) + [UInt64(info.st_mode & S_IFMT)] else {
+                    throw PairedFailure("completed staging entry changed during removal")
+                }
+            })
+        }
+    }
+
+    private static let completionReceiptLimit = 8 * 1024 * 1024
+
+    private static func workEntries(_ work: String) throws -> [String: [UInt64]] {
+        try GuardFS.directory(work) { fd in
+            var entries: [String: [UInt64]] = [:]
+            func walk(_ parent: Int32, _ prefix: String, _ depth: Int) throws {
+                guard depth <= 64 else { throw PairedFailure("updater staging is too deeply nested") }
+                for name in try GuardFS.names(parent) {
+                    let relative = prefix + name
+                    guard entries.count < 50_000, relative.utf8.count <= 4096 else {
+                        throw PairedFailure("updater staging manifest is too large")
+                    }
+                    let info = try GuardFS.statAt(parent, name)
+                    entries[relative] = PairedFS.identity(info) + [UInt64(info.st_mode & S_IFMT)]
+                    if GuardFS.dir(info) {
+                        let child = try PairedFS.check(openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "open staging manifest entry")
+                        defer { close(child) }
+                        guard try GuardFS.id(GuardFS.statFD(child)) == GuardFS.id(info) else {
+                            throw PairedFailure("updater manifest entry identity changed")
+                        }
+                        try walk(child, relative + "/", depth + 1)
+                    }
+                }
+            }
+            try walk(fd, "", 0)
+            return entries
+        }
+    }
+
+    private static func readInstalledRelease(_ installed: String) throws -> (version: String, build: String) {
+        let path = installed + "/Contents/Info.plist"
+        let parent = try PairedFS.descriptor(PairedFS.parent(path)); defer { close(parent) }
+        let fd = try PairedFS.check(openat(parent, "Info.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), "open installed release")
+        defer { close(fd) }
+        try PairedFS.owned(PairedFS.statFD(fd))
+        guard let values = try PropertyListSerialization.propertyList(from: GuardFS.read(fd, limit: 65536), options: [], format: nil) as? [String: Any],
+              let version = values["CFBundleShortVersionString"] as? String,
+              let build = values["CFBundleVersion"] as? String else { throw PairedFailure("invalid installed release") }
+        try releaseIdentity(version, build)
+        return (version, build)
+    }
+
+    private static func installedRelease(_ installed: String, _ version: String, _ build: String) throws {
+        try releaseIdentity(version, build)
+        let current = try readInstalledRelease(installed)
+        guard current.version == version, current.build == build else {
+            throw PairedFailure("completed update release differs from installed app")
+        }
+    }
+
+    private static func completeWork(_ work: String, _ version: String, _ build: String,
+                                     home: String, installed: String, temporary: String) throws {
+        try installedRelease(installed, version, build)
+        let identity = try validateWork(work, temporary)
+        let installedIdentity = try PairedFS.identity(PairedFS.statPath(installed))
+        let profile = try PairedFS.descriptor(home + "/" + support); defer { close(profile) }
+        try PairedFS.owned(PairedFS.statFD(profile), directory: true, privateMode: true)
+        let name = "update-completed-" + String(PairedFS.leaf(work).dropFirst("fusion-update-".count)) + ".json"
+        let temporaryName = name + ".tmp"
+        let receipt: [String: Any] = ["work": work, "workDevice": Int64(identity.device),
+            "workInode": UInt64(identity.inode), "installedIdentity": installedIdentity,
+            "version": version, "build": build, "entries": try workEntries(work)]
+        let fd = try PairedFS.check(openat(profile, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600), "create completed update receipt")
+        defer { close(fd); _ = unlinkat(profile, temporaryName, 0) }
+        let data = try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
+        guard data.count <= completionReceiptLimit else { throw PairedFailure("completed staging receipt is too large") }
+        try PairedFS.write(fd, data)
+        _ = try PairedFS.check(fsync(fd), "sync completed update receipt")
+        _ = try PairedFS.check(renameatx_np(profile, temporaryName, profile, name, UInt32(RENAME_EXCL)), "publish completed update receipt")
+        _ = try PairedFS.check(fsync(profile), "sync completed update directory")
+    }
+
+    #if FUSION_UPDATER_FIXTURES
+    private static var fixtureBeforeCompletedRemoval: ((String) throws -> Void)?
+    #endif
+
+    private static func cleanCompleted(home: String, installed: String, temporary: String,
+                                       verifyInstalled: () throws -> Void = {}, afterWork: () -> Void = {}) throws {
+        let profile = try PairedFS.descriptor(home + "/" + support); defer { close(profile) }
+        try PairedFS.owned(PairedFS.statFD(profile), directory: true, privateMode: true)
+        guard try !PairedFS.exists(PairedFS.parent(installed) + "/.fusion-install.lock") else {
+            throw PairedFailure("installer is active or requires recovery")
+        }
+        let names = try PairedFS.entries(profile).filter {
+            PairedFS.matches($0, "update-completed-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\.json")
+        }
+        guard !names.isEmpty else { return }
+        let authenticatedIdentity = try PairedFS.identity(PairedFS.statPath(installed))
+        try verifyInstalled()
+        guard try PairedFS.identity(PairedFS.statPath(installed)) == authenticatedIdentity else {
+            throw PairedFailure("installed app changed during cleanup verification")
+        }
+        var refused = false
+        for name in names {
+            do {
+                let fd = try PairedFS.check(openat(profile, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), "open completed update receipt")
+                defer { close(fd) }
+                let info = try PairedFS.statFD(fd)
+                try PairedFS.owned(info, privateMode: true)
+                guard info.st_size > 0, info.st_size <= completionReceiptLimit else {
+                    throw PairedFailure("invalid completed update receipt size")
+                }
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw PairedFailure("completed update cleanup is active") }
+                guard let receipt = try JSONSerialization.jsonObject(with: GuardFS.read(fd, limit: completionReceiptLimit)) as? [String: Any],
+                      let work = receipt["work"] as? String, let version = receipt["version"] as? String,
+                      let build = receipt["build"] as? String,
+                      let device = GuardFS.integer(receipt["workDevice"]), let inode = GuardFS.integer(receipt["workInode"]),
+                      device >= Int64(Int32.min), device <= Int64(Int32.max), inode > 0,
+                      let installedIdentity = receipt["installedIdentity"] as? [UInt64],
+                      let expectedEntries = receipt["entries"] as? [String: [UInt64]],
+                      name == "update-completed-" + String(PairedFS.leaf(work).dropFirst("fusion-update-".count)) + ".json",
+                      PairedFS.parent(work) == temporary, PairedFS.matches(PairedFS.leaf(work), workPattern)
+                else { throw PairedFailure("invalid completed update receipt") }
+                try releaseIdentity(version, build)
+                let current = try readInstalledRelease(installed)
+                let currentIdentity = try PairedFS.identity(PairedFS.statPath(installed))
+                // A later authenticated build can retire an older completed
+                // download. Rollbacks and same-release replacement bundles
+                // cannot authorize this receipt.
+                guard currentIdentity == authenticatedIdentity,
+                      let completedBuild = Int(build), let currentBuild = Int(current.build),
+                      currentBuild > completedBuild ||
+                        (currentBuild == completedBuild && current.version == version &&
+                         currentIdentity == installedIdentity) else {
+                    throw PairedFailure("completed update installation identity changed")
+                }
+                if try PairedFS.exists(work) {
+                    let entries = try workEntries(work)
+                    guard entries.allSatisfy({ expectedEntries[$0.key] == $0.value }) else {
+                        throw PairedFailure("completed staging entry identity changed")
+                    }
+                    #if FUSION_UPDATER_FIXTURES
+                    try fixtureBeforeCompletedRemoval?(work)
+                    #endif
+                    try discardWork(work, temporary: temporary,
+                                    expected: GuardIdentity(device: dev_t(device), inode: ino_t(inode)), entries: expectedEntries)
+                }
+                afterWork()
+                guard try PairedFS.identity(PairedFS.statAt(profile, name)) == PairedFS.identity(info) else {
+                    throw PairedFailure("completed update receipt identity changed")
+                }
+                _ = try PairedFS.check(unlinkat(profile, name, 0), "retire completed update receipt")
+                _ = try PairedFS.check(fsync(profile), "sync completed update directory")
+            } catch {
+                refused = true
+                fputs("Completed updater staging retained: \(error).\n", stderr)
+            }
+        }
+        if refused { throw PairedFailure("some completed update staging requires inspection") }
+    }
     private static func releaseIdentity(_ version: String, _ build: String) throws {
         guard PairedFS.matches(build, "[1-9][0-9]{0,8}"), PairedFS.matches(version, "[0-9]+\\.[0-9]+\\.[0-9]+") else { throw PairedFailure("invalid release identity") }
     }
@@ -687,6 +917,14 @@ enum PairedUpdateBackup {
             if args.count == 1 && args[0] == "--check-install-permission" { return try installPermission("/Applications/Fusion.app") }
             else if args.count == 3 && args[0] == "--compare-resources" { try compare(args[1], args[2]) }
             else if args.count == 2 && args[0] == "--trash-work" { try trash(args[1], realHome()) }
+            else if args.count == 4 && args[0] == "--complete-work" {
+                try verifyInstalledDeveloperID("/Applications/Fusion.app")
+                try completeWork(args[1], args[2], args[3], home: realHome(), installed: "/Applications/Fusion.app", temporary: temporaryRoot())
+            }
+            else if args.count == 1 && args[0] == "--clean-completed" {
+                try cleanCompleted(home: realHome(), installed: "/Applications/Fusion.app", temporary: temporaryRoot(),
+                                   verifyInstalled: { try verifyInstalledDeveloperID("/Applications/Fusion.app") })
+            }
             else if args.count == 3 && args[0] == "--write-result" { try writeResult(realHome(), args[1], args[2]) }
             else if args.count == 5 && args[0] == "--apply" { try apply(args[1], args[2], args[3], args[4]) }
             else {
@@ -787,6 +1025,23 @@ enum PairedUpdateBackup {
         }
         if args.count == 3 && args[0] == "--fixture-trash-work" {
             try fixtureRoot(args[1]); try trash(args[2], args[1] + "/home", temporary: args[1]); return true
+        }
+        if args.count == 5 && args[0] == "--fixture-complete-work" {
+            try fixtureRoot(args[1])
+            try completeWork(args[2], args[3], args[4], home: args[1] + "/home", installed: args[1] + "/Applications/Fusion.app", temporary: args[1])
+            return true
+        }
+        if args.count == 3 && args[0] == "--fixture-clean-completed" {
+            try fixtureRoot(args[1])
+            if args[2] == "insert-before-remove" {
+                fixtureBeforeCompletedRemoval = { work in
+                    try Data("late unowned fixture".utf8).write(to: URL(fileURLWithPath: work + "/Updater/late"))
+                }
+            }
+            try cleanCompleted(home: args[1] + "/home", installed: args[1] + "/Applications/Fusion.app", temporary: args[1], afterWork: {
+                if args[2] == "after-work" { _exit(86) }
+            })
+            return true
         }
         guard args.count == 6 && args[0] == "--fixture-apply" else { return false }
         let root = args[1], work = args[2], version = args[3], build = args[4], attempt = args[5]

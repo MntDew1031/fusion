@@ -2,10 +2,10 @@ import { nativeReasoningResponse } from "./native-reasoning-response";
 import { nativeRecoverableResponse } from "./native-stream-recovery";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { RequestContext } from "@mastra/core/request-context";
-import { nativeProviderConfigSchema, type NativeProviderConfig } from "./native-provider-config";
+import { isNativeModelConnectionID, nativeProviderConfigSchema, type NativeProviderConfig } from "./native-provider-config";
 import { createNativeAwayTransport, NativePreRequestConnectionError,
   nativeAwayRecoveryTransport, type NativeModelRouteDiagnostic, type NativeNetworkRoute } from "./native-away-transport";
-import { validateNativeModelBaseUrl } from "./native-model-endpoint";
+import { isPrivateNativeModelEndpoint, validateNativeModelBaseUrl } from "./native-model-endpoint";
 import { prepareNativeProviderMessages, type NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 import { NativeTurnOutputBudget, type NativeTurnOutputInvocation } from "./native-turn-output-budget";
 import { accountSerializedProviderBody, nativeWireEstimateRatio, snapshotAndValidatePolicy, type ContextBudgetPolicy } from "./native-context-budget";
@@ -13,6 +13,7 @@ import { NativeContextError } from "./native-context-cycles";
 import { NativeProviderResponseScope } from "./native-provider-response-scope";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "./native-critical-state-witness";
 import { nativeCompatibleToolRejection, NativeToolsUnsupportedError } from "./native-compatible-tools";
+import { nativeAnthropicMessagesHeaders, nativeAnthropicMessagesRequest, nativeAnthropicMessagesResponse } from "./native-anthropic-messages";
 export type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 
 const sendHostedModelRequest: typeof fetch = (input, init) => {
@@ -123,7 +124,8 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
     throw new Error("Native provider message preparation is invalid.");
   }
   const config = nativeProviderConfigSchema.parse(candidate);
-  if (config.kind === "anthropic" && !config.apiKey?.trim()) {
+  const anthropicMessages = config.namedAdapter === "anthropic-compatible";
+  if (config.kind === "anthropic" && !anthropicMessages && !config.apiKey?.trim()) {
     throw new Error("An Anthropic API key is required.");
   }
   const estimateRatio = nativeWireEstimateRatio(config);
@@ -132,21 +134,27 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
     || (config.apiKey !== undefined && !/^[\x21-\x7E]{1,1000}$/.test(config.apiKey))) {
     throw new Error("Model configuration contains invalid characters.");
   }
-  const baseURL = validateNativeModelBaseUrl(config.baseUrl, config.kind, options.networkRoute?.path);
+  const baseURL = validateNativeModelBaseUrl(config.baseUrl, config.kind, options.networkRoute?.path, config.namedAdapter);
   // A .local name is resolved by multicast DNS, which anyone on the network can answer.
   // It is used only on a checked home route, never on its own.
   if (!options.networkRoute && new URL(baseURL).hostname.endsWith(".local")) {
     throw new Error("Save your home network in Providers and models before using a .local address.");
   }
   const route = options.networkRoute;
+  const scopedConnection = isNativeModelConnectionID(config.providerId);
   if (route && options.transport) throw new Error("Model transport override is invalid with a network route.");
-  // Anthropic's documented Chat Completions compatibility route accepts this
-  // provider body. Its own Messages API has a different accounting contract.
+  if (scopedConnection && route?.path === "home" && route.fallbackBaseURL !== undefined) {
+    throw new Error("A named connection must use one exact endpoint.");
+  }
+  // Legacy Anthropic remains on its pinned Chat Completions compatibility path.
   const compatibleEndpoint = ["litellm", "llamacpp", "ollama", "custom", "anthropic"].includes(config.kind);
-  const usesPrivateTransport = !options.transport && compatibleEndpoint && config.kind !== "anthropic";
+  const usesPrivateTransport = !options.transport && (config.namedAdapter
+    ? route !== undefined || isPrivateNativeModelEndpoint(baseURL)
+    : compatibleEndpoint && config.kind !== "anthropic");
   // Private requests own the socket before posting and can retry only the connection.
   const transport = options.transport ?? (usesPrivateTransport
-    ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined })
+    ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined },
+      anthropicMessages ? "/messages" : "/chat/completions")
     : sendHostedModelRequest);
   const destination = `${baseURL}/chat/completions`;
   const apiKey = config.apiKey;
@@ -154,8 +162,8 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
   const createModel = (invocation?: NativeTurnOutputInvocation) => createOpenAICompatible({
     name: config.providerId,
     baseURL,
-    ...(apiKey === undefined ? {} : { apiKey }),
-    supportsStructuredOutputs: true,
+    ...(apiKey === undefined || anthropicMessages ? {} : { apiKey }),
+    supportsStructuredOutputs: !anthropicMessages,
     // Terminal usage releases the unused portion of a tool step's reservation.
     includeUsage: config.kind === "litellm" || config.kind === "llamacpp",
     // The native host validates and settles one tool call before the next.
@@ -207,26 +215,44 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
       // Ordinary chat keeps an output reservation for input-fit accounting,
       // but lets the selected model/server choose its response length. This
       // runs only after the exact serialized input and reservation were checked.
-      if (options.omitResponseLimit) {
+      if (options.omitResponseLimit && !anthropicMessages) {
         if (typeof body !== "string" || invocation) throw new Error("Native response policy is invalid.");
         const prepared = JSON.parse(body);
         delete prepared.max_tokens;
         body = JSON.stringify(prepared);
       }
       const witnessInvocation = criticalStateWitness?.verify(String(body));
+      let providerInput = input;
+      let providerBody = body;
+      let providerHeaders = init?.headers;
+      let streaming = false;
+      if (anthropicMessages) {
+        if (typeof body !== "string") throw new Error("Native provider requests require a serialized body.");
+        providerInput = baseURL + "/messages";
+        providerBody = nativeAnthropicMessagesRequest(body, contextPolicy?.outputReserveTokens);
+        providerHeaders = nativeAnthropicMessagesHeaders(init?.headers, apiKey);
+        const finalBody = JSON.parse(providerBody);
+        streaming = finalBody.stream === true;
+        if (contextPolicy) {
+          const allowance = invocation ? { ...contextPolicy, outputReserveTokens: finalBody.max_tokens } : contextPolicy;
+          if (!accountSerializedProviderBody(providerBody, allowance, estimateRatio).isAdmitted) {
+            throw new NativeContextError("context-exceeded");
+          }
+        }
+      }
       // Never follow a redirect with the selected file context, prompt, or key.
-      const requestInit: RequestInit = { ...init, body, redirect: "error" };
+      const requestInit: RequestInit = { ...init, body: providerBody, headers: providerHeaders, redirect: "error" };
       const first = options.claimFirstRequest?.() === true;
       let response: Response;
       try {
-        response = await (responseScope ? responseScope.fetch(input, requestInit, transport) : transport(input, requestInit));
+        response = await (responseScope ? responseScope.fetch(providerInput, requestInit, transport) : transport(providerInput, requestInit));
       } catch (error) {
         if (first && error instanceof NativePreRequestConnectionError && !requestInit.signal?.aborted) {
           throw new NativePreRequestConnectionError(true, error.reachabilityCode, error.localNetworkEndpoint);
         }
         throw error;
       }
-      if (compatibleEndpoint && typeof body === "string" && (response.status === 400 || response.status === 422)) {
+      if (!anthropicMessages && compatibleEndpoint && typeof body === "string" && (response.status === 400 || response.status === 422)) {
         const proposed = JSON.parse(body);
         if (Array.isArray(proposed.tools) && proposed.tools.length > 0 && proposed.tool_choice !== "none") {
           let rejection = await nativeCompatibleToolRejection(response);
@@ -256,6 +282,14 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
           try { await response.body?.cancel(); } catch { /* Preserve the fixed witness failure. */ }
           throw new NativeCriticalStateWitnessError();
         }
+      }
+      if (anthropicMessages) return nativeAnthropicMessagesResponse(response, streaming);
+      if (scopedConnection && !response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        // An upstream error can echo the selected endpoint's key. The native
+        // diagnostic needs the status, not the vendor's untrusted body.
+        return Response.json({ error: { message: "The selected model server rejected the request." } },
+          { status: response.status >= 400 ? response.status : 502 });
       }
       // A streaming request cannot use a JSON reply. Some compatible servers
       // send an error envelope with HTTP 200; inspect at most 8 KiB and keep
@@ -289,7 +323,7 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
       const readback = usesPrivateTransport ? nativeAwayRecoveryTransport(response) : transport;
       const stream = responseScope || !readback ? response
         : nativeRecoverableResponse(response, destination, readback, init?.headers, init?.signal);
-      return nativeReasoningResponse(stream, !responseScope);
+      return nativeReasoningResponse(stream, !responseScope, scopedConnection);
     },
   }).chatModel(config.modelId);
   const model = createModel();

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import FusionCore
 import Observation
@@ -66,21 +67,21 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         var activeRunWireID: String?
         var headSequence: Int
 
-        init(_ page: NativeAccountRavenThread) {
+        init(_ page: NativeAccountRavenThread, rows: [NativeAccountRavenThread.Message]) {
             chatID = page.chatId
             generation = page.generation
-            rows = page.messages
+            self.rows = rows
             hasOlder = page.hasOlder
             activeRunID = page.activeRunId
             activeRunWireID = page.activeRunWireID
             headSequence = page.headSequence
         }
 
-        mutating func merge(_ page: NativeAccountRavenThread, older: Bool) {
+        mutating func merge(_ page: NativeAccountRavenThread, rows incoming: [NativeAccountRavenThread.Message], older: Bool) {
             let wasEmpty = rows.isEmpty
-            if !page.messages.isEmpty {
+            if !incoming.isEmpty {
                 var bySequence = Dictionary(uniqueKeysWithValues: rows.map { ($0.sequence, $0) })
-                for row in page.messages { bySequence[row.sequence] = row }
+                for row in incoming { bySequence[row.sequence] = row }
                 rows = bySequence.values.sorted { $0.sequence < $1.sequence }
             }
             if older || wasEmpty { hasOlder = page.hasOlder }
@@ -133,6 +134,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     private var activeRun: ActiveRun?
     private var stoppingSharedRunID: UUID?
     private var history: ThreadHistory?
+    private var withdrawnReplies: Set<String> = []
+    @ObservationIgnored private var pendingWithdrawalRecords: [NativeAccountKey: Set<String>] = [:]
+    @ObservationIgnored private let withdrawalRecords = NativeRavenWithdrawalRecords()
     private var sharedConversation = Conversation()
     private var usesLegacyThread = false
     private var needsLatestPage = false
@@ -256,8 +260,8 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             if case .approval(_, _, let result) = $0.kind { return result != nil || hasApprovalAuthority }
             return true
         }
-        guard let history, !usesLegacyThread else { return overlay }
-        let committed = history.rows.map {
+        guard history != nil, !usesLegacyThread else { return overlay }
+        let committed = historyRows.map {
             NativeRavenController.Message(id: Self.messageID($0), text: $0.text,
                 kind: $0.role == .user ? .user : .reply(isStreaming: false))
         }
@@ -275,7 +279,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     var hasSharedRun: Bool { activeRun == nil && !usesLegacyThread && history?.activeRunID != nil }
     var recoverableDraft: String? { currentConversation?.recoverableDraft }
 
-    var historyRows: [NativeAccountRavenThread.Message] { usesLegacyThread ? [] : history?.rows ?? [] }
+    var historyRows: [NativeAccountRavenThread.Message] {
+        guard !usesLegacyThread, let history else { return [] }
+        return history.rows.filter { !isWithdrawnReply($0, chatID: history.chatID, generation: history.generation) }
+    }
 
     var selectedRoute: NativeAccountRavenPrivacyRoute? {
         guard let selectedAgentID, let selectedModel else { return nil }
@@ -415,6 +422,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         cancelThreadRequest()
         cancelActions()
         if self.scope != scope { cloudNoticeDismissed = false }
+        if self.scope?.account != scope?.account {
+            withdrawnReplies = []
+        }
         self.scope = scope
         self.grantID = grantID
         self.client = client
@@ -847,6 +857,19 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     private func readThread(_ client: any NativeAccountRavenServing, before: Int?, request: UUID) async throws {
+        if let account = scope?.account {
+            let saved = try withdrawalRecords.load(account)
+            if !saved.isSubset(of: withdrawnReplies) {
+                withdrawnReplies.formUnion(saved)
+                if let current = history {
+                    history?.rows = sanitizeReplyRows(current.rows, chatID: current.chatID, generation: current.generation)
+                }
+            }
+            if let pending = pendingWithdrawalRecords[account] {
+                for id in pending { try withdrawalRecords.save(id, account: account) }
+                pendingWithdrawalRecords[account] = nil
+            }
+        }
         var cursor = (needsLatestPage || usesLegacyThread) ? nil : history
         let older = before != nil && cursor != nil
         let runEnd = unreadRunEnd
@@ -924,6 +947,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         let headChanged = history?.chatID != page.chatId || history?.generation != page.generation ||
             (!older && history?.headSequence != page.headSequence)
         let previousLatest = history?.rows.last?.sequence
+        let incoming = sanitizeReplyRows(page.messages, chatID: page.chatId, generation: page.generation)
         if usesLegacyThread {
             guard activeRun == nil else { return }
             if let legacy = currentConversation {
@@ -947,14 +971,20 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                 // An attempted Start may already have committed, even before its first event.
                 if !run.attemptedStart && sharedConversation.draft.isEmpty { sharedConversation.draft = run.start.text }
             }
-            history = ThreadHistory(page)
+            history = ThreadHistory(page, rows: incoming)
             sharedConversation.messages.removeAll()
             sharedConversation.expiredPrompt = nil
             sharedConversation.recoverableDraft = nil
             if isThreadFull { sharedConversation.error = nil }
             isThreadFull = false
-        } else {
-            history?.merge(page, older: older)
+        } else if var current = history {
+            current.merge(page, rows: incoming, older: older)
+            if !older, !withdrawnReplies.isEmpty, let last = current.rows.last, last.sequence > page.headSequence {
+                current.rows.removeAll {
+                    $0.sequence > page.headSequence && isWithdrawnReply($0, chatID: page.chatId, generation: page.generation)
+                }
+            }
+            history = current
         }
         if !sharedConversation.messages.isEmpty, let history {
             let committedIDs = Set(history.rows.map(Self.messageID))
@@ -1222,6 +1252,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             needsLatestPage = true
             cancelThreadRequest()
         }
+        if code == "context_changed", let run = activeRun, refusal == nil || run.admitted || run.confirmedInThread {
+            withdrawReply(for: run)
+        }
         if code == "thread_limit" { isThreadFull = true }
         if ["route_changed", "context_changed", "privacy_upgrade_required", "vision_required",
             "attachments_unavailable", "attachment_history_changed"].contains(code) {
@@ -1234,6 +1267,40 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         if ["attachment_unavailable", "attachment_not_ready", "stale_generation"].contains(code) { tray.filesUnavailable() }
         if let expiredPrompt { editConversation { $0.expiredPrompt = expiredPrompt } }
         if code == "model_unavailable" { reloadDirectory() }
+    }
+
+    private func withdrawReply(for run: ActiveRun) {
+        if let account = scope?.account, let generation = run.start.threadGeneration {
+            let id = NativeRavenWithdrawalRecords.replyID(chatID: run.start.chatID, generation: generation, runID: run.start.runID)
+            withdrawnReplies.insert(id)
+            do { try withdrawalRecords.save(id, account: account) }
+            catch { pendingWithdrawalRecords[account, default: []].insert(id) }
+            if let current = history {
+                history?.rows = sanitizeReplyRows(current.rows, chatID: current.chatID, generation: current.generation)
+            }
+        }
+        let approvalPrefix = "approval:" + run.start.runID.uuidString + ":"
+        editConversation {
+            $0.messages.removeAll { $0.id == run.replyMessageID || $0.id.hasPrefix(approvalPrefix) }
+        }
+        needsLatestPage = true
+        cancelThreadRequest()
+    }
+
+    private func isWithdrawnReply(_ row: NativeAccountRavenThread.Message, chatID: UUID, generation: String) -> Bool {
+        row.role == .assistant && !withdrawnReplies.isEmpty &&
+            withdrawnReplies.contains(NativeRavenWithdrawalRecords.replyID(chatID: chatID, generation: generation, runID: row.runId))
+    }
+
+    private func sanitizeReplyRows(_ rows: [NativeAccountRavenThread.Message], chatID: UUID,
+                                   generation: String) -> [NativeAccountRavenThread.Message] {
+        guard !withdrawnReplies.isEmpty else { return rows }
+        return rows.map { row in
+            guard isWithdrawnReply(row, chatID: chatID, generation: generation) else { return row }
+            // Keep the server cursor and nothing from the withdrawn answer.
+            return .init(sequence: row.sequence, runId: row.runId, createdAt: row.createdAt,
+                         role: .assistant, text: "", model: nil)
+        }
     }
 
     private func failRun(_ message: String, code: String, httpStatus: Int? = nil, refusal: StartRefusal? = nil) {
@@ -1479,3 +1546,41 @@ extension NativeAccountRavenController {
     }
 }
 #endif
+
+/// Empty, additive marker directories avoid keeping answer text or overwriting another
+/// instance's record. The namespace follows the account across renewed sessions.
+private struct NativeRavenWithdrawalRecords {
+    private var root: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("com.obsidian-raven.fusion.mac.dev", isDirectory: true)
+            .appendingPathComponent("RavenWithdrawals", isDirectory: true)
+    }
+
+    func load(_ account: NativeAccountKey) throws -> Set<String> {
+        do { return Set(try FileManager.default.contentsOfDirectory(atPath: directory(account).path)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return []
+        }
+    }
+
+    func save(_ id: String, account: NativeAccountKey) throws {
+        let marker = directory(account).appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    static func replyID(chatID: UUID, generation: String, runID: UUID) -> String {
+        digest([chatID.uuidString, generation, runID.uuidString])
+    }
+
+    private func directory(_ account: NativeAccountKey) -> URL {
+        root.appendingPathComponent(
+            Self.digest([account.issuer.rawValue, account.ownerId]), isDirectory: true
+        )
+    }
+
+    private static func digest(_ fields: [String]) -> String {
+        let framed = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        return NativeDeviceLinkCrypto.base64url(Data(SHA256.hash(data: Data(framed.utf8))))
+    }
+}

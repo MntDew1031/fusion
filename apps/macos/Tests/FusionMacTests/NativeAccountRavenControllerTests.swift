@@ -87,6 +87,142 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertEqual(starts.count, 1)
     }
 
+    func testContextWithdrawalDropsRenderedAndReplayedReplyAcrossRefreshAndNewSession() async throws {
+        let suite = "fusion.test.raven-withdrawal.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = ControlledAccountRaven([agent]), chat = UUID(), earlierRun = UUID()
+        let earlier = contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: nil)
+        await client.setSharedPage(contextWithdrawalPage(chat, rows: earlier, head: 2))
+        let controller = makeController(defaults: defaults)
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Review synced context.", through: controller, client: client)
+        XCTAssertEqual(start.privacyReview?.review.context.revision, 1)
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Withdrawn partial"))
+        try await wait("withdrawn partial was rendered before permission changed") {
+            controller.messages.contains { $0.text == "Withdrawn partial" }
+        }
+
+        await client.closeStream(start.runID)
+        try await wait("resume uses the delivered partial's cursor") {
+            await client.resumes == [.init(runID: start.runID, after: 2)]
+        }
+        // Simulate an older Cloud committing the withheld reply and replaying queued bytes.
+        let oldRows = contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: start.runID,
+                                            withdrawnReply: "Withdrawn partial queued secret")
+        await client.setSharedPage(contextWithdrawalPage(chat, rows: oldRows, head: 4))
+        await client.setPrivacyContext(enabled: false, revision: 2)
+        await client.event(start.runID, 3, .reply(" queued secret"))
+        await client.event(start.runID, 4, .error("context_changed"))
+        try await wait("withdrawal terminal and old-server thread refresh settle") {
+            !controller.isRunActive && controller.canSend && controller.historyRows.count >= 3
+        }
+        controller.refreshThread()
+        XCTAssertEqual(controller.messages.map(\.text), ["Earlier user.", "Earlier answer.", start.text],
+                       "The old replay and committed assistant row must not restore withdrawn text.")
+        XCTAssertEqual(controller.historyRows.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+
+        let reopened = makeController(defaults: defaults)
+        defer { reopened.bind(scope: nil, grantID: nil, client: nil) }
+        reopened.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("a new session reads the same account's old-server thread") { reopened.canSend }
+        XCTAssertEqual(reopened.messages.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+        XCTAssertEqual(reopened.historyRows.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+
+        reopened.bind(scope: try scope(owner: "different-synthetic-owner"), grantID: UUID(), client: client)
+        try await wait("another account has its own history") { reopened.canSend }
+        XCTAssertEqual(reopened.historyRows.last?.runId, start.runID)
+        XCTAssertEqual(reopened.historyRows.last?.role, .assistant)
+    }
+
+    func testContextWithdrawalDropsAssistantAlreadyReadBeforeTerminal() async throws {
+        let client = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID(), earlierRun = UUID()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        await client.setSharedPage(contextWithdrawalPage(chat,
+            rows: contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: nil), head: 2))
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Review synced context.", through: controller, client: client)
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Withdrawn partial"))
+        await client.event(start.runID, 3, .approval(id: "synthetic-approval", summary: "Withdrawn approval summary",
+            deadline: Date().addingTimeInterval(60)))
+        await client.event(start.runID, 4, .approvalResult(id: "synthetic-approval", allow: true))
+        try await wait("in-flight reply is rendered") { controller.messages.contains { $0.text == "Withdrawn partial" } }
+        try await wait("resolved approval summary is present") { self.approval("synthetic-approval", controller) == true }
+        await client.setSharedPage(contextWithdrawalPage(chat,
+            rows: contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: start.runID,
+                                        withdrawnReply: "Withdrawn committed answer"), head: 4))
+        controller.refreshThread()
+        try await wait("the assistant row arrived in an earlier thread read") {
+            controller.historyRows.contains { $0.runId == start.runID && $0.role == .assistant }
+        }
+        await client.setPrivacyContext(enabled: false, revision: 2)
+        await client.event(start.runID, 5, .error("context_changed"))
+        try await wait("withdrawal terminal settled") { !controller.isRunActive }
+        XCTAssertEqual(controller.messages.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+        XCTAssertEqual(controller.historyRows.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+    }
+
+    func testContextWithdrawalPayloadFreeReplayKeepsCursorAndReviewedThread() async throws {
+        let client = ControlledAccountRaven([agent]), controller = makeController(), chat = UUID(), earlierRun = UUID()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        await client.setSharedPage(contextWithdrawalPage(chat,
+            rows: contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: nil), head: 2))
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        let start = try await send("Review synced context.", through: controller, client: client)
+        await client.event(start.runID, 1, .started)
+        await client.event(start.runID, 2, .reply("Withdrawn partial"))
+        try await wait("partial rendered before fixed-server replay") {
+            controller.messages.contains { $0.text == "Withdrawn partial" }
+        }
+        await client.closeStream(start.runID)
+        try await wait("fixed-server replay resumes after the same cursor") {
+            await client.resumes == [.init(runID: start.runID, after: 2)]
+        }
+        // The fixed server emits payload-free, idempotent started frames for retired positions.
+        await client.setSharedPage(contextWithdrawalPage(chat,
+            rows: contextWithdrawalRows(earlierRun: earlierRun, withdrawnRun: start.runID), head: 3))
+        await client.setPrivacyContext(enabled: false, revision: 2)
+        await client.event(start.runID, 3, .started)
+        await client.event(start.runID, 4, .error("context_changed"))
+        try await wait("fixed-server terminal and review settle") { !controller.isRunActive && controller.canSend }
+        XCTAssertEqual(controller.lastFailedRun?.lastSequence, 4)
+        XCTAssertEqual(controller.lastFailedRun?.code, "context_changed")
+        XCTAssertEqual(controller.messages.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+        XCTAssertEqual(controller.historyRows.map(\.text), ["Earlier user.", "Earlier answer.", start.text])
+        controller.draft = "Normal next request."
+        controller.sendDraft()
+        try await wait("same reviewed thread accepts the next request") { await client.starts.count == 2 }
+        let starts = await client.starts
+        XCTAssertEqual(starts[1].privacyReview?.review.thread.headSequence, 3)
+        XCTAssertNotEqual(starts[0].runID, starts[1].runID)
+    }
+
+    private func contextWithdrawalRows(earlierRun: UUID, withdrawnRun: UUID?,
+                                       withdrawnReply: String? = nil) -> [NativeAccountRavenThread.Message] {
+        var rows: [NativeAccountRavenThread.Message] = [
+            .init(sequence: 1, runId: earlierRun, createdAt: 1, role: .user, text: "Earlier user.", model: nil),
+            .init(sequence: 2, runId: earlierRun, createdAt: 2, role: .assistant, text: "Earlier answer.", model: nil),
+        ]
+        if let withdrawnRun {
+            rows.append(.init(sequence: 3, runId: withdrawnRun, createdAt: 3, role: .user,
+                              text: "Review synced context.", model: nil))
+            if let withdrawnReply {
+                rows.append(.init(sequence: 4, runId: withdrawnRun, createdAt: 4, role: .assistant,
+                                  text: withdrawnReply, model: nil))
+            }
+        }
+        return rows
+    }
+
+    private func contextWithdrawalPage(_ chat: UUID, rows: [NativeAccountRavenThread.Message],
+                                       head: Int) -> NativeAccountRavenThread {
+        .init(chatId: chat, generation: "withdrawal", messages: rows, headSequence: head,
+              hasOlder: false, hasMore: false, reset: false, activeRunId: nil)
+    }
+
     func testAmbiguousStartOnlyResumesItsOriginalIdentifier() async throws {
         let client = ControlledAccountRaven([agent], failFirstStart: true)
         let controller = makeController()
@@ -732,8 +868,8 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertFalse(controller.canSend)
     }
 
-    private func makeController() -> NativeAccountRavenController {
-        NativeAccountRavenController(sleep: { duration in
+    private func makeController(defaults: UserDefaults = .standard) -> NativeAccountRavenController {
+        NativeAccountRavenController(noticeDefaults: defaults, sleep: { duration in
             try await Task.sleep(for: duration >= .seconds(12) ? .milliseconds(70) : .milliseconds(5))
         })
     }

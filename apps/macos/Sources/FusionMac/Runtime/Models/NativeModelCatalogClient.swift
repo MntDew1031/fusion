@@ -103,20 +103,27 @@ struct NativeModelCatalogClient: NativeModelCatalog {
     /// With a gate, the request uses the admitted transport: the gate runs on the open
     /// connection before the key is written. Without one, the provider is not routed.
     func discoveredModels(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?,
-                          gate: NativeRouteGate?, viaTailscale: Bool = false) async throws -> [NativeDiscoveredModel] {
+                          gate: NativeRouteGate?, viaTailscale: Bool = false,
+                          namedType: NativeNamedModelConnectionType? = nil) async throws -> [NativeDiscoveredModel] {
         guard !viaTailscale || gate != nil else { throw NativeAwayStateError.unavailable }
         let responseLimit = Self.isPublic(kind) ? Self.maximumPublicBytes : Self.maximumBytes
-        let canonical = try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale)
+        let canonical = if let namedType { try NativeNamedModelEndpoint.canonical(baseURL, type: namedType) }
+            else { try NativeModelEndpoint.canonicalBaseURL(baseURL, kind: kind, allowTailscaleName: viaTailscale) }
         guard let url = URL(string: canonical + (kind == .ollama ? "/api/tags" : "/models")) else {
             throw NativeModelConnectionError.invalidEndpoint
         }
         if let apiKey, !NativeModelEndpoint.validAPIKey(apiKey) { throw NativeModelConnectionError.invalidKey }
-        if kind == .anthropic && apiKey == nil { throw NativeModelConnectionError.authentication }
+        if kind == .anthropic && namedType == nil && apiKey == nil { throw NativeModelConnectionError.authentication }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let apiKey { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
-        if kind == .anthropic { request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version") }
+        if namedType == .anthropicCompatible {
+            request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        } else {
+            if let apiKey { request.setValue("Bearer " + apiKey, forHTTPHeaderField: "Authorization") }
+            if kind == .anthropic { request.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version") }
+        }
         let config = configuredSession()
         let admit: @Sendable () -> Bool = { gate?(nil) ?? true }
         let load: @Sendable (URLRequest) async throws -> Data = { [admitted] request in

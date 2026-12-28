@@ -94,9 +94,9 @@ struct NativeSetupGuideView: View {
                 .font(.system(size: Spectrum.TypeSize.body))
                 .foregroundStyle(Spectrum.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if step == .models {
+            if step == .models, connections?.named == nil {
                 ScrollView { modelForm }
-            } else {
+            } else if step != .models {
                 actions
             }
             Spacer(minLength: 0)
@@ -104,7 +104,7 @@ struct NativeSetupGuideView: View {
             footer
         }
         .padding(Spectrum.Space.xxl)
-        .frame(width: 620, height: step == .models ? 530 : 332, alignment: .topLeading)
+        .frame(width: 620, height: step == .models && connections?.named == nil ? 530 : 332, alignment: .topLeading)
         .foregroundStyle(Spectrum.text)
         .background(Spectrum.canvas)
         .accessibilityIdentifier("setupGuide")
@@ -240,11 +240,20 @@ struct NativeSetupGuideView: View {
                 Button("Continue") { step = connections?.hasSavedModelConnection == true ? .project : .models }
                     .keyboardShortcut(.defaultAction)
             case .models:
-                Button("Save and return to chat", action: save)
+                if connections?.named != nil {
+                    Button("Open Models settings") {
+                        openSettings(.models)
+                        close()
+                    }
                     .buttonStyle(.fusionProminent)
-                    .disabled(!canSave)
                     .keyboardShortcut(.defaultAction)
-                    .accessibilityIdentifier("setupGuide.model.save")
+                } else {
+                    Button("Save and return to chat", action: save)
+                        .buttonStyle(.fusionProminent)
+                        .disabled(!canSave)
+                        .keyboardShortcut(.defaultAction)
+                        .accessibilityIdentifier("setupGuide.model.save")
+                }
             case .project:
                 Button("Skip") { step = .sync }
                     .keyboardShortcut(.defaultAction)

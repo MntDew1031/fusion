@@ -4,7 +4,8 @@ import { nativeWorkspaceSchema, nativeWorkspaceIDSchema, parseNativeWorkspaceInp
 import { nativeMemorySchema, nativeMemoryResultSchema, validateNativeMemoryCall, NativeMemoryResultBudget, NATIVE_MEMORY_MAX_CALLS, NATIVE_MEMORY_TOOL_NAMES, type NativeMemory, type NativeMemoryExecute, type NativeMemoryCall, type NativeMemoryResult } from "../../../src/mastra/tools/native-memory-tool-schema";
 import { nativeBrowserSchema, nativeBrowserIDSchema, nativeBrowserCallSchema, nativeBrowserResultSchema, BrowserResultBudget, NATIVE_BROWSER_TOOL_NAMES, NATIVE_BROWSER_MAX_CALLS, NATIVE_BROWSER_RESULT_BYTES, NATIVE_BROWSER_RESULTS_PER_TURN_BYTES, validateNativeBrowserCall, type NativeBrowser, type NativeBrowserCall, type NativeBrowserExecute, type NativeBrowserResult } from "../../../src/mastra/tools/native-browser-tool-schema";
 import { validateNativeModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
-import { nativeProviderKindSchema } from "../../../src/mastra/native-provider-config";
+import { isNativeModelConnectionID, nativeNamedModelAdapterSchema, nativeNamedModelIdentityMatches,
+  nativeProviderKindSchema } from "../../../src/mastra/native-provider-config";
 import type { NativeModelRouteDiagnostic } from "../../../src/mastra/native-away-transport";
 export { validatePrivateModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
 import {
@@ -74,6 +75,7 @@ const localProviderSchema = z.object({
   modelId: z.string().trim().min(1).max(200),
   baseUrl: z.string().trim().min(1).max(500),
   apiKey: z.string().max(1_000).optional(),
+  namedAdapter: nativeNamedModelAdapterSchema.optional(),
   networkRoute: z.discriminatedUnion("path", [
     z.object({
       path: z.literal("home"),
@@ -82,8 +84,12 @@ const localProviderSchema = z.object({
     }).strict(),
     z.object({ path: z.literal("tailscale") }).strict(),
   ]).optional(),
-}).strict().refine(provider => provider.kind !== "anthropic" || Boolean(provider.apiKey?.trim()),
-  { path: ["apiKey"], message: "Anthropic requires an API key." });
+}).strict().refine(nativeNamedModelIdentityMatches)
+  .refine(provider => provider.kind !== "anthropic" || provider.namedAdapter === "anthropic-compatible" || Boolean(provider.apiKey?.trim()),
+    { path: ["apiKey"], message: "Anthropic requires an API key." })
+  .refine(provider => !isNativeModelConnectionID(provider.providerId) || provider.networkRoute?.path !== "home" ||
+    provider.networkRoute.fallbackBaseURL === undefined,
+    { path: ["networkRoute"], message: "A named connection must use one exact endpoint." });
 
 const historyMessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -1049,7 +1055,7 @@ export class NativeRuntimeProtocol {
     }
     try {
       parsed.data.provider.baseUrl = validateNativeModelBaseUrl(parsed.data.provider.baseUrl,
-        parsed.data.provider.kind, parsed.data.provider.networkRoute?.path);
+        parsed.data.provider.kind, parsed.data.provider.networkRoute?.path, parsed.data.provider.namedAdapter);
     } catch {
       this.#failure(parsed.data.requestId, "invalid-endpoint", "Model endpoint is not approved for this provider.");
       return;

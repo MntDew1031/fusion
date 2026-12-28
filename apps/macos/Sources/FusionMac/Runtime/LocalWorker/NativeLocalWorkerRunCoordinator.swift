@@ -168,6 +168,7 @@ actor NativeLocalWorkerRunCoordinator {
         let attempt: Int
         let binding: NativeWorkspaceRunBinding
         let promptContext: PromptContext
+        let modelRoute: NativeLocalWorkerModelRoute?
         fileprivate let lease: any NativeLocalWorkerWorktreeLease
         /// Read and written only by the owning coordinator actor. It closes
         /// re-entrant cancellation/settlement calls before either one awaits a
@@ -181,6 +182,7 @@ actor NativeLocalWorkerRunCoordinator {
                          lease: any NativeLocalWorkerWorktreeLease) {
             taskID = task.id
             attempt = task.attempt
+            modelRoute = task.modelRoute
             self.promptContext = promptContext
             self.binding = binding
             self.lease = lease

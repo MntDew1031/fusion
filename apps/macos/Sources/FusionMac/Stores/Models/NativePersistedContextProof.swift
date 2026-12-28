@@ -11,6 +11,8 @@ struct NativeModelContextProofScope: Hashable, Sendable {
     let requestedOutputTokens: Int
     let credentialFingerprint: Data
     let viaTailscale: Bool
+    var namedConnectionID: UUID? = nil
+    var credentialRevision: UUID? = nil
 }
 
 /// Nonsecret evidence; its exact encoded contents and credential are bound in Keychain.
@@ -25,8 +27,11 @@ struct NativePersistedContextProof: Codable, Equatable, Sendable {
     let serverObservedInputTokens: Int
     let requestedOutputTokens: Int
     let markerEvidenceVersion: Int
+    let namedConnectionID: UUID?
+    let credentialRevision: UUID?
 
-    init(connection: NativeModelConnection, proof: NativeModelContextLiveProof) throws {
+    init(connection: NativeModelConnection, proof: NativeModelContextLiveProof,
+         namedConnectionID: UUID? = nil, credentialRevision: UUID? = nil) throws {
         guard !proof.viaTailscale,
               let target = NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection),
               proof.matches(kind: connection.kind, baseURL: connection.baseURL, modelID: connection.modelID) else {
@@ -38,6 +43,8 @@ struct NativePersistedContextProof: Codable, Equatable, Sendable {
         serverObservedInputTokens = proof.serverObservedInputTokens
         requestedOutputTokens = proof.requestedOutputTokens
         markerEvidenceVersion = 1
+        self.namedConnectionID = namedConnectionID
+        self.credentialRevision = credentialRevision
     }
 
     func matches(_ connection: NativeModelConnection) -> Bool {

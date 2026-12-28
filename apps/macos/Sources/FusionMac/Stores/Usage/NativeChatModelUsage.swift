@@ -15,7 +15,12 @@ extension NativeRuntimeGenerateRequest {
         return text + NativeComposerContextPreview.attachmentTokens(imageCount: images, textBytes: textBytes) + framing
     }
 
-    var usageRoute: String { provider.kind.rawValue }
+    var usageRoute: String {
+        if !provider.kind.isSubscription, NativeModelUsageRecord.isConnectionRoute(provider.providerId) {
+            return provider.providerId
+        }
+        return provider.kind.rawValue
+    }
 
 }
 
@@ -27,7 +32,7 @@ final class NativeModelUsageAdmission: Sendable {
         self.store = store
         reservation = try store.reserve(modelID: request.provider.modelId, route: request.usageRoute,
             estimatedInputTokens: request.estimatedUsageInputTokens, requestID: request.requestID,
-            createdAt: request.usageCreatedAt)
+            createdAt: request.usageCreatedAt, providerKind: request.provider.kind)
     }
 
     deinit {

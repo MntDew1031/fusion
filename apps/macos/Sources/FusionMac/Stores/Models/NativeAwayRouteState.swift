@@ -17,11 +17,13 @@ import Observation
         var providers: [String: Alternate] = [:]
     }
 
-    private static let key = "nativeModelAwayRoutes.v1"
+    private static let legacyKey = "nativeModelAwayRoutes.v1"
+    private let storageKey: String
     private var saved = Saved()
     private var unreadable = false
     @ObservationIgnored private var observesHomeStatus = false
     private var consent: [NativeLocalProviderKind: NativeAwayConsent] = [:]
+    private var namedConsent: [UUID: NamedConsent] = [:]
     private(set) var gateway: NativeGatewayMAC?
     private(set) var tailscaleConnected = true
     @ObservationIgnored private let readTailscale: @MainActor () -> Bool
@@ -31,15 +33,22 @@ import Observation
     @ObservationIgnored private var wake: NSObjectProtocol?
     @ObservationIgnored var onRouteChange: (() -> Void)?
 
-    init(defaults: UserDefaults? = nil, observeNetwork: Bool = false,
+    private struct NamedConsent {
+        let home: String
+        let settings: NativeAwaySettings
+        let answer: NativeAwayConsent
+    }
+
+    init(defaults: UserDefaults? = nil, observeNetwork: Bool = false, namedStorage: Bool = false,
          readGateway: @escaping @MainActor () -> NativeGatewayMAC? = { NativeGatewayMACSource.current() },
          readTailscale: @escaping @MainActor () -> Bool = {
              !NativeNetworkObservation.tailscaleAddresses(NativeNetworkObservation.systemInterfaces()).isEmpty
          }) {
         self.defaults = defaults
+        storageKey = namedStorage ? "nativeModelAwayRoutes.v2" : Self.legacyKey
         self.readGateway = readGateway
         self.readTailscale = readTailscale
-        if let raw = defaults?.object(forKey: Self.key) {
+        if let raw = defaults?.object(forKey: storageKey) ?? defaults?.object(forKey: Self.legacyKey) {
             if let data = raw as? Data, data.count <= 16_384,
                let decoded = try? JSONDecoder().decode(Saved.self, from: data),
                decoded.homes.count <= 16, decoded.providers.count <= 4 {
@@ -103,8 +112,11 @@ import Observation
         let current = isManaged || observesHomeStatus ? readGateway() : nil
         let tailscale = isManaged ? readTailscale() : true
         let changed = current != gateway || tailscale != tailscaleConnected
-        let dropsConsent = (networkChanged || current != gateway) && !consent.isEmpty
-        if dropsConsent { consent.removeAll() }
+        let dropsConsent = (networkChanged || current != gateway) && (!consent.isEmpty || !namedConsent.isEmpty)
+        if dropsConsent {
+            consent.removeAll()
+            namedConsent.removeAll()
+        }
         if current != gateway { gateway = current }
         if tailscale != tailscaleConnected { tailscaleConnected = tailscale }
         if changed || dropsConsent { onRouteChange?() }
@@ -119,6 +131,26 @@ import Observation
             consent: consent[connection.kind], kind: connection.kind, location: location)
         // Tailscale off: no utun interface carries a 100.64.0.0/10 address, so nothing may be sent.
         return decision.route == .tailscale && !tailscaleConnected ? .init(route: .tailscaleDown, baseURL: nil) : decision
+    }
+
+    func decision(_ record: NativeNamedModelConnection) -> NativeAwayRouteDecision {
+        if unreadable && NativeAwayRouting.isHomeAddress(record.baseURL) {
+            return .init(route: .unavailable, baseURL: nil)
+        }
+        let settings = record.awaySettings ?? .init()
+        let checked = namedConsent[record.id]
+        let approved = checked?.home == record.baseURL && checked?.settings == settings ? checked?.answer : nil
+        let kind = record.exactLegacyKind ?? (record.type == .ollama ? .ollama : .custom)
+        let decision = NativeAwayRouting.decision(homeAddress: record.baseURL, settings: settings, savedHomes: homes,
+            gatewayMAC: gateway, consent: approved, kind: kind, location: location)
+        return decision.route == .tailscale && !tailscaleConnected ? .init(route: .tailscaleDown, baseURL: nil) : decision
+    }
+
+    func answer(_ record: NativeNamedModelConnection, with answer: NativeAwayConsent) {
+        refresh()
+        guard decision(record).route == .ask else { return }
+        namedConsent[record.id] = .init(home: record.baseURL, settings: record.awaySettings ?? .init(), answer: answer)
+        onRouteChange?()
     }
 
     func saveSettings(_ connection: NativeModelConnection, settings: NativeAwaySettings) throws {
@@ -167,7 +199,7 @@ import Observation
         guard !unreadable else { throw NativeModelConnectionError.preferencesUnavailable }
         let bytes = try JSONEncoder().encode(next)
         guard bytes.count <= 16_384 else { throw NativeModelConnectionError.preferencesUnavailable }
-        defaults?.set(bytes, forKey: Self.key)
+        defaults?.set(bytes, forKey: storageKey)
         saved = next
     }
 }

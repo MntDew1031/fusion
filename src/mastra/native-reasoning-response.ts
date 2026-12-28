@@ -4,7 +4,7 @@ export class NativeProviderStreamDisconnectedError extends Error {
   constructor() { super("Model response stream closed before its terminal event."); }
 }
 
-export function nativeReasoningResponse(response: Response, checkCompletion = false): Response {
+export function nativeReasoningResponse(response: Response, checkCompletion = false, redactErrors = false): Response {
   if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
   let pending = "";
   let sawOutput = false;
@@ -13,7 +13,10 @@ export function nativeReasoningResponse(response: Response, checkCompletion = fa
     if (!line.startsWith("data:")) return line;
     let value;
     try { value = JSON.parse(line.slice(5)); } catch { return line; }
-    if (checkCompletion && value?.error && typeof value.error === "object") sawTerminal = true;
+    if (value?.error && typeof value.error === "object") {
+      if (checkCompletion) sawTerminal = true;
+      if (redactErrors) return 'data: {"error":{"message":"The selected model server interrupted its response."}}';
+    }
     if (!Array.isArray(value?.choices)) return line;
     let changed = false;
     for (const choice of value.choices) {

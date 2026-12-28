@@ -465,6 +465,18 @@ struct ModelsSettingsView: View {
 
     var body: some View {
         Form {
+            if let named = connections.named {
+                NativeNamedModelsSettingsSection(local: connections, named: named, selection: modelSelection)
+                if let status {
+                    HStack {
+                        Label(status, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                            .foregroundStyle(failed ? Spectrum.warning : Spectrum.secondary)
+                        Spacer()
+                        Button("Dismiss", systemImage: "xmark") { self.status = nil }
+                            .buttonStyle(.borderless).labelStyle(.iconOnly)
+                    }
+                }
+            } else {
             Section("Local & API models") {
                 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
                 LabeledContent("Connection", value: NativeLocalProviderKind.custom.connectionPickerName)
@@ -713,6 +725,7 @@ struct ModelsSettingsView: View {
                     }
                 }
             }
+            }
             Section("Advanced · Home networks") {
               DisclosureGroup(isExpanded: $showsAdvancedRouting) {
                 Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in
@@ -782,8 +795,11 @@ struct ModelsSettingsView: View {
             connections.refreshHomeNetworkStatus()
             await connections.load()
         }
+        .onChange(of: connections.errorMessage, initial: true) { _, error in
+            if connections.named != nil, let error { status = error; failed = true }
+        }
         .onChange(of: connections.isLoaded, initial: true) { _, loaded in
-            guard loaded, !initializedDraft else { return }
+            guard connections.named == nil, loaded, !initializedDraft else { return }
             initializedDraft = true
             draft.load(kind: connections.selectedKind, connections: connections.connections)
             loadModelLimits()

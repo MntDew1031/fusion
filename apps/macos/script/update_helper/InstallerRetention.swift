@@ -7,8 +7,11 @@ enum InstallerRetention {
     struct Candidate { let pair: GuardPair; let identity: GuardIdentity }
     struct Stage { let nanos: Int64; let name: String; let identity: GuardIdentity; let bundle: Bool }
     static func ownedDirectory(_ info: stat) throws { try F.check(F.dir(info) && info.st_uid == getuid(), "retention requires an owned real directory") }
-    static func removeTree(_ parent: Int32, _ name: String, _ expected: GuardIdentity) throws {
+    static func removeTree(_ parent: Int32, _ name: String, _ expected: GuardIdentity,
+                           validateEntry: ((String, stat) throws -> Void)? = nil,
+                           relativePath: String = "") throws {
         let before = try F.statAt(parent, name); try ownedDirectory(before)
+        if !relativePath.isEmpty { try validateEntry?(relativePath, before) }
         try F.check(before.st_dev == F.statFD(parent).st_dev, "retention refuses to cross onto another volume")
         try F.check(F.id(before) == expected, "retention directory identity changed")
         let child = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -17,11 +20,21 @@ enum InstallerRetention {
         for leaf in try F.names(child) {
             let info = try F.statAt(child, leaf)
             try F.check(info.st_uid == getuid(), "retention entry belongs to another owner")
-            if F.dir(info) { try removeTree(child, leaf, F.id(info)) }
-            else if F.file(info) || F.link(info) { if unlinkat(child, leaf, 0) != 0 { throw GuardSystemFailure(leaf) } }
+            let relative = relativePath.isEmpty ? leaf : relativePath + "/" + leaf
+            try validateEntry?(relative, info)
+            if F.dir(info) {
+                try removeTree(child, leaf, F.id(info), validateEntry: validateEntry, relativePath: relative)
+            } else if F.file(info) || F.link(info) {
+                let current = try F.statAt(child, leaf)
+                try F.check(F.id(current) == F.id(info), "retention entry identity changed before removal")
+                try validateEntry?(relative, current)
+                if unlinkat(child, leaf, 0) != 0 { throw GuardSystemFailure(leaf) }
+            }
             else { throw GuardFailure("retention entry is a special file") }
         }
-        try F.check(F.id(F.statAt(parent, name)) == expected, "retention directory changed before removal")
+        let current = try F.statAt(parent, name)
+        try F.check(F.id(current) == expected, "retention directory changed before removal")
+        if !relativePath.isEmpty { try validateEntry?(relativePath, current) }
         if unlinkat(parent, name, AT_REMOVEDIR) != 0 { throw GuardSystemFailure(name) }
         try F.sync(parent)
     }

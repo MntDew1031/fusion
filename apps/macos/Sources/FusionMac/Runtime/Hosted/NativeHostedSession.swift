@@ -131,6 +131,19 @@ final class NativeHostedSession {
         }, now: now)
     }
 
+    /// Brief requests share the existing owner session and revocation boundary.
+    /// Construction performs no discovery, chat work or Brief request.
+    func homeBriefClient(transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport()) -> NativeHomeBriefClient? {
+        guard advertisesAccountRaven, let grant else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(
+            lease: accountRavenLease, deadline: grant.session.expiresAt, now: now)
+        let check = checkRejectedSession
+        return NativeHomeBriefClient(grant: grant, transport: transport, publication: publication, now: now,
+            onAuthorizationDenied: {
+                Task { @MainActor in check(grant.session.credentialKey, grant.accessToken) }
+            })
+    }
+
     private func revokeAccountRavenAccess() {
         accountRavenLease.revoke()
         accountRavenLease = NativeMemoryVault.Lease()

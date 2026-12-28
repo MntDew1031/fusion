@@ -38,6 +38,7 @@ actor NativeLocalWorkerProvisioningOperation {
 
     struct Request: Sendable {
         let modelID: String
+        let modelRoute: NativeLocalWorkerModelRoute?
         let brief: String
         let compactPlan: String
         let allowedPaths: [String]
@@ -45,8 +46,10 @@ actor NativeLocalWorkerProvisioningOperation {
         let scope: NativeLocalWorkerTaskStore.ScopeSnapshot
 
         init(modelID: String, brief: String, compactPlan: String, allowedPaths: [String],
-             validationCommands: [String], scope: NativeLocalWorkerTaskStore.ScopeSnapshot) {
+             validationCommands: [String], scope: NativeLocalWorkerTaskStore.ScopeSnapshot,
+             modelRoute: NativeLocalWorkerModelRoute? = nil) {
             self.modelID = modelID
+            self.modelRoute = modelRoute
             self.brief = brief
             self.compactPlan = compactPlan
             self.allowedPaths = allowedPaths
@@ -239,7 +242,7 @@ actor NativeLocalWorkerProvisioningOperation {
             advance("persist-task")
             let task: NativeLocalWorkerTaskStore.Task
             do {
-                task = try await store.create(draft, modelID: request.modelID)
+                task = try await store.create(draft, modelID: request.modelID, modelRoute: request.modelRoute)
             } catch {
                 throw Failure.commitUncertain
             }

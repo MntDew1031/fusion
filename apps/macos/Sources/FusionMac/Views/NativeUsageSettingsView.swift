@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NativeUsageSettingsView: View {
     let store: NativeModelUsageStore
+    @Environment(NativeModelConnectionStore.self) private var connections: NativeModelConnectionStore?
     @State private var requestLimit = ""
     @State private var inputLimit = ""
     @State private var dailyRequestLimit = ""
@@ -96,7 +97,7 @@ struct NativeUsageSettingsView: View {
             }
             ForEach(month.rows.sorted { ($0.route, $0.modelID) < ($1.route, $1.modelID) }) { row in
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("\(row.modelID) · \(row.routeDisplayName)")
+                    Text("\(row.modelID) · \(displayName(for: row))")
                     Text("\(row.requests.formatted()) requests · \(row.inputTokens.formatted()) \(row.inputLabel.lowercased())")
                         .foregroundStyle(.secondary)
                     Text(reportLabel("Output tokens", tokens: row.reportedOutputTokens,
@@ -116,6 +117,11 @@ struct NativeUsageSettingsView: View {
                 .accessibilityElement(children: .combine)
             }
         }
+    }
+
+    private func displayName(for row: NativeModelUsageRow) -> String {
+        guard let id = UUID(uuidString: row.route) else { return row.routeDisplayName }
+        return connections?.named?.connection(id)?.name ?? "Removed connection"
     }
 }
 

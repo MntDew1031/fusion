@@ -277,7 +277,7 @@ function send(socket: Socket, url: URL, method: string, headers: Headers, body: 
 
 /** One selected route, direct sockets, and no retry after HTTP bytes can be written. */
 export function createNativeAwayTransport(inputBaseURL: string, kind: string, route: NativeNetworkRoute | undefined,
-  deps: NativeAwayTransportDependencies = {}) {
+  deps: NativeAwayTransportDependencies = {}, resource: "/chat/completions" | "/messages" = "/chat/completions") {
   if (route && !["home", "tailscale", "local-name"].includes(route.path)) throw new NativeAwayTransportError();
   const path = route?.path ?? "direct";
   const original = route ? baseURL(inputBaseURL, path === "tailscale") : new URL(validatePrivateModelBaseUrl(inputBaseURL));
@@ -435,7 +435,7 @@ export function createNativeAwayTransport(inputBaseURL: string, kind: string, ro
     let diagnostic: NativeModelRouteDiagnostic = { path: "Unavailable", trigger: "request-rejected" };
     try {
       const request = new Request(input, init);
-      const completion = `${original.href.replace(/\/$/, "")}/chat/completions`;
+      const completion = `${original.href.replace(/\/$/, "")}${resource}`;
       if (request.url !== completion || request.method !== "POST") {
         throw new NativeAwayTransportError("Model request destination is invalid.");
       }
@@ -480,9 +480,10 @@ export function createNativeAwayTransport(inputBaseURL: string, kind: string, ro
           socket = await open(requestBase, true, request.signal);
         }
       }
-      const target = new URL(`${requestBase.href.replace(/\/$/, "")}/chat/completions`);
+      const target = new URL(`${requestBase.href.replace(/\/$/, "")}${resource}`);
       const responsePeer = plainAddress(socketAddresses(socket).remote);
       const response = await send(socket, target, "POST", request.headers, body, request.signal);
+      if (resource === "/messages") return response;
       // Bind readback to this physical response route even if later POSTs select
       // a different endpoint. Reconnect runs the same socket admission again.
       const responseBase = requestBase, responseTail = requestTail;

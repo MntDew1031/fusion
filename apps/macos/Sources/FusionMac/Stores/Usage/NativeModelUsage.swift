@@ -38,6 +38,7 @@ struct NativeModelUsageRow: Codable, Equatable, Sendable, Identifiable {
     var totalReportingRequests: Int? = nil
     var reportedCostMicros: Int? = nil
     var costReportingRequests: Int? = nil
+    var reportedCostProvider: NativeLocalProviderKind? = nil
     var id: String { route + ":" + modelID }
     var inputTokens: Int { reportedInputTokens + estimatedInputTokens }
     var inputLabel: String {
@@ -173,8 +174,12 @@ struct NativeModelUsageRecord: Codable, Equatable, Sendable {
         return !route || value.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
     }
 
+    static func isConnectionRoute(_ value: String) -> Bool {
+        UUID(uuidString: value)?.uuidString.lowercased() == value
+    }
+
     var isValid: Bool {
-        guard (1...2).contains(version), policy.isValid, months.count <= 24, days.count <= 544,
+        guard (1...3).contains(version), policy.isValid, months.count <= 24, days.count <= 544,
               replayEntries.count <= 16_384,
               Set(months.map(\.month)).count == months.count,
               Set(days.map(\.month)).count == days.count,
@@ -188,17 +193,24 @@ struct NativeModelUsageRecord: Codable, Equatable, Sendable {
 
     private func validPeriod(_ period: NativeModelUsageMonth, daily: Bool) -> Bool {
         let pattern = daily ? #"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"# : #"^\d{4}-(0[1-9]|1[0-2])$"#
-        guard period.month.range(of: pattern, options: .regularExpression) != nil,
-              period.rows.count <= 128, Set(period.rows.map(\.id)).count == period.rows.count else { return false }
+        guard period.month.range(of: pattern, options: .regularExpression) != nil else { return false }
+        if version < 3 {
+            guard period.rows.count <= 128, Set(period.rows.map(\.id)).count == period.rows.count else { return false }
+        } else {
+            guard Set(period.rows.map { Data($0.id.utf8) }).count == period.rows.count else { return false }
+        }
         return period.rows.allSatisfy { row in
-            Self.validIdentifier(row.modelID) && Self.validIdentifier(row.route, route: true) &&
+            let namedCost = version == 3 && Self.isConnectionRoute(row.route) &&
+                row.reportedCostProvider == .openrouter && row.reportedCostMicros != nil
+            return Self.validIdentifier(row.modelID) && Self.validIdentifier(row.route, route: true) &&
             [row.requests, row.reportedInputTokens, row.estimatedInputTokens, row.reportedRequests, row.estimatedRequests]
                 .allSatisfy { (0...Self.maximumCount).contains($0) } &&
             row.requests == row.reportedRequests + row.estimatedRequests &&
             validReport(row.reportedOutputTokens, row.outputReportingRequests, requests: row.requests) &&
             validReport(row.reportedTotalTokens, row.totalReportingRequests, requests: row.requests) &&
             validReport(row.reportedCostMicros, row.costReportingRequests, requests: row.requests) &&
-            (row.reportedCostMicros == nil || row.route == "openrouter")
+            (row.reportedCostProvider == nil || namedCost) &&
+            (row.reportedCostMicros == nil || row.route == "openrouter" || namedCost)
         }
     }
 

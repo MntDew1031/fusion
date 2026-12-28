@@ -20,6 +20,7 @@ struct LocalWorkerPaneView: View {
     @State private var showTaskHistory = true
     @State private var showTaskDetails = false
     @State private var showValidationCommand = false
+    @State private var workerChoiceID: String?
 
     var body: some View {
         ScrollView {
@@ -91,7 +92,7 @@ struct LocalWorkerPaneView: View {
     /// Presentation reads the current, already-measured budget. It does not
     /// start a probe or receive provider credentials.
     private var qwenWorkerBudget: NativeQwenContextNegotiation.WorkerBudget? {
-        try? modelConnections?.qwenWorkerBudget()
+        try? modelConnections?.qwenWorkerBudget(namedRoute: namedWorkerChoice?.route, modelID: namedWorkerChoice?.modelID)
     }
 
     private func authorityBadge(_ title: String, systemImage: String) -> some View {
@@ -333,9 +334,15 @@ struct LocalWorkerPaneView: View {
     }
 
     private var workerModelID: String? {
+        if modelConnections?.named != nil { return namedWorkerChoice?.modelID }
         guard let modelID = modelConnections?.connections.first(where: { $0.kind == .litellm })?.modelID,
               NativeLiteLLMQwenFamily.matching(modelID) == .qwen38 else { return nil }
         return modelID
+    }
+
+    private var selectedWorkerChoiceID: String { workerChoiceID ?? modelConnections?.importedWorkerChoice?.id ?? "" }
+    private var namedWorkerChoice: NativeLocalWorkerModelChoice? {
+        modelConnections?.namedWorkerChoices.first { $0.id == selectedWorkerChoiceID }
     }
 
     private func taskForm(_ coordinator: NativeLocalWorkerTaskCoordinator) -> some View {
@@ -347,6 +354,15 @@ struct LocalWorkerPaneView: View {
                 Text(workerModelID ?? "Qwen 3.8 required")
                     .font(.caption.monospaced())
                     .foregroundStyle(Spectrum.info)
+            }
+            if let modelConnections, modelConnections.named != nil {
+                Picker("Model connection", selection: Binding(get: { selectedWorkerChoiceID }, set: { workerChoiceID = $0 })) {
+                    Text("Choose a local Qwen 3.8 model").tag("")
+                    ForEach(modelConnections.namedWorkerChoices) { choice in
+                        Text("\(choice.connectionName) · \(choice.modelName)").tag(choice.id)
+                    }
+                }
+                .accessibilityIdentifier("localWorker.modelConnection")
             }
             // The prompt is the only thing most tasks need, so it comes first
             // and carries a single short sentence about where the work happens.
@@ -406,6 +422,7 @@ struct LocalWorkerPaneView: View {
             HStack(spacing: 10) {
                 Button("Prepare Task", systemImage: "shippingbox") {
                     guard let projects = workspace.projects, let workerModelID else { return }
+                    let workerRoute = namedWorkerChoice?.route
                     let existingIDs = Set(coordinator.tasks.map(\.id))
                     let paths = allowedPaths.split(whereSeparator: \.isNewline).map(String.init)
                     let commands = approvalMode == "fullAccess"
@@ -415,7 +432,7 @@ struct LocalWorkerPaneView: View {
                         await coordinator.provision(projects: projects, paneID: paneID, modelID: workerModelID,
                                                     brief: NativeLocalWorkerTaskPresentation.taskRowBrief(from: taskPrompt), compactPlan: taskPrompt,
                                                     allowedPaths: paths, validationCommands: commands,
-                                                    approvalMode: approvalMode)
+                                                    approvalMode: approvalMode, modelRoute: workerRoute)
                         if let created = coordinator.tasks.first(where: { !existingIDs.contains($0.id) }) {
                             expandedTaskID = created.id
                             isCreatingTask = false

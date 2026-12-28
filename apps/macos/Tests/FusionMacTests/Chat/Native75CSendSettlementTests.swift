@@ -298,6 +298,115 @@ final class Native75CSendSettlementTests: XCTestCase {
         }
     }
 
+    func testSendImmediatelyAfterStopWaitsBeyondThreeSecondsAndDispatchesExactlyOnce() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually { server.prompts.count == 1 && pane.isRunning }
+        workspace.stopFocusedChat()
+        let raw = "  Follow-up after slow Stop\n"
+        pane.draft = raw
+        XCTAssertTrue(workspace.canSubmitChat(from: pane.paneID), "Stop must allow the next explicit Send immediately")
+        workspace.sendChat(from: pane.paneID)
+        workspace.sendChat(from: pane.paneID)
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Queued") == true)
+        // Real providers can hold ownership longer than the former three-second
+        // UI deadline. No second Send should be required when cleanup settles.
+        try await Task.sleep(for: .milliseconds(3_300))
+        XCTAssertTrue(workspace.hasActiveAgentRuns, "The original Send still belongs to Stop All")
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Queued") == true)
+        XCTAssertFalse(workspace.chatSendUnavailableReason(from: pane.paneID)?.contains("send again") == true)
+        XCTAssertEqual(pane.draft, raw)
+        XCTAssertEqual(server.prompts, ["First turn"])
+        runtime.releaseCleanup()
+        try await eventually("the original Send dispatches after slow cleanup") {
+            server.prompts.count == 2 && library.canStartRun(threadID: threadID)
+        }
+        XCTAssertEqual(server.prompts, ["First turn", raw.trimmingCharacters(in: .whitespacesAndNewlines)])
+        XCTAssertEqual(library.thread(id: threadID)?.messages.filter { $0.role == .user }.count, 2)
+        XCTAssertTrue(pane.draft.isEmpty)
+        XCTAssertTrue(pane.composerAttachments.isEmpty)
+        XCTAssertNil(pane.errorMessage)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testQueuedStopFollowupRestoresExactDraftAndAttachmentFromPreDispatchRestartSnapshot() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        defer { try? fixture.remove() }
+        let presentationURL = fixture.root.appendingPathComponent("presentation")
+        let restartURL = fixture.root.appendingPathComponent("restart-presentation")
+        let profile = SettlementProfile(), storage = NativeChatThreadMemoryStorage()
+        let library = NativeChatLibraryService(ownerID: profile.owner, profile: profile, storage: storage)
+        await library.load()
+        let thread = try await library.createThread()
+        let coordinator = WorkspacePresentationCoordinator(ownerID: profile.owner,
+            storage: WorkspacePresentationFileStorage(rootURL: presentationURL))
+        await coordinator.load()
+        let session = coordinator.claim(sceneID: nil)
+        let server = try await SettlementServer()
+        let runtime = SettlementRuntime(url: server.url, previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime }, presentationSession: session)
+        workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library); workspace.selectChat(threadID: thread.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: workspace.layout.focusedPaneID))
+        pane.draft = "First turn"; workspace.sendChat(from: pane.paneID)
+        try await eventually { server.prompts.count == 1 && pane.isRunning }
+        workspace.stopFocusedChat()
+        // Attachment admission opens after cancellation presentation ends, while
+        // the runtime still owns cleanup. Use the same admission/callback as UI.
+        try await eventually {
+            !pane.isRunning && library.thread(id: thread.id)?.executions.last?.status == .cancelled &&
+                library.runtimeCleanupState(threadID: thread.id) == .pending
+        }
+        let raw = "  Resume this exact follow-up e\u{301}\r\n"
+        let attachmentBytes = Data("Queued file e\u{301}\r\n".utf8)
+        let attachments = try NativeComposerAttachment.admittingProjectText(name: "queued.txt",
+            bytes: attachmentBytes, existing: [])
+        pane.draft = raw
+        pane.replaceComposerAttachments(attachments, generation: pane.selectionGeneration)
+        XCTAssertEqual(pane.composerAttachments, attachments, "The fixture must enter through attachment admission")
+        workspace.sendChat(from: pane.paneID)
+        try await eventually { pane.queuedSendMessage?.contains("Queued") == true }
+        // Capture only persisted state while the queued follow-up has no run or
+        // dispatch receipt. Later graceful teardown must not affect this cut.
+        let crashChats = try await storage.load(ownerID: profile.owner)
+        try FileManager.default.copyItem(at: presentationURL, to: restartURL)
+        XCTAssertEqual(crashChats.threads.first?.messages.filter { $0.role == .user }.count, 1)
+        workspace.beginAgentRunStop()
+        runtime.releaseCleanup()
+        try await eventually { library.runtimeCleanupState(threadID: thread.id) == nil }
+        _ = await workspace.finishNativeClose()?.value
+
+        let restartedLibrary = NativeChatLibraryService(ownerID: profile.owner, profile: profile,
+            storage: NativeChatThreadMemoryStorage(document: crashChats))
+        await restartedLibrary.load()
+        let restartedCoordinator = WorkspacePresentationCoordinator(ownerID: profile.owner,
+            storage: WorkspacePresentationFileStorage(rootURL: restartURL))
+        await restartedCoordinator.load()
+        let restartedRuntime = SettlementRuntime(url: server.url, previous: .normal)
+        restartedRuntime.releaseCleanup()
+        let restarted = WorkspaceStore(makeChatRuntime: { restartedRuntime },
+            presentationSession: restartedCoordinator.claim(sceneID: nil))
+        restarted.nativeCloseIsProtected = { true }; restarted.nativeCompositionIsClear = { true }
+        restarted.bindChatLibrary(restartedLibrary)
+        let restored = try XCTUnwrap(restarted.chatStore(for: pane.paneID))
+        XCTAssertEqual(restored.selectedThreadID, thread.id)
+        XCTAssertEqual(Array(restored.draft.utf8), Array(raw.utf8))
+        XCTAssertEqual(restored.composerAttachments, attachments)
+        XCTAssertTrue(restartedRuntime.requests.isEmpty, "Recovery must not replay an unreceipted Send automatically")
+        XCTAssertEqual(server.prompts, ["First turn"])
+        try await eventually { restarted.canSubmitChat(from: restored.paneID) }
+        restarted.sendChat(from: restored.paneID)
+        try await eventually { server.prompts.count == 2 && restartedLibrary.canStartRun(threadID: thread.id) }
+        XCTAssertEqual(server.prompts, ["First turn", raw.trimmingCharacters(in: .whitespacesAndNewlines)])
+        XCTAssertEqual(restartedRuntime.requests.count, 1)
+        XCTAssertEqual(restartedRuntime.requests.first?.attachments.map(\.bytes), [attachmentBytes])
+        XCTAssertTrue(restored.draft.isEmpty)
+        XCTAssertTrue(restored.composerAttachments.isEmpty)
+        _ = await restarted.finishNativeClose()?.value
+    }
+
     func testQueuedSendIsConsumedOnlyOnceEvenWithRepeatedClicks() async throws {
         let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .normal)
         defer { server.stop(); runtime.releaseCleanup() }

@@ -33,19 +33,22 @@ struct NativeModelRunConfigurationSnapshot: Sendable {
     /// A marker-verified observation authenticated for this exact route and credential.
     let liveContextProof: NativeModelContextLiveProof?
     let localWorkerAdmission: NativeModelLocalWorkerAdmission?
+    let namedWorkerRoute: NativeLocalWorkerModelRoute?
 
     fileprivate init(
         revision: UUID,
         connection: NativeModelConnection,
         configuration: NativeModelConfiguration,
         liveContextProof: NativeModelContextLiveProof?,
-        localWorkerAdmission: NativeModelLocalWorkerAdmission? = nil
+        localWorkerAdmission: NativeModelLocalWorkerAdmission? = nil,
+        namedWorkerRoute: NativeLocalWorkerModelRoute? = nil
     ) {
         self.revision = revision
         self.connection = connection
         self.configuration = configuration
         self.liveContextProof = liveContextProof
         self.localWorkerAdmission = localWorkerAdmission
+        self.namedWorkerRoute = namedWorkerRoute
     }
 }
 
@@ -65,6 +68,24 @@ struct NativeModelLocalWorkerRunReservation: Sendable {
         self.id = id
         self.snapshot = snapshot
     }
+}
+
+struct NativeLocalWorkerModelRoute: Codable, Equatable, Sendable {
+    let connectionID: UUID
+    let endpoint: String
+
+    var isValid: Bool {
+        (try? NativeModelEndpoint.canonicalBaseURL(endpoint, kind: .litellm)) == endpoint
+    }
+}
+
+struct NativeLocalWorkerModelChoice: Identifiable {
+    let route: NativeLocalWorkerModelRoute
+    let connectionName: String
+    let modelID: String
+    let modelName: String
+
+    var id: String { route.connectionID.uuidString + "." + Data(modelID.utf8).base64EncodedString() }
 }
 
 /// Process-local witness minted only from the latest successful catalog result for
@@ -107,10 +128,13 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     private static let routeLog = Logger(subsystem: "com.obsidian-raven.fusion.mac.app", category: "ModelRoute")
     private let away: NativeAwayRouteState
     private let network: NativeNetworkObservation
+    let named: NativeNamedModelConnectionStore?
+    @ObservationIgnored private let namedMigration: NativeNamedModelMigration?
     private(set) var isLoaded = false
     /// A configured default is available for development, but does not mean
     /// this profile has saved a model during onboarding.
-    private(set) var hasSavedModelConnection = false
+    private var hasSavedLegacyConnection = false
+    var hasSavedModelConnection: Bool { named.map { !$0.records.isEmpty } ?? hasSavedLegacyConnection }
     private(set) var selectedKind: NativeLocalProviderKind = .ollama
     private(set) var connections: [NativeModelConnection] = [.developerDefault]
     private(set) var errorMessage: String?
@@ -121,6 +145,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     func catalogRouteID(for kind: NativeLocalProviderKind) -> UUID? { catalogRouteRevisions[kind] }
 
     private func refreshCatalogRoutes() {
+        for reservation in localWorkerReservations.values where reservation.scope.namedConnectionID != nil {
+            reservation.admission.withdraw()
+        }
         for connection in connections where catalogRouteRevisions[connection.kind] != nil {
             let kind = connection.kind
             let active = catalogProvider(connection)
@@ -163,6 +190,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     @ObservationIgnored private var discoveryRevisions: [NativeLocalProviderKind: UUID] = [:]
     @ObservationIgnored private var verifiedAdvertisements: [AdvertisementScope: NativeVerifiedModelContextAdvertisement] = [:]
     @ObservationIgnored private var verifiedLiveProofs: [LiveProofScope: NativeModelContextLiveProof] = [:]
+    @ObservationIgnored private var authenticatedNamedProofs: [UUID: NativePersistedContextProof] = [:]
     /// An opaque invalidation token for presentation that derives the current
     /// Qwen budget. The proof's credential binding remains ignored by
     /// Observation; this token only causes a view to ask for the safe derived
@@ -200,17 +228,22 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
          away: NativeAwayRouteState? = nil,
          network: NativeNetworkObservation = .system,
          initialConnections: [NativeModelConnection] = [.developerDefault],
+         named: NativeNamedModelConnectionStore? = nil,
+         namedMigration: NativeNamedModelMigration? = nil,
          admitConnection: @escaping @Sendable (NativeLocalProviderKind, String) throws -> Void = { _, _ in }) {
         self.admitConnection = admitConnection
-        self.connections = initialConnections
+        self.connections = named == nil ? initialConnections : []
         self.selectedKind = initialConnections.first?.kind ?? .custom
         self.network = network
+        self.named = named
+        self.namedMigration = namedMigration
         self.preferences = preferences ?? UserDefaultsNativeModelPreferences()
         self.vault = vault ?? KeychainNativeModelCredentialVault()
         self.catalog = catalog; self.contextProbe = contextProbe
         // Injected stores remain isolated unless their proof dependencies are explicitly shared.
         let systemPersistence = preferences == nil && vault == nil
-        self.away = away ?? NativeAwayRouteState(defaults: systemPersistence ? .standard : nil, observeNetwork: systemPersistence)
+        self.away = away ?? NativeAwayRouteState(defaults: systemPersistence ? .standard : nil,
+                                                observeNetwork: systemPersistence, namedStorage: named != nil)
         if let proofPreferences { self.proofPreferences = proofPreferences }
         else if systemPersistence { self.proofPreferences = UserDefaultsNativeContextProofPreferences() }
         else { self.proofPreferences = EphemeralNativeContextProofPreferences() }
@@ -218,10 +251,21 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         else if systemPersistence { self.proofBindings = KeychainNativeContextProofBindingVault() }
         else { self.proofBindings = EphemeralNativeContextProofBindingVault() }
         self.away.onRouteChange = { [weak self] in self?.refreshCatalogRoutes() }
+        named?.onRouteChange = { [weak self] id in
+            guard let self else { return }
+            for reservation in self.localWorkerReservations.values where reservation.scope.namedConnectionID == id {
+                reservation.admission.withdraw()
+            }
+        }
     }
     var networkLocation: NativeNetworkLocation { away.location }
     var canForceAway: Bool {
-        connections.contains { connection in
+        if let named {
+            return named.records.contains {
+                $0.isEnabled && $0.awaySettings?.tailscaleAddress != nil && NativeAwayRouting.isHomeAddress($0.baseURL)
+            }
+        }
+        return connections.contains { connection in
             NativeAwayRouting.isHomeAddress(connection.baseURL) &&
                 NativeAwayRouting.tailscaleEndpoint(homeAddress: connection.baseURL,
                     settings: away.settings(connection), kind: connection.kind) != nil
@@ -243,6 +287,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     }
 
     func saveAwaySettings(for kind: NativeLocalProviderKind, address: String, mode: NativeAwayMode) throws {
+        guard named == nil else { throw NativeModelConnectionError.notConfigured }
         guard let connection = connections.first(where: { $0.kind == kind }),
               NativeAwayRouting.isHomeAddress(connection.baseURL) else { throw NativeModelConnectionError.notConfigured }
         let canonical = address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil
@@ -314,6 +359,31 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
 
     func load() async {
         guard !isLoaded, !changing else { return }
+        if let named {
+            changing = true
+            defer { isLoaded = true; changing = false }
+            do {
+                if let namedMigration {
+                    let snapshot = try NativeNamedModelLegacySnapshot(defaults: .standard)
+                    try await named.adopt(try await namedMigration.migrate(snapshot))
+                } else {
+                    try await named.load()
+                }
+                connections = named.records.compactMap { record in
+                    guard let kind = record.exactLegacyKind, let model = record.selectedModelID else { return nil }
+                    return .init(kind: kind, baseURL: record.baseURL, modelID: model,
+                                 customContextLimit: record.customContextLimit)
+                }
+                if let id = named.defaultConnectionID, let record = named.connection(id) {
+                    selectedKind = record.runtimeKind
+                }
+                await loadNamedContextProofs(named)
+            } catch {
+                preferencesFailed = true
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
         do {
             if let data = try preferences.read() {
                 guard data.count <= 16_384 else { throw NativeModelConnectionError.preferencesUnavailable }
@@ -331,7 +401,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                     }
                 }
                 connections = saved.connections; selectedKind = saved.selectedKind
-                hasSavedModelConnection = true
+                hasSavedLegacyConnection = true
             }
         } catch { preferencesFailed = true; errorMessage = NativeModelConnectionError.preferencesUnavailable.localizedDescription }
         if !preferencesFailed {
@@ -366,6 +436,15 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     func configuration(for kind: NativeLocalProviderKind? = nil) throws -> NativeModelConfiguration {
         _ = configurationRevision
         guard !changing else { throw NativeModelConnectionError.busy }
+        if let named {
+            let id = if let kind {
+                named.records.first { $0.exactLegacyKind == kind }?.id
+            } else { named.defaultConnectionID }
+            guard let id, let record = named.connection(id),
+                  let model = kind == nil ? named.defaultModelID ?? record.selectedModelID
+                    : record.selectedModelID else { throw NativeModelConnectionError.notConfigured }
+            return try namedConfiguration(connectionID: id, modelID: model)
+        }
         let kind = kind ?? selectedKind
         guard isLoaded else { throw NativeModelConnectionError.notLoaded }
         guard !preferencesFailed else { throw NativeModelConnectionError.preferencesUnavailable }
@@ -376,16 +455,136 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         guard c.kind != .anthropic || keys[c.kind] != nil else { throw NativeModelConnectionError.authentication }
         return .init(provider: c.provider, apiKey: keys[c.kind], contextCapacity: c.contextCapacity)
     }
+
+    func namedConfiguration(connectionID: UUID, modelID: String, refreshNetwork: Bool = true,
+                            expectedEndpoint: String? = nil, manualLimit: Int? = nil,
+                            maximumOutput: Int? = nil) throws -> NativeModelConfiguration {
+        guard isLoaded, !preferencesFailed, let named, let record = named.connection(connectionID) else {
+            throw NativeNamedModelRouteError.missing
+        }
+        guard record.isEnabled else { throw NativeNamedModelRouteError.disabled }
+        guard expectedEndpoint?.utf8.elementsEqual(record.baseURL.utf8) ?? true else { throw NativeNamedModelRouteError.missing }
+        guard record.option(modelID) != nil else { throw NativeNamedModelRouteError.modelMissing }
+        let provider = try namedProvider(record, model: modelID, refreshNetwork: refreshNetwork)
+        let apiKey = try named.credential(for: connectionID, endpoint: provider.baseUrl)
+        if record.exactLegacyKind == .anthropic && apiKey == nil { throw NativeModelConnectionError.authentication }
+        let manual = manualLimit ?? record.customContextLimit
+        var capacity = NativeModelContextCapacity.resolve(manual: manual, advertised: nil)
+        var scope: LiveProofScope?
+        if provider.baseUrl.utf8.elementsEqual(record.baseURL.utf8), provider.networkRoute?.path != .tailscale,
+           let context = namedContext(record, modelID: modelID, apiKey: apiKey, manual: manual),
+           let proof = context.proof {
+            let budget = try NativeQwenContextNegotiation.workerBudget(for: context.connection, liveProof: proof)
+            if budget.evidence == .liveConfirmed {
+                capacity = budget.resolution.capacity
+                scope = namedProofScope(context.connection, record: record, apiKey: apiKey)
+            }
+        }
+        return .init(provider: provider, apiKey: apiKey, contextCapacity: capacity,
+                     maximumTurnOutputTokens: maximumOutput, contextProofScope: scope)
+    }
+
+    func namedAwayDecision(_ id: UUID) -> NativeAwayRouteDecision? {
+        named?.connection(id).map(away.decision)
+    }
+
+    func answerNamedAwayPrompt(_ id: UUID, consent: NativeAwayConsent) {
+        guard let record = named?.connection(id) else { return }
+        away.answer(record, with: consent)
+    }
+
+    private func namedProvider(_ record: NativeNamedModelConnection, model: String,
+                               refreshNetwork: Bool) throws -> NativeLocalModelProvider {
+        if refreshNetwork { away.refresh() }
+        try admitConnection(record.runtimeKind, record.baseURL)
+        let host = URLComponents(string: record.baseURL)?.host ?? ""
+        let endpoint: String
+        let policy: NativeModelNetworkRoute?
+        if NativeAwayRouting.isTailscaleHost(host) {
+            guard away.tailscaleConnected else { throw NativeAwayStateError.tailscaleDisconnected }
+            endpoint = record.baseURL
+            policy = .init(path: .tailscale)
+        } else if away.isManaged, NativeAwayRouting.isHomeAddress(record.baseURL) {
+            let decision = away.decision(record)
+            guard let admitted = decision.baseURL else {
+                throw decision.route == .tailscaleDown ? NativeAwayStateError.tailscaleDisconnected : .unavailable
+            }
+            endpoint = admitted
+            switch decision.route {
+            case .home:
+                guard let gateway = away.gateway, away.homes.contains(where: { $0.gatewayMAC == gateway }) else {
+                    throw NativeAwayStateError.homeNetworkRequired
+                }
+                policy = .init(path: .home, gatewayMAC: gateway.rawValue)
+            case .tailscale:
+                policy = .init(path: .tailscale)
+            case .ask, .unavailable, .tailscaleDown:
+                throw NativeAwayStateError.unavailable
+            }
+        } else {
+            guard !NativeAwayRouting.isLocalDNSHost(host) else { throw NativeAwayStateError.localNameNeedsHome }
+            endpoint = record.baseURL
+            policy = nil
+        }
+        return .init(kind: record.runtimeKind, providerId: record.id.uuidString.lowercased(), modelId: model,
+                     baseUrl: endpoint, networkRoute: policy, namedAdapter: record.exactLegacyKind == nil ? record.type : nil)
+    }
+
+    /// Loads only the draft address. An existing key is usable only for an
+    /// unchanged, committed ID and endpoint. This never changes the saved row.
+    func discoverNamedModels(id: UUID?, type: NativeNamedModelConnectionType, baseURL: String,
+                             keyUpdate: NativeModelAPIKeyUpdate) async throws -> [NativeNamedModelOption] {
+        guard let named, let client = catalog as? NativeModelCatalogClient else {
+            throw NativeModelConnectionError.notConfigured
+        }
+        let endpoint = try NativeNamedModelEndpoint.canonical(baseURL, type: type)
+        let existing = id.flatMap(named.connection)
+        let matches = existing?.baseURL == endpoint && existing?.type == type
+        let record = matches ? existing! :
+            NativeNamedModelConnection(id: id ?? UUID(), name: type.label, type: type, baseURL: endpoint)
+        let provider = try namedProvider(record, model: "catalog", refreshNetwork: true)
+        guard provider.baseUrl == endpoint else { throw NativeAwayStateError.catalogUnavailable }
+        var previous: String?
+        if case .unchanged = keyUpdate, let id {
+            guard matches else { throw NativeModelConnectionError.authentication }
+            previous = try named.credential(for: id, endpoint: endpoint)
+        }
+        let key = try resolvedKey(update: keyUpdate, previous: previous)
+        let gate = provider.networkRoute.map { NativeRouteAdmission.gate($0, network: network) }
+        let discovered = try await client.discoveredModels(kind: provider.kind, baseURL: endpoint, apiKey: key,
+            gate: gate, viaTailscale: provider.networkRoute?.path == .tailscale, namedType: provider.namedAdapter)
+        try Task.checkCancellation()
+        if let id, named.connection(id) != existing { throw NativeModelConnectionError.cancelled }
+        return discovered.map { .init(id: $0.id, name: $0.displayName ?? $0.id) }
+    }
+
+    static func production() -> NativeModelConnectionStore {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let root = support.appendingPathComponent("com.obsidian-raven.fusion.mac.dev", isDirectory: true)
+        let persistence = FileNativeNamedModelPersistence(rootURL: root)
+        let vault = KeychainNativeNamedModelCredentialVault()
+        let named = NativeNamedModelConnectionStore(persistence: persistence, vault: vault)
+        let migration = NativeNamedModelMigration(persistence: persistence,
+            legacyVault: KeychainNativeModelCredentialVault(), newVault: vault)
+        return NativeModelConnectionStore(initialConnections: [], named: named, namedMigration: migration)
+    }
     /// Captures the route, model, verified-advertisement state and matching
     /// credential at one model-store revision. Callers must obtain this just
     /// before Local Worker admission and must not rebuild it from decoded data.
     func runConfigurationSnapshot(
-        for kind: NativeLocalProviderKind? = nil
+        for kind: NativeLocalProviderKind? = nil, namedRoute: NativeLocalWorkerModelRoute? = nil,
+        modelID: String? = nil
     ) throws -> NativeModelRunConfigurationSnapshot {
         _ = configurationRevision
         let selected = kind ?? selectedKind
+        if let named {
+            guard selected == .litellm else { throw NativeModelConnectionError.notConfigured }
+            return try namedWorkerSnapshot(named, route: namedRoute, modelID: modelID)
+        }
+        guard namedRoute == nil else { throw NativeModelConnectionError.notConfigured }
         let configuration = try configuration(for: selected)
         guard let connection = connections.first(where: { $0.kind == selected }),
+              modelID.map({ $0.utf8.elementsEqual(connection.modelID.utf8) }) ?? true,
               configuration.provider == connection.provider,
               configuration.contextCapacity == connection.contextCapacity else {
             throw NativeModelConnectionError.notConfigured
@@ -400,6 +599,56 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                 contextProofScope: scope.targetLimit != nil ? scope : nil),
             liveContextProof: verifiedLiveProofs[scope]
         )
+    }
+
+    var namedWorkerChoices: [NativeLocalWorkerModelChoice] {
+        named?.records.flatMap { record -> [NativeLocalWorkerModelChoice] in
+            guard let route = workerRoute(for: record) else { return [] }
+            return record.models.compactMap { model in
+                guard model.isVisible, NativeLiteLLMQwenFamily.matching(model.id) == .qwen38 else { return nil }
+                return .init(route: route, connectionName: record.name, modelID: model.id, modelName: model.name)
+            }
+        } ?? []
+    }
+
+    var importedWorkerChoice: NativeLocalWorkerModelChoice? {
+        guard let record = named?.records.first(where: { $0.exactLegacyKind == .litellm }),
+              let model = record.selectedModelID else { return nil }
+        return namedWorkerChoices.first { $0.route.connectionID == record.id && $0.modelID.utf8.elementsEqual(model.utf8) }
+    }
+
+    private func workerRoute(for record: NativeNamedModelConnection) -> NativeLocalWorkerModelRoute? {
+        let route = NativeLocalWorkerModelRoute(connectionID: record.id, endpoint: record.baseURL)
+        return record.type == .openAICompatible && record.isEnabled && route.isValid ? route : nil
+    }
+
+    private func namedWorkerSnapshot(_ named: NativeNamedModelConnectionStore, route: NativeLocalWorkerModelRoute?,
+                                     modelID: String?) throws -> NativeModelRunConfigurationSnapshot {
+        guard isLoaded, !preferencesFailed, let route = route ?? importedWorkerChoice?.route,
+              let record = named.connection(route.connectionID), workerRoute(for: record) == route,
+              let model = modelID ?? record.selectedModelID,
+              let option = record.option(model), NativeLiteLLMQwenFamily.matching(model) == .qwen38 else {
+            throw NativeModelConnectionError.notConfigured
+        }
+        let active = try namedProvider(record, model: model, refreshNetwork: true)
+        guard active.networkRoute?.path != .tailscale, active.baseUrl.utf8.elementsEqual(route.endpoint.utf8) else {
+            throw NativeAwayStateError.verifyAtHome
+        }
+        let key = try named.credential(for: record.id, endpoint: active.baseUrl)
+        let manual = option.limits?.context ?? record.customContextLimit
+        guard let context = namedContext(record, modelID: model, apiKey: key, manual: manual) else {
+            throw NativeModelConnectionError.notConfigured
+        }
+        _ = liveProofStateRevision
+        let scope = namedProofScope(context.connection, record: record, apiKey: key)
+        // The Worker keeps its existing local OpenAI-compatible execution policy.
+        // Its exact UUID, address and credential come from the named connection.
+        let provider = NativeLocalModelProvider(kind: .litellm, providerId: record.id.uuidString.lowercased(),
+            modelId: model, baseUrl: active.baseUrl, networkRoute: active.networkRoute)
+        return .init(revision: configurationRevision, connection: context.connection,
+                     configuration: .init(provider: provider, apiKey: key, contextCapacity: context.connection.contextCapacity,
+                                          contextProofScope: scope.targetLimit != nil ? scope : nil),
+                     liveContextProof: context.proof, namedWorkerRoute: route)
     }
 
     /// Captures one local Chat request configuration and applies only the
@@ -511,9 +760,10 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     /// Returns the current Local Worker budget without exposing a provider
     /// configuration or credential to presentation code. A proof is applied
     /// only when it exactly matches this route and its authenticated binding.
-    func qwenWorkerBudget() throws -> NativeQwenContextNegotiation.WorkerBudget {
+    func qwenWorkerBudget(namedRoute: NativeLocalWorkerModelRoute? = nil, modelID: String? = nil) throws
+        -> NativeQwenContextNegotiation.WorkerBudget {
         _ = liveProofStateRevision
-        let snapshot = try runConfigurationSnapshot(for: .litellm)
+        let snapshot = try runConfigurationSnapshot(for: .litellm, namedRoute: namedRoute, modelID: modelID)
         return try NativeQwenContextNegotiation.workerBudget(
             for: snapshot.connection,
             liveProof: snapshot.liveContextProof
@@ -526,19 +776,25 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     /// intentionally much shorter lived than a worker run: once the prepared
     /// runtime starts, it retains its own immutable provider configuration.
     func reserveLocalWorkerRunConfiguration(
-        for kind: NativeLocalProviderKind = .litellm
+        for kind: NativeLocalProviderKind = .litellm, namedRoute: NativeLocalWorkerModelRoute? = nil,
+        modelID: String? = nil
     ) throws -> NativeModelLocalWorkerRunReservation {
         guard localWorkerReservations.isEmpty else { throw NativeModelConnectionError.busy }
-        let snapshot = try runConfigurationSnapshot(for: kind)
-        let provider = try networkProvider(snapshot.connection, permitsFallback: false)
+        let snapshot = try runConfigurationSnapshot(for: kind, namedRoute: namedRoute, modelID: modelID)
+        let provider = try snapshot.namedWorkerRoute.map { _ in snapshot.configuration.provider } ??
+            networkProvider(snapshot.connection, permitsFallback: false)
         guard provider.networkRoute?.path != .tailscale else { throw NativeAwayStateError.verifyAtHome }
         let routed = NativeModelConfiguration(provider: provider, apiKey: snapshot.configuration.apiKey,
             contextCapacity: snapshot.configuration.contextCapacity, contextProofScope: snapshot.configuration.contextProofScope)
         let admission = NativeModelLocalWorkerAdmission()
         let reservation = NativeModelLocalWorkerRunReservation(id: UUID(), snapshot: .init(
             revision: snapshot.revision, connection: snapshot.connection, configuration: routed,
-            liveContextProof: snapshot.liveContextProof, localWorkerAdmission: admission))
-        localWorkerReservations[reservation.id] = (proofScope(snapshot.connection, apiKey: snapshot.configuration.apiKey), admission)
+            liveContextProof: snapshot.liveContextProof, localWorkerAdmission: admission,
+            namedWorkerRoute: snapshot.namedWorkerRoute))
+        let scope = snapshot.namedWorkerRoute.flatMap { named?.connection($0.connectionID) }.map {
+            namedProofScope(snapshot.connection, record: $0, apiKey: snapshot.configuration.apiKey)
+        } ?? proofScope(snapshot.connection, apiKey: snapshot.configuration.apiKey)
+        localWorkerReservations[reservation.id] = (scope, admission)
         return reservation
     }
 
@@ -646,6 +902,13 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         return proof
     }
     func selectModel(_ modelID: String, for kind: NativeLocalProviderKind) async throws {
+        if let named {
+            guard let record = named.records.first(where: { $0.exactLegacyKind == kind }) else {
+                throw NativeNamedModelRouteError.missing
+            }
+            try await named.select(record.id, modelID: modelID)
+            return
+        }
         guard isLoaded, !preferencesFailed, !changing, localWorkerReservations.isEmpty else {
             throw NativeModelConnectionError.busy
         }
@@ -674,6 +937,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         connections = updated
     }
     func select(_ kind: NativeLocalProviderKind) throws {
+        guard named == nil else { throw NativeModelConnectionError.notConfigured }
         guard !preferencesFailed else { throw NativeModelConnectionError.preferencesUnavailable }
         guard isLoaded else { throw NativeModelConnectionError.notLoaded }
         guard !changing, localWorkerReservations.isEmpty else { throw NativeModelConnectionError.busy }
@@ -697,6 +961,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
               customContextLimit: Int? = nil,
               advertisedContextLimit: Int? = nil,
               apiKeyUpdate: NativeModelAPIKeyUpdate) async throws {
+        guard named == nil else { throw NativeModelConnectionError.notConfigured }
         try admitConnection(kind, baseURL)
         guard isLoaded else { throw NativeModelConnectionError.notLoaded }
         guard !changing, localWorkerReservations.isEmpty else { throw NativeModelConnectionError.busy }
@@ -787,7 +1052,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                 throw NativeModelConnectionError.preferencesUnavailable
             }
             connections = updated; selectedKind = kind; keys[kind] = key; keyFailures.remove(kind); preferencesFailed = false; errorMessage = nil
-            hasSavedModelConnection = true
+            hasSavedLegacyConnection = true
         } catch {
             let safe = (error as? NativeModelConnectionError) ?? .keychainUnavailable
             errorMessage = safe.localizedDescription; throw safe
@@ -884,6 +1149,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     /// A provider rejection applies to the captured request, never whichever route the UI now selects.
     @discardableResult
     func invalidateContextProof(for configuration: NativeModelConfiguration) async throws -> Bool {
+        if let id = configuration.contextProofScope?.namedConnectionID {
+            return try await invalidateNamedContextProof(for: configuration, connectionID: id)
+        }
         guard let scope = configuration.contextProofScope,
               let saved = connections.first(where: { $0.kind == scope.kind }),
               Self.credentialFingerprint(keys[scope.kind]) == scope.credentialFingerprint,
@@ -916,6 +1184,113 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             targetLimit: NativeQwenContextNegotiation.localWorkerTargetLimit(for: connection, viaTailscale: viaTailscale),
             requestedOutputTokens: output?.maximumOutputTokens ?? 0,
             credentialFingerprint: Self.credentialFingerprint(apiKey), viaTailscale: viaTailscale)
+    }
+
+    private func namedProofScope(_ connection: NativeModelConnection, record: NativeNamedModelConnection,
+                                 apiKey: String?) -> LiveProofScope {
+        var scope = proofScope(connection, apiKey: apiKey)
+        scope.namedConnectionID = record.id
+        scope.credentialRevision = record.credentialRevision
+        return scope
+    }
+
+    private func namedContext(_ record: NativeNamedModelConnection, modelID: String, apiKey: String?, manual: Int?)
+        -> (connection: NativeModelConnection, proof: NativeModelContextLiveProof?)? {
+        guard record.type == .openAICompatible, NativeQwenContextNegotiation.supportsModel(modelID),
+              (try? NativeModelEndpoint.canonicalBaseURL(record.baseURL, kind: .litellm)) == record.baseURL else { return nil }
+        let connection = NativeModelConnection(kind: .litellm, baseURL: record.baseURL, modelID: modelID,
+                                               customContextLimit: manual)
+        guard let saved = record.namedContextProof, authenticatedNamedProofs[record.id] == saved,
+              saved.namedConnectionID == record.id, saved.credentialRevision == record.credentialRevision,
+              saved.matches(connection), let proof = try? saved.proof() else { return (connection, nil) }
+        return (restoreAdvertisement(saved, on: connection, fingerprint: Self.credentialFingerprint(apiKey)), proof)
+    }
+
+    private func restoreAdvertisement(_ saved: NativePersistedContextProof, on connection: NativeModelConnection,
+                                      fingerprint: Data) -> NativeModelConnection {
+        guard saved.manualTarget == nil else { return connection }
+        let evidence = NativeVerifiedModelContextAdvertisement(kind: connection.kind, baseURL: connection.baseURL,
+            modelID: connection.modelID, limit: saved.targetLimit, credentialFingerprint: fingerprint)
+        return .verifiedAdvertised(customContextLimit: nil, evidence: evidence)
+    }
+
+    private func loadNamedContextProofs(_ named: NativeNamedModelConnectionStore) async {
+        let legacy: NativePersistedContextProof?
+        do {
+            if let bytes = try proofPreferences.read() {
+                guard bytes.count <= 8_192 else { throw NativeModelConnectionError.preferencesUnavailable }
+                let saved = try JSONDecoder().decode(NativeSavedContextProof.self, from: bytes)
+                guard saved.version == 1 else { throw NativeModelConnectionError.preferencesUnavailable }
+                legacy = saved.proof
+            } else { legacy = nil }
+        } catch {
+            legacy = nil
+            errorMessage = "Saved context verification could not be loaded. Chat uses its conservative budget."
+        }
+        for record in named.records where record.isEnabled {
+            do {
+                if let saved = record.namedContextProof {
+                    guard saved.namedConnectionID == record.id, saved.credentialRevision == record.credentialRevision,
+                          record.option(saved.modelID) != nil else { continue }
+                    let key = try named.credential(for: record.id, endpoint: record.baseURL)
+                    guard try await proofBindings.contains(saved, credentialFingerprint: Self.credentialFingerprint(key)),
+                          named.connection(record.id) == record else { continue }
+                    authenticatedNamedProofs[record.id] = saved
+                } else if let legacy, legacy.namedConnectionID == nil, record.exactLegacyKind == legacy.kind,
+                          record.legacyProofCredential == .init(revision: record.credentialRevision),
+                          record.selectedModelID?.utf8.elementsEqual(legacy.modelID.utf8) == true {
+                    try await importNamedContextProof(legacy, record: record, named: named)
+                }
+            } catch {
+                errorMessage = "Saved context verification could not be authenticated. Chat uses its conservative budget."
+            }
+        }
+        liveProofStateRevision = UUID()
+    }
+
+    private func importNamedContextProof(_ legacy: NativePersistedContextProof, record: NativeNamedModelConnection,
+                                         named: NativeNamedModelConnectionStore) async throws {
+        let connection = NativeModelConnection(kind: legacy.kind, baseURL: record.baseURL, modelID: legacy.modelID,
+                                               customContextLimit: record.customContextLimit)
+        guard legacy.matches(connection) else { return }
+        let key = try named.credential(for: record.id, endpoint: record.baseURL)
+        let fingerprint = Self.credentialFingerprint(key)
+        guard try await proofBindings.contains(legacy, credentialFingerprint: fingerprint) else { return }
+        let restored = restoreAdvertisement(legacy, on: connection, fingerprint: fingerprint)
+        let proof = try legacy.proof()
+        guard try NativeQwenContextNegotiation.workerBudget(for: restored, liveProof: proof).evidence == .liveConfirmed else { return }
+        let bound = try NativePersistedContextProof(connection: restored, proof: proof,
+                                                   namedConnectionID: record.id, credentialRevision: record.credentialRevision)
+        try await proofBindings.save(bound, credentialFingerprint: fingerprint)
+        guard try await proofBindings.contains(bound, credentialFingerprint: fingerprint) else {
+            throw NativeModelConnectionError.keychainUnavailable
+        }
+        try await named.saveNamedContextProof(bound, expecting: record)
+        authenticatedNamedProofs[record.id] = bound
+    }
+
+    private func invalidateNamedContextProof(for configuration: NativeModelConfiguration, connectionID: UUID) async throws -> Bool {
+        guard let named, let record = named.connection(connectionID), let scope = configuration.contextProofScope,
+              record.credentialRevision == scope.credentialRevision,
+              configuration.provider.providerId == connectionID.uuidString.lowercased(),
+              configuration.provider.baseUrl.utf8.elementsEqual(scope.baseURL.utf8),
+              configuration.provider.modelId.utf8.elementsEqual(scope.modelID.utf8),
+              let context = namedContext(record, modelID: scope.modelID, apiKey: configuration.apiKey, manual: scope.manualTarget),
+              namedProofScope(context.connection, record: record, apiKey: configuration.apiKey) == scope,
+              let proof = record.namedContextProof, context.proof != nil else { return false }
+        authenticatedNamedProofs[connectionID] = nil
+        for reservation in localWorkerReservations.values where reservation.scope == scope {
+            reservation.admission.withdraw()
+        }
+        liveProofStateRevision = UUID()
+        errorMessage = "The request hit a context limit. Fusion withdrew verification for this connection and is using its conservative budget."
+        // The old app owns its original binding. Only the new named binding can be retired here.
+        var bindingFailure: (any Error)?
+        do { try await proofBindings.remove(id: proof.id) }
+        catch { bindingFailure = error }
+        try await named.retireNamedContextProof(proof.id, for: connectionID)
+        if let bindingFailure { throw bindingFailure }
+        return true
     }
 
     private func observeLiveProof(for scope: LiveProofScope) {

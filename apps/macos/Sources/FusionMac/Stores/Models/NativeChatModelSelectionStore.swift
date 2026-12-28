@@ -60,6 +60,7 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
 @MainActor @Observable final class NativeChatModelSelectionStore {
     static let preferencesKey = "nativeChatModelSelection.v1"
     static let chatPreferencesKey = "nativeChatModelSelection.v2"
+    static let namedChatPreferencesKey = "nativeChatModelSelection.v3"
     private(set) var isLoaded = false
     private(set) var errorMessage: String?
     private(set) var catalogs: [NativeLocalProviderKind: [NativeChatModelOption]] = [:]
@@ -177,10 +178,13 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         localStore = local
         defer { isLoaded = true }
         do {
-            if let value = defaults.object(forKey: Self.chatPreferencesKey) {
+            let active = defaults.object(forKey: activeChatPreferencesKey)
+            let prior = local.named?.document.legacy?.chatChoices
+            if let value = active ?? prior {
                 invalidChatPreferences = true
                 guard let data = value as? Data, data.count <= 16_777_216 else { throw NativeModelConnectionError.preferencesUnavailable }
                 var restored = try JSONDecoder().decode(SavedChoices.self, from: data)
+                let storedVersion = restored.version
                 if restored.version == 2 || restored.version == 3 {
                     // An older envelope cannot truthfully own the new allowance.
                     guard restored.defaults.choices.values.allSatisfy({ $0.maximumTurnOutputTokens == nil }),
@@ -192,6 +196,14 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
                         restored.owners = try restored.owners.mapValues { try $0.mapValues(Self.migrated) }
                     }
                     restored.version = 4
+                }
+                if active == nil, let named = local.named {
+                    restored.defaults = Self.bindLegacyChoices(restored.defaults, to: named.records)
+                    restored.owners = restored.owners.mapValues { chats in
+                        chats.mapValues { Self.bindLegacyChoices($0, to: named.records) }
+                    }
+                    try persistMigration(restored)
+                } else if storedVersion != 4 {
                     try persistMigration(restored)
                 } else { try validate(restored) }
                 saved = restored; defaultCell.value = restored.defaults
@@ -202,7 +214,9 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             }
             var legacyProvider = local.selectedKind
             var models: [String: String] = [:]
-            if let value = defaults.object(forKey: Self.preferencesKey) {
+            let oldSelection: Any? = if let named = local.named { named.document.legacy?.selection }
+                else { defaults.object(forKey: Self.preferencesKey) }
+            if let value = oldSelection {
                 guard let data = value as? Data, data.count <= 4096 else { throw NativeModelConnectionError.preferencesUnavailable }
                 let legacy = try JSONDecoder().decode(Saved.self, from: data)
                 guard legacy.version == 1, legacy.models.count <= 2,
@@ -214,12 +228,50 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             let routes = NativeLocalProviderKind.allCases.map { kind in
                 (kind.rawValue, configuredChoice(kind, local: local, model: models[kind.rawValue]))
             }
-            let initial = NativeChatModelChoices(provider: legacyProvider, choices: Dictionary(uniqueKeysWithValues: routes))
+            var initial = NativeChatModelChoices(provider: legacyProvider, choices: Dictionary(uniqueKeysWithValues: routes))
+            if let named = local.named { initial = Self.bindLegacyChoices(initial, to: named.records) }
             saved = SavedChoices(defaults: initial); defaultCell.value = initial
         } catch {
             preferencesFailed = true
             errorMessage = "Saved chat model choices are unavailable. Review Models settings; existing chats will not use a fallback."
         }
+    }
+
+    private var activeChatPreferencesKey: String {
+        localStore?.named == nil ? Self.chatPreferencesKey : Self.namedChatPreferencesKey
+    }
+
+    private static func bindLegacyChoices(_ choices: NativeChatModelChoices,
+                                          to records: [NativeNamedModelConnection]) -> NativeChatModelChoices {
+        var bound = choices
+        bound.choices = choices.choices.mapValues { choice in
+            guard !choice.provider.isSubscription, choice.connectionID == nil, let endpoint = choice.endpoint,
+                  let match = records.first(where: { $0.legacyKind == choice.provider && $0.legacyEndpoint == endpoint })
+            else { return choice }
+            var route = choice
+            route.connectionID = match.id
+            return route
+        }
+        return bound
+    }
+
+    func selectNamedModel(connectionID: UUID, modelID: String, local: NativeModelConnectionStore,
+                          chat key: NativeChatModelSelectionKey? = nil) throws {
+        guard isLoaded, !preferencesFailed,
+              let connection = local.named?.connection(connectionID), connection.isEnabled,
+              connection.option(modelID) != nil else { throw NativeModelConnectionError.notConfigured }
+        let kind = connection.runtimeKind
+        var next = choices(for: key) ?? NativeChatModelChoices(provider: kind, choices: [:])
+        let previous = next.selected
+        let keep = previous?.connectionID == connectionID && previous?.provider == kind &&
+            previous?.endpoint?.utf8.elementsEqual(connection.baseURL.utf8) == true &&
+            previous?.modelID?.utf8.elementsEqual(modelID.utf8) == true
+        next.provider = kind
+        next.choices[kind.rawValue] = .init(provider: kind, endpoint: connection.baseURL, modelID: modelID,
+                                           manualContextLimit: keep ? previous?.manualContextLimit : nil,
+                                           maximumTurnOutputTokens: keep ? previous?.maximumTurnOutputTokens : nil,
+                                           connectionID: connectionID)
+        try saveChoice(next, for: key)
     }
 
     /// Freeze legacy choices once, only from the authoritative ready library.
@@ -375,6 +427,13 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             case .chatGPTRegistration(let id): return chatGPTRegistrationExists(id) && chatGPTGeneration(id) != nil
             }
         }
+        if !kind.isSubscription, let named = local.named, let id = route.connectionID {
+            guard let record = named.connection(id), record.isEnabled, route.provider == record.runtimeKind,
+                  route.endpoint?.utf8.elementsEqual(record.baseURL.utf8) == true,
+                  let model = route.modelID else { return false }
+            return record.option(model) != nil
+        }
+        if !kind.isSubscription, local.named != nil { return false }
         return kind.isSubscription || (route.endpoint != nil && !local.hasUnavailablePreferences &&
             local.connections.contains { $0.kind == kind && $0.baseURL == route.endpoint })
     }
@@ -466,6 +525,13 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         return saved?.modelLimitOverrides?.first {
             $0.kind == kind && $0.endpoint == endpoint && $0.modelID.utf8.elementsEqual(modelID.utf8)
         }
+    }
+
+    func namedModelLimits(for connection: NativeNamedModelConnection, modelID: String) -> NativeNamedModelLimits? {
+        if let limits = connection.option(modelID)?.limits { return limits }
+        guard let kind = connection.exactLegacyKind,
+              let legacy = modelLimitOverride(kind: kind, endpoint: connection.baseURL, modelID: modelID) else { return nil }
+        return .init(context: legacy.contextLimit, reply: legacy.requestedReplyLimitTokens)
     }
 
     func setModelLimitOverride(kind: NativeLocalProviderKind, endpoint: String, modelID: String,
@@ -742,8 +808,13 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
                        subscriptionModels: [NativeChatModelOption]? = nil,
                        admittedCodexConnection: NativeCodexConnectionReference? = nil,
                        refreshNetwork: Bool = true) throws -> NativeModelConfiguration {
-        guard isLoaded, !preferencesFailed, let route = choice(for: key), let model = route.modelID,
-              routeAvailable(for: key, local: local) else { throw NativeModelConnectionError.notConfigured }
+        guard isLoaded, !preferencesFailed, let route = choice(for: key), let model = route.modelID else {
+            throw NativeModelConnectionError.notConfigured
+        }
+        if !route.provider.isSubscription, local.named != nil {
+            return try localConfiguration(local: local, route: route, option: nil, refreshNetwork: refreshNetwork)
+        }
+        guard routeAvailable(for: key, local: local) else { throw NativeModelConnectionError.notConfigured }
         if !route.provider.isSubscription {
             if route.provider == .custom && isUnavailableModel(for: key, local: local) {
                 throw NativeModelConnectionError.modelNoLongerListed
@@ -780,6 +851,17 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
     func localConfiguration(local: NativeModelConnectionStore, route: NativeChatModelChoice,
                             option: NativeChatModelOption?, refreshNetwork: Bool) throws -> NativeModelConfiguration {
         guard let model = route.modelID else { throw NativeModelConnectionError.notConfigured }
+        if let named = local.named {
+            guard let id = route.connectionID, let endpoint = route.endpoint,
+                  let record = named.connection(id), record.runtimeKind == route.provider else {
+                throw NativeNamedModelRouteError.missing
+            }
+            let limits = namedModelLimits(for: record, modelID: model)
+            return try local.namedConfiguration(connectionID: id, modelID: model, refreshNetwork: refreshNetwork,
+                                                expectedEndpoint: endpoint,
+                                                manualLimit: route.manualContextLimit ?? limits?.context,
+                                                maximumOutput: route.maximumTurnOutputTokens ?? limits?.reply)
+        }
         let override = route.endpoint.flatMap { modelLimitOverride(kind: route.provider, endpoint: $0, modelID: model) }
         return try local.chatConfiguration(choice: route, refreshNetwork: refreshNetwork,
                                            supportsFunctionCalling: option?.supportsFunctionCalling,
@@ -846,8 +928,8 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         try validate(value)
         let data = try JSONEncoder().encode(value)
         guard data.count <= 16_777_216 else { throw NativeModelConnectionError.preferencesUnavailable }
-        defaults.set(data, forKey: Self.chatPreferencesKey)
-        guard synchronize(), defaults.data(forKey: Self.chatPreferencesKey) == data else {
+        defaults.set(data, forKey: activeChatPreferencesKey)
+        guard synchronize(), defaults.data(forKey: activeChatPreferencesKey) == data else {
             throw NativeModelConnectionError.preferencesUnavailable
         }
     }
@@ -855,8 +937,8 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         try validate(value)
         let data = try JSONEncoder().encode(value)
         guard data.count <= 16_777_216 else { throw NativeModelConnectionError.preferencesUnavailable }
-        defaults.set(data, forKey: Self.chatPreferencesKey)
-        guard synchronize(), defaults.data(forKey: Self.chatPreferencesKey) == data else {
+        defaults.set(data, forKey: activeChatPreferencesKey)
+        guard synchronize(), defaults.data(forKey: activeChatPreferencesKey) == data else {
             preferencesFailed = true
             errorMessage = "Chat choices could not be saved. No new request was sent."
             throw NativeModelConnectionError.preferencesUnavailable

@@ -261,6 +261,24 @@ final class NativeUpdateController {
         lastCheck = defaults.object(forKey: selectedProfile.preferenceKey(Self.lastCheckKey)) as? Date
         terminate = { NSApp.terminate(nil) }
         consumeRestartTarget(profile: resultProfile, version: currentVersion)
+        Self.resumeCompletedCleanup(installedApp: installedAppURL)
+    }
+
+    private static func resumeCompletedCleanup(installedApp: URL) {
+        // Production roots and completion proofs are checked again by the helper.
+        // A dev/QA bundle must never launch cleanup against the installed app.
+        guard installedApp.path == "/Applications/Fusion.app",
+              Bundle.main.bundleURL.path == installedApp.path else { return }
+        let helper = installedApp.appendingPathComponent("Contents/Resources/Updater/update-helper")
+        Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = helper
+            process.arguments = ["--clean-completed"]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do { try process.run(); process.waitUntilExit() }
+            catch { /* A later launch can retry; startup must remain available. */ }
+        }
     }
 
 #if DEBUG && !FUSION_RELEASE_BUILD

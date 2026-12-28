@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import type { NativeProviderKind } from "./native-provider-config";
+import type { NativeNamedModelAdapter, NativeProviderKind } from "./native-provider-config";
 
 const HOSTED_MODEL_ENDPOINTS = {
   openai: "https://api.openai.com/v1",
@@ -7,7 +7,9 @@ const HOSTED_MODEL_ENDPOINTS = {
   anthropic: "https://api.anthropic.com/v1",
 } as const;
 
-export function validateNativeModelBaseUrl(input: string, kind: NativeProviderKind, route?: string) {
+export function validateNativeModelBaseUrl(input: string, kind: NativeProviderKind, route?: string,
+  namedAdapter?: NativeNamedModelAdapter) {
+  if (namedAdapter) return validateModelBaseUrl(input, route === "tailscale" ? "tailscale" : "local", route === undefined);
   if (kind === "openai" || kind === "openrouter" || kind === "anthropic") {
     if (input !== HOSTED_MODEL_ENDPOINTS[kind] || route !== undefined) {
       throw new Error("Hosted model endpoint or network route is invalid.");
@@ -40,6 +42,15 @@ function isPrivateIPv6(hostname: string) {
 }
 
 export function validatePrivateModelBaseUrl(input: string, names?: "local" | "tailscale") {
+  return validateModelBaseUrl(input, names, false);
+}
+
+export function isPrivateNativeModelEndpoint(input: string): boolean {
+  try { validatePrivateModelBaseUrl(input, "local"); return true; }
+  catch { return false; }
+}
+
+function validateModelBaseUrl(input: string, names: "local" | "tailscale" | undefined, allowPublicHTTPS: boolean) {
   if (input.length > 500 || /[\p{Cc}\p{Cf}\\?#]/u.test(input)) {
     throw new Error("Model endpoint contains invalid characters.");
   }
@@ -74,8 +85,13 @@ export function validatePrivateModelBaseUrl(input: string, names?: "local" | "ta
   const allowedName = names !== undefined && hostname.endsWith(names === "local" ? ".local" : ".ts.net")
     && hostname.length <= 253 && hostname.split(".").every(label =>
       /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
-  if (!loopbackHostname && !privateAddress && !allowedName) {
-    throw new Error("Model endpoint must be localhost or a numeric private address.");
+  const stableDNS = hostname === url.hostname && hostname.length <= 253 && hostname.split(".").length > 1 &&
+    hostname.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+  const publicHTTPS = allowPublicHTTPS && url.protocol === "https:" && !hostname.endsWith(".local") &&
+    !hostname.endsWith(".ts.net") && (addressKind !== 0 || stableDNS);
+  if (!loopbackHostname && !privateAddress && !allowedName && !publicHTTPS) {
+    throw new Error(allowPublicHTTPS ? "Model endpoint must use approved HTTPS or a private address."
+      : "Model endpoint must be localhost or a numeric private address.");
   }
   const path = url.pathname.replace(/\/+$/, "");
   url.pathname = path.endsWith("/v1") ? path : `${path}/v1`;

@@ -32,6 +32,10 @@ struct ChatModelChooserPanel: View {
     var unavailableSelection = false
     var manualState: ((String) -> NativeChatModelSelectionStore.CustomModelState?)? = nil
     var chooseManual: ((String) -> Void)? = nil
+    var namedRecords: [NativeNamedModelConnection]? = nil
+    var selectedNamedID: UUID? = nil
+    var canChooseNamed = false
+    var chooseNamed: ((UUID, String) -> Void)? = nil
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var manualID = ""
@@ -95,7 +99,9 @@ struct ChatModelChooserPanel: View {
                                 else { provider = .codex }
                             }
                         }
-                        ForEach(NativeLocalProviderKind.allCases.filter { $0 != .codex }, id: \.self) { kind in
+                        ForEach(NativeLocalProviderKind.allCases.filter {
+                            $0 != .codex && (namedRecords == nil || $0.isSubscription)
+                        }, id: \.self) { kind in
                             connectionRow("\(kind.connectionPickerName) · \(destinations[kind] ?? "Not configured")",
                                 identifier: "chat.connection.\(kind.rawValue)", selected: provider == kind) {
                                 provider = kind
@@ -117,6 +123,10 @@ struct ChatModelChooserPanel: View {
             Text(presentation.destination).font(.caption).foregroundStyle(Spectrum.secondary)
                 .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                 .help(presentation.destination)
+            if let records = namedRecords, !provider.isSubscription || showsConnections, let chooseNamed {
+                NativeNamedModelPickerGroups(records: records, selectionID: selectedNamedID,
+                    selectedModel: chosen, disabled: !canChooseNamed, choose: chooseNamed)
+            } else {
             HStack(spacing: Spectrum.Space.sm) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Spectrum.secondary)
                 TextField("Find a model…", text: $query).textFieldStyle(.plain)
@@ -178,6 +188,7 @@ struct ChatModelChooserPanel: View {
                     Text("Select this model from the list.")
                         .font(.caption).foregroundStyle(Spectrum.secondary)
                 }
+            }
             }
             Text(presentation.detail).font(.caption).foregroundStyle(Spectrum.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -264,7 +275,7 @@ struct ChatModelChooserPanel: View {
         }
         .padding(Spectrum.Space.lg).frame(width: 360)
         .onAppear {
-            searchFocused = true
+            searchFocused = provider.isSubscription || namedRecords == nil
             highlighted = filtered.first(where: { $0.id.utf8.elementsEqual(chosen.utf8) })?.wireID ?? filtered.first?.wireID
             checkForCatalogUpdates()
         }
@@ -360,6 +371,9 @@ struct ChatModelChooserPanel: View {
     private var connectionTitle: String {
         if provider == .codex, unifiedChatGPT { return "ChatGPT" }
         if provider == .codex, case .chatGPTRegistration = codexConnection { return "ChatGPT in Fusion" }
+        if !provider.isSubscription, let records = namedRecords {
+            return records.first { $0.id == selectedNamedID }?.name ?? "Choose a connection"
+        }
         return provider.displayName
     }
 

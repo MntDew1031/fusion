@@ -722,6 +722,7 @@ private enum NativeLocalWorkerRuntimeRequestBuilder {
         let connection = model.connection
         let configuration = model.configuration
         guard context.taskID == run.taskID,
+              run.modelRoute.map({ $0 == model.namedWorkerRoute }) ?? true,
               NativeLiteLLMQwenFamily.matching(context.model) == .qwen38,
               connection.kind == .litellm,
               connection.modelID.utf8.elementsEqual(context.model.utf8),
@@ -731,7 +732,18 @@ private enum NativeLocalWorkerRuntimeRequestBuilder {
               )) == connection.baseURL else {
             throw Failure.unavailableModel
         }
-        guard configuration.provider.withoutNetworkRoute == connection.provider,
+        let routeMatches: Bool
+        if let route = model.namedWorkerRoute {
+            routeMatches = route.isValid && route.endpoint.utf8.elementsEqual(connection.baseURL.utf8) &&
+                configuration.provider.baseUrl.utf8.elementsEqual(route.endpoint.utf8) &&
+                configuration.provider.providerId == route.connectionID.uuidString.lowercased() &&
+                configuration.provider.namedAdapter == nil &&
+                configuration.provider.networkRoute?.path != .tailscale &&
+                configuration.provider.networkRoute?.fallbackBaseURL == nil
+        } else {
+            routeMatches = configuration.provider.withoutNetworkRoute == connection.provider
+        }
+        guard routeMatches,
               configuration.provider.kind == .litellm,
               configuration.provider.modelId.utf8.elementsEqual(context.model.utf8),
               configuration.subscriptionConnectionID == nil,

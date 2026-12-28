@@ -20,6 +20,7 @@ struct NativeAccountRavenChatPane: View {
     @State private var isDropTarget = false
     /// The file this window asked for, so another window does not show it too.
     @State private var requestedFileID: String?
+    @Environment(\.homeRavenScrollAnchor) private var homeRavenScrollAnchor
 
     init(controller: NativeAccountRavenController, identity: NativeRavenIdentityPresentation = .standard,
          showsSharingChoices: Bool = false) {
@@ -104,6 +105,13 @@ struct NativeAccountRavenChatPane: View {
                     }
                     ForEach(messages) { message in
                         messageRow(message)
+                            .background {
+                                if let homeRavenScrollAnchor {
+                                    NativeHomeRavenScrollMarker(anchor: homeRavenScrollAnchor, messageID: message.id)
+                                        .accessibilityHidden(true)
+                                        .allowsHitTesting(false)
+                                }
+                            }
                             .id(message.id)
                     }
                     if controller.isThinking && !controller.isReconnecting {
@@ -139,6 +147,7 @@ struct NativeAccountRavenChatPane: View {
                 }
             }
             .onChange(of: controller.transcriptGeneration) {
+                homeRavenScrollAnchor?.discard()
                 followsLatest = true
                 olderAnchor = nil
                 proxy.scrollTo(latestAnchor, anchor: .bottom)

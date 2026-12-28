@@ -6,9 +6,27 @@ struct NativeDiagnosticsSettingsView: View {
     @State private var records: [NativeClaudeWorkspaceRejectionDiagnostic.Record] = []
     @State private var cliRecords: [NativeCLIDisplayDiagnostics.Record] = []
     @State private var invalidToolCalls: [NativeInvalidToolCallDiagnostic] = []
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @AppStorage(NativeHomeBriefDeveloper.enabledKey) private var homeBriefEnabled = false
+    @AppStorage(NativeHomeBriefDeveloper.scenarioKey) private var homeBriefScenario = HomeBriefScenario.firstStart
+#endif
 
     var body: some View {
         Form {
+#if DEBUG && !FUSION_RELEASE_BUILD
+            Section("Developer") {
+                Toggle("Home sample", isOn: $homeBriefEnabled)
+                    .accessibilityIdentifier("homeBrief.developerEnabled")
+                if homeBriefEnabled {
+                    Picker("Home sample state", selection: $homeBriefScenario) {
+                        ForEach(HomeBriefScenario.allCases) { state in
+                            Text(state.title).tag(state)
+                        }
+                    }
+                    .accessibilityIdentifier("homeBrief.developerScenario")
+                }
+            }
+#endif
             NativeSettingSection("CLI compatibility", .cliDiagnostics) {
                 if cliRecords.isEmpty {
                     Text("No CLI compatibility diagnostics in this app session.")
