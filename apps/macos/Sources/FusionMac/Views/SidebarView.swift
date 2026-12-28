@@ -105,6 +105,9 @@ struct SidebarView: View {
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
     @Bindable var workspace: WorkspaceStore
     var memoryVaultName: String? = nil
+    var showsDailyBrief = false
+    var openDailyBrief: (() -> Void)? = nil
+    var closeDailyBrief: () -> Void = {}
     @State private var topPadding: CGFloat = 0
 
     @State private var collapsedProjects: Set<String> = []
@@ -137,9 +140,20 @@ struct SidebarView: View {
             hasSearchQuery: !query.isEmpty)
     }
     private var currentChatID: UUID? {
-        workspace.focusedChatThreadID ??
+        guard !workspace.isRavenSelected, !showsDailyBrief, workspace.destination != .memory else { return nil }
+        return workspace.focusedChatThreadID ??
             workspace.chatStore(for: workspace.layout.workPanel.primaryPaneID)?.selectedThreadID
     }
+    private func selectChat(_ id: UUID) {
+        closeDailyBrief()
+        workspace.selectChat(threadID: id)
+    }
+
+    private func selectRaven(paired: Bool = false) {
+        closeDailyBrief()
+        workspace.selectRaven(paired: paired)
+    }
+
     private func selectionBinding(for threadID: UUID) -> Binding<Bool> {
         Binding(
             get: { workspace.isChatSelected(threadID) },
@@ -235,10 +249,11 @@ struct SidebarView: View {
                 .toggleStyle(.checkbox)
                 .accessibilityLabel("Select chat \(thread.title)")
                 .accessibilityValue(isSelected ? "Selected" : "Not selected")
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
             } else {
                 let showsActions = hoveredChat == thread.id || focusedChatAction == thread.id
                 ZStack(alignment: .trailing) {
-                    Button { workspace.selectChat(threadID: thread.id) } label: {
+                    Button { selectChat(thread.id) } label: {
                         chatRowLabel(thread, isCurrent: isCurrent)
                             .padding(.trailing, showsActions ? Spectrum.Metric.control : 0)
                     }
@@ -249,9 +264,9 @@ struct SidebarView: View {
                     .overlay {
                         SidebarChatAccessibility(
                             label: lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)",
-                            value: isCurrent ? "Current chat" : "",
+                            isCurrent: isCurrent,
                             help: lineage?.text ?? thread.title,
-                            select: { workspace.selectChat(threadID: thread.id) })
+                            select: { selectChat(thread.id) })
                     }
                     .contextMenu {
                         moveActions(.chat(thread.id), among: siblings)
@@ -292,11 +307,10 @@ struct SidebarView: View {
             }
         }
         .background {
-            let isSelected = currentChatID == thread.id || workspace.isChatSelected(thread.id)
             let isHovered = hoveredChat == thread.id
             RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
-                .fill(isSelected ? Spectrum.selection : (isHovered ? Spectrum.interactive : Color.clear))
-                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isSelected)
+                .fill(isCurrent ? Spectrum.selection : (isHovered ? Spectrum.interactive : Color.clear))
+                .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isCurrent)
                 .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: isHovered)
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
         }
@@ -326,7 +340,10 @@ struct SidebarView: View {
             HStack(spacing: Spectrum.Space.sm) {
                 FusionWordmark()
                 Spacer(minLength: 0)
-                Button("New chat", systemImage: "square.and.pencil") { workspace.createChat() }
+                Button("New chat", systemImage: "square.and.pencil") {
+                    closeDailyBrief()
+                    workspace.createChat()
+                }
                     .labelStyle(.iconOnly)
                     .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
                     .focusEffectDisabled()
@@ -419,7 +436,10 @@ struct SidebarView: View {
             .frame(height: Spectrum.Metric.sidebarHeaderHeight)
             .padding(.horizontal, Spectrum.Space.lg)
 
-            Button { workspace.createChat() } label: {
+            Button {
+                closeDailyBrief()
+                workspace.createChat()
+            } label: {
                 Label("New chat", systemImage: "square.and.pencil")
                     .font(.system(size: Spectrum.TypeSize.control))
                     .padding(.horizontal, Spectrum.Space.sm)
@@ -443,12 +463,12 @@ struct SidebarView: View {
                     status: hasCachedRaven && !accountRavenController.shouldShowInSidebar ? "Offline"
                         : (current ? accountRavenController.statusText : "Checking Cloud account"),
                     presence: current ? accountRavenController.presenceStatus : .offline,
-                    selected: workspace.isRavenSelected && !workspace.isPairedRavenSelected,
-                    action: { workspace.selectRaven() }
+                    selected: !showsDailyBrief && workspace.isRavenSelected && !workspace.isPairedRavenSelected,
+                    action: { selectRaven() }
                 )
                 .contextMenu {
                     if let ravenController, ravenController.isLinked {
-                        Button("Open paired Raven") { workspace.selectRaven(paired: true) }
+                        Button("Open paired Raven") { selectRaven(paired: true) }
                     }
                 }
             } else if let ravenController,
@@ -456,8 +476,8 @@ struct SidebarView: View {
                 ravenRow(
                     status: ravenController.statusText,
                     presence: ravenController.presenceStatus,
-                    selected: workspace.isRavenSelected,
-                    action: { workspace.selectRaven(paired: true) }
+                    selected: !showsDailyBrief && workspace.isRavenSelected,
+                    action: { selectRaven(paired: true) }
                 )
             }
         }
@@ -493,6 +513,8 @@ struct SidebarView: View {
         .padding(.horizontal, Spectrum.Space.sm)
         .help("Open \(identity.isolatedName) (\(status))")
         .accessibilityLabel("\(identity.isolatedName), \(status)")
+        .accessibilityValue(selected ? "Current page" : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.raven")
     }
 
@@ -598,9 +620,12 @@ struct SidebarView: View {
 
     private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool,
                             among siblings: [SidebarItem]) -> some View {
+        let showsCurrentProject = isCurrent && !workspace.isRavenSelected && !showsDailyBrief &&
+            workspace.destination != .memory
         return HStack(spacing: Spectrum.Space.xs) {
             Button {
                 if group.threads.isEmpty {
+                    closeDailyBrief()
                     workspace.openListedProject(group.project)
                 } else if collapsedProjects.contains(group.id) {
                     collapsedProjects.remove(group.id)
@@ -610,11 +635,11 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: Spectrum.Space.sm) {
                     HStack(spacing: Spectrum.Space.sm) {
-                        Image(systemName: isCurrent ? "folder.fill" : "folder")
+                        Image(systemName: showsCurrentProject ? "folder.fill" : "folder")
                             .frame(width: 14)
-                            .foregroundStyle(isCurrent ? Spectrum.accent : Spectrum.closedProject)
+                            .foregroundStyle(showsCurrentProject ? Spectrum.accent : Spectrum.closedProject)
                         Text(group.project.displayName)
-                            .fontWeight(isCurrent ? .semibold : .regular)
+                            .fontWeight(showsCurrentProject ? .semibold : .regular)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -636,12 +661,15 @@ struct SidebarView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .accessibilityLabel("Project: \(group.project.displayName), This Mac")
-            .accessibilityValue(isCurrent
+            .accessibilityValue(showsCurrentProject
                 ? (expanded ? "Current project, expanded" : "Current project, collapsed")
                 : (expanded ? "Expanded" : "Collapsed"))
             .accessibilityIdentifier("sidebar.project.\(group.id)")
             .help("\(group.project.displayName)\n\(ProjectFileOrigin.thisMac.detail)")
-            Button { workspace.createChat(in: group.project) } label: {
+            Button {
+                closeDailyBrief()
+                workspace.createChat(in: group.project)
+            } label: {
                 Image(systemName: "square.and.pencil")
                     .foregroundStyle(Spectrum.subtleText)
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
@@ -657,7 +685,7 @@ struct SidebarView: View {
         .frame(height: Spectrum.Metric.sidebarRow)
         .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["project:" + group.id: $0] }
         .background {
-            if isCurrent && currentChatID == nil {
+            if showsCurrentProject && currentChatID == nil {
                 RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous)
                     .fill(Spectrum.selection)
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
@@ -676,6 +704,7 @@ struct SidebarView: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button("New chat in \(group.project.displayName)", systemImage: "square.and.pencil") {
+                closeDailyBrief()
                 workspace.createChat(in: group.project)
             }
             .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
@@ -794,14 +823,24 @@ struct SidebarView: View {
 
     private var iconRail: some View {
         VStack(spacing: Spectrum.Space.sm) {
-            railButton("Home", symbol: "house", selected: workspace.destination == .code) {
-                workspace.select(.code)
+            if let openDailyBrief {
+                railButton("Daily Brief", symbol: "house", selected: showsDailyBrief, action: openDailyBrief)
+                    .accessibilityIdentifier("sidebar.rail.dailyBrief")
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
             }
-            .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
             railButton("Chats", symbol: NavigationDestination.chat.symbol,
-                       selected: workspace.destination == .chat) { workspace.select(.chat) }
+                       selected: !showsDailyBrief && !workspace.isRavenSelected && currentChatID == nil && workspace.destination == .chat) {
+                closeDailyBrief()
+                workspace.select(.chat)
+            }
+            .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
+                openDailyBrief == nil ? ["railFirst": $0] : [:]
+            }
             railButton(NavigationDestination.memory.title, symbol: NavigationDestination.memory.symbol,
-                       selected: workspace.destination == .memory) { workspace.select(.memory) }
+                       selected: !showsDailyBrief && !workspace.isRavenSelected && workspace.destination == .memory) {
+                closeDailyBrief()
+                workspace.select(.memory)
+            }
             Spacer(minLength: 0)
             if let updates, let ready = updates.readyPresentation, ready.build > dismissedUpdateBuild {
                 NativeUpdateToolbarButton(updates: updates, ready: ready,
@@ -855,6 +894,7 @@ struct SidebarView: View {
         .focusEffectDisabled()
         .onHover { hoveredRail = $0 ? title : (hoveredRail == title ? nil : hoveredRail) }
         .accessibilityLabel(title)
+        .accessibilityValue(selected ? "Current page" : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(title)
     }
@@ -967,7 +1007,7 @@ struct SidebarView: View {
         }
         .background(Spectrum.rail)
         .sheet(item: $portability) { request in
-            ChatPortabilityView(request: request) { id in workspace.selectChat(threadID: id) }
+            ChatPortabilityView(request: request) { id in selectChat(id) }
         }
         .sheet(isPresented: $showingLocalChatTrash) {
             NativeLocalChatTrashView(chats: chats)
@@ -1026,7 +1066,7 @@ struct SidebarView: View {
 
 private struct SidebarChatAccessibility: NSViewRepresentable {
     let label: String
-    let value: String
+    let isCurrent: Bool
     let help: String
     let select: () -> Void
 
@@ -1034,7 +1074,8 @@ private struct SidebarChatAccessibility: NSViewRepresentable {
 
     func updateNSView(_ view: ChatButton, context: Context) {
         view.setAccessibilityLabel(label)
-        view.setAccessibilityValue(value)
+        view.setAccessibilityValue(isCurrent ? "Current chat" : "")
+        view.setAccessibilitySelected(isCurrent)
         view.setAccessibilityHelp(help)
         view.select = select
     }

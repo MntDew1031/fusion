@@ -74,7 +74,7 @@ struct NativeRefreshGrantRefused: Error, Sendable {}
 struct NativeSessionIdentityMismatch: Error, Sendable {}
 
 /// Numeric response status plus a closed fallback for callers that do not opt in.
-private struct NativeHTTPResponseFailure: Error, Sendable {
+struct NativeHTTPResponseFailure: Error, Sendable {
     let status: Int
     let reason: NativeIdentityError
 }

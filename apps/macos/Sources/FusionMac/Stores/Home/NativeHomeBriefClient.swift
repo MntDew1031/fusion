@@ -351,7 +351,7 @@ final class NativeHomeBriefClient: Sendable {
     private let onAuthorizationDenied: @Sendable () -> Void
 
     init(grant: NativeSessionGrant,
-         transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
+         transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(reportsHTTPStatus: true),
          publication: NativeMemoryVault.ImportPublication? = nil,
          now: @escaping @Sendable () -> Date = { Date() },
          onAuthorizationDenied: @escaping @Sendable () -> Void = {}) {
@@ -413,8 +413,15 @@ final class NativeHomeBriefClient: Sendable {
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
 
         try authorized {}
-        let response = try await transport.send(request, maximumResponseBytes: 32_768)
-        return try authorized { try decode(response, isReschedule: isReschedule) }
+        do {
+            let response = try await transport.send(request, maximumResponseBytes: 32_768)
+            return try authorized { try decode(response, isReschedule: isReschedule) }
+        } catch let rejection as NativeHTTPResponseFailure where rejection.status == 404 {
+            // An older server can return an HTML 404 larger than the bounded Brief response.
+            // The status identifies the missing feature even when the body is rejected.
+            try authorized {}
+            throw HomeBriefClientError.unavailable
+        }
     }
 
     private func decode(_ response: NativeHTTPResult, isReschedule: Bool) throws -> HomeBriefSnapshot {

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import FusionCore
 import Observation
 
 enum HomeBriefCard: String, CaseIterable, Identifiable {
@@ -14,7 +15,7 @@ enum HomeBriefCard: String, CaseIterable, Identifiable {
 enum HomeBriefScenario: String, CaseIterable, Identifiable {
     case firstStart, ready, oneOff, allOff, homeOff, cached, offlineEmpty, expired
     case nodeWaiting, skipped, statusUnavailable, late, sourceUnavailable, staleForecast
-    case quiet, checking, unavailable, noServer, signIn, noNode, saveFailed, pauseFailed, noResult
+    case quiet, checking, checkFailed, unavailable, noServer, signIn, noNode, saveFailed, pauseFailed, noResult
 
     var id: Self { self }
 
@@ -36,6 +37,7 @@ enum HomeBriefScenario: String, CaseIterable, Identifiable {
         case .staleForecast: "Stale forecast"
         case .quiet: "No new picks"
         case .checking: "Checking for updates"
+        case .checkFailed: "Couldn’t check for updates"
         case .unavailable: "Unsupported server"
         case .noServer: "No Fusion server"
         case .signIn: "Sign-in required"
@@ -424,14 +426,17 @@ final class NativeHomeBrief {
 
     /// Call only while the owner and issuer are unchanged. Account changes get a new model.
     /// Renewing authority cancels old work but keeps unexpired, same-owner display results.
-    func rebind(client: NativeHomeBriefClient?, managedNodes: [HomeBriefManagedNode]) {
+    func rebind(client: NativeHomeBriefClient?, managedNodes: [HomeBriefManagedNode],
+                withoutClient: HomeBriefScenario = .offlineEmpty) {
         leaveReader()
         self.client = client
         readerRevision = UUID()
         remoteSettingsCurrent = false
         updateManagedNodes(managedNodes)
         expireResults()
-        if client == nil { scenario = results.isEmpty ? .offlineEmpty : .cached }
+        if client == nil {
+            scenario = results.isEmpty ? withoutClient : .cached
+        }
     }
 
     func invalidate() {
@@ -512,7 +517,7 @@ final class NativeHomeBrief {
         error = nil
         finishLocation()
         cards.removeAll()
-        guard ![.firstStart, .checking, .unavailable, .noServer, .signIn].contains(next) else { return }
+        guard ![.firstStart, .checking, .checkFailed, .unavailable, .noServer, .signIn].contains(next) else { return }
 
         for card in HomeBriefCard.allCases {
             var entry = HomeBriefCardSettings()
@@ -915,9 +920,12 @@ extension NativeHomeBrief {
             clearRemoteState(.unavailable)
         case HomeBriefClientError.unauthorized:
             clearRemoteState(.signIn)
-        default:
+        case NativeIdentityError.transportUnavailable:
             isFirstStart = false
             scenario = results.isEmpty ? .offlineEmpty : .cached
+        default:
+            isFirstStart = false
+            scenario = results.isEmpty ? .checkFailed : .cached
         }
     }
 

@@ -136,6 +136,36 @@ final class NativeHomeBriefTests: XCTestCase {
         XCTAssertEqual(requests.count, cases.count)
     }
 
+    @MainActor
+    func testOversizedHTMLNotFoundStillShowsUnsupportedServer() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OldBriefRoute.self]
+        let transport = CookieFreeNativeHTTPTransport(configuration: configuration, reportsHTTPStatus: true)
+        let hosted = NativeHostedSession(grant: try grant(), client: BriefHandshake())
+        hosted.checkConnection(checkEvents: false)
+        await hosted.waitForCurrentOperation()
+        let client = try XCTUnwrap(hosted.homeBriefClient(transport: transport))
+        let model = NativeHomeBrief(client: client)
+        await model.refresh()
+        XCTAssertEqual(model.scenario, .unavailable)
+    }
+
+    @MainActor
+    func testUnsupportedAndFailedChecksDoNotLookOffline() async throws {
+        let grant = try grant()
+        let transport = BriefTransport(body: "{}")
+        await transport.respond(body: "{}", status: 503)
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: grant, transport: transport))
+        await model.refresh()
+        XCTAssertEqual(model.scenario, .checkFailed)
+        model.rebind(client: nil, managedNodes: [], withoutClient: .unavailable)
+        XCTAssertEqual(model.scenario, .unavailable)
+        model.rebind(client: NativeHomeBriefClient(grant: grant, transport: OfflineBriefTransport()),
+                     managedNodes: [])
+        await model.refresh()
+        XCTAssertEqual(model.scenario, .offlineEmpty)
+    }
+
     func testForeignEndpointOversizeMalformedAndUnnegotiatedResponsesRejected() async throws {
         let transport = BriefTransport(body: snapshot())
         let client = NativeHomeBriefClient(grant: try grant(), transport: transport)
@@ -491,5 +521,31 @@ private struct BriefHandshake: NativeHostedHandshaking {
     func handshake(issuer: NativeIssuer, accessToken: NativeAccessToken) async throws -> NativeHostedHandshake {
         .init(serverVersion: "1.0.0", protocolVersion: 1, minClientProtocol: 1,
               maxClientProtocol: 1, capabilities: ["account-raven-v1"])
+    }
+}
+
+private final class OldBriefRoute: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "brief.example",
+              url.path == "/api/native/v1/account-raven/morning-brief",
+              let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1",
+                  headerFields: ["Content-Type": "text/html", "Content-Length": "65536"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 32, count: 65_536))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private struct OfflineBriefTransport: NativeHTTPTransport {
+    func send(_ request: URLRequest, maximumResponseBytes: Int) async throws -> NativeHTTPResult {
+        throw NativeIdentityError.transportUnavailable
     }
 }

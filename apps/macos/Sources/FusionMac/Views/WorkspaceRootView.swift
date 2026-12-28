@@ -113,7 +113,9 @@ struct WorkspaceRootView: View {
             ?? reviewAccess.pendingCommandReview?.id
             ?? reviewAccess.pendingExternalActionReview?.id
         return NavigationSplitView(columnVisibility: $sidebarVisibility) {
-            SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) })
+            SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) },
+                        showsDailyBrief: showsHomeBrief, openDailyBrief: homeBriefEnabled ? openHomeBrief : nil,
+                        closeDailyBrief: leaveHomeBrief)
                 .opacity(sidebarContentVisible ? 1 : 0)
                 .allowsHitTesting(sidebarContentVisible)
                 .accessibilityHidden(!sidebarContentVisible)
@@ -581,14 +583,32 @@ struct WorkspaceRootView: View {
             .onChange(of: homeBriefEnabled) { _, enabled in
                 if !enabled { resetHomeBrief() }
             }
-            .onChange(of: ravenConnection?.serverAddress) { _, _ in resetHomeBrief() }
-            .onChange(of: ravenConnection?.connected?.credentialKey.account) { _, _ in resetHomeBrief() }
-            .onChange(of: ravenConnection?.hostedSession?.accountRavenGrantID) { _, _ in rebindHomeBrief() }
-            .onChange(of: ravenConnection?.hostedSession?.advertisesAccountRaven) { _, _ in rebindHomeBrief() }
+            .onChange(of: ravenConnection?.serverAddress) { previous, address in
+                if previous?.isEmpty != false, address?.isEmpty == false,
+                   showsHomeBrief, homeBrief?.scenario == .checking {
+                    rebindHomeBrief()
+                } else {
+                    resetHomeBrief()
+                }
+            }
+            .onChange(of: ravenConnection?.connected?.credentialKey.account) { previous, account in
+                if previous == nil, account != nil, showsHomeBrief, homeBrief?.usesHostedAuthority == true {
+                    checkHomeBriefDiscovery()
+                    rebindHomeBrief()
+                } else {
+                    resetHomeBrief()
+                }
+            }
+            .onChange(of: ravenConnection?.hostedSession?.accountRavenGrantID) { _, _ in
+                if showsHomeBrief, homeBrief?.usesHostedAuthority == true { checkHomeBriefDiscovery() }
+                rebindHomeBrief()
+            }
             .onChange(of: accountRavenController?.agents) { _, _ in
                 if homeBriefEnabled, homeBrief?.usesHostedAuthority == true { homeBrief?.updateManagedNodes(homeBriefNodes) }
             }
-            .onChange(of: showsAccountRaven) { _, _ in leaveHomeBrief() }
+            .onChange(of: homeBriefWithoutClientScenario) { _, _ in rebindHomeBrief() }
+            .onChange(of: workspace.isRavenSelected) { _, _ in leaveHomeBrief() }
+            .onChange(of: workspace.isPairedRavenSelected) { _, _ in leaveHomeBrief() }
             .onChange(of: workspace.destination) { _, _ in leaveHomeBrief() }
             .onChange(of: workspace.focusedChatThreadID) { _, _ in leaveHomeBrief() }
 #if DEBUG && !FUSION_RELEASE_BUILD
@@ -622,36 +642,49 @@ struct WorkspaceRootView: View {
         }
     }
 
+    private var homeBriefWithoutClientScenario: HomeBriefScenario {
+        guard let connection = ravenConnection else { return .noServer }
+        guard connection.connected != nil else {
+            switch connection.phase {
+            case .loading, .reconnecting, .refreshing: return .checking
+            default: return connection.serverAddress.isEmpty ? .noServer : .signIn
+            }
+        }
+        guard let hosted = connection.hostedSession else {
+            return connection.phase == .idle ? .checkFailed : .checking
+        }
+        if hosted.handshake != nil || hosted.isBlocked { return .unavailable }
+        return hosted.hasError ? .checkFailed : .checking
+    }
+
     private func openHomeBrief() {
         guard homeBriefEnabled, !homeBriefPresented else { return }
         homeRavenScrollAnchor.capture()
-        if homeBrief == nil {
-            let credential = ravenConnection?.connected?.credentialKey
 #if DEBUG && !FUSION_RELEASE_BUILD
-            if homeBriefPreviewEnabled, let credential {
-                homeBrief = .forDeveloper(scenario: homeBriefScenario, issuer: credential.account.issuer.rawValue,
-                                          ownerID: credential.account.ownerId)
-            }
+        if homeBrief == nil, homeBriefPreviewEnabled, let credential = ravenConnection?.connected?.credentialKey {
+            homeBrief = .forDeveloper(scenario: homeBriefScenario, issuer: credential.account.issuer.rawValue,
+                                      ownerID: credential.account.ownerId)
+        }
 #endif
-            if homeBrief == nil {
-                let client = ravenConnection?.hostedSession?.homeBriefClient()
-                let initialScenario: HomeBriefScenario
-                if client != nil { initialScenario = .checking }
-                else if (ravenConnection?.serverAddress ?? "").isEmpty { initialScenario = .noServer }
-                else if credential == nil { initialScenario = .signIn }
-                else if ravenConnection?.hostedSession?.handshake != nil { initialScenario = .unavailable }
-                else { initialScenario = .offlineEmpty }
-                homeBrief = NativeHomeBrief(client: client, managedNodes: homeBriefNodes, initialScenario: initialScenario)
-            }
+        if homeBrief?.usesHostedAuthority != false { checkHomeBriefDiscovery() }
+        if homeBrief == nil {
+            let client = ravenConnection?.hostedSession?.homeBriefClient()
+            homeBrief = NativeHomeBrief(client: client, managedNodes: homeBriefNodes,
+                                        initialScenario: client == nil ? homeBriefWithoutClientScenario : .checking)
         }
         homeBriefPresented = true
     }
 
+    private func checkHomeBriefDiscovery() {
+        if let hosted = ravenConnection?.hostedSession, hosted.handshake == nil {
+            hosted.checkConnection(checkEvents: false)
+        }
+    }
+
     private func rebindHomeBrief() {
-        guard homeBriefEnabled, let homeBrief, homeBrief.usesHostedAuthority,
-              ravenConnection?.connected != nil else { return }
+        guard homeBriefEnabled, let homeBrief, homeBrief.usesHostedAuthority else { return }
         let client = ravenConnection?.hostedSession?.homeBriefClient()
-        homeBrief.rebind(client: client, managedNodes: homeBriefNodes)
+        homeBrief.rebind(client: client, managedNodes: homeBriefNodes, withoutClient: homeBriefWithoutClientScenario)
     }
 
     private func leaveHomeBrief() {
@@ -730,10 +763,6 @@ struct WorkspaceRootView: View {
             ToolbarSpacer(.flexible, placement: .primaryAction)
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            if homeBriefEnabled && !showsHomeBrief {
-                Button("Home", systemImage: "house", action: openHomeBrief)
-                    .accessibilityIdentifier("homeBrief.open")
-            }
             WorkspaceChatActions(workspace: workspace, paneID: paneID, chat: chat,
                                  localWorker: deviceServices.localWorker, chatFirst: true) {
                 if workspace.isSummaryPanelCollapsed && ConversationSummaryCard.canShowInWorkPanel(workspace: workspace) {

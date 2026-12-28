@@ -191,7 +191,7 @@ struct NativeHomeBriefView: View {
 
     private var showsCustomize: Bool {
         switch model.scenario {
-        case .checking, .noServer, .unavailable, .signIn, .offlineEmpty: false
+        case .checking, .checkFailed, .noServer, .unavailable, .signIn, .offlineEmpty: false
         default: true
         }
     }
@@ -218,7 +218,13 @@ struct NativeHomeBriefView: View {
                          message: "Daily Brief reads updates from your Fusion server.") { EmptyView() }
                 .frame(maxWidth: 600)
         case .unavailable:
-            welcomePanel("Daily Brief isn’t available on this server.") { EmptyView() }
+            welcomePanel("Daily Brief isn’t available on this server yet.") { EmptyView() }
+                .frame(maxWidth: 600)
+                .accessibilityIdentifier("homeBrief.unavailable")
+        case .checkFailed:
+            welcomePanel("Couldn’t check for updates") {
+                if model.canRetryRead { retryButton }
+            }
                 .frame(maxWidth: 600)
         case .signIn:
             welcomePanel("Sign in to Raven", message: "Open Account settings to continue with your account.") {
@@ -233,6 +239,7 @@ struct NativeHomeBriefView: View {
                 if model.canRetryRead { retryButton }
             }
                 .frame(maxWidth: 600)
+                .accessibilityIdentifier("homeBrief.offline")
         default:
             if model.isHomeOff {
                 welcomePanel(
@@ -265,6 +272,8 @@ struct NativeHomeBriefView: View {
             VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
                 Text(title)
                     .font(font(isIntroduction ? Spectrum.TypeSize.largeHeading : Spectrum.TypeSize.heading, weight: .semibold))
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 if let message {
                     Text(message)
