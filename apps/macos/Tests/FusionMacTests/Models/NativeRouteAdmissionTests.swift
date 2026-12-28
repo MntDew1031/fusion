@@ -650,7 +650,8 @@ final class AdmissionLoopbackServer: @unchecked Sendable {
 
     init(body: String = #"{"data":[{"id":"fixture-model"}]}"#,
          redirect: URL? = nil, responseHeaders: [String: String] = [:], bodyBytes: Data? = nil,
-         contentType: String = "application/json", declaredContentLength: Int? = nil) async throws {
+         contentType: String = "application/json", declaredContentLength: Int? = nil,
+         statusLine: String = "200 OK") async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         parameters.allowLocalEndpointReuse = true
@@ -658,7 +659,7 @@ final class AdmissionLoopbackServer: @unchecked Sendable {
         self.listener = listener
         self.body = body
         let received = AdmissionReceived()
-        let headers = redirect.map { "302 Found\r\nLocation: \($0.absoluteString)" } ?? "200 OK"
+        let headers = redirect.map { "302 Found\r\nLocation: \($0.absoluteString)" } ?? statusLine
         let extraHeaders = responseHeaders.map { "\($0.key): \($0.value)\r\n" }.joined()
         let payload = bodyBytes ?? Data(body.utf8)
         let reply = Data("HTTP/1.1 \(headers)\r\n\(extraHeaders)Content-Type: \(contentType)\r\nContent-Length: \(declaredContentLength ?? payload.count)\r\nConnection: close\r\n\r\n".utf8) + payload

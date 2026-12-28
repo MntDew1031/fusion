@@ -119,7 +119,8 @@ struct FusionMacApp: App {
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
             .environment(linkedPhones)
             .environment(ravenController)
-            .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection))
+            .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection,
+                                                   ravenVisibilityEnabled: ravenController.ravenVisibilityEnabled))
             .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                 deviceServices: deviceServices, connection: connection, router: settingsRouter,
                 quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,
@@ -246,7 +247,8 @@ struct FusionMacApp: App {
 #if !FUSION_QA_PROFILE || FUSION_QA_DEVICE_LINK
                 .environment(linkedPhones)
                 .environment(ravenController)
-                .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection))
+                .modifier(NativeAccountRavenAppHookup(controller: accountRavenController, connection: connection,
+                                                   ravenVisibilityEnabled: ravenController.ravenVisibilityEnabled))
                 .modifier(NativeDeviceLinkAppHookup(host: linkedPhones, raven: ravenController, binding: linkedPhonesBinding,
                     deviceServices: deviceServices, connection: connection, router: settingsRouter,
                     quit: applicationDelegate.quitCoordinator, agentStop: agentRunStop,

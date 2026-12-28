@@ -72,6 +72,9 @@ struct FusionSettingsView: View {
     @State private var titlebarInset: CGFloat = 0
     @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
+    @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
+
+    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled ?? true }
 
     var body: some View {
         settingsContent.background { SettingsWindowBackground(filter: $settingsFilter).frame(width: 0, height: 0) }
@@ -89,7 +92,7 @@ struct FusionSettingsView: View {
 
     private var settingsContent: some View {
         HStack(alignment: .top, spacing: 0) {
-            SettingsNavigation(selection: visibleTab, filter: $settingsFilter) { tab, setting in
+            SettingsNavigation(selection: visibleTab, filter: $settingsFilter, includeRavenSettings: ravenVisibilityEnabled) { tab, setting in
                 selectedTab = tab
                 if let setting { reveal.show(setting) } else { reveal.clear() }
             }
@@ -132,6 +135,9 @@ struct FusionSettingsView: View {
                 reveal.clear()
                 selectedTab = tab
             }
+        }
+        .onChange(of: ravenVisibilityEnabled) { _, isEnabled in
+            if !isEnabled, reveal.request?.setting.requiresVisibleRaven == true { reveal.clear() }
         }
         .onChange(of: appIcon) { _, _ in NativeAppIcon.applyCurrent() }
         .onChange(of: appearance) { _, _ in NativeAppIcon.applyCurrent() }
@@ -235,12 +241,26 @@ struct FusionSettingsView: View {
                     Toggle("Expand reasoning by default", isOn: $expandsChatReasoning)
                         .settingsAnchor(.reasoning)
                 }
-                Section("Home") {
-                    Toggle("Daily Brief", isOn: $homeBriefEnabled)
-                        .accessibilityIdentifier("settings.general.homeBrief.enabled")
-                        .settingsAnchor(.homeBrief)
-                    Text("Shows Home on this Mac. Turning it off leaves server schedules as they are.")
-                        .foregroundStyle(.secondary)
+                Section {
+                    Toggle("Show Raven", isOn: Binding(
+                        get: { ravenVisibilityEnabled },
+                        set: { ravenController?.ravenVisibilityEnabled = $0 }
+                    ))
+                    .toggleStyle(.switch)
+                    .disabled(ravenController == nil)
+                    .accessibilityIdentifier("settings.general.showRaven")
+                    .settingsAnchor(.showRaven)
+                } footer: {
+                    Text("Hides Raven and Home on this device. Your Raven keeps running and nothing is deleted.")
+                }
+                if ravenVisibilityEnabled {
+                    Section("Home") {
+                        Toggle("Daily Brief", isOn: $homeBriefEnabled)
+                            .accessibilityIdentifier("settings.general.homeBrief.enabled")
+                            .settingsAnchor(.homeBrief)
+                        Text("Shows Home on this Mac. Turning it off leaves server schedules as they are.")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section("Keyboard shortcuts") {
                     Button(showingKeyboardShortcuts ? "Hide keyboard shortcuts" : "Show keyboard shortcuts") {
@@ -517,6 +537,7 @@ private struct NativeNotificationsSettingsView: View {
 private struct SettingsNavigation: View {
     let selection: NativeSettingsTab
     @Binding var filter: String
+    let includeRavenSettings: Bool
     let select: (NativeSettingsTab, NativeSetting?) -> Void
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var hoveredTab: NativeSettingsTab?
@@ -539,7 +560,8 @@ private struct SettingsNavigation: View {
     private var matchingGroups: [Group] {
         Self.groups.compactMap { group in
             let matches = NativeSettingsSearch.matches(filter,
-                tabs: group.tabs.filter(NativeSettingsTab.availableTabs.contains), sectionWords: \.searchTerms)
+                tabs: group.tabs.filter(NativeSettingsTab.availableTabs.contains),
+                includeRavenSettings: includeRavenSettings, sectionWords: \.searchTerms)
             return matches.isEmpty ? nil : Group(title: group.title, tabs: group.tabs, matches: matches)
         }
     }
@@ -692,7 +714,7 @@ private extension NativeSettingsTab {
         case .connectedServers: "server remote SSH hosts"
         case .notifications: "permissions alerts approvals replies"
         case .diagnostics: "CLI compatibility workspace rejections"
-        case .general: "app preferences appearance theme icon chat home morning brief keyboard shortcuts browser updates version"
+        case .general: "app preferences appearance theme icon chat keyboard shortcuts browser updates version"
         }
     }
 

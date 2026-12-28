@@ -303,7 +303,16 @@ const auditedPayload = payload.filter(path => !legalCopies.has(path));
 const fusionLicenseCopy = join(resources, "Licenses/Fusion-LICENSE.txt");
 if (existsSync(fusionLicenseCopy) && fileHash(fusionLicenseCopy) !== fileHash(join(repo, "LICENSE"))) addBlocker("Bundled Fusion-LICENSE.txt differs from repository LICENSE");
 const known = /^(?:Contents\/(?:CodeResources|_CodeSignature\/CodeResources|Info\.plist|MacOS\/FusionMac|Helpers\/(?:FusionTerminalBootstrap|FusionLanguageServiceHelper)|Resources\/(?:Assets\.car|Fusion(?:Drops|Galaxy)(?:Dark|Light)\.png|Fusion\.icns|fusion-native-runtime\.cjs|THIRD-PARTY-NOTICES\.md|SwiftTerm_SwiftTerm\.bundle\/(?:Shaders\.metal|default\.metallib)|Licenses\/(?:SwiftTerm-LICENSE\.txt|Fusion-LICENSE\.txt|THIRD-PARTY-NOTICES\.md)|Updater\/(?:fusion-node|atomic-publication|update-helper|node-LICENSE|script\/(?:packaging_common|update_candidate|install_candidate)\.sh|Support\/Packaging\.conf)|RemoteHelper\/(?:fusion-remote-helper-(?:amd64|arm64)|(?:go|x-sys)-(?:LICENSE|PATENTS)|(?:container-)?pins\.json))))$/;
-for (const path of payload) if (!known.test(path)) addBlocker(`Unclassified shipped payload: ${path}`);
+const zipDirectory = "Contents/Resources/morning-brief-places.json";
+const shipsZipDirectory = payload.includes(zipDirectory);
+const zipDirectoryHash = "67d215dfd1afc7b65a6c38b5e54d05bbc20b1c582e6d86983d6332f7bb545b74";
+const zipDirectoryCredit = "- **U.S. Census Bureau 2025 Gazetteer ZIP Code Tabulation Areas**, used for the approximate locations in Weather setup. Fusion rounds the Census interior points to two decimal places.";
+if (shipsZipDirectory && fileHash(join(bundle, zipDirectory)) !== zipDirectoryHash) {
+  addBlocker("The shipped Weather ZIP directory differs from the reviewed Census data");
+}
+for (const path of payload) {
+  if (path !== zipDirectory && !known.test(path)) addBlocker(`Unclassified shipped payload: ${path}`);
+}
 const fontPayload = payload.filter(path => /\.(?:ttf|otf|woff2?)$/i.test(path));
 if (fontPayload.length) addBlocker(`Font payload requires attribution: ${fontPayload.join(", ")}`);
 
@@ -321,6 +330,7 @@ const evidenceText = [
   "",
   "## Shipped components",
   "",
+  ...(shipsZipDirectory ? [`${zipDirectoryCredit} SHA-256 ${code(zipDirectoryHash)}.`] : []),
   `- **SwiftTerm ${swiftPin.tag}** (${swiftPin.revision}), MIT. Copyright: ${excerptCopyright(text(swiftLicense)).join("; ")}. The bundled license follows below.`,
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms. ${excerptCopyright(text(nodeLicense)).slice(0, 2).join(" ")} The upstream LICENSE includes the embedded dependency notices. The npm CLI and esbuild run at build time.`,
   `- **Go ${goVersion} runtime/standard library** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. Copyright: ${excerptCopyright(text(goLicense)).join("; ")}. The two cross-platform remote helper binaries embed these versions. Full license and patent notices follow below.`,
@@ -362,6 +372,7 @@ const userText = [
   "",
   "## Included components",
   "",
+  ...(shipsZipDirectory ? [zipDirectoryCredit] : []),
   `- **SwiftTerm ${swiftPin.tag}**, MIT.`,
   `- **Node.js ${nodeVersion}**, MIT with bundled third-party terms.`,
   `- **Go ${goVersion}** and **golang.org/x/sys ${xsysVersion}**, BSD-3-Clause. The included Go license and patents also cover the Go-standard-library vendored **golang.org/x/net/dns/dnsmessage** (\`${vendoredGoDNS}\`).`,

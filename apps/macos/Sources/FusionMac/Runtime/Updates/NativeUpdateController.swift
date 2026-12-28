@@ -505,8 +505,12 @@ final class NativeUpdateController {
             var created = false
             do {
                 guard !FileManager.default.fileExists(atPath: workDir.path) else { throw UpdateError.stagingUnavailable }
-                try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: false,
-                    attributes: [.posixPermissions: 0o700])
+                do {
+                    try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: 0o700])
+                } catch {
+                    throw UpdateError.stagingUnavailable
+                }
                 created = true
                 checkProgress = .downloading
                 try await download(manifest, to: workDir.appendingPathComponent("update.dmg"), from: feedURL, check: id)
@@ -532,9 +536,9 @@ final class NativeUpdateController {
             } catch {
                 if created, error as? UpdateError != .mountedStage { Self.discard(workDir) }
                 try requireCurrentCheck(id)
-                if error as? UpdateError == .verificationFailed {
+                if case .verificationFailed(let failure) = error as? UpdateError {
                     if let issue = restartPreflightIssue { requireManualInstall(for: manifest, because: issue) }
-                    else { offerDownload(for: manifest, message: "Fusion couldn't verify the update.") }
+                    else { offerDownload(for: manifest, message: failure.message) }
                     return
                 }
                 throw error
@@ -550,6 +554,14 @@ final class NativeUpdateController {
                 status = "Updates are not available yet."
             } else if error as? UpdateError == .mountedStage {
                 status = "Update verification could not detach its disk image. The private staging folder was kept."
+            } else if error as? UpdateError == .stagingUnavailable {
+                status = "Fusion couldn’t prepare its local update folder. Try again."
+            } else if error as? NativeUpdateFeedError == .destinationUnavailable {
+                status = "Fusion couldn’t save the download locally. Try again."
+            } else if case .httpStatus(let code) = error as? NativeUpdateFeedError {
+                status = checkProgress == .downloading
+                    ? "The update download server answered \(code). Try again."
+                    : "The update server answered \(code). Try again."
             } else if checkProgress == .downloading {
                 let networkError = (error as? URLError)?.code
                 let interrupted = error as? NativeUpdateFeedError == .downloadInterrupted ||
@@ -557,6 +569,8 @@ final class NativeUpdateController {
                 status = interrupted
                     ? "The download stopped before it finished. Try again."
                     : "Couldn't download the update. Try again."
+            } else if (error as? URLError)?.code == .timedOut {
+                status = "The update server took too long to answer. Try again."
             } else {
                 status = "Couldn't check for updates. Try again later."
             }
@@ -770,7 +784,10 @@ final class NativeUpdateController {
             do { try process.run(); process.waitUntilExit(); return process.terminationStatus }
             catch { return Int32(-1) }
         }.value
-        guard result == 0 else { throw result == 75 ? UpdateError.mountedStage : UpdateError.verificationFailed }
+        if result == 75 { throw UpdateError.mountedStage }
+        guard result == 0 else {
+            throw UpdateError.verificationFailed(VerificationFailure(rawValue: result) ?? .unknown)
+        }
     }
 
     private static func discard(_ workDir: URL) {
@@ -789,7 +806,24 @@ final class NativeUpdateController {
         let manifest: NativeUpdateManifest
         let workDir: URL
     }
-    private enum UpdateError: Error, Equatable { case stagingUnavailable, verificationFailed, mountedStage }
+    // Fixed exit codes from updater_verify_cleanup. Never present shell output.
+    private enum VerificationFailure: Int32 {
+        case unknown = 1, staging = 81, download = 82, diskImage = 83, signature = 84
+
+        var message: String {
+            switch self {
+            case .unknown: "Fusion couldn't verify the update."
+            case .staging: "Fusion couldn’t prepare the verified update files."
+            case .download: "Fusion couldn’t verify the download against the release."
+            case .diskImage: "Fusion couldn’t open the update disk image."
+            case .signature: "Fusion couldn’t verify the update’s signature or notarization."
+            }
+        }
+    }
+
+    private enum UpdateError: Error, Equatable {
+        case stagingUnavailable, mountedStage, verificationFailed(VerificationFailure)
+    }
 
     private static var updaterEnvironment: [String: String] {
         ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(), "TMPDIR": NSTemporaryDirectory()]

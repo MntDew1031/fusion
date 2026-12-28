@@ -63,12 +63,13 @@ struct NativeHomeBriefView: View {
 
             welcomePanel(
                 "Home",
-                message: "All cards are off until you choose them.",
+                message: model.isRemote ? "Weather is off until you set it up." : "All cards are off until you choose them.",
                 isIntroduction: true
             ) {
                 chooseCardsButton
             }
 
+            if model.isRemote { goodNews }
             privacy
         }
         .padding(.top, Spectrum.Space.md)
@@ -78,11 +79,12 @@ struct NativeHomeBriefView: View {
     private func reader(width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.xl) {
             header
+            if model.isChecking && model.scenario != .checking { checkingProgress }
             if model.isCustomizing {
                 NativeHomeBriefCustomize(model: model)
             } else {
                 VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
-                    if model.scenario == .cached, !model.isNoticeDismissed {
+                    if model.scenario == .cached, !model.isNoticeDismissed, !model.isChecking {
                         offlineNotice
                     }
                     readerContent(width: width)
@@ -203,16 +205,20 @@ struct NativeHomeBriefView: View {
             .accessibilityIdentifier("homeBrief.chooseCards")
     }
 
+    private var checkingProgress: some View {
+        HStack(spacing: Spectrum.Space.md) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text("Checking for updates…")
+                .font(font(Spectrum.TypeSize.body))
+                .foregroundStyle(Spectrum.secondary)
+        }
+    }
+
     @ViewBuilder
     private func readerContent(width: CGFloat) -> some View {
         switch model.scenario {
         case .checking:
-            HStack(spacing: Spectrum.Space.md) {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
-                Text("Checking for updates…")
-                    .font(font(Spectrum.TypeSize.body))
-                    .foregroundStyle(Spectrum.secondary)
-            }
+            checkingProgress
         case .noServer:
             welcomePanel("Connect a Fusion server",
                          message: "Daily Brief reads updates from your Fusion server.") { EmptyView() }
@@ -222,12 +228,14 @@ struct NativeHomeBriefView: View {
                 .frame(maxWidth: 600)
                 .accessibilityIdentifier("homeBrief.unavailable")
         case .checkFailed:
-            welcomePanel("Couldn’t check for updates") {
+            welcomePanel("Couldn’t check for updates",
+                         message: model.readFailure ?? "Couldn’t verify your server connection.") {
                 if model.canRetryRead { retryButton }
             }
                 .frame(maxWidth: 600)
         case .signIn:
-            welcomePanel("Sign in to Raven", message: "Open Account settings to continue with your account.") {
+            welcomePanel("Sign in to Raven",
+                         message: model.readFailure ?? "Open Account settings to continue with your account.") {
                 Button("Sign in to Raven", action: onSignIn)
                     .font(font(Spectrum.TypeSize.control, weight: .medium))
                     .buttonStyle(HomeBriefPrimaryButtonStyle())
@@ -250,9 +258,13 @@ struct NativeHomeBriefView: View {
             } else if model.enabledCards.isEmpty {
                 welcomePanel(
                     "All cards are off",
-                    message: "Turn on the cards you want Raven to update."
+                    message: model.isRemote ? "Choose when your Node checks the weather." : "Turn on the cards you want Raven to update."
                 ) { chooseCardsButton }
                 .frame(maxWidth: 600)
+                if model.isRemote {
+                    goodNews
+                    if model.weatherSample != nil { weather }
+                }
             } else {
                 cards(width: width)
             }
@@ -326,9 +338,9 @@ struct NativeHomeBriefView: View {
                 .foregroundStyle(Spectrum.warning)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
-                Text("No connection")
+                Text("Showing saved updates")
                     .font(font(Spectrum.TypeSize.body, weight: .semibold))
-                Text("Showing saved updates. Check your connection and try again.")
+                Text(model.readFailure ?? "New updates haven’t been checked yet.")
                     .font(font(Spectrum.TypeSize.small))
                     .foregroundStyle(Spectrum.secondary)
             }
@@ -344,14 +356,16 @@ struct NativeHomeBriefView: View {
     }
 
     private func cards(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
+        let displayedCards: [HomeBriefCard] = model.isRemote ? [.goodNews, .weather] : model.enabledCards
+        let fitsSideBySide = displayedCards.count == 2 && width >= 680 * typeScale
+        return VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
             HStack(spacing: Spectrum.Space.sm) {
                 Text("Raven’s morning brief")
                     .font(font(Spectrum.TypeSize.body, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
             }
-            if model.enabledCards.count == 2 && width >= 680 * typeScale {
+            if fitsSideBySide {
                 let available = width - Spectrum.Space.xl
                 let weatherWidth = available / 2.75
                 HStack(alignment: .top, spacing: Spectrum.Space.xl) {
@@ -360,7 +374,7 @@ struct NativeHomeBriefView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: Spectrum.Space.lg) {
-                    ForEach(model.enabledCards) { card in
+                    ForEach(displayedCards) { card in
                         switch card {
                         case .goodNews: goodNews
                         case .weather: weather
@@ -369,8 +383,7 @@ struct NativeHomeBriefView: View {
                 }
             }
         }
-        .frame(maxWidth: model.enabledCards.count == 2 && width >= 680 * typeScale ? width : Spectrum.Metric.threadWidth,
-               alignment: .leading)
+        .frame(maxWidth: fitsSideBySide ? width : Spectrum.Metric.threadWidth, alignment: .leading)
     }
 
     private var goodNews: some View {
@@ -378,7 +391,11 @@ struct NativeHomeBriefView: View {
         return VStack(alignment: .leading, spacing: 0) {
             cardHeading(.goodNews)
                 .padding(.bottom, Spectrum.Space.md)
-            if let state = cardState(.goodNews) {
+            if model.isRemote {
+                rule(Spectrum.separator)
+                stateText(CardState("Paused", HomeBriefPausedNews.message))
+                    .padding(.vertical, Spectrum.Space.md)
+            } else if let state = cardState(.goodNews) {
                 rule(Spectrum.separator)
                 stateText(state)
                     .padding(.vertical, Spectrum.Space.md)
@@ -389,9 +406,11 @@ struct NativeHomeBriefView: View {
                         .padding(.vertical, Spectrum.Space.md)
                 }
             }
-            rule(Spectrum.subtleSeparator)
-            cardFooter(.goodNews)
-                .padding(.top, Spectrum.Space.sm)
+            if !model.isRemote {
+                rule(Spectrum.subtleSeparator)
+                cardFooter(.goodNews)
+                    .padding(.top, Spectrum.Space.sm)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
@@ -425,6 +444,11 @@ struct NativeHomeBriefView: View {
     private var weather: some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.md) {
             cardHeading(.weather)
+            if model.isRemote, !model.settings(.weather).isOn, model.weatherSample != nil {
+                Text("Saved forecast")
+                    .font(font(Spectrum.TypeSize.small))
+                    .foregroundStyle(Spectrum.secondary)
+            }
             if let state = cardState(.weather) {
                 if model.isRemote, let place = model.weatherPlaceName { weatherPlaceHeading(place) }
                 stateText(state)
@@ -620,7 +644,7 @@ struct NativeHomeBriefView: View {
             return "Home shows sample data. This preview sends no requests and stores nothing outside the app. ZIP codes entered for a local lookup are cleared when the lookup closes."
         }
 #endif
-        return "Your Fusion server stores your schedules and brief results. Your selected Node requests updates from the named source. That source sees the request."
+        return "Fusion looks up ZIP codes on this Mac. Your ZIP code is never sent or saved. Your Fusion server stores the rounded Weather location, schedule, and latest result. The National Weather Service sees forecast requests from your Node."
     }
 
     private func rule(_ color: Color) -> some View {
@@ -693,7 +717,7 @@ struct NativeHomeBriefView: View {
         }
         switch model.source(card) {
         case "MET Norway":
-            return "The selected Node requests the forecast from MET Norway."
+            return "This saved forecast came from MET Norway."
         case "National Weather Service":
             return "The selected Node requests the forecast from the National Weather Service (NOAA)."
         default:
@@ -872,4 +896,8 @@ private struct HomeBriefPrimaryButtonStyle: ButtonStyle {
             .background(Spectrum.primaryButton, in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm))
             .opacity(configuration.isPressed ? 0.86 : 1)
     }
+}
+
+enum HomeBriefPausedNews {
+    static let message = "Good news is paused during this weather-only pilot."
 }

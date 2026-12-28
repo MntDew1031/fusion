@@ -74,6 +74,7 @@ struct NativeHomeBriefCustomize: View {
     private func cardRow(_ card: HomeBriefCard) -> some View {
         let settings = model.settings(card)
         let identifier = card == .weather ? "weather" : "goodNews"
+        let isPausedNews = card == .goodNews && model.isRemote
 
         return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             HStack(alignment: .top, spacing: Spectrum.Space.md) {
@@ -81,20 +82,22 @@ struct NativeHomeBriefCustomize: View {
                     Text(card.title)
                         .fontWeight(.semibold)
                         .accessibilityAddTraits(.isHeader)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: Spectrum.Space.sm) {
-                            lastUpdate(settings)
-                            customizeSource(card, identifier: identifier)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            lastUpdate(settings)
-                            customizeSource(card, identifier: identifier)
+                    if !isPausedNews {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: Spectrum.Space.sm) {
+                                lastUpdate(settings)
+                                customizeSource(card, identifier: identifier)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                lastUpdate(settings)
+                                customizeSource(card, identifier: identifier)
+                            }
                         }
                     }
                 }
                 Spacer(minLength: 0)
                 Toggle(isOn: Binding(get: { model.settings(card).isOn }, set: { model.toggle(card, on: $0) })) {
-                    Text(settings.isOn ? "On" : "Off")
+                    Text(isPausedNews ? "Paused" : settings.isOn ? "On" : "Off")
                         .homeBriefCustomizeFont(Spectrum.TypeSize.small)
                         .foregroundStyle(Spectrum.secondary)
                 }
@@ -105,7 +108,7 @@ struct NativeHomeBriefCustomize: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .accessibilityLabel(card.title)
                 .accessibilityIdentifier("homeBrief.customize.\(identifier).toggle")
-                .disabled(!settings.configured && !(card == .weather ? model.canConfigureWeather : model.canConfigureNews))
+                .disabled(isPausedNews || (!settings.configured && !canConfigure(card)))
             }
 
             if card == .weather {
@@ -126,46 +129,41 @@ struct NativeHomeBriefCustomize: View {
                         .accessibilityIdentifier("homeBrief.customize.weather.setupUnavailable")
                 }
             }
-            if card == .goodNews, model.isRemote, !settings.configured, !model.canConfigureNews {
-                Text(model.managedNodes.isEmpty
-                     ? "Connect a managed Node before setting up Good news."
-                     : "Refresh settings before setting up Good news.")
-                    .homeBriefCustomizeFont(Spectrum.TypeSize.small)
-                    .foregroundStyle(Spectrum.secondary)
-                    .accessibilityIdentifier("homeBrief.customize.goodNews.setupUnavailable")
-            }
-            if settings.configured {
-                scheduleDetails(settings, identifier: identifier, card: card)
-            }
-            if let attempt = settings.lastAttempt {
-                Text("Last attempt \(attempt.formatted(locale: locale, localTimeZone: localTimeZone))")
-                    .homeBriefCustomizeFont(Spectrum.TypeSize.small)
-                    .foregroundStyle(Spectrum.subtleText)
-                    .accessibilityIdentifier("homeBrief.customize.\(identifier).lastAttempt")
-            }
-            if let reason = model.noResultReason(for: card) {
-                Text(verbatim: reason)
+            if isPausedNews {
+                Text(HomeBriefPausedNews.message)
                     .homeBriefCustomizeFont(Spectrum.TypeSize.small)
                     .foregroundStyle(Spectrum.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("homeBrief.customize.\(identifier).noResultReason")
-            }
-            if card == .weather, model.isEditingLocation, model.confirmation == nil {
-#if DEBUG && !FUSION_RELEASE_BUILD
-                if model.usesFixtureLocations {
-                    HomeBriefLocationEditor(model: model)
-                        .id("homeBrief.customize.location")
-                } else {
-                    HomeBriefWeatherPointEditor(model: model)
-                        .id("homeBrief.customize.location")
+            } else {
+                if settings.configured {
+                    scheduleDetails(settings, identifier: identifier, card: card)
                 }
-#else
-                HomeBriefWeatherPointEditor(model: model)
-                    .id("homeBrief.customize.location")
-#endif
+                if let attempt = settings.lastAttempt {
+                    Text("Last attempt \(attempt.formatted(locale: locale, localTimeZone: localTimeZone))")
+                        .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+                        .foregroundStyle(Spectrum.subtleText)
+                        .accessibilityIdentifier("homeBrief.customize.\(identifier).lastAttempt")
+                }
+                if let reason = model.noResultReason(for: card) {
+                    Text(verbatim: reason)
+                        .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("homeBrief.customize.\(identifier).noResultReason")
+                }
             }
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if card == .weather, !model.isRemote, model.isEditingLocation, model.confirmation == nil {
+                HomeBriefLocationEditor(model: model)
+                    .id("homeBrief.customize.location")
+            }
+#endif
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func canConfigure(_ card: HomeBriefCard) -> Bool {
+        card == .weather ? model.canConfigureWeather : model.canConfigureNews
     }
 
     private func customizeSource(_ card: HomeBriefCard, identifier: String) -> some View {
@@ -201,7 +199,9 @@ struct NativeHomeBriefCustomize: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         if !model.isEditingLocation {
-            Button(configured ? "Change location" : "Choose location", action: model.startLocation)
+            let title = model.isRemote ? (configured ? "Change ZIP code" : "Set up Weather")
+                : (configured ? "Change location" : "Choose location")
+            Button(title, action: model.startLocation)
                 .buttonStyle(.link)
                 .foregroundStyle(Spectrum.accent)
                 .accessibilityIdentifier("homeBrief.customize.weather.changeLocation")
@@ -304,7 +304,7 @@ private struct HomeBriefCustomizeSource: View {
 #if DEBUG && !FUSION_RELEASE_BUILD
         if !isRemote { return "Forecast reference: \(credit). This preview displays sample forecast values." }
 #endif
-        return "Forecast source: \(credit). Your selected Node fetches the forecast."
+        return "Forecast source: \(credit)."
     }
 
     private var newsDescription: String {
@@ -339,7 +339,7 @@ private struct HomeBriefLocationEditor: View {
                 .foregroundStyle(Spectrum.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             lookupResult
-            HomeBriefLocationPrivacy(isRemote: model.isRemote)
+            HomeBriefPreviewLocationPrivacy()
             HStack(spacing: Spectrum.Space.sm) {
                 Button("Save location", action: model.saveLocation)
                     .buttonStyle(.borderedProminent)
@@ -435,79 +435,16 @@ private struct HomeBriefLocationEditor: View {
         return false
     }
 }
-#endif
 
-private struct HomeBriefWeatherPointEditor: View {
-    @Bindable var model: NativeHomeBrief
-
+private struct HomeBriefPreviewLocationPrivacy: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
-            Text("Weather point")
-                .homeBriefCustomizeFont(Spectrum.TypeSize.control, weight: .semibold)
-                .accessibilityAddTraits(.isHeader)
-            Text("Enter approximate coordinates in decimal degrees.")
-                .homeBriefCustomizeFont(Spectrum.TypeSize.small)
-                .foregroundStyle(Spectrum.secondary)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Spectrum.Space.sm) { pointFields }
-                VStack(alignment: .leading, spacing: Spectrum.Space.sm) { pointFields }
-            }
-            Picker("Weather source", selection: $model.weatherProvider) {
-                Text("Choose a source").tag(nil as HomeBriefWeatherProvider?)
-                ForEach([HomeBriefWeatherProvider.nws, .metNo], id: \.self) { provider in
-                    Text(verbatim: provider.title).tag(provider as HomeBriefWeatherProvider?)
-                }
-            }
-            .frame(maxWidth: 280, alignment: .leading)
-            .accessibilityIdentifier("homeBrief.location.provider")
-            HomeBriefLocationPrivacy(isRemote: model.isRemote)
-            HStack(spacing: Spectrum.Space.sm) {
-                Button("Review point", action: model.reviewPoint)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Spectrum.primaryButton)
-                    .disabled(!model.canReviewPoint)
-                    .accessibilityIdentifier("homeBrief.location.review")
-                Button("Cancel", action: model.cancelLocation)
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("homeBrief.customize.location.cancel")
-            }
-            .controlSize(.large)
-        }
-        .frame(maxWidth: 520, alignment: .leading)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("homeBrief.customize.location")
-    }
-
-    @ViewBuilder
-    private var pointFields: some View {
-        TextField("Latitude", text: $model.latitude)
-            .textFieldStyle(.roundedBorder)
-            .accessibilityIdentifier("homeBrief.location.latitude")
-        TextField("Longitude", text: $model.longitude)
-            .textFieldStyle(.roundedBorder)
-            .accessibilityIdentifier("homeBrief.location.longitude")
-    }
-}
-
-private struct HomeBriefLocationPrivacy: View {
-    let isRemote: Bool
-
-    var body: some View {
-        Text(message)
+        Text("Your city or ZIP code is used for local lookup and discarded when the editor closes. The confirmed place stays in memory for this preview.")
             .homeBriefCustomizeFont(Spectrum.TypeSize.small)
             .foregroundStyle(Spectrum.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
-
-    private var message: String {
-#if DEBUG && !FUSION_RELEASE_BUILD
-        if !isRemote {
-            return "Your city or ZIP code is used for local lookup and discarded when the editor closes. The confirmed place stays in memory for this preview."
-        }
-#endif
-        return "Turning on Weather sends your rounded point to your Fusion server. The selected Node uses it to request a forecast from the chosen provider."
-    }
 }
+#endif
 
 private struct HomeBriefReview: View {
     @Bindable var model: NativeHomeBrief
@@ -522,16 +459,13 @@ private struct HomeBriefReview: View {
                 .accessibilityFocused($headingFocused)
                 .onAppear { headingFocused = true }
             reviewDetails
-            if let error = model.error {
-                Text(error)
-                    .foregroundStyle(Spectrum.warning)
-                    .accessibilityIdentifier("homeBrief.customize.error")
-            }
+            if !isWeatherSetup { reviewError }
             HStack(spacing: Spectrum.Space.sm) {
                 Button(model.isSaving ? "Saving…" : confirmation.submitTitle, action: model.confirm)
                     .buttonStyle(.borderedProminent)
                     .tint(Spectrum.primaryButton)
-                    .disabled(model.isSaving || (needsNode && !hasChosenNode))
+                    .disabled(model.isSaving || (needsNode && !hasChosenNode) ||
+                              (isWeatherSetup && model.weatherZIPListState != .ready))
                     .accessibilityIdentifier("homeBrief.customize.review.confirm")
                 Button("Cancel", action: model.cancelConfirmation)
                     .buttonStyle(.bordered)
@@ -568,37 +502,50 @@ private struct HomeBriefReview: View {
                     .foregroundStyle(Spectrum.secondary)
             }
             privacyDetails
+        case .enable(.weather) where isWeatherSetup:
+            HomeBriefCustomizeSource(card: .weather, source: HomeBriefWeatherProvider.nws.title,
+                                     isRemote: true, identifier: "homeBrief.customize.review.source")
+            // Today's server requires a schedule. A negotiated live-weather
+            // mode can omit those rows without changing ZIP and Node setup.
+            scheduleFields(includeNode: true, includeZIP: true, includeSchedule: true)
+            Text("Your ZIP code is looked up on this Mac and never sent or saved. The forecast uses the rounded location sent to your Fusion server.")
+                .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+                .foregroundStyle(Spectrum.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            privacyDetails
         case .enable(let card), .edit(let card):
             HomeBriefCustomizeSource(card: card, source: model.source(card, place: model.reviewedWeatherPlace),
                                      isRemote: model.isRemote,
                                      identifier: "homeBrief.customize.review.source")
             scheduleFields(includeNode: true)
-            if card == .weather {
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if card == .weather, !model.isRemote {
                 if let location = model.reviewedWeatherPlace {
                     Text("Location: \(location.label)")
                 }
-                HomeBriefLocationPrivacy(isRemote: model.isRemote)
+                HomeBriefPreviewLocationPrivacy()
             }
+#endif
             privacyDetails
         case .location:
-            if case .match(let place) = model.lookup {
-                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
-                    Text(model.usesFixtureLocations ? "Found place" : "Rounded weather point")
-                        .fontWeight(.semibold)
-                    Text(place.label).foregroundStyle(Spectrum.secondary)
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if !model.isRemote {
+                if case .match(let place) = model.lookup {
+                    VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                        Text("Found place").fontWeight(.semibold)
+                        Text(place.label).foregroundStyle(Spectrum.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("homeBrief.customize.review.place")
+                    HomeBriefCustomizeSource(card: .weather, source: model.source(.weather, place: place),
+                                             isRemote: false, identifier: "homeBrief.customize.review.source")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("homeBrief.customize.review.place")
-                HomeBriefCustomizeSource(card: .weather, source: model.source(.weather, place: place),
-                                         isRemote: model.isRemote,
-                                         identifier: "homeBrief.customize.review.source")
+                HomeBriefPreviewLocationPrivacy()
+                privacyDetails
             }
-            HomeBriefLocationPrivacy(isRemote: model.isRemote)
-            if model.isRemote, model.settings(.weather).configured, !model.settings(.weather).isOn {
-                Text("After you confirm the point, review its Node and schedule to turn Weather on.")
-                    .foregroundStyle(Spectrum.secondary)
-            }
-            privacyDetails
+#else
+            EmptyView()
+#endif
         case .resume(let card):
             let setting = model.settings(card)
             let time = setting.scheduledTime.formatted(.dateTime.hour().minute(),
@@ -613,17 +560,18 @@ private struct HomeBriefReview: View {
         }
     }
 
-    private func scheduleFields(includeNode: Bool) -> some View {
+    private func scheduleFields(includeNode: Bool, includeZIP: Bool = false,
+                                includeSchedule: Bool = true) -> some View {
         Grid(alignment: .leading, horizontalSpacing: Spectrum.Space.md, verticalSpacing: Spectrum.Space.sm) {
             if includeNode {
                 GridRow {
-                    Text("Node")
+                    Text(includeZIP ? "Raven Node" : "Node")
                     if model.isRemote {
                         if model.managedNodes.isEmpty {
                             Text("No managed Node available")
                                 .foregroundStyle(Spectrum.secondary)
                         } else {
-                            Picker("Node", selection: $model.proposedNodeID) {
+                            Picker(includeZIP ? "Raven Node" : "Node", selection: $model.proposedNodeID) {
                                 Text("Choose a Node").tag(nil as UUID?)
                                 ForEach(model.managedNodes) { node in
                                     Text(verbatim: node.name).tag(node.id as UUID?)
@@ -646,26 +594,79 @@ private struct HomeBriefReview: View {
                     }
                 }
             }
-            GridRow {
-                Text("Daily at")
-                DatePicker("Daily at", selection: $model.proposedTime, displayedComponents: .hourAndMinute)
-                    .environment(\.timeZone, TimeZone(identifier: model.proposedZone) ?? .current)
-                    .labelsHidden()
-                    .accessibilityIdentifier("homeBrief.customize.review.time")
-            }
-            GridRow {
-                Text("Time zone")
-                Picker("Time zone", selection: $model.proposedZone) {
-                    ForEach(zones, id: \.self) { zone in
-                        Text(verbatim: zone).tag(zone)
-                    }
+            if includeZIP {
+                GridRow(alignment: .top) {
+                    Text("US ZIP code")
+                        .padding(.top, 3)
+                        .accessibilityHidden(true)
+                    weatherZIPField
                 }
-                .labelsHidden()
-                .accessibilityIdentifier("homeBrief.customize.review.zone")
+            }
+            if includeSchedule {
+                GridRow {
+                    Text(includeZIP ? "Time" : "Daily at")
+                    DatePicker(includeZIP ? "Time" : "Daily at", selection: $model.proposedTime, displayedComponents: .hourAndMinute)
+                        .environment(\.timeZone, TimeZone(identifier: model.proposedZone) ?? .current)
+                        .labelsHidden()
+                        .accessibilityIdentifier("homeBrief.customize.review.time")
+                }
+                GridRow {
+                    Text("Time zone")
+                    Picker("Time zone", selection: $model.proposedZone) {
+                        ForEach(zones, id: \.self) { zone in
+                            Text(verbatim: zone).tag(zone)
+                        }
+                    }
+                    .labelsHidden()
+                    .accessibilityIdentifier("homeBrief.customize.review.zone")
+                }
             }
         }
         .controlSize(.regular)
     }
+
+    private var weatherZIPField: some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+            TextField("US ZIP code", text: $model.weatherZIP, prompt: Text(""))
+                .labelsHidden()
+                .accessibilityLabel("US ZIP code")
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+                .frame(maxWidth: 120, alignment: .leading)
+                .disabled(model.weatherZIPListState != .ready)
+                .accessibilityIdentifier("homeBrief.customize.review.zip")
+            Group {
+                switch model.weatherZIPListState {
+                case .idle, .loading:
+                    ProgressView("Loading the local ZIP list…")
+                        .controlSize(.small)
+                case .unavailable:
+                    Text("The local ZIP list isn’t available on this Mac.")
+                case .ready:
+                    if model.weatherZIPMatches {
+                        Text("ZIP code found. Raven will use its approximate location.")
+                    }
+                    Text("Approximate locations use the U.S. Census Bureau’s 2025 Gazetteer.")
+                }
+            }
+            .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+            .foregroundStyle(Spectrum.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            reviewError
+        }
+    }
+
+    @ViewBuilder
+    private var reviewError: some View {
+        if let error = model.error {
+            Text(error)
+                .foregroundStyle(Spectrum.warning)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("homeBrief.customize.error")
+        }
+    }
+
+    private var isWeatherSetup: Bool { model.isRemote && confirmation == .enable(.weather) }
 
     private var zones: [String] {
 #if DEBUG && !FUSION_RELEASE_BUILD

@@ -201,19 +201,33 @@ final class NativeRavenController {
     var isLinked: Bool { linkedAgent?.confirmed == true }
     private(set) var needsPairing = false
 
-    var showRaven: Bool {
-        get { showRavenOverride ?? isLinked }
+    var ravenVisibilityEnabled: Bool {
+        get { showRavenOverride ?? true }
         set {
+            guard newValue != ravenVisibilityEnabled else { return }
             showRavenOverride = newValue
             defaults?.set(newValue, forKey: Self.showRavenDefaultsKey)
+            guard !isPreviewMode else { return }
+            if newValue {
+                if connection != nil { refreshAuthorization() }
+                else if let relay { connect(relay, refresh: false) }
+            } else {
+                cancelPresenceProbes()
+                stopReceivingWhenHiddenAndIdle()
+            }
         }
+    }
+
+    var showRaven: Bool {
+        get { showRavenOverride ?? isLinked }
+        set { ravenVisibilityEnabled = newValue }
     }
 
     func shouldShowInSidebar(advertisesRavenCapability: Bool) -> Bool {
 #if !FUSION_RELEASE_BUILD && (FUSION_VISUAL_QA_PROFILE || DEBUG)
         if forceShowInSidebarPreview { return showRaven }
 #endif
-        return advertisesRavenCapability && showRaven
+        return advertisesRavenCapability && isLinked && ravenVisibilityEnabled
     }
 
     var hasPendingApproval: Bool {
@@ -244,7 +258,8 @@ final class NativeRavenController {
     }
 
     var canSend: Bool {
-        isLinked && !needsPairing && isConnected && isPeerOnline && activeRun == nil && selectedProjectID != nil
+        ravenVisibilityEnabled && isLinked && !needsPairing && isConnected && isPeerOnline &&
+            activeRun == nil && selectedProjectID != nil
     }
 
     var selectedModel: NativeDeviceLinkBody.Model? {
@@ -348,6 +363,7 @@ final class NativeRavenController {
     }
 
     func requestLinkConsentAndBeginPairing() {
+        guard ravenVisibilityEnabled else { return }
         guard let connection else {
             pairingState = .failed(.unauthorized)
             return
@@ -384,6 +400,7 @@ final class NativeRavenController {
             signedInOriginOverride = next.binding.issuer.rawValue
         }
 
+        guard ravenVisibilityEnabled || activeRun != nil else { return }
         let id = UUID()
         listenerID = id
         listener?.cancel()
@@ -410,6 +427,10 @@ final class NativeRavenController {
                 }
                 guard !Task.isCancelled, self.listenerID == id, self.streamID == currentStream else { return }
                 self.resetStream()
+                if !self.ravenVisibilityEnabled && self.activeRun == nil {
+                    self.stopReceivingWhenHiddenAndIdle()
+                    return
+                }
                 do { try await self.sleep(.seconds(backoff)) } catch { return }
                 backoff = min(backoff * 2, 16)
             }
@@ -420,20 +441,36 @@ final class NativeRavenController {
         streamID = UUID()
         isConnected = false
         isPeerOnline = false
+        cancelPresenceProbes()
+        flushTask?.cancel()
+        flushTask = nil
+    }
+
+    private func cancelPresenceProbes() {
         requestedProjectsID = nil
         requestedModelsID = nil
         projectDeadlineTask?.cancel()
         projectDeadlineTask = nil
         peerProbeTask?.cancel()
         peerProbeTask = nil
-        flushTask?.cancel()
-        flushTask = nil
     }
 
-    func suspendConnection() {
+    private func stopReceiving() {
         listener?.cancel()
         listener = nil
         listenerID = UUID()
+        receiveFailures = NativeDeviceLinkReceiveFailures()
+        receiveFailureLinkID = nil
+        resetStream()
+    }
+
+    private func stopReceivingWhenHiddenAndIdle() {
+        guard !ravenVisibilityEnabled, activeRun == nil else { return }
+        stopReceiving()
+    }
+
+    func suspendConnection() {
+        stopReceiving()
         relay = nil
         grantID = nil
         confirmingLinks.removeAll()
@@ -443,9 +480,6 @@ final class NativeRavenController {
         default:
             break
         }
-        receiveFailures = NativeDeviceLinkReceiveFailures()
-        receiveFailureLinkID = nil
-        resetStream()
     }
 
     private func ownsTransport(_ candidate: any NativeDeviceLinkRelaying, listener: UUID, stream: UUID) -> Bool {
@@ -515,6 +549,7 @@ final class NativeRavenController {
     // MARK: - Pairing flow (Step 3, 78T rules)
 
     func beginPairing() {
+        guard ravenVisibilityEnabled else { return }
         cancelPairingInternal(nextState: .entering(offers: [], isLoadingOffers: true))
         guard let relay else {
             pairingState = .failed(needsLinkConsent ? .unauthorized : .unreachable)
@@ -842,8 +877,6 @@ final class NativeRavenController {
         resetChatState()
         isPeerOnline = false
         isPaused = false
-        showRavenOverride = nil
-        defaults?.removeObject(forKey: Self.showRavenDefaultsKey)
         try? mutatePersisted { $0.link = nil }
         if let existingID, let currentRelay {
             Task { try? await currentRelay.revoke(linkID: existingID) }
@@ -855,6 +888,10 @@ final class NativeRavenController {
     private func receive(_ event: NativeDeviceLinkEvent, from relay: any NativeDeviceLinkRelaying,
                          listenerID: UUID, streamID: UUID) async throws {
         guard ownsTransport(relay, listener: listenerID, stream: streamID) else { return }
+        defer {
+            // The terminal reply is recorded and acknowledged before the hidden listener closes.
+            if self.listenerID == listenerID { stopReceivingWhenHiddenAndIdle() }
+        }
         switch event {
         case .ready:
             isConnected = true
@@ -889,8 +926,6 @@ final class NativeRavenController {
                 resetChatState()
                 isPeerOnline = false
                 isPaused = false
-                showRavenOverride = nil
-                defaults?.removeObject(forKey: Self.showRavenDefaultsKey)
                 try? mutatePersisted { $0.link = nil }
                 statusMessage = "Raven link was removed."
             }
@@ -1073,7 +1108,7 @@ final class NativeRavenController {
     // MARK: - Discovery & chat actions (Step 4)
 
     func refreshProjects(refreshModels: Bool = true) {
-        guard isLinked, isConnected else { return }
+        guard ravenVisibilityEnabled, isLinked, isConnected else { return }
         let requestID = "models-v1_" + UUID().uuidString.lowercased()
         requestedProjectsID = requestID
         requestedProjectsRefreshModels = refreshModels
@@ -1087,7 +1122,7 @@ final class NativeRavenController {
     }
 
     func refreshModels() {
-        guard isLinked, isConnected, supportsModels else { return }
+        guard ravenVisibilityEnabled, isLinked, isConnected, supportsModels else { return }
         let requestID = UUID().uuidString.lowercased()
         requestedModelsID = requestID
         try? enqueue(.listModels(requestId: requestID))
@@ -1178,8 +1213,9 @@ final class NativeRavenController {
         startTimerTask = Task { [weak self] in
             do { try await self?.sleep(Self.startAdmissionTimeout) } catch { return }
             guard let self, let run = self.activeRun, run.id == runID, !run.admitted else { return }
-            try? self.enqueue(.stop(runId: runID))
+            if self.ravenVisibilityEnabled { try? self.enqueue(.stop(runId: runID)) }
             self.finishRun(error: "Raven didn't respond in time. Try sending again.")
+            self.stopReceivingWhenHiddenAndIdle()
         }
     }
 

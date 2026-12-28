@@ -2,8 +2,9 @@ import XCTest
 @testable import FusionMac
 
 @MainActor final class NativeSettingsSearchTests: XCTestCase {
-    private func matches(_ query: String) -> [NativeSettingsSearch.Match] {
-        NativeSettingsSearch.matches(query, tabs: NativeSettingsTab.allCases, sectionWords: { _ in "" })
+    private func matches(_ query: String, includeRavenSettings: Bool = true) -> [NativeSettingsSearch.Match] {
+        NativeSettingsSearch.matches(query, tabs: NativeSettingsTab.allCases,
+                                     includeRavenSettings: includeRavenSettings, sectionWords: { _ in "" })
     }
     private func best(_ query: String) -> NativeSetting? { NativeSettingsSearch.best(query, in: matches(query))?.setting }
 
@@ -22,6 +23,24 @@ import XCTest
     func testEverySettingIsFoundByItsOwnLabel() {
         for setting in NativeSetting.allCases {
             XCTAssertTrue(matches(setting.title).flatMap(\.settings).contains(setting), setting.title)
+        }
+    }
+
+    func testHiddenRavenSettingsStillFindTheVisibilitySwitch() {
+        XCTAssertEqual(Set(matches("Raven").flatMap(\.settings)), [.showRaven, .homeBrief, .linkedAgents])
+        let hidden = matches("Raven", includeRavenSettings: false)
+        XCTAssertEqual(hidden.flatMap(\.settings), [.showRaven])
+        XCTAssertEqual(NativeSettingsSearch.best("Raven", in: hidden)?.setting, .showRaven)
+        XCTAssertEqual(matches("hide Raven", includeRavenSettings: false).flatMap(\.settings), [.showRaven])
+        XCTAssertTrue(matches("Daily Brief", includeRavenSettings: false).isEmpty)
+        XCTAssertTrue(matches("Linked agents", includeRavenSettings: false).isEmpty)
+    }
+
+    func testHiddenRavenSettingsKeepUnrelatedControlsFindable() {
+        for (query, setting) in [("linked phones", NativeSetting.linkedPhones), ("sync chats", .syncChats),
+                                 ("completed replies", .completedReplies), ("home network", .homeNetwork)] {
+            let hidden = matches(query, includeRavenSettings: false)
+            XCTAssertEqual(NativeSettingsSearch.best(query, in: hidden)?.setting, setting, query)
         }
     }
 

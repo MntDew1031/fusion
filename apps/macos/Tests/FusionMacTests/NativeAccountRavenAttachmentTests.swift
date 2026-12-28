@@ -587,6 +587,36 @@ import XCTest
         try await wait("changed") { controller.tray.items.first?.problem == .conversationChanged }
     }
 
+    func testHidingRavenDiscardsQueuedThumbnailRequests() async throws {
+        let raven = FilesRaven(), controller = try await ready(raven)
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        await raven.holdDownloads(true)
+        let first = NativeAccountRavenAttachment(id: UUID().uuidString, name: "first.png", type: "image/png", size: 5)
+        let second = NativeAccountRavenAttachment(id: UUID().uuidString, name: "second.png", type: "image/png", size: 5)
+        controller.loadPreview(first)
+        controller.loadPreview(second)
+        for _ in 0..<100 {
+            if await raven.downloads == [first.id] { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let before = await raven.downloads
+        XCTAssertEqual(before, [first.id])
+        controller.setRavenVisibilityEnabled(false)
+        await raven.holdDownloads(false)
+        controller.loadPreview(second)
+        try await Task.sleep(for: .milliseconds(30))
+        let hidden = await raven.downloads
+        XCTAssertEqual(hidden, [first.id])
+        controller.setRavenVisibilityEnabled(true)
+        controller.loadPreview(second)
+        for _ in 0..<100 {
+            if await raven.downloads == [first.id, second.id] { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let restored = await raven.downloads
+        XCTAssertEqual(restored, [first.id, second.id])
+    }
+
     func testSavedFilesOpenInsideFusionOnlyAfterTheyMatch() async throws {
         let raven = FilesRaven(), controller = try await ready(raven)
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
@@ -728,6 +758,8 @@ private actor FilesRaven: NativeAccountRavenServing {
     private let accepts: Bool, vision: Bool, locality: NativeAccountRavenPrivacyLocality, holdUploads: Bool
     private var generation = "g", rows: [NativeAccountRavenThread.Message] = []
     private var startFailure: Error?, downloadsBroken = false
+    private var downloadsHeld = false
+    private(set) var downloads: [String] = []
     private var streams: [UUID: AsyncThrowingStream<NativeAccountRavenEvent, Error>.Continuation] = [:]
     private var noteOmitted: (@Sendable (NativeAccountRavenOmittedFiles) -> Void)?
     private var held: [CheckedContinuation<Void, Never>] = []
@@ -743,6 +775,7 @@ private actor FilesRaven: NativeAccountRavenServing {
 
     func failStart(_ error: Error) { startFailure = error }
     func breakDownloads() { downloadsBroken = true }
+    func holdDownloads(_ held: Bool) { downloadsHeld = held }
     func closeUploads() { uploadsClosed = true }
     func replaceConversation() { generation = "other"; rows = [] }
     func emit(_ run: UUID, _ sequence: Int, _ kind: NativeAccountRavenEvent.Kind) { streams[run]?.yield(.init(runID: run, seq: sequence, kind: kind)) }
@@ -801,6 +834,8 @@ private actor FilesRaven: NativeAccountRavenServing {
     }
     func removeUpload(_ id: String, generation: String) async throws {}
     func download(_ attachment: NativeAccountRavenAttachment) async throws -> Data {
+        downloads.append(attachment.id)
+        while downloadsHeld { try await Task.sleep(for: .milliseconds(5)) }
         if downloadsBroken { throw NativeAccountRavenError.invalidResponse }
         return Data("<b>hi</b>".utf8)
     }

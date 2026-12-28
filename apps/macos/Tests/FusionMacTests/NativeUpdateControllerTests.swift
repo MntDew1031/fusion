@@ -203,6 +203,68 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(updates.status, "The download stopped before it finished. Try again.")
     }
 
+    func testFeedFailureReportsHTTPStatusWithoutDisplayingTheResponse() async throws {
+        let suiteName = "FusionUpdateTest-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let server = try await AdmissionLoopbackServer(body: "fixture response body", statusLine: "503 Service Unavailable")
+        let updates = checkController(server: server, defaults: defaults)
+        await updates.checkNow()
+        XCTAssertEqual(updates.status, "The update server answered 503. Try again.")
+        XCTAssertEqual(server.requestCount, 1)
+        XCTAssertNil(updates.readyPresentation)
+    }
+
+    func testFeedTimeoutReportsTheCheckStage() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TimedOutUpdateFeed.self]
+        let suiteName = "FusionUpdateTest-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory
+        let updates = NativeUpdateController(feed: NativeUpdateFeed(configuration: config),
+            feedURL: URL(string: "https://updates.example.test/manifest"), installedAppURL: root,
+            stagingParent: root, updaterScript: nil, defaults: defaults, terminate: {})
+        await updates.checkNow()
+        XCTAssertEqual(updates.status, "The update server took too long to answer. Try again.")
+        XCTAssertNil(updates.readyPresentation)
+    }
+
+    func testUpdateReportsLocalStagingFailureAndThenSucceedsOnRetry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = dir.appendingPathComponent("Fusion.app")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let staging = dir.appendingPathComponent("staging")
+        let script = dir.appendingPathComponent("verify.sh")
+        try #"[[ "$1" == --verify && "$(/bin/cat "$2/update.dmg")" == dmg ]]"#
+            .write(to: script, atomically: true, encoding: .utf8)
+        let download = try await AdmissionLoopbackServer(body: "dmg")
+        let manifest = try await AdmissionLoopbackServer(body:
+            """
+            {"version":"1.2.3","build":999999,"dmg_url":"http://127.0.0.1:\(download.port)/dmg",
+             "dmg_sha256":"\(String(repeating: "a", count: 64))","dmg_size":3,"minimum_macos":"14.0","release_notes":"Ready"}
+            """)
+        let name = "FusionUpdateTest-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let updates = NativeUpdateController(feed: NativeUpdateFeed(),
+            feedURL: URL(string: "http://127.0.0.1:\(manifest.port)/manifest"),
+            installedAppURL: app, stagingParent: staging, updaterScript: script, defaults: defaults, terminate: {})
+
+        await updates.checkNow()
+        XCTAssertEqual(updates.status, "Fusion couldn’t prepare its local update folder. Try again.")
+        XCTAssertNil(updates.readyPresentation)
+        XCTAssertEqual(download.requestCount, 0)
+
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        await updates.checkNow()
+        XCTAssertEqual(updates.readyPresentation?.build, 999999)
+        XCTAssertNil(updates.status)
+        XCTAssertEqual(manifest.requestCount, 2)
+        XCTAssertEqual(download.requestCount, 1)
+    }
+
     func testDownloadedUpdateStaysHiddenUntilVerificationSucceeds() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
@@ -231,6 +293,11 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(updates.updateProblem?.message, "Fusion couldn't verify the update.")
         XCTAssertEqual(updates.updateProblem?.downloadTitle, "Download the update")
 
+        try "exit 84".write(to: script, atomically: true, encoding: .utf8)
+        await updates.checkNow()
+        XCTAssertEqual(updates.updateProblem?.message, "Fusion couldn’t verify the update’s signature or notarization.")
+        XCTAssertNil(updates.readyPresentation)
+
         try """
         [[ "$1" == --verify && "$(/bin/cat "$2/update.dmg")" == dmg ]] || exit 1
         : > "${0%/*}/verification-started"
@@ -255,7 +322,7 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertNil(updates.readyPresentation)
         try Data().write(to: finishVerification)
         await checking.value
-        XCTAssertEqual(download.requestCount, 2)
+        XCTAssertEqual(download.requestCount, 3)
         XCTAssertNil(updates.checkProgress)
         XCTAssertEqual(updates.readyPresentation?.title, "Fusion 1.2.3 is ready")
         let recorded = try XCTUnwrap(updates.lastCheck)
@@ -483,4 +550,12 @@ final class NativeUpdateControllerTests: XCTestCase {
         XCTAssertEqual(updates.readyVersion, "1.2.3")
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
+}
+
+
+private final class TimedOutUpdateFeed: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "updates.example.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)) }
+    override func stopLoading() {}
 }

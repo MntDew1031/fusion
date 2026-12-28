@@ -8,7 +8,7 @@ final class WorkspaceDailyBriefSidebarTests: XCTestCase {
         XCTAssertTrue(sidebar.contains(".accessibilityIdentifier(\"sidebar.rail.dailyBrief\")"))
         XCTAssertFalse(root.contains(".accessibilityIdentifier(\"homeBrief.open\")"))
         XCTAssertFalse(sidebar.contains("railButton(\"Home\", symbol: \"house\", selected: workspace.destination == .code)"))
-        XCTAssertTrue(root.contains("openDailyBrief: homeBriefEnabled ? openHomeBrief : nil"))
+        XCTAssertTrue(root.contains("openDailyBrief: canOpenHomeBrief ? openHomeBrief : nil"))
     }
 
     func testOverlayDestinationsSuppressTheRetainedChatSelection() throws {

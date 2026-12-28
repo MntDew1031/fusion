@@ -12,16 +12,11 @@ struct NativeLinkedAgentsSettingsView: View {
     @FocusState private var isForgetFocused: Bool
 
     var body: some View {
-        NativeSettingSection("Linked agents", .linkedAgents) {
-            if !accountRavenAvailable {
-                Toggle(
-                    "Show Raven in sidebar",
-                    isOn: Binding(get: { controller.showRaven }, set: { controller.showRaven = $0 })
-                )
-                .disabled(!canLinkRaven && !controller.isLinked)
-                .accessibilityIdentifier("settings.linkedAgents.showRaven")
-            }
+        if controller.ravenVisibilityEnabled { linkedAgentsSection }
+    }
 
+    private var linkedAgentsSection: some View {
+        NativeSettingSection("Linked agents", .linkedAgents) {
             if controller.isAuthorizing {
                 ProgressView("Requesting consent…")
                     .controlSize(.small)
@@ -126,6 +121,7 @@ struct NativeLinkedAgentsSettingsView: View {
             }
         }
         .sheet(isPresented: $showsPairing, onDismiss: {
+            guard controller.ravenVisibilityEnabled else { return }
             if case .linked = controller.pairingState { return }
             controller.cancelPairing()
         }) {

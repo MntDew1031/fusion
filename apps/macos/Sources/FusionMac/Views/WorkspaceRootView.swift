@@ -53,6 +53,7 @@ struct WorkspaceRootView: View {
 #endif
     @State private var homeBrief: NativeHomeBrief?
     @State private var homeBriefPresented = false
+    @State private var showsHiddenRavenLink = false
     @State private var homeRavenScrollAnchor = NativeHomeRavenScrollAnchor()
 
     init(workspace: WorkspaceStore? = nil, memoryVaults: NativeMemoryGalaxyBookmarks? = nil) {
@@ -114,8 +115,9 @@ struct WorkspaceRootView: View {
             ?? reviewAccess.pendingExternalActionReview?.id
         return NavigationSplitView(columnVisibility: $sidebarVisibility) {
             SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) },
-                        showsDailyBrief: showsHomeBrief, openDailyBrief: homeBriefEnabled ? openHomeBrief : nil,
-                        closeDailyBrief: leaveHomeBrief)
+                        ravenDestination: ravenDestination, showsDailyBrief: showsHomeBrief,
+                        openDailyBrief: canOpenHomeBrief ? openHomeBrief : nil,
+                        closeDailyBrief: closeRavenOverlay)
                 .opacity(sidebarContentVisible ? 1 : 0)
                 .allowsHitTesting(sidebarContentVisible)
                 .accessibilityHidden(!sidebarContentVisible)
@@ -565,10 +567,17 @@ struct WorkspaceRootView: View {
         ravenConnection?.ravenIdentity.showsCachedIdentity(for: ravenConnection?.connected?.credentialKey) == true
     }
 
+    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled != false }
+
+    private var ravenDestination: NativeRavenSidebarDestination? {
+        NativeRavenSidebarDestination.visible(paired: ravenController, account: accountRavenController,
+                                              connection: ravenConnection)
+    }
+
+    private var canOpenHomeBrief: Bool { homeBriefEnabled && ravenDestination != nil }
+
     private var showsAccountRaven: Bool {
-        guard workspace.isRavenSelected, !workspace.isPairedRavenSelected, let accountRavenController else { return false }
-        return accountRavenController.offersAccountChat(pairedRavenIsLinked: ravenController?.isLinked == true,
-                                                        hasCachedIdentity: hasCachedRaven)
+        workspace.isRavenSelected && !workspace.isPairedRavenSelected && ravenDestination == .account
     }
 
     private var showsSharedRaven: Bool {
@@ -580,6 +589,17 @@ struct WorkspaceRootView: View {
 
     private func observeDailyBrief<Content: View>(in content: Content) -> some View {
         content
+            .onOpenURL(perform: openRavenLink)
+            .onChange(of: ravenVisibilityEnabled, initial: true) { _, enabled in
+                if enabled {
+                    showsHiddenRavenLink = false
+                    rebindHomeBrief()
+                } else {
+                    let wasViewingRaven = workspace.isRavenSelected || homeBriefPresented
+                    leaveHomeBrief()
+                    if wasViewingRaven { workspace.createChat() }
+                }
+            }
             .onChange(of: homeBriefEnabled) { _, enabled in
                 if !enabled { resetHomeBrief() }
             }
@@ -604,7 +624,7 @@ struct WorkspaceRootView: View {
                 rebindHomeBrief()
             }
             .onChange(of: accountRavenController?.agents) { _, _ in
-                if homeBriefEnabled, homeBrief?.usesHostedAuthority == true { homeBrief?.updateManagedNodes(homeBriefNodes) }
+                if canOpenHomeBrief, homeBrief?.usesHostedAuthority == true { homeBrief?.updateManagedNodes(homeBriefNodes) }
             }
             .onChange(of: homeBriefWithoutClientScenario) { _, _ in rebindHomeBrief() }
             .onChange(of: workspace.isRavenSelected) { _, _ in leaveHomeBrief() }
@@ -619,19 +639,35 @@ struct WorkspaceRootView: View {
 
     private var workspaceDetail: some View {
         destinationContent
-            .opacity(showsHomeBrief ? 0 : 1)
-            .allowsHitTesting(!showsHomeBrief)
-            .accessibilityHidden(showsHomeBrief)
-            .disabled(showsHomeBrief)
+            .opacity(showsHomeBrief || showsHiddenRavenLink ? 0 : 1)
+            .allowsHitTesting(!showsHomeBrief && !showsHiddenRavenLink)
+            .accessibilityHidden(showsHomeBrief || showsHiddenRavenLink)
+            .disabled(showsHomeBrief || showsHiddenRavenLink)
             .overlay {
-                if showsHomeBrief, let homeBrief {
+                if showsHiddenRavenLink && !ravenVisibilityEnabled {
+                    VStack(spacing: Spectrum.Space.md) {
+                        Text("Raven is hidden")
+                            .font(.title2.weight(.semibold))
+                        Button("Open Settings") {
+                            settingsRouter?.requestSettingsTab(.general)
+                            openWindow(id: FusionSettingsView.windowID)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Back", action: closeRavenOverlay)
+                            .buttonStyle(.borderless)
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Spectrum.canvas)
+                    .accessibilityIdentifier("workspace.raven.hidden")
+                } else if showsHomeBrief, let homeBrief {
                     NativeHomeBriefView(model: homeBrief, backTitle: workspace.isRavenSelected ? "Back to Raven" : "Back",
                                         onSignIn: openAccountForHomeBrief, onBack: leaveHomeBrief)
                 }
             }
     }
 
-    private var showsHomeBrief: Bool { homeBriefEnabled && homeBriefPresented && homeBrief != nil }
+    private var showsHomeBrief: Bool { canOpenHomeBrief && homeBriefPresented && homeBrief != nil }
 
     private var homeBriefNodes: [HomeBriefManagedNode] {
         guard homeBriefEnabled, let controller = accountRavenController,
@@ -658,7 +694,7 @@ struct WorkspaceRootView: View {
     }
 
     private func openHomeBrief() {
-        guard homeBriefEnabled, !homeBriefPresented else { return }
+        guard canOpenHomeBrief, !homeBriefPresented else { return }
         homeRavenScrollAnchor.capture()
 #if DEBUG && !FUSION_RELEASE_BUILD
         if homeBrief == nil, homeBriefPreviewEnabled, let credential = ravenConnection?.connected?.credentialKey {
@@ -666,7 +702,12 @@ struct WorkspaceRootView: View {
                                       ownerID: credential.account.ownerId)
         }
 #endif
-        if homeBrief?.usesHostedAuthority != false { checkHomeBriefDiscovery() }
+        if homeBrief?.usesHostedAuthority != false {
+            checkHomeBriefDiscovery()
+            // A grant can renew while Show Raven is off. Reopen against the
+            // current authority without replacing any same-owner saved display.
+            rebindHomeBrief()
+        }
         if homeBrief == nil {
             let client = ravenConnection?.hostedSession?.homeBriefClient()
             homeBrief = NativeHomeBrief(client: client, managedNodes: homeBriefNodes,
@@ -676,15 +717,21 @@ struct WorkspaceRootView: View {
     }
 
     private func checkHomeBriefDiscovery() {
+        guard canOpenHomeBrief else { return }
         if let hosted = ravenConnection?.hostedSession, hosted.handshake == nil {
             hosted.checkConnection(checkEvents: false)
         }
     }
 
     private func rebindHomeBrief() {
-        guard homeBriefEnabled, let homeBrief, homeBrief.usesHostedAuthority else { return }
+        guard canOpenHomeBrief, let homeBrief, homeBrief.usesHostedAuthority else { return }
         let client = ravenConnection?.hostedSession?.homeBriefClient()
         homeBrief.rebind(client: client, managedNodes: homeBriefNodes, withoutClient: homeBriefWithoutClientScenario)
+    }
+
+    private func closeRavenOverlay() {
+        showsHiddenRavenLink = false
+        leaveHomeBrief()
     }
 
     private func leaveHomeBrief() {
@@ -692,6 +739,22 @@ struct WorkspaceRootView: View {
         homeBriefPresented = false
         homeBrief?.leaveReader()
         homeRavenScrollAnchor.restore()
+    }
+
+    private func openRavenLink(_ url: URL) {
+        guard let link = NativeRavenDestinationLink(url: url) else { return }
+        guard ravenVisibilityEnabled else {
+            showsHiddenRavenLink = true
+            return
+        }
+        guard let ravenDestination else { return }
+        switch link {
+        case .raven:
+            leaveHomeBrief()
+            workspace.selectRaven(paired: ravenDestination == .paired)
+        case .home:
+            openHomeBrief()
+        }
     }
 
     private func openAccountForHomeBrief() {
@@ -952,7 +1015,8 @@ struct WorkspaceRootView: View {
                     ProgressView("Checking Cloud account…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else if workspace.isRavenSelected, let ravenController {
+            } else if ravenVisibilityEnabled, workspace.isRavenSelected, let ravenController,
+                      (ravenDestination == .paired || (workspace.isPairedRavenSelected && ravenController.isLinked)) {
                 NativeRavenChatView(controller: ravenController, onOpenSettings: {
                     openWindow(id: FusionSettingsView.windowID)
                 })

@@ -67,10 +67,12 @@ final class NativeDailyBriefLoopbackPicturesTests: XCTestCase {
         await ready.refresh()
         ready.openCustomize()
         ready.startLocation()
-        XCTAssertTrue(ready.isEditingLocation)
-        XCTAssertTrue(ready.latitude.isEmpty && ready.longitude.isEmpty)
-        XCTAssertNil(ready.weatherProvider)
-        XCTAssertFalse(ready.canReviewPoint)
+        XCTAssertEqual(ready.confirmation, .enable(.weather))
+        XCTAssertTrue(ready.weatherZIP.isEmpty)
+        for _ in 0..<300 where ready.weatherZIPListState == .loading {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(ready.weatherZIPListState, .ready)
         for dark in [false, true] {
             try await capture(ready, dark: dark, at: output.appendingPathComponent(
                 "weather-setup" + (dark ? "-dark.png" : "-light.png")))

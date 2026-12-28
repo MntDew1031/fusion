@@ -603,26 +603,50 @@ final class NativeRavenControllerTests: XCTestCase {
         let (controller, relay, ravenMaterial, _) = try await makeLinkedController(storage: storage, defaults: defaults, fastBackoff: true)
         try await waitUntil("initial ready") { controller.isConnected }
 
-        // Toggle showRaven off -> persisted across restart.
-        controller.showRaven = false
+        controller.draft = "Keep a linked Raven draft."
+        controller.ravenVisibilityEnabled = false
         XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: true))
         let reloaded = NativeRavenController(storage: storage, defaults: defaults)
         XCTAssertTrue(reloaded.isLinked)
-        XCTAssertFalse(reloaded.showRaven)
+        XCTAssertFalse(reloaded.ravenVisibilityEnabled)
 
-        // Drop stream -> offline; reconnect -> re-attaches as phone.
+        let hiddenReceiveCount = relay.receiveCallCount
         relay.finishStream(throwing: NativeDeviceLinkRelayError.streamInterrupted)
-        try await waitUntil("disconnected") { !controller.isConnected && controller.presenceStatus == .offline }
+        try await waitUntil("hidden paired transport stops") { !controller.isConnected }
+        let hiddenSentCount = relay.sentFrames.count
+        controller.refreshProjects()
+        controller.refreshModels()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(relay.receiveCallCount, hiddenReceiveCount)
+        XCTAssertEqual(relay.sentFrames.count, hiddenSentCount)
+        XCTAssertTrue(controller.isLinked)
+        XCTAssertTrue(relay.revoked.isEmpty)
+
         relay.listedLinks = []
         relay.emit(.ready)
-        try await waitUntil("reconnected and reattached") {
+        controller.ravenVisibilityEnabled = true
+        try await waitUntil("showing Raven reopens and attaches") {
             controller.isConnected && relay.attached.contains { $0.linkID == ravenMaterial.linkId && $0.role == "phone" }
         }
+        XCTAssertEqual(controller.draft, "Keep a linked Raven draft.")
 
+        controller.ravenVisibilityEnabled = false
         controller.unlink()
         XCTAssertFalse(controller.isLinked)
-        XCTAssertFalse(controller.showRaven)
-        try await waitUntil("revoked") { relay.revoked.contains(ravenMaterial.linkId) }
+        XCTAssertFalse(controller.ravenVisibilityEnabled)
+        XCTAssertEqual(defaults.object(forKey: NativeRavenController.showRavenDefaultsKey) as? Bool, false)
+        try await waitUntil("explicit unlink still revokes") { relay.revoked.contains(ravenMaterial.linkId) }
+    }
+
+    func testStoredShowRavenOverrideDoesNotShowAnUnlinkedRow() {
+        let defaults = makeDefaults()
+        let controller = NativeRavenController(storage: InMemoryStorage(), defaults: defaults)
+        XCTAssertTrue(controller.ravenVisibilityEnabled)
+        XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: true))
+        defaults.set(true, forKey: NativeRavenController.showRavenDefaultsKey)
+        let reloaded = NativeRavenController(storage: InMemoryStorage(), defaults: defaults)
+        XCTAssertTrue(reloaded.ravenVisibilityEnabled)
+        XCTAssertFalse(reloaded.shouldShowInSidebar(advertisesRavenCapability: true))
     }
 
     // MARK: - 6. Stream multiplexer & relay controller actions

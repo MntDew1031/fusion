@@ -7,6 +7,7 @@ enum NativeUpdateFeedError: Error, Equatable {
     case invalidManifest
     case invalidURL
     case invalidResponse
+    case httpStatus(Int)
     case responseTooLarge
     case destinationUnavailable
     case downloadInterrupted
@@ -350,6 +351,10 @@ final class NativeUpdateFeed: @unchecked Sendable {
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         // Leave failed partial downloads in the owned work directory for the controller to Trash.
         defer { try? file.close() }
+        func write(_ data: Data) throws {
+            do { try file.write(contentsOf: data) }
+            catch { throw NativeUpdateFeedError.destinationUnavailable }
+        }
         var request = URLRequest(url: manifest.dmgURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 900)
         request.httpMethod = "GET"
         let (bytes, http, _) = try await response(to: request, using: downloadSession, github: github)
@@ -365,7 +370,7 @@ final class NativeUpdateFeed: @unchecked Sendable {
             chunk.append(byte)
             if chunk.count == 65_536 {
                 try Task.checkCancellation()
-                try file.write(contentsOf: chunk)
+                try write(chunk)
                 chunk.removeAll(keepingCapacity: true)
                 if count >= nextProgress {
                     await progress?(count)
@@ -375,8 +380,9 @@ final class NativeUpdateFeed: @unchecked Sendable {
         }
         try Task.checkCancellation()
         guard count >= http.expectedContentLength else { throw NativeUpdateFeedError.downloadInterrupted }
-        if !chunk.isEmpty { try file.write(contentsOf: chunk) }
-        try file.close()
+        if !chunk.isEmpty { try write(chunk) }
+        do { try file.close() }
+        catch { throw NativeUpdateFeedError.destinationUnavailable }
         await progress?(count)
     }
 
@@ -439,6 +445,7 @@ final class NativeUpdateFeed: @unchecked Sendable {
     }
 
     private static func validateResponse(_ response: HTTPURLResponse, maximum: Int64) throws {
+        if (400...599).contains(response.statusCode) { throw NativeUpdateFeedError.httpStatus(response.statusCode) }
         guard (200...299).contains(response.statusCode) else { throw NativeUpdateFeedError.invalidResponse }
         guard response.expectedContentLength <= maximum else { throw NativeUpdateFeedError.responseTooLarge }
     }

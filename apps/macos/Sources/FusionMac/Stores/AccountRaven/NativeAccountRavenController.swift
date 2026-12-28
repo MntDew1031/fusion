@@ -125,6 +125,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
+    private(set) var ravenVisibilityEnabled = true
     private(set) var availability: Availability = .hidden
     private(set) var agents: [NativeAccountRavenAgent] = []
     private(set) var selectedAgentID: String?
@@ -209,13 +210,14 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     deinit { if let quitObserver { NotificationCenter.default.removeObserver(quitObserver) } }
 
-    var shouldShowInSidebar: Bool { availability != .hidden }
-    var prefersAccountChat: Bool {
-        shouldShowInSidebar && (availability != .noAgent || (!usesLegacyThread && history != nil))
+    var shouldShowInSidebar: Bool {
+        ravenVisibilityEnabled && (!agents.isEmpty || (history?.headSequence ?? 0) > 0 || history?.activeRunID != nil)
     }
     func offersAccountChat(pairedRavenIsLinked: Bool, hasCachedIdentity: Bool) -> Bool {
-        if shouldShowInSidebar { return prefersAccountChat || !pairedRavenIsLinked }
-        return hasCachedIdentity
+        guard ravenVisibilityEnabled else { return false }
+        if shouldShowInSidebar { return true }
+        guard !pairedRavenIsLinked, hasCachedIdentity else { return false }
+        return [.hidden, .checking, .unreachable].contains(availability)
     }
     func presentationMatches(_ current: NativeCredentialKey?) -> Bool { scope == current }
     var agentChoices: [NativeRavenAgentChoice] { agents.map { .init(id: $0.id, name: $0.name) } }
@@ -379,7 +381,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         return privacyReview?.sessionScope == scope
     }
     var canSend: Bool {
-        client != nil && isPeerOnline && !isRunActive && !isClearingThread &&
+        ravenVisibilityEnabled && client != nil && isPeerOnline && !isRunActive && !isClearingThread &&
             !needsLatestPage && unreadRunEnd == nil && !isThreadFull && !routeRequiresSelection &&
             hasCurrentPrivacyReview && selectedRoute != nil
     }
@@ -413,10 +415,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         let supportsPrivacy = client?.supportsPrivacy == true
         guard self.scope != scope || self.grantID != grantID || bindingHasClient != (client != nil) ||
                 bindingSupportsPrivacy != supportsPrivacy else { return }
-        let wasVisible = shouldShowInSidebar
+        let wasAvailable = availability != .hidden
         let preserve = self.scope == scope && scope != nil && bindingHasClient && client != nil
         generation = UUID()
-        directoryTask?.cancel()
+        pauseDirectoryReads()
         streamTask?.cancel()
         deadlineTask?.cancel()
         cancelThreadRequest()
@@ -443,22 +445,12 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             selectedAgentID = nil
         }
         guard let client, scope != nil else {
-            availability = scope == nil && wasVisible ? .signedOut : .hidden
+            availability = scope == nil && wasAvailable ? .signedOut : .hidden
             return
         }
 
         if !preserve { availability = .checking }
-        refreshThread()
-        let generation = generation
-        let sleep = sleep
-        directoryTask = Task { [weak self] in
-            while self?.isCurrent(generation) == true {
-                await self?.refreshDirectory(client, generation: generation)
-                self?.recoverThread()
-                guard self?.isCurrent(generation) == true else { return }
-                do { try await sleep(.seconds(12)) } catch { return }
-            }
-        }
+        startBackgroundReads()
         if let run = activeRun {
             let id = run.start.runID
             activeRun?.pendingDecisions.removeAll()
@@ -467,11 +459,51 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
+    func setRavenVisibilityEnabled(_ enabled: Bool) {
+        guard enabled != ravenVisibilityEnabled else { return }
+        ravenVisibilityEnabled = enabled
+        if enabled {
+            startBackgroundReads()
+        } else {
+            pauseDirectoryReads()
+            pausePreviewReads()
+            if !isClearingThread, activeRun?.stopAcknowledged != true, stoppingSharedRunID == nil {
+                cancelThreadRequest()
+            }
+        }
+    }
+
+    private func startBackgroundReads() {
+        guard ravenVisibilityEnabled, let client, directoryTask == nil else { return }
+        refreshThread()
+        let generation = generation
+        let sleep = sleep
+        directoryTask = Task { [weak self] in
+            while self?.canReadDirectory(generation) == true {
+                await self?.refreshDirectory(client, generation: generation)
+                self?.recoverThread()
+                guard self?.canReadDirectory(generation) == true else { return }
+                do { try await sleep(.seconds(12)) } catch { return }
+            }
+        }
+    }
+
+    private func pauseDirectoryReads() {
+        directoryRequest = UUID()
+        directoryTask?.cancel()
+        directoryTask = nil
+    }
+
+    private func canReadDirectory(_ generation: UUID) -> Bool {
+        ravenVisibilityEnabled && isCurrent(generation)
+    }
+
     private func isCurrent(_ generation: UUID) -> Bool {
         self.generation == generation && client != nil && !Task.isCancelled
     }
 
     private func refreshDirectory(_ client: any NativeAccountRavenServing, generation: UUID) async {
+        guard canReadDirectory(generation) else { return }
         let request = UUID()
         directoryRequest = request
         do {
@@ -479,7 +511,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
             let discovered: [NativeAccountRavenAgent]
             if let review { discovered = review.catalog }
             else { discovered = try await client.agents() }
-            guard isCurrent(generation), directoryRequest == request else { return }
+            guard canReadDirectory(generation), directoryRequest == request else { return }
             let previousReview = privacyReview
             privacyReview = review
             agents = discovered
@@ -507,7 +539,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
                 handleRunError(availability == .offline ? "agent_offline" : "agent_unavailable")
             }
         } catch {
-            guard isCurrent(generation), directoryRequest == request else { return }
+            guard canReadDirectory(generation), directoryRequest == request else { return }
             privacyReview = nil
             privacyChoices = .init()
             if let status = authorizationFailure(error) {
@@ -530,7 +562,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     private func revokePresentation(_ status: Availability) {
         generation = UUID()
-        directoryTask?.cancel()
+        pauseDirectoryReads()
         streamTask?.cancel()
         deadlineTask?.cancel()
         cancelThreadRequest()
@@ -654,12 +686,12 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     /// Loads a saved picture's preview, one at a time.
     func loadPreview(_ attachment: NativeAccountRavenAttachment) {
-        guard attachment.isPicture, !attachment.isUnavailable, previews[attachment.id] == nil,
+        guard ravenVisibilityEnabled, attachment.isPicture, !attachment.isUnavailable, previews[attachment.id] == nil,
               !failedPreviews.contains(attachment.id), !previewQueue.contains(attachment) else { return }
         previewQueue.append(attachment)
         guard previewTask == nil else { return }
         previewTask = Task { [weak self] in
-            while !Task.isCancelled, let next = self?.previewQueue.first {
+            while !Task.isCancelled, self?.ravenVisibilityEnabled == true, let next = self?.previewQueue.first {
                 let image: CGImage?
                 if let client = self?.client, let data = try? await client.download(next) {
                     image = await Task.detached { NativeRavenAttachmentPreparation.image(from: data, longest: 480) }.value
@@ -674,7 +706,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
 
     /// Opens a saved file inside Fusion once its bytes match. Nothing is written to disk or handed to another app.
     func openFile(_ attachment: NativeAccountRavenAttachment) {
-        guard let client, !attachment.isUnavailable, openingFileID == nil else { return }
+        guard ravenVisibilityEnabled, let client, !attachment.isUnavailable, openingFileID == nil else { return }
         let generation = generation
         openingFileID = attachment.id
         openTask = Task { [weak self] in
@@ -704,12 +736,16 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         endSavedFileWork()
     }
 
-    private func endSavedFileWork() {
+    private func pausePreviewReads() {
         previewTask?.cancel()
         previewTask = nil
+        previewQueue = []
+    }
+
+    private func endSavedFileWork() {
+        pausePreviewReads()
         openTask?.cancel()
         openTask = nil
-        previewQueue = []
         failedPreviews = []
         previews = [:]
         sentFiles = [:]
@@ -777,7 +813,9 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     func refreshThread() {
-        guard let client, !usesLegacyThread || (!isRunActive && (legacyRetryAt ?? .distantPast) <= now()) else { return }
+        let settlesRequestedStop = activeRun?.stopAcknowledged == true || stoppingSharedRunID != nil
+        guard ravenVisibilityEnabled || settlesRequestedStop,
+              let client, !usesLegacyThread || (!isRunActive && (legacyRetryAt ?? .distantPast) <= now()) else { return }
         guard threadTask == nil else {
             threadRefreshPending = true
             return
@@ -794,7 +832,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     func loadOlderMessages() {
-        guard threadTask == nil, hasOlderMessages, let client,
+        guard ravenVisibilityEnabled, threadTask == nil, hasOlderMessages, let client,
               let before = history?.rows.first?.sequence else { return }
         isLoadingOlder = true
         performThreadRequest { controller, request in
@@ -803,7 +841,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     func clearConversation(generation reviewedGeneration: String) {
-        guard canClearThread, let client else { return }
+        guard ravenVisibilityEnabled, canClearThread, let client else { return }
         guard history?.generation == reviewedGeneration else {
             historyError = "The conversation changed on another device. Review it before clearing."
             return
@@ -1328,7 +1366,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     }
 
     private func reloadDirectory() {
-        guard let client else { return }
+        guard ravenVisibilityEnabled, let client else { return }
         let generation = generation
         Task { [weak self] in await self?.refreshDirectory(client, generation: generation) }
     }

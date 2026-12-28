@@ -65,7 +65,9 @@ final class NativeAccountRavenIdentityStore {
     func matches(_ credential: NativeCredentialKey) -> Bool { scope == credential }
 
     func showsCachedIdentity(for credential: NativeCredentialKey?) -> Bool {
-        canPresent(for: credential) && identity != nil
+        // The server also returns an uncustomized identity for owners without a Raven.
+        guard canPresent(for: credential), let identity else { return false }
+        return identity.version != "default"
     }
 
     private func canPresent(for credential: NativeCredentialKey?) -> Bool {

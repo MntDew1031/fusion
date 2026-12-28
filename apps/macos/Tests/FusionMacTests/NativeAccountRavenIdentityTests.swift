@@ -186,6 +186,17 @@ final class NativeAccountRavenIdentityStoreTests: XCTestCase {
         }
     }
 
+    func testDefaultIdentityIsNotEvidenceOfAConfiguredRaven() async throws {
+        let scope = try RavenIdentityFixture.grant().session.credentialKey
+        let store = NativeAccountRavenIdentityStore()
+        let unconfigured = RavenIdentityFixture.profile(name: nil, version: "default")
+        let client = IdentityFixtureClient(unconfigured)
+        store.bind(scope: scope, grantID: UUID(), support: true, client: client)
+        try await RavenIdentityFixture.wait { store.isOnline }
+        XCTAssertEqual(store.identity?.version, "default")
+        XCTAssertFalse(store.showsCachedIdentity(for: scope))
+    }
+
     func testOfflineCacheIsCredentialScopedAndRemovedOnSignOut() async throws {
         let folder = try RavenIdentityFixture.directory()
         let cache = NativeAccountMetadataStore(rootURL: folder.root)
@@ -206,6 +217,9 @@ final class NativeAccountRavenIdentityStoreTests: XCTestCase {
         XCTAssertEqual(store.presentation(for: a).name, "Juniper")
         XCTAssertEqual(store.presentation(for: b).name, "Raven")
         XCTAssertEqual(store.presentation(for: otherServer).name, "Raven")
+        XCTAssertTrue(store.showsCachedIdentity(for: a))
+        XCTAssertFalse(store.showsCachedIdentity(for: b))
+        XCTAssertFalse(store.showsCachedIdentity(for: otherServer))
         store.bind(scope: a, grantID: generation, support: false, client: nil)
         XCTAssertEqual(store.presentation(for: a).name, "Raven")
         XCTAssertNil(store.presentation(for: a).picture)

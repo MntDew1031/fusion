@@ -117,31 +117,33 @@ struct NativeAccountSettingsView: View {
                 )
             }
 
-            if let accountRavenController, accountRavenController.shouldShowInSidebar,
-               accountRavenController.presentationMatches(connection.connected?.credentialKey) {
-                Section("Raven") {
-                    LabeledContent("Account Raven", value: accountRavenController.statusText)
-                        .accessibilityIdentifier("settings.accountRaven.status")
+            if ravenController?.ravenVisibilityEnabled != false {
+                if let accountRavenController, accountRavenController.shouldShowInSidebar,
+                   accountRavenController.presentationMatches(connection.connected?.credentialKey) {
+                    Section("Raven") {
+                        LabeledContent("Account Raven", value: accountRavenController.statusText)
+                            .accessibilityIdentifier("settings.accountRaven.status")
+                    }
                 }
-            }
-            if let credential = connection.connected?.credentialKey, connection.ravenIdentity.supportsEditing,
-               connection.ravenIdentity.matches(credential) {
-                Section("Raven’s name and picture") {
-                    NativeRavenIdentitySettings(store: connection.ravenIdentity, credential: credential)
-                        .id(credential)
+                if let credential = connection.connected?.credentialKey, connection.ravenIdentity.supportsEditing,
+                   connection.ravenIdentity.matches(credential) {
+                    Section("Raven’s name and picture") {
+                        NativeRavenIdentitySettings(store: connection.ravenIdentity, credential: credential)
+                            .id(credential)
+                    }
                 }
-            }
 
-            if let ravenController,
-               ravenController.isLinked || currentAccountRaven?.advertisesAccount == true ||
-                (accountRavenController?.shouldShowInSidebar != true && connection.hostedSession?.advertisesDeviceLinkRaven == true) {
-                NativeLinkedAgentsSettingsView(
-                    controller: ravenController,
-                    canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true,
-                    accountRavenAvailable: accountRavenController?.shouldShowInSidebar == true,
-                    showsAccountDiagnostics: currentAccountRaven?.advertisesAccount == true,
-                    lastRavenError: currentAccountRaven?.lastFailedRun
-                )
+                if let ravenController,
+                   ravenController.isLinked || currentAccountRaven?.advertisesAccount == true ||
+                    (accountRavenController?.shouldShowInSidebar != true && connection.hostedSession?.advertisesDeviceLinkRaven == true) {
+                    NativeLinkedAgentsSettingsView(
+                        controller: ravenController,
+                        canLinkRaven: connection.hostedSession?.advertisesDeviceLinkRaven == true,
+                        accountRavenAvailable: accountRavenController?.shouldShowInSidebar == true,
+                        showsAccountDiagnostics: currentAccountRaven?.advertisesAccount == true,
+                        lastRavenError: currentAccountRaven?.lastFailedRun
+                    )
+                }
             }
 
             if let hosted = connection.hostedSession, hosted.advertisesSharing, hosted.hasCurrentShareConsent {

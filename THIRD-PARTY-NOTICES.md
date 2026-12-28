@@ -4,6 +4,7 @@ Fusion includes third-party components. Their licenses and notices are reproduce
 
 ## Included components
 
+- **U.S. Census Bureau 2025 Gazetteer ZIP Code Tabulation Areas**, used for the approximate locations in Weather setup. Fusion rounds the Census interior points to two decimal places.
 - **SwiftTerm v1.20.0**, MIT.
 - **Node.js v24.22.3**, MIT with bundled third-party terms.
 - **Go 1.27.4** and **golang.org/x/sys v0.37.0**, BSD-3-Clause. The included Go license and patents also cover the Go-standard-library vendored **golang.org/x/net/dns/dnsmessage** (`v0.55.1-0.20260731170536-c1d18010be90`).

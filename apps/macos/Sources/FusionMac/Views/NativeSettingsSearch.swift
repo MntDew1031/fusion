@@ -11,7 +11,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
     case shellSetup
     case sshHosts
     case cloudServer, syncChats, linkedPhones, linkedAgents, sharing, citationReceipts, savedAccounts
-    case appearance, accentColor, monospacedComposer, reasoning, homeBrief, keyboardShortcuts, appIcon, searchEngine, websiteData
+    case appearance, accentColor, monospacedComposer, reasoning, showRaven, homeBrief, keyboardShortcuts, appIcon, searchEngine, websiteData
     case updateProfile, automaticUpdates, checkForUpdates
     case notificationPermission, completedReplies, pendingApprovals
     case cliDiagnostics, workspaceRejections, invalidToolCalls
@@ -29,7 +29,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .shellSetup: .terminal
         case .sshHosts: .connectedServers
         case .cloudServer, .syncChats, .linkedPhones, .linkedAgents, .sharing, .citationReceipts, .savedAccounts: .account
-        case .appearance, .accentColor, .monospacedComposer, .reasoning, .homeBrief, .keyboardShortcuts, .appIcon,
+        case .appearance, .accentColor, .monospacedComposer, .reasoning, .showRaven, .homeBrief, .keyboardShortcuts, .appIcon,
              .searchEngine, .websiteData, .updateProfile, .automaticUpdates, .checkForUpdates: .general
         case .notificationPermission, .completedReplies, .pendingApprovals: .notifications
         case .cliDiagnostics, .workspaceRejections, .invalidToolCalls: .diagnostics
@@ -69,6 +69,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .accentColor: "Accent color"
         case .monospacedComposer: "Use monospaced composer text"
         case .reasoning: "Expand reasoning by default"
+        case .showRaven: "Show Raven"
         case .homeBrief: "Daily Brief"
         case .keyboardShortcuts: "Keyboard shortcuts"
         case .appIcon: "App icon"
@@ -117,7 +118,8 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .accentColor: "colour theme highlight tint button blue violet purple magenta pink orange green teal graphite gray"
         case .monospacedComposer: "font typing code message box text"
         case .reasoning: "thinking show steps chat"
-        case .homeBrief: "daily morning brief good news weather Raven cards updates"
+        case .showRaven: "hide Raven sidebar visibility"
+        case .homeBrief: "home daily morning brief good news weather Raven cards forecast"
         case .keyboardShortcuts: "keys hotkey commands"
         case .appIcon: "Dock logo picture galaxy drops"
         case .searchEngine: "browser Google DuckDuckGo web"
@@ -133,6 +135,8 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .invalidToolCalls: "error problem troubleshoot log"
         }
     }
+
+    var requiresVisibleRaven: Bool { self == .homeBrief || self == .linkedAgents }
 
     /// Why the setting can be missing from its page.
     var requirement: String? {
@@ -164,12 +168,15 @@ enum NativeSettingsSearch {
         return telling.isEmpty ? words : telling
     }
 
-    static func matches(_ query: String, tabs: [NativeSettingsTab], sectionWords: (NativeSettingsTab) -> String) -> [Match] {
+    static func matches(_ query: String, tabs: [NativeSettingsTab], includeRavenSettings: Bool = true,
+                        sectionWords: (NativeSettingsTab) -> String) -> [Match] {
         let words = words(in: query)
         guard !words.isEmpty else { return tabs.map { Match(tab: $0, settings: []) } }
         func has(_ text: String) -> Bool { words.allSatisfy { text.localizedStandardContains($0) } }
         return tabs.compactMap { tab in
-            let settings = NativeSetting.allCases.filter { $0.tab == tab }
+            let settings = NativeSetting.allCases.filter { setting in
+                setting.tab == tab && (includeRavenSettings || !setting.requiresVisibleRaven)
+            }
             // A match in the visible label comes before one that needed the other words.
             let named = settings.filter { has($0.title) }
             let found = named + settings.filter { !named.contains($0) && has("\($0.title) \($0.keywords)") }

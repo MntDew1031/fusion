@@ -208,7 +208,16 @@ updater_verify_cleanup() {
     printf 'Update volume could not detach; staging retained for inspection.\n' >&2
     exit 75
   fi
-  [[ "$status" -eq 0 ]] || updater_trash_work
+  [[ "$status" -ne 0 ]] || return 0
+  updater_trash_work || printf 'Could not discard update staging.\n' >&2
+  # Keep this closed protocol in sync with NativeUpdateController.VerificationFailure.
+  case "${updater_failure_reason:-unknown}" in
+    staged) exit 81 ;;
+    download) exit 82 ;;
+    diskImage) exit 83 ;;
+    signature) exit 84 ;;
+    *) exit 1 ;;
+  esac
 }
 
 updater_verify() {
@@ -216,14 +225,19 @@ updater_verify() {
   updater_work="$work"
   updater_mount=""
   trap 'updater_verify_cleanup "$?"' EXIT
+  updater_failure_reason=staged
   updater_target "$version" "$build"
   updater_install_location
+  updater_failure_reason=download
   updater_verify_download "$work" "$size" "$sha"
+  updater_failure_reason=staged
   assert_new_path "$work/mount"
   /bin/mkdir -m 700 "$work/mount"
   updater_mount="$work/mount"
+  updater_failure_reason=diskImage
   /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$updater_mount" "$work/update.dmg" >/dev/null ||
     packaging_fail "could not mount update read-only"
+  updater_failure_reason=staged
   apps="$(/usr/bin/find "$updater_mount" -name '*.app' -prune -print)" || packaging_fail "cannot inspect update volume"
   [[ "$apps" == "$updater_mount/Fusion.app" && ! -L "$apps" ]] || packaging_fail "update volume must contain exactly one Fusion.app"
   updater_verify_candidate "$apps"

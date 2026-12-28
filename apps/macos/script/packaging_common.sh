@@ -22,7 +22,7 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "525" ]] || packaging_fail "unexpected candidate build"
+  [[ "$FUSION_EXPECTED_BUILD" == "526" ]] || packaging_fail "unexpected candidate build"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&
      "$FUSION_GITHUB_OWNER" != *--* ]] || packaging_fail "invalid GitHub owner"
   [[ "$FUSION_UPDATE_FEED_URL" == "https://github.com/$FUSION_GITHUB_OWNER/fusion/releases/latest/download/fusion-macos-update.json" ]] || \
@@ -414,6 +414,8 @@ assemble_bundle_payload() {
     "$bundle/Contents/Resources/fusion-native-runtime.cjs" 644
   install_new_regular_file "$icon_source" "$bundle/Contents/Resources/Fusion.icns" 644
   install_app_icon_assets "$bundle/Contents/Resources"
+  install_new_regular_file "$packaging_app_root/Sources/FusionMac/Resources/morning-brief-places.json" \
+    "$bundle/Contents/Resources/morning-brief-places.json" 644
   verify_app_icon_assets "$bundle/Contents/Resources"
   install_new_regular_file "$terminal_source" \
     "$bundle/Contents/Helpers/FusionTerminalBootstrap" 755

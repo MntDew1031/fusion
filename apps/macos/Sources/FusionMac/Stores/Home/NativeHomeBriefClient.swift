@@ -29,7 +29,7 @@ struct HomeBriefRemotePoint: Encodable, Sendable {
     let provider: HomeBriefWeatherProvider
 
     fileprivate var isValid: Bool {
-        (-9000...9000).contains(latitudeE2) && (-18000...18000).contains(longitudeE2)
+        provider == .nws && (-9000...9000).contains(latitudeE2) && (-18000...18000).contains(longitudeE2)
     }
 }
 
@@ -384,6 +384,8 @@ final class NativeHomeBriefClient: Sendable {
         }
     }
 
+    func checkReadAuthority() throws { try authorized {} }
+
     func read() async throws -> HomeBriefSnapshot { try await send(body: nil) }
 
     func write(_ mutation: HomeBriefMutation) async throws -> HomeBriefSnapshot {
@@ -416,11 +418,17 @@ final class NativeHomeBriefClient: Sendable {
         do {
             let response = try await transport.send(request, maximumResponseBytes: 32_768)
             return try authorized { try decode(response, isReschedule: isReschedule) }
-        } catch let rejection as NativeHTTPResponseFailure where rejection.status == 404 {
-            // An older server can return an HTML 404 larger than the bounded Brief response.
-            // The status identifies the missing feature even when the body is rejected.
+        } catch let rejection as NativeHTTPResponseFailure {
             try authorized {}
-            throw HomeBriefClientError.unavailable
+            // A bounded or redirected response still carries its HTTP status.
+            switch rejection.status {
+            case 404: throw HomeBriefClientError.unavailable
+            case 401, 403:
+                onAuthorizationDenied()
+                throw HomeBriefClientError.unauthorized
+            case 300...599: throw HomeBriefClientError.rejected(status: rejection.status)
+            default: throw HomeBriefClientError.invalidResponse
+            }
         }
     }
 

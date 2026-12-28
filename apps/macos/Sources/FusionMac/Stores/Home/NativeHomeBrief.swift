@@ -49,7 +49,7 @@ enum HomeBriefScenario: String, CaseIterable, Identifiable {
     }
 }
 
-/// Coordinates in integer hundredths of a degree, rounded to nearest with ties away from zero.
+/// Coordinates in integer hundredths of a degree.
 struct HomeBriefRoundedPoint: Equatable, Sendable {
     let latitude: Int
     let longitude: Int
@@ -57,24 +57,6 @@ struct HomeBriefRoundedPoint: Equatable, Sendable {
     init(latitudeMicrodegrees: Int, longitudeMicrodegrees: Int) {
         latitude = Self.hundredths(latitudeMicrodegrees)
         longitude = Self.hundredths(longitudeMicrodegrees)
-    }
-
-    init?(latitude: String, longitude: String) {
-        guard let lat = Self.coordinate(latitude, limit: 90),
-              let lon = Self.coordinate(longitude, limit: 180) else { return nil }
-        self.latitude = lat
-        self.longitude = lon
-    }
-
-    private static func coordinate(_ input: String, limit: Int) -> Int? {
-        guard input.utf8.count <= 64 else { return nil }
-        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.range(of: #"^[+-]?[0-9]{1,3}(\.[0-9]{1,12})?$"#, options: .regularExpression) == value.startIndex..<value.endIndex,
-              var number = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX")),
-              (-Decimal(limit)...Decimal(limit)).contains(number) else { return nil }
-        var rounded = Decimal()
-        NSDecimalRound(&rounded, &number, 2, .plain)
-        return NSDecimalNumber(decimal: rounded * 100).intValue
     }
 
     var label: String { String(format: "%.2f, %.2f", Double(latitude) / 100, Double(longitude) / 100) }
@@ -289,6 +271,7 @@ struct HomeBriefWeatherPlacePreferences {
 final class NativeHomeBrief {
     private(set) var scenario: HomeBriefScenario
     private(set) var readerRevision = UUID()
+    private(set) var readFailure: String?
     private(set) var isCustomizing = false
     private(set) var isFirstStart = true
     private(set) var isHomeOff = false
@@ -317,12 +300,13 @@ final class NativeHomeBrief {
     }
     var proposedNode = HomeBriefCardSettings().node
     var proposedNodeID: UUID?
-    var latitude = ""
-    var longitude = ""
-    var weatherProvider: HomeBriefWeatherProvider?
-    var canReviewPoint: Bool {
-        !usesFixtureLocations && weatherProvider != nil &&
-            HomeBriefRoundedPoint(latitude: latitude, longitude: longitude) != nil
+    var weatherZIP = "" {
+        didSet { if oldValue != weatherZIP { error = nil } }
+    }
+    private(set) var weatherZIPListState: HomeBriefZIPListState = .idle
+    var weatherZIPMatches: Bool {
+        if case .match = weatherZIPDirectory?.lookup(weatherZIP) { return true }
+        return false
     }
     private(set) var managedNodes: [HomeBriefManagedNode] = []
 #if DEBUG && !FUSION_RELEASE_BUILD
@@ -343,8 +327,11 @@ final class NativeHomeBrief {
     private var results: [HomeBriefCard: HomeBriefRemoteResult] = [:]
     private(set) var expiredCards: Set<HomeBriefCard> = []
     private var writeRevision: String?
-    private var newWeatherPlace: HomeBriefPlace?
+    @ObservationIgnored private var weatherZIPDirectory: HomeBriefZIPDirectory?
+    @ObservationIgnored private var weatherZIPTask: Task<Void, Never>?
+    private let loadWeatherZIPDirectory: @Sendable () -> HomeBriefZIPDirectory?
     private var readID: UUID?
+    @ObservationIgnored private var retryTask: Task<Void, Never>?
     private var remoteSettingsCurrent = false
     private var expiryTask: Task<Void, Never>?
     private var writeTask: Task<Void, Never>?
@@ -361,14 +348,15 @@ final class NativeHomeBrief {
 #endif
     }
     var usesFixtureLocations: Bool { !usesHostedAuthority }
-    var canRetryRead: Bool { client != nil }
+    var isChecking: Bool { readID != nil }
+    var canRetryRead: Bool { client != nil && !isChecking && !isSaving && confirmation == nil }
     var canConfigureWeather: Bool { canChangeSettings && (!isRemote || !managedNodes.isEmpty) }
-    var canConfigureNews: Bool { canChangeSettings && (!isRemote || !managedNodes.isEmpty) }
+    var canConfigureNews: Bool { !isRemote && canChangeSettings }
     var canChangeSettings: Bool { !isRemote || (remoteSettingsCurrent && readID == nil) }
     func canEdit(_ card: HomeBriefCard) -> Bool {
-        !isRemote || settings(card).configured
+        !isRemote || (card == .weather && settings(card).configured)
     }
-    var reviewedWeatherPlace: HomeBriefPlace? { isRemote ? newWeatherPlace : settings(.weather).location }
+    var reviewedWeatherPlace: HomeBriefPlace? { settings(.weather).location }
     var weatherPlaceName: String? { isRemote ? localWeatherPlaceName : settings(.weather).location?.name }
 
     func updateManagedNodes(_ nodes: [HomeBriefManagedNode]) {
@@ -404,6 +392,7 @@ final class NativeHomeBrief {
         clock = { .now }
         localZone = { .current }
         weatherPlacePreferences = nil
+        loadWeatherZIPDirectory = HomeBriefZIPDirectory.loadBundled
         self.scenario = scenario
         selectScenario(scenario)
     }
@@ -413,13 +402,15 @@ final class NativeHomeBrief {
     init(client: NativeHomeBriefClient?, managedNodes: [HomeBriefManagedNode] = [],
          initialScenario: HomeBriefScenario = .checking, clock: @escaping () -> Date = { .now },
          localZone: @escaping () -> TimeZone = { .current },
-         weatherPlacePreferences: HomeBriefWeatherPlacePreferences? = nil) {
+         weatherPlacePreferences: HomeBriefWeatherPlacePreferences? = nil,
+         loadWeatherZIPDirectory: @escaping @Sendable () -> HomeBriefZIPDirectory? = HomeBriefZIPDirectory.loadBundled) {
         self.client = client
         previewMode = false
         self.managedNodes = managedNodes
         self.clock = clock
         self.localZone = localZone
         self.weatherPlacePreferences = weatherPlacePreferences
+        self.loadWeatherZIPDirectory = loadWeatherZIPDirectory
         scenario = initialScenario
         isFirstStart = false
     }
@@ -432,10 +423,13 @@ final class NativeHomeBrief {
         self.client = client
         readerRevision = UUID()
         remoteSettingsCurrent = false
+        readFailure = nil
         updateManagedNodes(managedNodes)
         expireResults()
         if client == nil {
             scenario = results.isEmpty ? withoutClient : .cached
+        } else if results.isEmpty && !isFirstStart {
+            scenario = .checking
         }
     }
 
@@ -448,7 +442,12 @@ final class NativeHomeBrief {
 
     func waitForPendingWrite() async { await writeTask?.value }
 
-    isolated deinit { expiryTask?.cancel(); writeTask?.cancel() }
+    isolated deinit {
+        expiryTask?.cancel()
+        writeTask?.cancel()
+        retryTask?.cancel()
+        weatherZIPTask?.cancel()
+    }
 
     var enabledCards: [HomeBriefCard] {
         HomeBriefCard.allCases.filter { settings($0).isOn }
@@ -466,7 +465,7 @@ final class NativeHomeBrief {
         if let result = result(for: .weather), case .weather(let weather) = result.value {
             return weather.provider == .nws ? card.source : "MET Norway"
         }
-        return isRemote ? "National Weather Service or MET Norway" : card.source
+        return card.source
     }
 
     var weatherSample: HomeBriefWeatherSample? {
@@ -549,6 +548,8 @@ final class NativeHomeBrief {
     }
 
     func leaveReader() {
+        retryTask?.cancel()
+        retryTask = nil
         writeTask?.cancel()
         writeTask = nil
         saveID = nil
@@ -556,7 +557,6 @@ final class NativeHomeBrief {
         isSaving = false
         confirmation = nil
         writeRevision = nil
-        newWeatherPlace = nil
         error = nil
         finishLocation()
         isCustomizing = false
@@ -566,8 +566,11 @@ final class NativeHomeBrief {
 
     func retry() {
         if isRemote {
-            guard canRetryRead else { return }
-            Task { await refresh() }
+            guard canRetryRead, retryTask == nil else { return }
+            retryTask = Task { [weak self] in
+                await self?.refresh(keepsRetryFeedbackVisible: true)
+                if !Task.isCancelled { self?.retryTask = nil }
+            }
             return
         }
 #if DEBUG && !FUSION_RELEASE_BUILD
@@ -583,7 +586,7 @@ final class NativeHomeBrief {
     }
 
     func toggle(_ card: HomeBriefCard, on: Bool) {
-        guard !isSaving, canChangeSettings, settings(card).isOn != on else { return }
+        guard (!isRemote || card == .weather), !isSaving, canChangeSettings, settings(card).isOn != on else { return }
         if on, isLoopback, settings(card).configured {
             review(.resume(card))
         } else if on, card == .weather, settings(card).location == nil {
@@ -599,7 +602,10 @@ final class NativeHomeBrief {
         guard canEdit(card) else { return }
         review(.edit(card))
     }
-    func remove(_ card: HomeBriefCard) { review(.remove(card)) }
+    func remove(_ card: HomeBriefCard) {
+        guard !isRemote || card == .weather else { return }
+        review(.remove(card))
+    }
     func requestHomeOff() {
 #if DEBUG && !FUSION_RELEASE_BUILD
         guard !isRemote else { return }
@@ -609,20 +615,26 @@ final class NativeHomeBrief {
 
     func startLocation() {
         guard !isSaving, canConfigureWeather else { return }
+        finishLocation()
         error = nil
         confirmation = nil
-        activateAfterLocation = false
-        newWeatherPlace = nil
-        query = ""
-        latitude = ""
-        longitude = ""
-        weatherProvider = nil
-        lookup = .idle
-        isEditingLocation = true
+        if isRemote {
+            review(.enable(.weather))
+            weatherZIPListState = .loading
+            let loader = loadWeatherZIPDirectory
+            weatherZIPTask = Task { [weak self] in
+                let directory = await Task.detached(priority: .userInitiated, operation: loader).value
+                guard !Task.isCancelled, let self else { return }
+                self.weatherZIPDirectory = directory
+                self.weatherZIPListState = directory == nil ? .unavailable : .ready
+                self.weatherZIPTask = nil
+            }
+        } else {
+            isEditingLocation = true
+        }
     }
 
     func cancelLocation() {
-        newWeatherPlace = nil
         confirmation = nil
         error = nil
         finishLocation()
@@ -630,19 +642,9 @@ final class NativeHomeBrief {
 
     func findPlace() {
 #if DEBUG && !FUSION_RELEASE_BUILD
-        guard usesFixtureLocations, canConfigureWeather else { return }
+        guard !isRemote, canConfigureWeather else { return }
         lookup = .find(query)
 #endif
-    }
-
-    /// Only an explicit source and valid coordinates can reach the consent sheet.
-    /// The rounded point is frozen for review; unrounded input never enters a mutation.
-    func reviewPoint() {
-        guard isEditingLocation, !usesFixtureLocations, canConfigureWeather,
-              let provider = weatherProvider,
-              let point = HomeBriefRoundedPoint(latitude: latitude, longitude: longitude) else { return }
-        lookup = .match(.init(name: "", region: "", country: provider == .nws ? "United States" : "", point: point))
-        saveLocation()
     }
 
     func choosePlace(_ place: HomeBriefPlace) {
@@ -678,9 +680,9 @@ final class NativeHomeBrief {
 
     func cancelConfirmation() {
         guard !isSaving else { return }
+        if confirmation == .enable(.weather), isRemote { finishLocation() }
         confirmation = nil
         writeRevision = nil
-        newWeatherPlace = nil
         error = nil
     }
 
@@ -763,10 +765,12 @@ final class NativeHomeBrief {
 #endif
 
     private func finishLocation() {
+        weatherZIPTask?.cancel()
+        weatherZIPTask = nil
+        weatherZIPDirectory = nil
+        weatherZIPListState = .idle
+        weatherZIP = ""
         query = ""
-        latitude = ""
-        longitude = ""
-        weatherProvider = nil
         lookup = .idle
         isEditingLocation = false
         activateAfterLocation = false
@@ -801,18 +805,30 @@ extension NativeHomeBrief {
         }
     }
 
-    func refresh() async {
-        guard let client, readID == nil, !isSaving, confirmation == nil else { return }
+    func refresh(keepsRetryFeedbackVisible: Bool = false) async {
+        guard !Task.isCancelled, canRetryRead, let client else { return }
         let id = UUID()
         readID = id
+        readFailure = nil
         expireResults()
+        if results.isEmpty && !isFirstStart { scenario = .checking }
         defer { if readID == id { readID = nil } }
+        let feedbackUntil = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let result: Result<HomeBriefSnapshot, Error>
         do {
-            let snapshot = try await client.read()
-            guard readID == id, !Task.isCancelled else { return }
-            accept(snapshot)
+            result = .success(try await client.read())
         } catch {
-            guard readID == id, !Task.isCancelled else { return }
+            result = .failure(error)
+        }
+        if keepsRetryFeedbackVisible {
+            // A fast reply should still let the reader see that Retry ran.
+            try? await Task.sleep(until: feedbackUntil, clock: .continuous)
+        }
+        guard readID == id, !Task.isCancelled else { return }
+        do {
+            try client.checkReadAuthority()
+            accept(try result.get())
+        } catch {
             showReadError(error)
         }
     }
@@ -864,7 +880,7 @@ extension NativeHomeBrief {
             revisions[card] = remote.revision
             remoteNodes[card] = remote.nodeId
             var entry = HomeBriefCardSettings()
-            entry.isOn = remote.enabled
+            entry.isOn = card == .weather && remote.enabled
             if let schedule = remote.schedule, let zone = TimeZone(identifier: schedule.timeZone) {
                 var calendar = Calendar(identifier: .gregorian)
                 calendar.timeZone = zone
@@ -920,16 +936,24 @@ extension NativeHomeBrief {
             clearRemoteState(.unavailable)
         case HomeBriefClientError.unauthorized:
             clearRemoteState(.signIn)
+            readFailure = "Sign-in check failed."
         case NativeIdentityError.transportUnavailable:
             isFirstStart = false
             scenario = results.isEmpty ? .offlineEmpty : .cached
+            readFailure = "Couldn’t reach your server."
         default:
             isFirstStart = false
             scenario = results.isEmpty ? .checkFailed : .cached
+            if case .rejected(let status) = problem as? HomeBriefClientError, (300...599).contains(status) {
+                readFailure = "Server answered \(status)."
+            } else {
+                readFailure = "Couldn’t read the server’s reply."
+            }
         }
     }
 
     private func clearRemoteState(_ state: HomeBriefScenario) {
+        readFailure = nil
         isFirstStart = false
         isCustomizing = false
         cards.removeAll()
@@ -943,27 +967,25 @@ extension NativeHomeBrief {
     }
 
     private func confirmRemote(_ action: HomeBriefConfirmation, client: NativeHomeBriefClient) {
-        if action == .location {
-            guard case let .match(place) = lookup else { return }
-            newWeatherPlace = place
-            finishLocation()
-            review(.enable(.weather))
-            return
-        }
         guard canChangeSettings, let card = action.card, let revision = writeRevision else { return }
         let mutation: HomeBriefMutation
         switch action {
         case .enable:
-            guard let nodeID = proposedNodeID, managedNodes.contains(where: { $0.id == nodeID }),
+            guard card == .weather, canConfigureWeather, let weatherZIPDirectory,
+                  let nodeID = proposedNodeID, managedNodes.contains(where: { $0.id == nodeID }),
                   let schedule = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
-            var point: HomeBriefRemotePoint?
-            if card == .weather {
-                guard canConfigureWeather, let place = newWeatherPlace else { return }
-                point = .init(latitudeE2: place.point.latitude, longitudeE2: place.point.longitude,
-                              provider: place.provider)
+            switch weatherZIPDirectory.lookup(weatherZIP) {
+            case .invalid:
+                error = "Enter a five-digit ZIP code."
+                return
+            case .unknown:
+                error = "This ZIP code isn't in the local list."
+                return
+            case .match(let latitudeE2, let longitudeE2):
+                let point = HomeBriefRemotePoint(latitudeE2: latitudeE2, longitudeE2: longitudeE2, provider: .nws)
+                mutation = .configure(card: card, revision: revision, nodeId: nodeID, schedule: schedule, point: point)
             }
-            mutation = .configure(card: card, revision: revision, nodeId: nodeID,
-                                  schedule: schedule, point: point)
+            finishLocation()
         case .edit:
             guard let schedule = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
             mutation = .reschedule(card: card, revision: revision, schedule: schedule)
@@ -1018,10 +1040,6 @@ extension NativeHomeBrief {
     private func updateLocalWeatherPlace(for mutation: HomeBriefMutation, acknowledged weather: HomeBriefRemoteCard) {
         guard let weatherPlacePreferences else { return }
         switch mutation {
-        case let .configure(.weather, revision, node, schedule, _):
-            guard weather.revision != revision, weather.enabled, weather.nodeId == node,
-                  weather.schedule == schedule, let name = newWeatherPlace?.name, !name.isEmpty else { return }
-            weatherPlacePreferences.save(name: name, revision: weather.revision)
         case let .reschedule(.weather, revision, schedule):
             // The schedule edit preserves the assignment and point.
             guard weather.revision != revision, weather.enabled == settings(.weather).isOn,
@@ -1046,7 +1064,6 @@ extension NativeHomeBrief {
         isSaving = false
         confirmation = nil
         writeRevision = nil
-        newWeatherPlace = nil
         finishLocation()
     }
 }

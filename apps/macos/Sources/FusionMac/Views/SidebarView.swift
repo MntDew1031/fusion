@@ -105,6 +105,7 @@ struct SidebarView: View {
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
     @Bindable var workspace: WorkspaceStore
     var memoryVaultName: String? = nil
+    var ravenDestination: NativeRavenSidebarDestination? = nil
     var showsDailyBrief = false
     var openDailyBrief: (() -> Void)? = nil
     var closeDailyBrief: () -> Void = {}
@@ -455,8 +456,7 @@ struct SidebarView: View {
 
             let credential = connection.connected?.credentialKey
             let hasCachedRaven = connection.ravenIdentity.showsCachedIdentity(for: credential)
-            if let accountRavenController, accountRavenController.offersAccountChat(
-                pairedRavenIsLinked: ravenController?.isLinked == true, hasCachedIdentity: hasCachedRaven) {
+            if ravenDestination == .account, let accountRavenController {
                 let current = accountRavenController.presentationMatches(credential)
                 ravenRow(
                     identity: connection.ravenIdentity.presentation(for: credential),
@@ -471,8 +471,7 @@ struct SidebarView: View {
                         Button("Open paired Raven") { selectRaven(paired: true) }
                     }
                 }
-            } else if let ravenController,
-                      ravenController.shouldShowInSidebar(advertisesRavenCapability: connection.hostedSession?.advertisesDeviceLinkRaven == true) {
+            } else if ravenDestination == .paired, let ravenController {
                 ravenRow(
                     status: ravenController.statusText,
                     presence: ravenController.presenceStatus,

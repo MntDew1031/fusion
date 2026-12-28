@@ -20,8 +20,66 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         await legacy.failThreads([NativeAccountRavenError.server(status: 404, code: "request_failed")])
         controller.bind(scope: try scope(), grantID: UUID(), client: legacy)
         try await wait("no agent or shared history") { controller.availability == .noAgent && controller.showsLegacyChat }
-        XCTAssertTrue(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: true))
+        XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: true))
         XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: true, hasCachedIdentity: true))
+    }
+
+    func testEmptyAdvertisedAccountStaysHiddenUntilANodeAppears() async throws {
+        let client = ControlledAccountRaven([])
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        try await wait("empty catalog and shared thread") {
+            controller.availability == .noAgent && controller.transcriptGeneration == "original"
+        }
+        XCTAssertFalse(controller.shouldShowInSidebar)
+        XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: false))
+        await client.setAgents([agent])
+        try await wait("new Raven becomes available") { controller.shouldShowInSidebar && controller.availability == .online }
+    }
+
+    func testDeviceVisibilityPausesOwnReadsAndKeepsDraftAndRunningReply() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = makeController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.setRavenVisibilityEnabled(false)
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        controller.draft = "Keep this draft."
+        controller.refreshThread()
+        try await Task.sleep(for: .milliseconds(100))
+        let coldDirectoryReads = await client.directoryReads
+        let coldThreadReads = await client.threadReads
+        XCTAssertEqual(coldDirectoryReads, 0)
+        XCTAssertEqual(coldThreadReads, 0)
+        XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: false, hasCachedIdentity: true))
+
+        controller.setRavenVisibilityEnabled(true)
+        try await wait("Raven is ready after showing it") { controller.canSend }
+        XCTAssertEqual(controller.draft, "Keep this draft.")
+        let start = try await send("A reply already running.", through: controller, client: client)
+        await client.event(start.runID, 1, .started)
+        try await wait("the submitted message") { controller.messages.contains { $0.text == start.text } }
+        controller.draft = "Next draft."
+        controller.setRavenVisibilityEnabled(false)
+        let directoryReads = await client.directoryReads
+        let threadReads = await client.threadReads
+        XCTAssertFalse(controller.shouldShowInSidebar)
+        XCTAssertTrue(controller.isRunActive)
+        await client.event(start.runID, 2, .reply("The reply completed while hidden."))
+        await client.event(start.runID, 3, .finished(.complete))
+        try await wait("the existing reply finishes") { !controller.isRunActive }
+        controller.refreshThread()
+        try await Task.sleep(for: .milliseconds(140))
+        let finalDirectoryReads = await client.directoryReads
+        let finalThreadReads = await client.threadReads
+        let finalStops = await client.stops
+        XCTAssertEqual(finalDirectoryReads, directoryReads)
+        XCTAssertEqual(finalThreadReads, threadReads)
+        XCTAssertTrue(finalStops.isEmpty)
+        XCTAssertTrue(controller.messages.contains { $0.text == "The reply completed while hidden." })
+        controller.setRavenVisibilityEnabled(true)
+        try await wait("read resumes") { await client.directoryReads > directoryReads }
+        XCTAssertEqual(controller.draft, "Next draft.")
     }
 
     func testCloudNoticeChoiceIsAccountScopedAndNewExternalDestinationStillShows() async throws {
@@ -922,6 +980,8 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     private var directory: [NativeAccountRavenAgent]
     private var directoryRevoked = false
     private var streams: [UUID: AsyncThrowingStream<NativeAccountRavenEvent, Error>.Continuation] = [:]
+    private(set) var directoryReads = 0
+    private(set) var threadReads = 0
     private(set) var starts: [NativeAccountRavenStart] = []
     private(set) var resumes: [Resume] = []
     private(set) var decisions: [Decision] = []
@@ -959,6 +1019,7 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     }
 
     func agents() async throws -> [NativeAccountRavenAgent] {
+        directoryReads += 1
         if directoryRevoked { throw NativeAccountRavenError.server(status: 401, code: "session_revoked") }
         return directory
     }
@@ -999,6 +1060,7 @@ private actor ControlledAccountRaven: NativeAccountRavenServing {
     }
 
     func thread(generation: String?, after: Int?, before: Int?) async throws -> NativeAccountRavenThread {
+        threadReads += 1
         if !threadFailures.isEmpty { throw threadFailures.removeFirst() }
         let page = currentPage
         if holdsThreads {
