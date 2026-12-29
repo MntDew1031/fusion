@@ -195,19 +195,20 @@ final class NativeRavenController {
     private(set) var lastStartExpiredPrompt: String?
     private(set) var lastModelUnavailableCount = 0
 
-    /// Explicit override persisted in UserDefaults. `nil` means "default on once linked".
+    /// Explicit override persisted in UserDefaults. `nil` means the user has not chosen.
     private var showRavenOverride: Bool?
 
     var isLinked: Bool { linkedAgent?.confirmed == true }
     private(set) var needsPairing = false
 
     var ravenVisibilityEnabled: Bool {
-        get { showRavenOverride ?? true }
+        get { showRavenOverride ?? false }
         set {
-            guard newValue != ravenVisibilityEnabled else { return }
+            let wasEnabled = ravenVisibilityEnabled
+            guard showRavenOverride != newValue else { return }
             showRavenOverride = newValue
             defaults?.set(newValue, forKey: Self.showRavenDefaultsKey)
-            guard !isPreviewMode else { return }
+            guard !isPreviewMode, wasEnabled != newValue else { return }
             if newValue {
                 if connection != nil { refreshAuthorization() }
                 else if let relay { connect(relay, refresh: false) }
@@ -219,7 +220,7 @@ final class NativeRavenController {
     }
 
     var showRaven: Bool {
-        get { showRavenOverride ?? isLinked }
+        get { ravenVisibilityEnabled }
         set { ravenVisibilityEnabled = newValue }
     }
 
@@ -318,6 +319,9 @@ final class NativeRavenController {
             self.showRavenOverride = defaults.bool(forKey: Self.showRavenDefaultsKey)
         }
         loadPersistedStateIfAvailable()
+        if isLinked, showRavenOverride == nil {
+            ravenVisibilityEnabled = true
+        }
     }
 
     // MARK: - Binding & connection lifecycle

@@ -5,7 +5,7 @@ import SwiftUI
 struct NativeAccountRavenAppHookup: ViewModifier {
     let controller: NativeAccountRavenController
     let connection: NativeConnectionStore
-    var ravenVisibilityEnabled = true
+    let ravenVisibilityEnabled: Bool
 
     private struct SessionInput: Equatable {
         let scope: NativeCredentialKey?

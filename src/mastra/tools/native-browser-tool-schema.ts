@@ -92,14 +92,50 @@ const waitInput = z.object({
 }).strict();
 const formFieldSchema = z.object({ ref: nativeBrowserRefSchema, text: utf8String(NATIVE_BROWSER_FILL_TEXT_BYTES) }).strict();
 
+// Some local chat templates only read the top-level properties. Normalize
+// unused fields before validating the arguments sent to the native host.
+const browserSearchText = utf8String(NATIVE_BROWSER_OPEN_TEXT_BYTES)
+  .refine((value) => value.trim().length > 0 && !/[\p{Cc}\p{Cf}]/u.test(value),
+    "Search text must be nonempty and contain no control or format characters.");
+const browserOpenInput = z.object({
+  url: z.string().nullish().describe("Absolute HTTP(S) URL without userinfo. Use either url or text."),
+  text: z.string().nullish().describe("Nonempty search text, up to 256 UTF-8 bytes. Use either text or url."),
+}).strict().refine(({ url, text }) => Boolean(url) !== Boolean(text), "Provide exactly one URL or search text.")
+  .transform(({ url, text }, context) => {
+    const result = url ? nativeBrowserURLSchema.safeParse(url) : browserSearchText.safeParse(text);
+    if (result.success) return url ? { url: result.data } : { text: result.data };
+    for (const issue of result.error.issues) context.addIssue({ ...issue });
+    return z.NEVER;
+  });
+
+const browserTabsArguments = z.discriminatedUnion("action", [
+  documentInput.extend({ action: z.literal("list") }),
+  documentInput.extend({ action: z.literal("new"), url: nativeBrowserURLSchema }),
+  documentInput.extend({ action: z.literal("select"), tabId: nativeBrowserIDSchema }),
+  documentInput.extend({ action: z.literal("close"), tabId: nativeBrowserIDSchema }),
+]);
+const browserTabsInput = z.object({
+  documentId: nativeBrowserIDSchema.describe("Current document ID from browser_snapshot."),
+  action: z.enum(["list", "new", "select", "close"]).describe("List tabs, open a tab, select a tab, or close a tab."),
+  url: z.string().nullish().describe("Same-origin HTTP(S) URL for new only."),
+  tabId: z.string().nullish().describe("Opaque tab ID from list, for select or close only."),
+}).strict().refine(({ action, url, tabId }) => {
+  if (action === "new") return Boolean(url) && !tabId;
+  if (action === "select" || action === "close") return Boolean(tabId) && !url;
+  return !url && !tabId;
+}, "Supply a URL for new, a tab ID for select or close, or neither for list.")
+  .transform(({ documentId, action, url, tabId }, context) => {
+    const result = browserTabsArguments.safeParse({
+      documentId, action, ...(url ? { url } : {}), ...(tabId ? { tabId } : {}),
+    });
+    if (result.success) return result.data;
+    for (const issue of result.error.issues) context.addIssue({ ...issue });
+    return z.NEVER;
+  });
+
 export const nativeBrowserInputSchemas = {
   browser_snapshot: z.object({}).strict(),
-  browser_open: z.union([
-    z.object({ url: nativeBrowserURLSchema }).strict(),
-    z.object({ text: utf8String(NATIVE_BROWSER_OPEN_TEXT_BYTES)
-      .refine((value) => value.trim().length > 0 && !/[\p{Cc}\p{Cf}]/u.test(value),
-        "Search text must be nonempty and contain no control or format characters.") }).strict(),
-  ]),
+  browser_open: browserOpenInput,
   browser_click: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema }).strict(),
   browser_fill: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema, text: utf8String(NATIVE_BROWSER_FILL_TEXT_BYTES) }).strict(),
   browser_select_option: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema, optionRef: nativeBrowserOptionRefSchema }).strict(),
@@ -121,12 +157,7 @@ export const nativeBrowserInputSchemas = {
   browser_press_key: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema,
     key: z.enum(["Enter", "Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete"]) }).strict(),
   browser_resize: z.object({ documentId: nativeBrowserIDSchema, width: z.number().int().min(240).max(1_920), height: z.number().int().min(160).max(1_440) }).strict(),
-  browser_tabs: z.discriminatedUnion("action", [
-    z.object({ documentId: nativeBrowserIDSchema, action: z.literal("list") }).strict(),
-    z.object({ documentId: nativeBrowserIDSchema, action: z.literal("new"), url: nativeBrowserURLSchema }).strict(),
-    z.object({ documentId: nativeBrowserIDSchema, action: z.literal("select"), tabId: nativeBrowserIDSchema }).strict(),
-    z.object({ documentId: nativeBrowserIDSchema, action: z.literal("close"), tabId: nativeBrowserIDSchema }).strict(),
-  ]),
+  browser_tabs: browserTabsInput,
   browser_take_screenshot: documentInput,
   browser_type: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema, text: utf8String(NATIVE_BROWSER_FILL_TEXT_BYTES), mode: z.enum(["replace", "append"]).optional().default("replace").describe("Replace the current value by default; append only when explicitly requested."), submit: z.boolean().optional().default(false) }).strict(),
   browser_wait_for: waitInput,

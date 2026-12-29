@@ -67,6 +67,7 @@ final class NativeRavenControllerTests: XCTestCase {
         let storage = InMemoryStorage()
         let defaults = makeDefaults()
         let controller = NativeRavenController(storage: storage, defaults: defaults, now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay)
         relay.emit(.ready)
         try await waitUntil("connected") { controller.isConnected }
@@ -82,7 +83,6 @@ final class NativeRavenControllerTests: XCTestCase {
         try await waitUntil("controller linked") { controller.pairingState == .linked && controller.isLinked }
         try await waitUntil("attached as phone role") { relay.attached.contains { $0.linkID == offerID && $0.role == "phone" } }
 
-        // Default showRaven is true once linked.
         XCTAssertTrue(controller.showRaven)
         XCTAssertTrue(controller.shouldShowInSidebar(advertisesRavenCapability: true))
         XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: false))
@@ -129,6 +129,7 @@ final class NativeRavenControllerTests: XCTestCase {
         relay.offerToClaim = offer
 
         let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults(), now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay)
         relay.emit(.ready)
         try await waitUntil("connected") { controller.isConnected }
@@ -205,6 +206,7 @@ final class NativeRavenControllerTests: XCTestCase {
             now: { now },
             sleep: { _ in try await Task.sleep(for: .milliseconds(30)) }
         )
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay)
 
         // Invalid QR rejected without claiming.
@@ -252,6 +254,7 @@ final class NativeRavenControllerTests: XCTestCase {
         relay.offerToClaim = offer
 
         let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults(), now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay)
         relay.emit(.ready)
         try await waitUntil("connected") { controller.isConnected }
@@ -638,15 +641,52 @@ final class NativeRavenControllerTests: XCTestCase {
         try await waitUntil("explicit unlink still revokes") { relay.revoked.contains(ravenMaterial.linkId) }
     }
 
-    func testStoredShowRavenOverrideDoesNotShowAnUnlinkedRow() {
+    func testUnlinkedProfileStartsOffAndOnlyAnExplicitChoiceStartsTheRelay() async throws {
         let defaults = makeDefaults()
-        let controller = NativeRavenController(storage: InMemoryStorage(), defaults: defaults)
-        XCTAssertTrue(controller.ravenVisibilityEnabled)
-        XCTAssertFalse(controller.shouldShowInSidebar(advertisesRavenCapability: true))
-        defaults.set(true, forKey: NativeRavenController.showRavenDefaultsKey)
-        let reloaded = NativeRavenController(storage: InMemoryStorage(), defaults: defaults)
-        XCTAssertTrue(reloaded.ravenVisibilityEnabled)
-        XCTAssertFalse(reloaded.shouldShowInSidebar(advertisesRavenCapability: true))
+        let storage = InMemoryStorage()
+        let key = NativeRavenController.showRavenDefaultsKey
+        XCTAssertFalse(NativeRavenController(storage: storage, defaults: defaults).ravenVisibilityEnabled)
+        let restarted = NativeRavenController(storage: storage, defaults: defaults)
+        XCTAssertFalse(restarted.ravenVisibilityEnabled)
+        XCTAssertNil(defaults.object(forKey: key))
+
+        let relay = MockRavenRelay(binding: try makeBinding())
+        restarted.attachRelayForTesting(relay)
+        relay.emit(.ready)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(relay.receiveCallCount, 0)
+        XCTAssertTrue(relay.sentFrames.isEmpty)
+        XCTAssertFalse(restarted.shouldShowInSidebar(advertisesRavenCapability: true))
+
+        restarted.ravenVisibilityEnabled = true
+        try await waitUntil("the opted-in relay connects") { restarted.isConnected }
+        let onRestart = NativeRavenController(storage: storage, defaults: defaults)
+        XCTAssertTrue(onRestart.ravenVisibilityEnabled)
+        XCTAssertFalse(onRestart.shouldShowInSidebar(advertisesRavenCapability: true))
+        restarted.suspendConnection()
+    }
+
+    func testConfirmedLegacyLinkRestoresVisibilityOnceAndKeepsSavedOff() async throws {
+        let storage = InMemoryStorage()
+        let defaults = makeDefaults()
+        let (linked, _, _, _) = try await makeLinkedController(storage: storage, defaults: defaults)
+        linked.suspendConnection()
+        let key = NativeRavenController.showRavenDefaultsKey
+        defaults.removeObject(forKey: key)
+        let savedLink = try XCTUnwrap(storage.load())
+
+        let migrated = NativeRavenController(storage: storage, defaults: defaults)
+        XCTAssertTrue(migrated.ravenVisibilityEnabled)
+        XCTAssertTrue(migrated.isLinked)
+        XCTAssertEqual(defaults.object(forKey: key) as? Bool, true)
+        XCTAssertTrue(NativeRavenController(storage: storage, defaults: defaults).ravenVisibilityEnabled)
+
+        migrated.ravenVisibilityEnabled = false
+        let restarted = NativeRavenController(storage: storage, defaults: defaults)
+        XCTAssertFalse(restarted.ravenVisibilityEnabled)
+        XCTAssertTrue(restarted.isLinked)
+        XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
+        XCTAssertEqual(try storage.load(), savedLink)
     }
 
     // MARK: - 6. Stream multiplexer & relay controller actions
@@ -859,6 +899,7 @@ final class NativeRavenControllerTests: XCTestCase {
         let relay = try NativeDeviceLinkRelay(fixtureGrant: grant)
 
         let controller = NativeRavenController(storage: InMemoryStorage(), defaults: makeDefaults())
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay, origin: issuer.rawValue)
         try await waitUntil("SSE stream connected", timeout: 5.0) { controller.isConnected }
 
@@ -920,6 +961,7 @@ final class NativeRavenControllerTests: XCTestCase {
             now: { now.addingTimeInterval(clock.offset) },
             sleep: { _ in try await Task.sleep(for: fastBackoff ? .milliseconds(25) : .seconds(60)) }
         )
+        controller.ravenVisibilityEnabled = true
         controller.attachRelayForTesting(relay)
         relay.emit(.ready)
         try await waitUntil("ready") { controller.isConnected }

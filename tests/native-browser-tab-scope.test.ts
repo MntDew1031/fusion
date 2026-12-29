@@ -73,6 +73,29 @@ test("browser_open accepts exactly a safe URL or bounded nonempty search text", 
   ]) assert.equal(nativeBrowserInputSchemas.browser_open.safeParse(input).success, false, JSON.stringify(input));
 });
 
+test("browser tools remove empty and null placeholders and retain strict action arguments", () => {
+  const url = "https://example.com/path";
+  const { browser_open: open, browser_tabs: tabs } = nativeBrowserInputSchemas;
+  for (const absent of ["", null]) {
+    assert.deepEqual(open.parse({ url, text: absent }), { url });
+    assert.deepEqual(open.parse({ url: absent, text: "headings" }), { text: "headings" });
+    assert.deepEqual(tabs.parse({ documentId, action: "list", url: absent, tabId: absent }), { documentId, action: "list" });
+    assert.deepEqual(tabs.parse({ documentId, action: "new", url, tabId: absent }), { documentId, action: "new", url });
+    for (const action of ["select", "close"]) {
+      assert.deepEqual(tabs.parse({ documentId, action, tabId: grantId, url: absent }), { documentId, action, tabId: grantId });
+    }
+  }
+  assert.throws(() => open.parse({ url: null, text: "" }), /Provide exactly one URL or search text/);
+  assert.throws(() => open.parse({ url, text: "headings" }), /Provide exactly one URL or search text/);
+  for (const argumentsForTab of [
+    { action: "list", url }, { action: "list", tabId: grantId }, { action: "new", url, tabId: grantId },
+    { action: "select", tabId: grantId, url }, { action: "close", tabId: "" }, { action: "new", url: "javascript:alert(1)" },
+    { action: "list", unexpected: true },
+  ]) assert.throws(() => tabs.parse({ documentId, ...argumentsForTab }));
+  assert.deepEqual(validateNativeBrowserCall(tabGrant(), { callId: documentId, grantId,
+    toolName: "browser_open", arguments: { url, text: null } }).arguments, { url });
+});
+
 test("browser_open needs tab scope and tool authority before dispatch and returns only opened", async () => {
   let dispatched = 0;
   const grant = tabGrant();

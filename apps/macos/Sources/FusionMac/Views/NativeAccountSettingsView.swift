@@ -117,7 +117,7 @@ struct NativeAccountSettingsView: View {
                 )
             }
 
-            if ravenController?.ravenVisibilityEnabled != false {
+            if ravenController?.ravenVisibilityEnabled == true {
                 if let accountRavenController, accountRavenController.shouldShowInSidebar,
                    accountRavenController.presentationMatches(connection.connected?.credentialKey) {
                     Section("Raven") {

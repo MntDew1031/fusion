@@ -7,7 +7,7 @@ struct WorkspaceSceneBootstrap: View {
     @State private var workspace: WorkspaceStore?
 #if FUSION_VISUAL_QA_PROFILE
     @State private var visualQARavenController = NativeRavenController.preview(showRaven: false)
-    @State private var visualQAAccountRavenController = NativeAccountRavenController()
+    @State private var visualQAAccountRavenController = NativeAccountRavenController(ravenVisibilityEnabled: true)
 #endif
 
     var body: some View {

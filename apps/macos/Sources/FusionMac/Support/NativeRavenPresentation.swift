@@ -8,7 +8,7 @@ enum NativeRavenSidebarDestination: Equatable {
         account: NativeAccountRavenController?,
         connection: NativeConnectionStore?
     ) -> Self? {
-        guard paired?.ravenVisibilityEnabled != false else { return nil }
+        guard paired?.ravenVisibilityEnabled == true else { return nil }
         let credential = connection?.connected?.credentialKey
         let cached = connection?.ravenIdentity.showsCachedIdentity(for: credential) == true
         if let account, (account.presentationMatches(credential) || cached),

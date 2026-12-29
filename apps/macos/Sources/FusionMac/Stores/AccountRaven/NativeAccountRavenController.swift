@@ -125,7 +125,7 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
         }
     }
 
-    private(set) var ravenVisibilityEnabled = true
+    private(set) var ravenVisibilityEnabled: Bool
     private(set) var availability: Availability = .hidden
     private(set) var agents: [NativeAccountRavenAgent] = []
     private(set) var selectedAgentID: String?
@@ -186,9 +186,10 @@ final class NativeAccountRavenController: NativeRavenChatPresenting {
     @ObservationIgnored private var threadRefreshPending = false
     @ObservationIgnored private var actionTasks: [String: Task<Void, Never>] = [:]
 
-    init(noticeDefaults: UserDefaults = .standard,
+    init(ravenVisibilityEnabled: Bool = false, noticeDefaults: UserDefaults = .standard,
          now: @escaping @Sendable () -> Date = { Date() },
          sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.ravenVisibilityEnabled = ravenVisibilityEnabled
         self.noticeDefaults = noticeDefaults
         self.now = now
         self.sleep = sleep

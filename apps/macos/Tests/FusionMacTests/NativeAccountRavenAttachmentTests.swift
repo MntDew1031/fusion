@@ -667,7 +667,7 @@ import XCTest
     }
 
     private func ready(_ raven: FilesRaven, history: Bool = false) async throws -> NativeAccountRavenController {
-        let controller = NativeAccountRavenController(sleep: { duration in
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, sleep: { duration in
             try await Task.sleep(for: duration >= .seconds(12) ? .milliseconds(70) : .milliseconds(5))
         })
         if history { await raven.addHistory() }

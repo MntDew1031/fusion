@@ -24,6 +24,21 @@ final class NativeAccountRavenControllerTests: XCTestCase {
         XCTAssertFalse(controller.offersAccountChat(pairedRavenIsLinked: true, hasCachedIdentity: true))
     }
 
+    func testAccountRavenStartsOffEvenWithAnAdvertisedClient() async throws {
+        let client = ControlledAccountRaven([agent])
+        let controller = NativeAccountRavenController()
+        defer { controller.bind(scope: nil, grantID: nil, client: nil) }
+        controller.bind(scope: try scope(), grantID: UUID(), client: client)
+        controller.refreshThread()
+        try await Task.sleep(for: .milliseconds(100))
+        let directoryReads = await client.directoryReads
+        let threadReads = await client.threadReads
+        XCTAssertFalse(controller.ravenVisibilityEnabled)
+        XCTAssertFalse(controller.shouldShowInSidebar)
+        XCTAssertEqual(directoryReads, 0)
+        XCTAssertEqual(threadReads, 0)
+    }
+
     func testEmptyAdvertisedAccountStaysHiddenUntilANodeAppears() async throws {
         let client = ControlledAccountRaven([])
         let controller = makeController()
@@ -91,7 +106,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
                      .init(id: "remote-a", name: "Remote A", provider: "fixture"),
                      .init(id: "remote-b", name: "Remote B", provider: "fixture")],
             defaultModelID: "local", localityByModelID: ["local": "local", "remote-a": "remote", "remote-b": "remote"])
-        let controller = NativeAccountRavenController(noticeDefaults: defaults)
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, noticeDefaults: defaults)
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         let activeScope = try scope()
         controller.bind(scope: activeScope, grantID: UUID(), client: ControlledAccountRaven([routedAgent]))
@@ -297,7 +312,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
 
     func testReplayPressurePreservesCursorAndStopDuringBackoff() async throws {
         let client = ControlledAccountRaven([agent])
-        let controller = NativeAccountRavenController(sleep: { duration in
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, sleep: { duration in
             try await Task.sleep(for: duration == .seconds(2) ? duration : .milliseconds(20))
         })
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
@@ -705,7 +720,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
 
     func testFailureRecordCopiesOnlyMetadataAndFollowsAccountScope() async throws {
         let time = Date(timeIntervalSince1970: 1_800_000_000)
-        let controller = NativeAccountRavenController(now: { time })
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, now: { time })
         let client = ControlledAccountRaven([agent])
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         let identity = try scope()
@@ -927,7 +942,7 @@ final class NativeAccountRavenControllerTests: XCTestCase {
     }
 
     private func makeController(defaults: UserDefaults = .standard) -> NativeAccountRavenController {
-        NativeAccountRavenController(noticeDefaults: defaults, sleep: { duration in
+        NativeAccountRavenController(ravenVisibilityEnabled: true, noticeDefaults: defaults, sleep: { duration in
             try await Task.sleep(for: duration >= .seconds(12) ? .milliseconds(70) : .milliseconds(5))
         })
     }

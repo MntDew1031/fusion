@@ -435,7 +435,7 @@ extension NativeAccountRavenLoopbackTests {
         let scope = NativeCredentialKey(account: .init(issuer: grant.session.issuer, ownerId: ownerID), sessionId: UUID())
         let client = NativeAccountRavenClient(grant: grant, transport: fixture.transport, streamConfiguration: fixture.configuration)
         try await work(fixture) {
-            let controller = NativeAccountRavenController()
+            let controller = NativeAccountRavenController(ravenVisibilityEnabled: true)
             controller.bind(scope: scope, grantID: UUID(), client: client)
             return controller
         }

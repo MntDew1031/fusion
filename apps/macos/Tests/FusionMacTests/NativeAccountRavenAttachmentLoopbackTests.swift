@@ -193,7 +193,7 @@ import XCTest
         configuration.protocolClasses = [RavenLoopbackProtocol.self]
         let client = NativeAccountRavenClient(grant: .init(session: native, accessToken: try NativeAccessToken(session.accessToken)),
             transport: CookieFreeNativeHTTPTransport(configuration: configuration), streamConfiguration: configuration, supportsPrivacy: true)
-        let controller = NativeAccountRavenController(sleep: { duration in
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, sleep: { duration in
             try await Task.sleep(for: min(duration, .milliseconds(500)))
         })
         controller.bind(scope: .init(account: .init(issuer: issuer, ownerId: session.ownerId), sessionId: session.sessionId),

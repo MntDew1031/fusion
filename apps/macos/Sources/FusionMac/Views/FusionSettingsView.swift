@@ -74,7 +74,7 @@ struct FusionSettingsView: View {
     @Environment(NativeUpdateController.self) private var updates: NativeUpdateController?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
 
-    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled ?? true }
+    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled == true }
 
     var body: some View {
         settingsContent.background { SettingsWindowBackground(filter: $settingsFilter).frame(width: 0, height: 0) }

@@ -156,7 +156,7 @@ import XCTest
     }
 
     private func ready(_ raven: VisualRaven) async throws -> NativeAccountRavenController {
-        let controller = NativeAccountRavenController()
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true)
         controller.bind(scope: .init(account: .init(issuer: try NativeIssuer("https://cloud.example.test"), ownerId: "fixture"),
                                      sessionId: UUID()), grantID: UUID(), client: raven)
         try await wait { controller.isPeerOnline && !controller.messages.isEmpty && controller.offersAttachments }

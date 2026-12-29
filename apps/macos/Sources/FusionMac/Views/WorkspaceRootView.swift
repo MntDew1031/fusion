@@ -567,7 +567,7 @@ struct WorkspaceRootView: View {
         ravenConnection?.ravenIdentity.showsCachedIdentity(for: ravenConnection?.connected?.credentialKey) == true
     }
 
-    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled != false }
+    private var ravenVisibilityEnabled: Bool { ravenController?.ravenVisibilityEnabled == true }
 
     private var ravenDestination: NativeRavenSidebarDestination? {
         NativeRavenSidebarDestination.visible(paired: ravenController, account: accountRavenController,

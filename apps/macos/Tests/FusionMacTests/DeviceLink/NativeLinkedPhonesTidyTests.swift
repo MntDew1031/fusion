@@ -264,6 +264,7 @@ final class NativeLinkedPhonesTidyTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let raven = NativeRavenController(storage: storage, defaults: defaults, now: { now }, sleep: { _ in try await Task.sleep(for: .seconds(60)) })
+        raven.ravenVisibilityEnabled = true
         raven.attachRelayForTesting(relay)
         relay.emit(.ready)
         try await waitUntil("raven connected") { raven.isConnected }

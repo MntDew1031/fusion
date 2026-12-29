@@ -225,7 +225,7 @@ final class NativeAccountRavenAdmissionTests: XCTestCase {
             transport: CookieFreeNativeHTTPTransport(configuration: configuration),
             streamConfiguration: configuration, supportsPrivacy: true)
         let backoff = RavenAdmissionBackoff()
-        let controller = NativeAccountRavenController(sleep: { try await backoff.sleep($0) })
+        let controller = NativeAccountRavenController(ravenVisibilityEnabled: true, sleep: { try await backoff.sleep($0) })
         defer { controller.bind(scope: nil, grantID: nil, client: nil) }
         controller.bind(scope: .init(account: .init(issuer: issuer, ownerId: "fixture-owner"),
                                      sessionId: session.sessionId), grantID: UUID(), client: client)
