@@ -28,6 +28,31 @@ final class ProjectFileWriteRecoveryRecordsTests: XCTestCase {
         XCTAssertEqual(try ProjectFileWriteSourceContractCodec.encode(decoded), bytes)
     }
 
+    func testHistoricalProvenanceContractRetainsWireBytesButNotOperationalValue() throws {
+        let path = try ProjectRelativePath(components: [ProjectRawName(bytes: Data("a".utf8))])
+        let provenance = ProjectFileWriteSourceContractXattr(
+            name: NativeAgentFileMetadata.systemProvenanceAttribute,
+            value: Data("historical-system-value".utf8))
+        let retained = ProjectFileWriteSourceContractXattr(
+            name: Data("com.fusion.accepted".utf8), value: Data("retained".utf8))
+        let contract = ProjectFileWriteSourceContract(
+            path: path,
+            metadata: ProjectFileWriteSourceContractMetadata(
+                mode: 0o644, owner: 501, group: 20, flags: 0,
+                acl: .absent, xattrs: [provenance, retained]))
+        let bytes = try ProjectFileWriteSourceContractCodec.encode(contract)
+        let decoded = try ProjectFileWriteSourceContractCodec.decode(bytes)
+
+        XCTAssertEqual(decoded, contract)
+        XCTAssertEqual(decoded.metadata.reproducibleXattrs, [retained])
+        XCTAssertEqual(try ProjectFileWriteSourceContractCodec.encode(decoded), bytes)
+        var corrupt = bytes
+        corrupt[corrupt.count - 1] ^= 1
+        XCTAssertThrowsError(try ProjectFileWriteSourceContractCodec.decode(corrupt)) {
+            XCTAssertEqual($0 as? ProjectFileWriteRecoveryRecordError, .checksumMismatch)
+        }
+    }
+
     func testMaximumSourceContractShapeIsExactBoundedAndRawByteCanonical() throws {
         let components = try (0..<64).map { _ in
             var bytes = Data([0x80, 0x81])

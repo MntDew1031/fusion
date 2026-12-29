@@ -215,12 +215,11 @@ extension AgentWorkspaceRoot {
         }
         guard fsync(file.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
         let metadata = try file.metadata()
-        let provenance = try requirePlainMetadata(file)
         try checkpoint("@before" + tag + "Publish")
         try authorization.performAuthorized(grantID: grantID) {
             try validatePrivateRecoveryDirectory()
             try authenticateMutationFile(parent: descriptor.value, leaf: stageName,
-                expected: metadata, bytes: bytes, provenance: provenance)
+                expected: metadata, bytes: bytes)
             guard renameatx_np(descriptor.value, stageName, descriptor.value, name,
                 UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)) == 0,
                   fsync(descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
@@ -241,14 +240,13 @@ extension AgentWorkspaceRoot {
     private func readRecoveryBinding(_ name: String) throws -> [String: String] {
         let file = try AgentWorkspaceDescriptor(openat(descriptor.value, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
         let metadata = try file.metadata()
-        let provenance = try requirePlainMetadata(file)
         guard metadata.kind == "file", metadata.owner == geteuid(), metadata.mode & 0o7777 == 0o600,
               metadata.links == 1, metadata.size <= 8192 else { throw NativeAgentMutationFailure.metadata }
         let bytes = try readMutationBytes(file)
         guard let fields = try JSONSerialization.jsonObject(with: bytes) as? [String: String] else {
             throw NativeAgentMutationFailure.conflict
         }
-        try authenticateMutationFile(parent: descriptor.value, leaf: name, expected: metadata, bytes: bytes, provenance: provenance)
+        try authenticateMutationFile(parent: descriptor.value, leaf: name, expected: metadata, bytes: bytes)
         return fields
     }
 }

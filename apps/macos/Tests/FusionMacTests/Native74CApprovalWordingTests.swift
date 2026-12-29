@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class Native74CApprovalWordingTests: XCTestCase {
-    private let expectedAsk = "Always ask to edit external files and use the internet"
+    private let expectedAsk = "Ask before external edits and shell internet access"
     private let expectedApprove = "Only ask for actions detected as potentially unsafe"
     private let expectedFull = "Full computer access (elevated risk)"
 

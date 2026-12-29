@@ -665,6 +665,25 @@ struct WorkspaceRootView: View {
                                         onSignIn: openAccountForHomeBrief, onBack: leaveHomeBrief)
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !showsHomeBrief, !showsHiddenRavenLink, let review = foldedBrowserQuestion {
+                    BrowserNavigationQuestionView(review: review)
+                        .padding(Spectrum.Space.sm)
+                        .frame(maxWidth: .infinity)
+                        .background(Spectrum.canvas)
+                }
+            }
+    }
+
+    private var foldedBrowserQuestion: NativeBrowserNavigationReview? {
+        if !workspace.isPanelSideChatPresented, let review = workspace.sideChat?.pane.browserNavigationReview,
+           review.pending != nil { return review }
+        for pane in workspace.layout.panes where pane.kind == .chat && !workspace.isPaneVisible(pane.id) {
+            if let review = workspace.chatStore(for: pane.id)?.browserNavigationReview, review.pending != nil {
+                return review
+            }
+        }
+        return nil
     }
 
     private var showsHomeBrief: Bool { canOpenHomeBrief && homeBriefPresented && homeBrief != nil }

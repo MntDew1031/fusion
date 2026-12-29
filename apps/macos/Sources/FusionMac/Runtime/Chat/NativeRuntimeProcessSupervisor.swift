@@ -128,6 +128,10 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         NativeLocalProviderKind.localCases.contains(request.provider.kind)
     }
 
+    nonisolated func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool {
+        NativeLocalProviderKind.localCases.contains(provider)
+    }
+
     nonisolated func prepareRun(for request: NativeRuntimeGenerateRequest,
                                 toolHandler: NativeWorkspaceToolHandler?,
                                 subscriptionBinding: NativeSubscriptionRunBinding?,
@@ -540,7 +544,11 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
                 return
             }
             guard let capabilities = envelope.capabilities, capabilities.isAllowed,
-                  run.request.browser == nil || capabilities.browserTools?.isAllowed == true,
+                  run.request.browser.map({ requested in
+                      capabilities.browserTools.map { offered in
+                          offered.isAllowed && requested.tools.allSatisfy(offered.toolNames.contains)
+                      } == true
+                  }) ?? true,
                   run.request.extensionBinding == nil || capabilities.extensionTools?.isAllowed == true else {
                 finish(run, error: .unsafeCapabilities)
                 return

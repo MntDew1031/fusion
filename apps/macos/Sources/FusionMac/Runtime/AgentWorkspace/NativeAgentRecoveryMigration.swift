@@ -199,7 +199,7 @@ extension AgentWorkspaceRoot {
         let info = try file.metadata()
         guard info.kind == "file", info.links == 1, info.owner == geteuid(), info.mode & 0o7777 == 0o600,
               info.size >= 0, info.size <= 2 * 1024 * 1024 else { throw NativeAgentMutationFailure.metadata }
-        let provenance = try requirePlainMetadata(file)
+        _ = try requirePlainMetadata(file)
         var bytes = Data(), buffer = [UInt8](repeating: 0, count: 8192)
         while bytes.count <= Int(info.size) {
             let count = Darwin.read(file.value, &buffer, buffer.count)
@@ -208,8 +208,8 @@ extension AgentWorkspaceRoot {
             if count == 0 { break }
             bytes.append(contentsOf: buffer.prefix(count))
         }
-        guard bytes.count == Int(info.size), try file.metadata() == info,
-              try requirePlainMetadata(file) == provenance else { throw NativeAgentMutationFailure.conflict }
+        guard bytes.count == Int(info.size), try file.metadata() == info else { throw NativeAgentMutationFailure.conflict }
+        _ = try requirePlainMetadata(file)
         try authenticateMutationDirectory(parent: descriptor.value, leaf: name, expected: info)
         return bytes
     }
@@ -291,7 +291,7 @@ extension AgentWorkspaceRoot {
                 }
                 let provenance = try requirePlainMetadata(file)
                 let bytes = try readMutationBytes(file)
-                try authenticateMutationFile(parent: directory.value, leaf: name, expected: info, bytes: bytes, provenance: provenance)
+                try authenticateMutationFile(parent: directory.value, leaf: name, expected: info, bytes: bytes)
                 guard result.count < 4096,
                       result.reduce(bytes.count, { $0 + ($1.sha256 == nil ? 0 : Int($1.size)) }) <= 16 * 1024 * 1024 else {
                     throw NativeAgentMutationFailure.recoveryMigrationLimit
@@ -321,7 +321,7 @@ private struct LegacyRecoveryEntry: Codable, Equatable {
     func matches(_ current: Self, recordedDevice: dev_t, currentDevice: dev_t) -> Bool {
         device == recordedDevice && current.device == currentDevice && path == current.path && inode == current.inode
             && mode == current.mode && owner == current.owner && group == current.group && links == current.links
-            && size == current.size && provenance == current.provenance && sha256 == current.sha256
+            && size == current.size && sha256 == current.sha256
             && (generation == nil || generation == current.generation)
             && (birthSeconds == nil || birthSeconds == current.birthSeconds)
             && (birthNanos == nil || birthNanos == current.birthNanos)

@@ -3742,6 +3742,10 @@ final class WorkspaceStore {
                 self.chatModelChoices?.beginVolatileSelection(key, copying: parentKey)
                 let localRuntime = self.makeChatRuntime()
                 let sidePane = NativeChatPaneStore(paneID: identity, runtime: localRuntime, provider: self.chatProvider,
+                    browserOpening: { [weak self] text, _ in
+                        guard let self, let sidePane = self.sideChat?.pane, sidePane.paneID == identity else { return nil }
+                        return self.browserOpening(from: sidePane, parent: paneID, text: text, existing: nil)
+                    },
                     sideChatSeed: seed, sideChatRoute: { [weak self] in
                         guard let self, self.canUseChatLibrary, !self.hasPendingConfirmation,
                               self.sideChat?.pane.paneID == identity, self.chatLibrary === library,
@@ -4469,15 +4473,33 @@ final class WorkspaceStore {
     }
 
     func add(_ kind: PaneKind) {
-        guard admitWorkPanelChange(reportingFailure: true) else { return }
+        let owner = kind == .browser ? browserOwner(for: layout.focusedPaneID) : nil
+        if addPane(kind, browserOwner: owner) != nil, kind == .browser {
+            focusActiveBrowserAddress()
+        }
+    }
+
+    private var openingBrowserFor: WorkspaceBrowserStore.ChatOwner?
+
+    private func browserOwner(for paneID: UUID, requiresVisibleChat: Bool = true) -> WorkspaceBrowserStore.ChatOwner? {
+        guard let chat = chatStoreStorage[paneID], !requiresVisibleChat || isPaneVisible(paneID) else { return nil }
+        return .init(paneID: paneID, threadID: chat.selectedThreadID, selection: chat.selectionGeneration)
+    }
+
+    private func addPane(_ kind: PaneKind, browserOwner: WorkspaceBrowserStore.ChatOwner? = nil,
+                         privateBrowser: Bool = false) -> UUID? {
+        guard admitWorkPanelChange(reportingFailure: true) else { return nil }
         do {
             let pane = try layout.add(kind)
+            if kind == .browser { browsers.associate(pane.id, with: browserOwner, privateTab: privateBrowser) }
             ensureEditorPanes()
             ensureChatPanes()
             ensureBrowserPanes()
             focus(pane.id)
+            return pane.id
         } catch {
             errorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -5013,10 +5035,16 @@ final class WorkspaceStore {
 
     private func revokeHiddenBrowserAccess() {
         for (id, chat) in chatStoreStorage where !isPaneVisible(id) {
-            chat.withdrawVisibleContextAuthority()
+            let keepBrowser = browserOwner(for: id, requiresVisibleChat: false).map { owner in
+                guard chat.isRunning else { return false }
+                if openingBrowserFor == owner { return true }
+                guard let paneID = browsers.visibleTab(for: owner, isVisible: self.isPaneVisible) else { return false }
+                return browsers.session(for: paneID)?.isAgentOwned == true
+            } ?? false
+            chat.withdrawVisibleContextAuthority(keepingBrowser: keepBrowser)
         }
         if let session = browsers.agentSession, !isPaneVisible(session.paneID) {
-            browsers.stopAgentAccess()
+            browsers.stopAgentAccess(keepSelectedTab: true)
             browserTransferReviews.cancel()
         }
     }
@@ -5051,17 +5079,19 @@ final class WorkspaceStore {
         }
         browsers.onTransferReview = { [weak self] request in
             guard let self, !self.hasPendingConfirmation, self.isCurrentBrowserTransfer(request) else { return false }
-            let owner = self.browsers.sessions.values.first {
+            let run = self.browsers.sessions.values.first {
                 $0.browserAuthority.sessionID == request.sessionID && $0.browserAuthority.run?.id == request.runID
-            }?.browserAuthority.run?.transferApprovalOwner
+            }?.browserAuthority.run
+            let owner = run?.transferApprovalOwner
             if let owner, !self.ownsBrowserTransfer(owner) { return false }
-            let requiresReview = owner.map { self.agentAccess(for: $0.paneID).requiresApprovalForSession } ?? true
-            let mode = requiresReview ? .askForApproval : (owner?.mode ?? .askForApproval)
+            // Saving still presents the destination picker. The staged download
+            // stays private until the person chooses where to put it.
+            let mode: NativeAgentApprovalMode = request.kind == .download && run?.grant.tabScoped == true
+                ? .approveForMe : .askForApproval
             return await self.browserTransferReviews.request(request, approvalMode: mode) { [weak self] in
                 guard let self, self.isCurrentBrowserTransfer(request) else { return false }
                 guard let owner else { return true }
-                return self.ownsBrowserTransfer(owner) &&
-                    self.agentAccess(for: owner.paneID).requiresApprovalForSession == requiresReview
+                return self.ownsBrowserTransfer(owner)
             }
         }
     }
@@ -5070,11 +5100,12 @@ final class WorkspaceStore {
         guard !isClosed, !isInputFrozen, isPaneVisible(sourceID),
               browsers.session(for: sourceID) != nil else { return }
         if let url, case .failure = LocalPreviewURLPolicy.validate(url) { return }
-        let previousIDs = Set(layout.panes.map(\.id))
-        add(.browser)
-        guard let pane = layout.panes.first(where: { $0.kind == .browser && !previousIDs.contains($0.id) }),
-              let session = browsers.session(for: pane.id) else { return }
+        let owner = browsers.owner(of: sourceID)
+        let inheritsPrivateStorage = browsers.session(for: sourceID)?.isAgentOwned == true
+        guard let paneID = addPane(.browser, browserOwner: owner, privateBrowser: inheritsPrivateStorage),
+              let session = browsers.session(for: paneID) else { return }
         if let url { session.navigate(to: url.absoluteString) }
+        else { focusActiveBrowserAddress() }
     }
 
     private func prepareBrowserTabAction(from sourceID: UUID, action: String, tabID: UUID?,
@@ -5109,7 +5140,7 @@ final class WorkspaceStore {
                   session.browserAuthority.run == run,
                   session.browserAuthority.documentID == documentID else { return }
             if action == "select", tabID == sourceID { return }
-            self.browsers.stopAgentAccess()
+            self.browsers.stopAgentAccess(keepSelectedTab: true)
             switch action {
             case "new": self.openBrowserTab(from: sourceID, url: url)
             case "select": if let tabID { self.selectWorkTab(id: tabID) }
@@ -5153,14 +5184,73 @@ final class WorkspaceStore {
 #if FUSION_CHATSTORE_69E_QA_PROFILE
                 if needsQAWebPage { NativeChatStore69EQA.loadBrowserFixture(session) }
 #endif
+                session.onUserNavigation = { [weak self] in
+                    guard let self, self.browsers.owner(of: id) == nil else { return }
+                    let focused = self.browserOwner(for: self.layout.focusedPaneID)
+                    let nearby = self.layout.panes.compactMap { self.browserOwner(for: $0.id) }
+                    if let owner = focused ?? (nearby.count == 1 ? nearby.first : nil) {
+                        self.browsers.associate(id, with: owner)
+                    }
+                }
                 session.isBrowserAgentVisible = { [weak self, weak session] in
                     guard let self, let session, !self.isClosed, !self.isInputFrozen,
                           self.browsers.session(for: id) === session, self.isPaneVisible(id),
                           let window = session.webView.window else { return false }
+                    if let owner = self.browsers.owner(of: id) {
+                        guard let current = self.browserOwner(for: owner.paneID, requiresVisibleChat: !session.isAgentOwned),
+                              (owner.threadID == nil ? owner.selection == current.selection : owner.threadID == current.threadID)
+                        else { return false }
+                    }
                     return window.isVisible && !window.isMiniaturized
                 }
             }
         }
+    }
+
+    private struct BrowserOpeningScope: Equatable {
+        let mode: NativeAgentApprovalMode
+        let project: ProjectSelectionContext?
+    }
+
+    private func browserOpeningScope(from chat: NativeChatPaneStore, parent id: UUID) -> BrowserOpeningScope? {
+        if chatStoreStorage[id] === chat {
+            return .init(mode: chatApprovalMode(for: id), project: chatAgentProject(for: chat)?.selection)
+        }
+        guard let sideChat, sideChat.parentPaneID == id, sideChat.pane === chat else { return nil }
+        return .init(mode: chatApprovalMode(for: sideChat.modelKey),
+                     project: chatAgentProject(for: chat.sideExtensionProject)?.selection)
+    }
+
+    private func browserOpening(from chat: NativeChatPaneStore, parent id: UUID, text: String,
+                                existing: NativeBrowserSendTarget?) -> NativeBrowserSendTarget? {
+        guard !isClosed, !isInputFrozen, let owner = browserOwner(for: id),
+              let scope = browserOpeningScope(from: chat, parent: id) else { return nil }
+        let review = chat.browserNavigationReview
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak chat] in
+            guard let self, let chat, chat.isRunning, !self.isClosed, !self.isInputFrozen,
+                  self.browserOpeningScope(from: chat, parent: id) == scope,
+                  let current = self.browserOwner(for: id, requiresVisibleChat: false) else { return false }
+            return owner.threadID == nil ? owner.selection == current.selection : owner.threadID == current.threadID
+        }
+        return NativeBrowserSendTarget(transferApprovalOwner: .init(paneID: id, mode: scope.mode), existing: existing,
+            consent: { permit in
+                NativeBrowserNavigationConsent(mode: scope.mode, userMessage: text,
+                    projectAddresses: [], review: review) {
+                        permit.authorize() && isCurrent()
+                    }
+            }) { [weak self] in
+                guard let self, isCurrent(), let current = self.browserOwner(for: id) else {
+                    throw NativeBrowserAuthority.Failure.unavailable
+                }
+                self.openingBrowserFor = current
+                defer { self.openingBrowserFor = nil }
+                guard let paneID = self.addPane(.browser, browserOwner: current, privateBrowser: true),
+                      let tab = self.browsers.session(for: paneID) else {
+                    throw NativeBrowserAuthority.Failure.unavailable
+                }
+                try self.browsers.reserveAgentPane(paneID)
+                return tab
+            }
     }
 
     private func ensureChatPanes() {
@@ -5275,12 +5365,16 @@ final class WorkspaceStore {
                 browserBinding: { [weak self] in
                     guard let self, let source, self.chatStoreStorage[id] === source,
                           !self.isClosed, !self.isInputFrozen,
-                          self.layout.panes.contains(where: { $0.id == id && $0.kind == .chat }),
-                          let session = self.browsers.agentSession,
-                          self.layout.panes.contains(where: { $0.id == session.paneID && $0.kind == .browser })
+                          let owner = self.browserOwner(for: id),
+                          let paneID = self.browsers.visibleTab(for: owner, preferred: self.layout.workPanel.selectedTabID,
+                                                                isVisible: self.isPaneVisible)
                     else { return nil }
-                    return try session.captureBrowserAgentTarget(transferApprovalOwner: .init(
+                    return try self.browsers.target(for: paneID, owner: owner, approvalOwner: .init(
                         paneID: id, mode: self.chatApprovalMode(for: id)))
+                },
+                browserOpening: { [weak self] userMessage, existing in
+                    guard let source else { return nil }
+                    return self?.browserOpening(from: source, parent: id, text: userMessage, existing: existing)
                 },
                 browserPanePresent: { [weak self] in
                     self?.layout.panes.contains(where: { $0.kind == .browser }) == true

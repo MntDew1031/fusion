@@ -1,14 +1,19 @@
 import Foundation
 import Observation
 
-/// Independent of project grants. A run may inspect successive documents on the
-/// approved origin, but a ref and an in-flight snapshot belong to one document.
+/// Independent of project grants. A browser tab can navigate while its refs and in-flight reads stay bound to one document.
 @MainActor @Observable
 final class NativeBrowserAuthority {
     struct Grant: Equatable, Sendable {
         let id: UUID
         let sessionID: UUID
         let origin: String
+        let tabScoped: Bool
+
+        func allows(_ url: URL) -> Bool {
+            guard let destination = NativeBrowserAuthority.origin(of: url) else { return false }
+            return tabScoped || destination == origin
+        }
     }
     struct Run: Equatable, Sendable {
         let id: UUID
@@ -44,6 +49,7 @@ final class NativeBrowserAuthority {
     private(set) var documentID: UUID?
     private(set) var documentURL: URL?
     private(set) var pending: Operation?
+    private(set) var hasStartedUsingBrowser = false
     private(set) var isClosed = false
     private(set) var isUserInControl = false
     @ObservationIgnored private var effectEpoch = UUID()
@@ -96,24 +102,25 @@ final class NativeBrowserAuthority {
         documentID = nil
         documentURL = nil
         publicationFence?.setDocument(nil)
-        if let grant, url.flatMap(Self.origin) != grant.origin { revoke() }
+        if let grant, let url, !grant.allows(url) { revoke() }
+        else if let grant, url == nil, !grant.tabScoped { revoke() }
     }
 
     /// Only the retained session's current navigation may settle a document.
     func documentSettled(at url: URL) {
-        guard !isClosed, let origin = Self.origin(of: url) else { return }
-        if let grant, grant.origin != origin { revoke() }
+        guard !isClosed, Self.origin(of: url) != nil else { return }
+        if let grant, !grant.allows(url) { revoke() }
         documentID = UUID()
         documentURL = url
         publicationFence?.setDocument(documentID)
     }
 
-    @discardableResult func allowCurrentSite() throws -> Grant {
+    @discardableResult func allowCurrentSite(tabScoped: Bool = false) throws -> Grant {
         try requireAgentControl()
         guard !isClosed, documentID != nil, let url = documentURL,
               let origin = Self.origin(of: url) else { throw Failure.unavailable }
         guard pending == nil else { throw Failure.busy }
-        let value = Grant(id: UUID(), sessionID: sessionID, origin: origin)
+        let value = Grant(id: UUID(), sessionID: sessionID, origin: origin, tabScoped: tabScoped)
         publicationFence?.revoke()
         publicationFence = nil
         grant = value
@@ -121,7 +128,8 @@ final class NativeBrowserAuthority {
         return value
     }
 
-    func beginRun(transferApprovalOwner: TransferApprovalOwner? = nil) throws -> Run {
+    func beginRun(transferApprovalOwner: TransferApprovalOwner? = nil,
+                  prerequisite: NativeBrowserPublicationPermit? = nil) throws -> Run {
         try requireAgentControl()
         guard !isClosed else { throw Failure.unavailable }
         guard pending == nil else { throw Failure.busy }
@@ -132,8 +140,10 @@ final class NativeBrowserAuthority {
         guard documentID != nil else { throw Failure.staleDocument }
         let value = Run(id: UUID(), grant: grant, transferApprovalOwner: transferApprovalOwner)
         publicationFence?.revoke()
-        publicationFence = NativeBrowserPublicationFence(runID: value.id, documentID: documentID, effectEpoch: effectEpoch)
+        publicationFence = NativeBrowserPublicationFence(runID: value.id, documentID: documentID,
+            effectEpoch: effectEpoch, prerequisite: prerequisite)
         run = value
+        hasStartedUsingBrowser = false
         return value
     }
 
@@ -145,11 +155,12 @@ final class NativeBrowserAuthority {
               publicationFence?.authorize(runID: requestedRun.id, documentID: nil) == true else { throw Failure.staleRun }
         guard pending == nil else { throw Failure.busy }
         guard !isLoading, let documentID, let documentURL,
-              actualURL == documentURL, Self.origin(of: documentURL) == requestedRun.grant.origin,
+              actualURL == documentURL, requestedRun.grant.allows(documentURL),
               expectedDocument == nil || expectedDocument == documentID else { throw Failure.staleDocument }
         let operation = Operation(id: UUID(), run: requestedRun, documentID: documentID, url: documentURL,
                                   kind: kind, effectEpoch: effectEpoch)
         pending = operation
+        hasStartedUsingBrowser = true
         return operation
     }
 
@@ -159,7 +170,8 @@ final class NativeBrowserAuthority {
         guard !isClosed, !isUserInControl, operation.effectEpoch == effectEpoch,
               pending == operation, run == operation.run,
               grant == operation.run.grant,
-              let actualURL, Self.origin(of: actualURL) == operation.run.grant.origin else { return false }
+              publicationFence?.authorize(runID: operation.run.id, documentID: nil, effectEpoch: effectEpoch) == true,
+              let actualURL, operation.run.grant.allows(actualURL) else { return false }
         switch operation.kind {
         case .click, .fill, .selectOption, .navigate, .reload, .scroll: return true
         case .snapshot, .wait, .upload:
@@ -201,6 +213,7 @@ final class NativeBrowserAuthority {
         guard run == requestedRun else { return }
         publicationFence?.revoke()
         run = nil
+        hasStartedUsingBrowser = false
     }
 
     /// Pending remains occupied until callback unwind. Revocation is not proof
@@ -209,6 +222,7 @@ final class NativeBrowserAuthority {
         publicationFence?.revoke()
         grant = nil
         run = nil
+        hasStartedUsingBrowser = false
         isUserInControl = false
     }
 
@@ -226,13 +240,15 @@ final class NativeBrowserAuthority {
 final class NativeBrowserPublicationFence: @unchecked Sendable {
     private let lock = NSLock()
     private let runID: UUID
+    private let prerequisite: NativeBrowserPublicationPermit?
     private var documentID: UUID?
     private var effectEpoch: UUID
     private var effectsEnabled = true
     private var active = true
 
-    init(runID: UUID, documentID: UUID?, effectEpoch: UUID) {
+    init(runID: UUID, documentID: UUID?, effectEpoch: UUID, prerequisite: NativeBrowserPublicationPermit? = nil) {
         self.runID = runID
+        self.prerequisite = prerequisite
         self.documentID = documentID
         self.effectEpoch = effectEpoch
     }
@@ -245,7 +261,8 @@ final class NativeBrowserPublicationFence: @unchecked Sendable {
     }
     func revoke() { lock.withLock { active = false } }
     func authorize(runID: UUID, documentID: UUID?, effectEpoch: UUID? = nil) -> Bool {
-        lock.withLock {
+        guard prerequisite?.authorize() != false else { return false }
+        return lock.withLock {
             active && self.runID == runID &&
                 (documentID == nil || self.documentID == documentID) &&
                 (effectEpoch == nil || (effectsEnabled && self.effectEpoch == effectEpoch))
@@ -258,6 +275,12 @@ struct NativeBrowserPublicationPermit: Sendable {
     fileprivate let runID: UUID
     fileprivate let documentID: UUID?
     fileprivate let effectEpoch: UUID?
+    static func opening() -> Self {
+        let run = UUID()
+        return .init(fence: .init(runID: run, documentID: nil, effectEpoch: UUID()),
+                     runID: run, documentID: nil, effectEpoch: nil)
+    }
+
     func authorize() -> Bool { fence.authorize(runID: runID, documentID: documentID, effectEpoch: effectEpoch) }
     func revoke() { fence.revoke() }
 }

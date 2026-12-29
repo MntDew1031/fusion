@@ -206,8 +206,8 @@ test("budget counts failures and native tools require a matching per-run callbac
 test("all governed browser operations have individual strict tools", () => {
   const webNames = ["snapshot", "click", "drag", "fill_form", "find", "handle_dialog", "hover", "mouse_wheel", "navigate", "navigate_back", "press_key", "resize", "select_option", "tabs", "take_screenshot", "type", "wait_for"];
   assert.equal(NATIVE_BROWSER_MAX_CALLS, 48);
-  assert.equal(NATIVE_BROWSER_TOOL_NAMES.length, 22);
-  assert.deepEqual(Object.keys(nativeBrowserTools), [...NATIVE_BROWSER_TOOL_NAMES]);
+  assert.equal(NATIVE_BROWSER_TOOL_NAMES.length, 24);
+  assert.deepEqual(Object.keys(nativeBrowserTools).sort(), [...NATIVE_BROWSER_TOOL_NAMES].sort());
   for (const name of webNames) assert(NATIVE_BROWSER_TOOL_NAMES.includes(`browser_${name}` as never), name);
   for (const name of ["browser_fill", "browser_scroll", "browser_navigate_forward", "browser_reload", "browser_wait"]) assert(NATIVE_BROWSER_TOOL_NAMES.includes(name as never));
 });

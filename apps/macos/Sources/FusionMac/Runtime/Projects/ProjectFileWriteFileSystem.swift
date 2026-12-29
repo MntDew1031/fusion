@@ -199,7 +199,10 @@ struct ProjectFileWriteSourceObserver: ProjectFileWriteSourceObserving {
         guard first.count == firstSize else {
             throw ProjectFileWriteObservationError.xattrChanged
         }
-        let names = try Self.parseNames(first)
+        // macOS owns provenance; never read its value for reproduction.
+        let names = try Self.parseNames(first).filter {
+            $0 != NativeAgentFileMetadata.systemProvenanceAttribute
+        }
         guard !names.contains(Data("com.apple.ResourceFork".utf8)),
               !names.contains(Data("com.apple.decmpfs".utf8)) else {
             throw ProjectFileWriteObservationError.protectedMetadata

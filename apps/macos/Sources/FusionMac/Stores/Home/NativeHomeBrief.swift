@@ -145,6 +145,11 @@ struct HomeBriefTimestamp: Equatable {
     }
 }
 
+struct HomeBriefDailyTiming {
+    let scheduled: HomeBriefTimestamp
+    let deadline: HomeBriefTimestamp
+}
+
 enum HomeBriefLastUpdate: Equatable {
     case never, unavailable, result(HomeBriefTimestamp)
 
@@ -157,6 +162,22 @@ enum HomeBriefLastUpdate: Equatable {
     }
 }
 
+enum HomeBriefTemperatureUnit: String, CaseIterable {
+    case fahrenheit = "F"
+    case celsius = "C"
+
+    var title: String { "°\(rawValue)" }
+
+    static func regionalDefault(_ locale: Locale) -> Self {
+        locale.measurementSystem == .us ? .fahrenheit : .celsius
+    }
+
+    func degrees(_ celsius: Double) -> String {
+        let value = self == .fahrenheit ? celsius * 9 / 5 + 32 : celsius
+        return "\(Int(value.rounded()))°"
+    }
+}
+
 struct HomeBriefWeatherSample {
     let temperature: String
     let conditions: String
@@ -164,11 +185,16 @@ struct HomeBriefWeatherSample {
     let low: String?
     let validTime: HomeBriefTimestamp?
     var observedTime: HomeBriefTimestamp? = nil
+    var updateTime: HomeBriefTimestamp? = nil
+    var isHourlyForecast = false
+    var previousUpdateAge: String? = nil
+    var forecastSummary: String? = nil
 }
 
 struct HomeBriefCardSettings {
     var isOn = false
     var configured = false
+    var hasSavedSchedule = false
     var location: HomeBriefPlace?
     var time = Calendar.current.date(bySettingHour: 7, minute: 0, second: 0, of: .now) ?? .now
     var zone = TimeZone.current.identifier
@@ -229,6 +255,7 @@ enum NativeHomeBriefDeveloper {
 struct HomeBriefManagedNode: Identifiable, Equatable, Sendable {
     let id: UUID
     let name: String
+    var weatherDelivery: HomeBriefWeatherDelivery = .unknown
 }
 
 /// Stores a display name and its acknowledgment revision in this Mac's preferences.
@@ -309,6 +336,17 @@ final class NativeHomeBrief {
         return false
     }
     private(set) var managedNodes: [HomeBriefManagedNode] = []
+    var temperatureUnit: HomeBriefTemperatureUnit {
+        didSet { temperatureDefaults.set(temperatureUnit.rawValue, forKey: Self.temperatureUnitKey) }
+    }
+    private static let temperatureUnitKey = "fusion.homeBrief.weather.temperatureUnit"
+    private let temperatureDefaults: UserDefaults
+    private let sleepBetweenWeatherReads: @Sendable (Duration) async throws -> Void
+    private let initialReadProtocol: HomeBriefProtocol
+    private var setupDelivery: [UUID: HomeBriefWeatherDelivery]?
+    private var weatherNodesReadID: UUID?
+    @ObservationIgnored private var weatherNodesTask: Task<Void, Never>?
+    var isReadingWeatherNodes: Bool { weatherNodesReadID != nil }
 #if DEBUG && !FUSION_RELEASE_BUILD
     private var isFixture = false
 #endif
@@ -331,6 +369,12 @@ final class NativeHomeBrief {
     @ObservationIgnored private var weatherZIPTask: Task<Void, Never>?
     private let loadWeatherZIPDirectory: @Sendable () -> HomeBriefZIPDirectory?
     private var readID: UUID?
+    private var quietRead = false
+    private var foregroundReaderID: UUID?
+    private var requestedProtocol: HomeBriefProtocol?
+    private var verifiedProtocol: HomeBriefProtocol?
+    private var liveWeather: HomeBriefLiveWeather?
+    private(set) var weatherDelivery: HomeBriefWeatherDelivery = .unknown
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     private var remoteSettingsCurrent = false
     private var expiryTask: Task<Void, Never>?
@@ -348,13 +392,76 @@ final class NativeHomeBrief {
 #endif
     }
     var usesFixtureLocations: Bool { !usesHostedAuthority }
-    var isChecking: Bool { readID != nil }
-    var canRetryRead: Bool { client != nil && !isChecking && !isSaving && confirmation == nil }
+    var isChecking: Bool { readID != nil && !quietRead }
+    var canRetryRead: Bool { client != nil && readID == nil && !isSaving && confirmation == nil }
     var canConfigureWeather: Bool { canChangeSettings && (!isRemote || !managedNodes.isEmpty) }
     var canConfigureNews: Bool { !isRemote && canChangeSettings }
     var canChangeSettings: Bool { !isRemote || (remoteSettingsCurrent && readID == nil) }
+    var usesLiveWeatherProtocol: Bool { verifiedProtocol == .live }
+    var usesLiveWeather: Bool { usesLiveWeatherProtocol && weatherDelivery == .hourly }
+    var showsLiveWeatherReading: Bool {
+        usesLiveWeather || liveWeather?.basis == .station || liveWeather?.basis == .hourlyForecast
+    }
+    var weatherDeliveryNotice: String? {
+        usesLiveWeatherProtocol && weatherDelivery == .daily
+            ? "Updates once a day. Update your Node for hourly weather." : nil
+    }
+    var readerDate: Date { clock() }
+
+    var dailyWeatherTiming: HomeBriefDailyTiming? {
+        let settings = settings(.weather)
+        guard settings.isOn, settings.hasSavedSchedule,
+              verifiedProtocol == .daily || weatherDelivery == .daily else { return nil }
+        let now = clock()
+        let saved = settings.scheduledTime
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = saved.timeZone
+        let today = calendar.startOfDay(for: now)
+        let time = calendar.dateComponents([.hour, .minute], from: saved.date)
+        let match = DateComponents(hour: time.hour, minute: time.minute, second: 0)
+
+        func timing(on day: Date) -> HomeBriefDailyTiming? {
+            guard let scheduled = calendar.nextDate(after: day.addingTimeInterval(-1), matching: match,
+                                                    matchingPolicy: .nextTime, repeatedTimePolicy: .first),
+                  calendar.isDate(scheduled, inSameDayAs: day) else { return nil }
+            let deadline = scheduled.addingTimeInterval(5 * 60)
+            return .init(scheduled: .init(date: scheduled, timeZone: saved.timeZone),
+                         deadline: .init(date: deadline, timeZone: saved.timeZone))
+        }
+
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: today),
+           let previous = timing(on: yesterday), previous.deadline.date >= now {
+            return previous
+        }
+        return timing(on: today)
+    }
+
+    var waitingForDailyWeatherUpdate: HomeBriefTimestamp? {
+        let settings = settings(.weather)
+        guard let timing = dailyWeatherTiming, clock() <= timing.deadline.date,
+              (settings.lastAttempt?.date ?? .distantPast) < timing.scheduled.date,
+              (result(for: .weather)?.publishedAt ?? .distantPast) < timing.scheduled.date,
+              settings.noResultReason == nil || settings.noResultReason == "No recent attempt." else { return nil }
+        return timing.scheduled
+    }
+
+    var liveWeatherStatus: String? {
+        guard settings(.weather).isOn else { return nil }
+        switch liveWeather?.refresh {
+        case .queued: return "Waiting for your Node"
+        case .fetching: return "Updating Weather"
+        default: return nil
+        }
+    }
+
+    func usesLiveWeather(for nodeID: UUID?) -> Bool {
+        guard usesLiveWeatherProtocol, let nodeID else { return false }
+        if let setupDelivery { return setupDelivery[nodeID] == .hourly }
+        return managedNodes.first(where: { $0.id == nodeID })?.weatherDelivery == .hourly
+    }
+
     func canEdit(_ card: HomeBriefCard) -> Bool {
-        !isRemote || (card == .weather && settings(card).configured)
+        !isRemote || (card == .weather && settings(card).configured && !usesLiveWeather)
     }
     var reviewedWeatherPlace: HomeBriefPlace? { settings(.weather).location }
     var weatherPlaceName: String? { isRemote ? localWeatherPlaceName : settings(.weather).location?.name }
@@ -362,7 +469,7 @@ final class NativeHomeBrief {
     func updateManagedNodes(_ nodes: [HomeBriefManagedNode]) {
         managedNodes = nodes
         if let confirmation, case .enable = confirmation, let proposedNodeID,
-           !nodes.contains(where: { $0.id == proposedNodeID }) {
+           !managedNodes.contains(where: { $0.id == proposedNodeID }) {
             self.proposedNodeID = nil
             cancelConfirmation()
         }
@@ -393,6 +500,10 @@ final class NativeHomeBrief {
         localZone = { .current }
         weatherPlacePreferences = nil
         loadWeatherZIPDirectory = HomeBriefZIPDirectory.loadBundled
+        temperatureDefaults = .standard
+        temperatureUnit = Self.storedTemperatureUnit(in: .standard, locale: .autoupdatingCurrent)
+        sleepBetweenWeatherReads = { try await Task.sleep(for: $0) }
+        initialReadProtocol = .daily
         self.scenario = scenario
         selectScenario(scenario)
     }
@@ -403,7 +514,10 @@ final class NativeHomeBrief {
          initialScenario: HomeBriefScenario = .checking, clock: @escaping () -> Date = { .now },
          localZone: @escaping () -> TimeZone = { .current },
          weatherPlacePreferences: HomeBriefWeatherPlacePreferences? = nil,
-         loadWeatherZIPDirectory: @escaping @Sendable () -> HomeBriefZIPDirectory? = HomeBriefZIPDirectory.loadBundled) {
+         loadWeatherZIPDirectory: @escaping @Sendable () -> HomeBriefZIPDirectory? = HomeBriefZIPDirectory.loadBundled,
+         temperatureDefaults: UserDefaults = .standard, temperatureLocale: Locale = .autoupdatingCurrent,
+         sleepBetweenWeatherReads: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         initialReadProtocol: HomeBriefProtocol = .live) {
         self.client = client
         previewMode = false
         self.managedNodes = managedNodes
@@ -411,8 +525,17 @@ final class NativeHomeBrief {
         self.localZone = localZone
         self.weatherPlacePreferences = weatherPlacePreferences
         self.loadWeatherZIPDirectory = loadWeatherZIPDirectory
+        self.temperatureDefaults = temperatureDefaults
+        temperatureUnit = Self.storedTemperatureUnit(in: temperatureDefaults, locale: temperatureLocale)
+        self.sleepBetweenWeatherReads = sleepBetweenWeatherReads
+        self.initialReadProtocol = initialReadProtocol
         scenario = initialScenario
         isFirstStart = false
+    }
+
+    private static func storedTemperatureUnit(in defaults: UserDefaults, locale: Locale) -> HomeBriefTemperatureUnit {
+        defaults.string(forKey: temperatureUnitKey).flatMap(HomeBriefTemperatureUnit.init(rawValue:))
+            ?? .regionalDefault(locale)
     }
 
     /// Call only while the owner and issuer are unchanged. Account changes get a new model.
@@ -422,6 +545,7 @@ final class NativeHomeBrief {
         leaveReader()
         self.client = client
         readerRevision = UUID()
+        requestedProtocol = nil
         remoteSettingsCurrent = false
         readFailure = nil
         updateManagedNodes(managedNodes)
@@ -447,6 +571,7 @@ final class NativeHomeBrief {
         writeTask?.cancel()
         retryTask?.cancel()
         weatherZIPTask?.cancel()
+        weatherNodesTask?.cancel()
     }
 
     var enabledCards: [HomeBriefCard] {
@@ -471,12 +596,16 @@ final class NativeHomeBrief {
     var weatherSample: HomeBriefWeatherSample? {
         if isLoopback {
             guard let result = result(for: .weather), case .weather(let weather) = result.value else { return nil }
-            let zone = TimeZone(identifier: settings(.weather).zone) ?? localZone()
-            func fahrenheit(_ celsius: Double) -> String { "\(Int((celsius * 9 / 5 + 32).rounded()))°" }
-            return .init(temperature: fahrenheit(weather.temperatureC) + "F", conditions: weather.summary,
-                         high: weather.highC.map(fahrenheit), low: weather.lowC.map(fahrenheit),
-                         validTime: weather.validAt.map { HomeBriefTimestamp(date: $0, timeZone: zone) },
-                         observedTime: .init(date: weather.observedAt, timeZone: zone))
+            let zone = showsLiveWeatherReading ? localZone() : (TimeZone(identifier: settings(.weather).zone) ?? localZone())
+            return .init(temperature: temperatureUnit.degrees(weather.temperatureC) + temperatureUnit.rawValue,
+                         conditions: weather.summary,
+                         high: weather.highC.map(temperatureUnit.degrees), low: weather.lowC.map(temperatureUnit.degrees),
+                         validTime: weather.validAt.map { .init(date: $0, timeZone: zone) },
+                         observedTime: .init(date: weather.observedAt, timeZone: zone),
+                         updateTime: showsLiveWeatherReading ? .init(date: result.publishedAt, timeZone: zone) : nil,
+                         isHourlyForecast: liveWeather?.basis == .hourlyForecast,
+                         previousUpdateAge: previousWeatherAge(publishedAt: result.publishedAt, observedAt: weather.observedAt),
+                         forecastSummary: liveWeather?.forecastSummary)
         }
 #if DEBUG && !FUSION_RELEASE_BUILD
         let weather = settings(.weather)
@@ -486,6 +615,16 @@ final class NativeHomeBrief {
 #else
         return nil
 #endif
+    }
+
+    private func previousWeatherAge(publishedAt: Date, observedAt: Date) -> String? {
+        guard showsLiveWeatherReading, liveWeather?.basis != .legacy else { return nil }
+        let age = clock().timeIntervalSince(min(publishedAt, observedAt))
+        guard age >= 3 * 60 * 60 else { return nil }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.hour]
+        formatter.unitsStyle = .full
+        return formatter.string(from: (age / (60 * 60)).rounded(.down) * (60 * 60))
     }
 
 #if DEBUG && !FUSION_RELEASE_BUILD
@@ -540,20 +679,78 @@ final class NativeHomeBrief {
 
 #endif
 
-    func openCustomize() { isCustomizing = true }
+    func openCustomize() {
+        isCustomizing = true
+        readWeatherNodes()
+    }
+
+    func waitForWeatherNodes() async { await weatherNodesTask?.value }
+
+    private func readWeatherNodes() {
+        guard isCustomizing, usesLiveWeatherProtocol, requestedProtocol == .live, remoteSettingsCurrent,
+              setupDelivery == nil, !isReadingWeatherNodes, let client else { return }
+        let id = UUID()
+        weatherNodesReadID = id
+        setupDelivery = nil
+        weatherNodesTask = Task { @MainActor [weak self] in
+            do {
+                let delivery = try await client.readWeatherNodeDelivery()
+                guard let self, self.weatherNodesReadID == id, !Task.isCancelled else { return }
+                try client.checkReadAuthority()
+                self.setupDelivery = delivery
+            } catch {
+                guard let self, self.weatherNodesReadID == id, !Task.isCancelled else { return }
+                if (error as? HomeBriefClientError) == .unauthorized {
+                    self.showReadError(error)
+                    return
+                }
+                self.setupDelivery = [:]
+            }
+            self?.weatherNodesReadID = nil
+            self?.weatherNodesTask = nil
+        }
+    }
+
+    private func cancelWeatherNodesRead() {
+        weatherNodesTask?.cancel()
+        weatherNodesTask = nil
+        weatherNodesReadID = nil
+        setupDelivery = nil
+    }
+
+    /// Returns true when Home consumed Back without leaving the reader.
+    func goBackWithinHome() -> Bool {
+        if isSaving { return true }
+        if confirmation != nil {
+            cancelConfirmation()
+        } else if isEditingLocation {
+            cancelLocation()
+        } else if isCustomizing {
+            closeCustomize()
+        } else {
+            return false
+        }
+        return true
+    }
 
     func closeCustomize() {
         guard !isSaving else { return }
-        leaveReader()
+        cancelReaderInteraction()
     }
 
     func leaveReader() {
+        foregroundReaderID = nil
+        cancelReaderInteraction()
+    }
+
+    private func cancelReaderInteraction() {
+        cancelWeatherNodesRead()
         retryTask?.cancel()
         retryTask = nil
         writeTask?.cancel()
         writeTask = nil
         saveID = nil
-        readID = nil
+        if !quietRead || foregroundReaderID == nil { readID = nil }
         isSaving = false
         confirmation = nil
         writeRevision = nil
@@ -805,18 +1002,53 @@ extension NativeHomeBrief {
         }
     }
 
-    func refresh(keepsRetryFeedbackVisible: Bool = false) async {
-        guard !Task.isCancelled, canRetryRead, let client else { return }
+    // The view owns this task. App backgrounding, Back and an authority change cancel it.
+    func runReaderForeground() async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        foregroundReaderID = id
+        requestedProtocol = nil
+        remoteSettingsCurrent = false
+        cancelWeatherNodesRead()
+        readID = nil
+        defer {
+            if foregroundReaderID == id {
+                foregroundReaderID = nil
+                cancelWeatherNodesRead()
+            }
+        }
+
+        await refresh(foreground: id, reopeningReader: true)
+        while foregroundReaderID == id && !Task.isCancelled && client != nil
+                && (verifiedProtocol != nil || (requestedProtocol ?? initialReadProtocol) == .live) {
+            let waiting = usesLiveWeather && (liveWeather.map { $0.refresh != .idle } ?? false)
+            do { try await sleepBetweenWeatherReads(.seconds(waiting ? 15 : 60)) }
+            catch { return }
+            guard foregroundReaderID == id, !Task.isCancelled else { return }
+            await refresh(foreground: id, quietly: true, reopeningReader: !remoteSettingsCurrent)
+        }
+    }
+
+    func refresh(keepsRetryFeedbackVisible: Bool = false, foreground: UUID? = nil, quietly: Bool = false,
+                 reopeningReader: Bool = false) async {
+        guard !Task.isCancelled, readID == nil, !isSaving,
+              reopeningReader || confirmation == nil, let client else { return }
         let id = UUID()
         readID = id
+        quietRead = quietly
         readFailure = nil
         expireResults()
-        if results.isEmpty && !isFirstStart { scenario = .checking }
-        defer { if readID == id { readID = nil } }
+        if !quietly && results.isEmpty && !isFirstStart { scenario = .checking }
+        defer {
+            if readID == id {
+                readID = nil
+                quietRead = false
+            }
+        }
         let feedbackUntil = ContinuousClock.now.advanced(by: .milliseconds(250))
         let result: Result<HomeBriefSnapshot, Error>
         do {
-            result = .success(try await client.read())
+            result = .success(try await readSnapshot(client, read: id))
         } catch {
             result = .failure(error)
         }
@@ -827,9 +1059,54 @@ extension NativeHomeBrief {
         guard readID == id, !Task.isCancelled else { return }
         do {
             try client.checkReadAuthority()
-            accept(try result.get())
+            let snapshot = try result.get()
+            accept(snapshot)
+            if reopeningReader, let confirmation, let card = confirmation.card,
+               snapshot[card].revision != writeRevision || (confirmation == .edit(card) && !canEdit(card)) {
+                cancelConfirmation()
+                error = "The card changed. Review the current settings and confirm again."
+            }
+            readWeatherNodes()
+            if let foreground {
+                await requestWeatherUpdate(client, read: id, foreground: foreground)
+            }
         } catch {
-            showReadError(error)
+            showReadError(error, quietly: quietly)
+        }
+    }
+
+    private func readSnapshot(_ client: NativeHomeBriefClient, read id: UUID) async throws -> HomeBriefSnapshot {
+        let version = requestedProtocol ?? initialReadProtocol
+        do {
+            let snapshot = try await client.read(version: version)
+            guard readID == id, !Task.isCancelled else { throw CancellationError() }
+            requestedProtocol = version
+            return snapshot
+        } catch HomeBriefClientError.legacyProtocolRequired {
+            guard readID == id, !Task.isCancelled else { throw CancellationError() }
+            guard requestedProtocol == nil else { throw HomeBriefClientError.unavailable }
+            requestedProtocol = .daily
+            return try await client.read(version: .daily)
+        }
+    }
+
+    private func requestWeatherUpdate(_ client: NativeHomeBriefClient, read id: UUID, foreground: UUID) async {
+        guard foregroundReaderID == foreground, readID == id, !Task.isCancelled,
+              usesLiveWeather, settings(.weather).isOn, liveWeather?.refresh == .idle,
+              let revision = revisions[.weather],
+              result(for: .weather).map({ clock().timeIntervalSince($0.publishedAt) >= 15 * 60 }) ?? true
+        else { return }
+        do {
+            let snapshot = try await client.requestRefresh(revision: revision)
+            guard foregroundReaderID == foreground, readID == id, !Task.isCancelled else { return }
+            try client.checkReadAuthority()
+            accept(snapshot)
+        } catch HomeBriefClientError.unauthorized {
+            if foregroundReaderID == foreground, readID == id, !Task.isCancelled {
+                showReadError(HomeBriefClientError.unauthorized)
+            }
+        } catch {
+            // The already-accepted reading remains visible while the next owner poll retries.
         }
     }
 
@@ -869,10 +1146,13 @@ extension NativeHomeBrief {
 
     private func accept(_ snapshot: HomeBriefSnapshot) {
         remoteSettingsCurrent = true
+        verifiedProtocol = snapshot.version
+        weatherDelivery = snapshot.cards.weather.weatherDelivery
+        liveWeather = snapshot.cards.weather.liveWeather
         let previousRevisions = revisions
         let now = clock()
         let weather = snapshot.cards.weather
-        localWeatherPlaceName = weather.schedule.flatMap { _ in weatherPlacePreferences?.name(for: weather.revision) }
+        localWeatherPlaceName = weather.nodeId.flatMap { _ in weatherPlacePreferences?.name(for: weather.revision) }
         if localWeatherPlaceName == nil { weatherPlacePreferences?.remove() }
         isHomeOff = false
         for card in HomeBriefCard.allCases {
@@ -881,17 +1161,20 @@ extension NativeHomeBrief {
             remoteNodes[card] = remote.nodeId
             var entry = HomeBriefCardSettings()
             entry.isOn = card == .weather && remote.enabled
-            if let schedule = remote.schedule, let zone = TimeZone(identifier: schedule.timeZone) {
+            if let schedule = remote.savedSchedule, let zone = TimeZone(identifier: schedule.timeZone) {
                 var calendar = Calendar(identifier: .gregorian)
                 calendar.timeZone = zone
                 // Use a date without a DST cut-over to represent the confirmed wall-clock fields.
                 entry.time = calendar.date(from: DateComponents(year: 2020, month: 1, day: 15,
                                                                  hour: schedule.hour, minute: schedule.minute)) ?? clock()
                 entry.zone = schedule.timeZone
-                entry.configured = true
-                entry.node = managedNodes.first(where: { $0.id == remote.nodeId })?.name ?? "Assigned Node"
+                entry.hasSavedSchedule = true
             }
-            let zone = TimeZone(identifier: entry.zone) ?? localZone()
+            if let node = remote.nodeId {
+                entry.configured = true
+                entry.node = managedNodes.first(where: { $0.id == node })?.name ?? "Assigned Node"
+            }
+            let zone = card == .weather && usesLiveWeather ? localZone() : (TimeZone(identifier: entry.zone) ?? localZone())
             entry.noResultReason = remote.noResultReason
             if let attempt = remote.lastAttemptAt, attempt.addingTimeInterval(Self.attemptLifetime) > now {
                 entry.lastAttempt = .init(date: attempt, timeZone: zone)
@@ -929,12 +1212,24 @@ extension NativeHomeBrief {
         scheduleExpiry()
     }
 
-    private func showReadError(_ problem: Error) {
+    private func showReadError(_ problem: Error, quietly: Bool = false) {
         remoteSettingsCurrent = false
+        if usesLiveWeather, result(for: .weather) != nil,
+           (problem as? HomeBriefClientError) != .unauthorized,
+           quietly || (problem as? HomeBriefClientError) == .unavailable {
+            if !quietly {
+                scenario = .cached
+                readFailure = "Couldn’t refresh Weather."
+            }
+            return
+        }
         switch problem {
         case HomeBriefClientError.unavailable:
             clearRemoteState(.unavailable)
         case HomeBriefClientError.unauthorized:
+            // Fence a concurrent poll or settings write before the account controller rebinds.
+            leaveReader()
+            requestedProtocol = nil
             clearRemoteState(.signIn)
             readFailure = "Sign-in check failed."
         case NativeIdentityError.transportUnavailable:
@@ -958,6 +1253,10 @@ extension NativeHomeBrief {
         isCustomizing = false
         cards.removeAll()
         localWeatherPlaceName = nil
+        cancelWeatherNodesRead()
+        verifiedProtocol = nil
+        weatherDelivery = .unknown
+        liveWeather = nil
         revisions.removeAll()
         remoteNodes.removeAll()
         results.removeAll()
@@ -967,13 +1266,20 @@ extension NativeHomeBrief {
     }
 
     private func confirmRemote(_ action: HomeBriefConfirmation, client: NativeHomeBriefClient) {
-        guard canChangeSettings, let card = action.card, let revision = writeRevision else { return }
+        guard canChangeSettings, let card = action.card, let revision = writeRevision,
+              let version = verifiedProtocol else { return }
         let mutation: HomeBriefMutation
         switch action {
         case .enable:
-            guard card == .weather, canConfigureWeather, let weatherZIPDirectory,
-                  let nodeID = proposedNodeID, managedNodes.contains(where: { $0.id == nodeID }),
-                  let schedule = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
+            guard card == .weather, canConfigureWeather, !isReadingWeatherNodes, let weatherZIPDirectory,
+                  let nodeID = proposedNodeID, managedNodes.contains(where: { $0.id == nodeID }) else { return }
+            let schedule: HomeBriefSchedule?
+            if usesLiveWeather(for: nodeID) {
+                schedule = nil
+            } else {
+                guard let proposed = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
+                schedule = proposed
+            }
             switch weatherZIPDirectory.lookup(weatherZIP) {
             case .invalid:
                 error = "Enter a five-digit ZIP code."
@@ -983,11 +1289,13 @@ extension NativeHomeBrief {
                 return
             case .match(let latitudeE2, let longitudeE2):
                 let point = HomeBriefRemotePoint(latitudeE2: latitudeE2, longitudeE2: longitudeE2, provider: .nws)
-                mutation = .configure(card: card, revision: revision, nodeId: nodeID, schedule: schedule, point: point)
+                mutation = .configure(card: card, revision: revision, nodeId: nodeID,
+                                      schedule: schedule, point: point)
             }
             finishLocation()
         case .edit:
-            guard let schedule = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
+            guard !usesLiveWeather,
+                  let schedule = Self.remoteSchedule(time: proposedTime, zone: proposedZone) else { return }
             mutation = .reschedule(card: card, revision: revision, schedule: schedule)
         case .pause:
             mutation = .change(action: .pause, card: card, revision: revision)
@@ -1004,7 +1312,7 @@ extension NativeHomeBrief {
         error = nil
         writeTask = Task { @MainActor [weak self] in
             do {
-                let snapshot = try await client.write(mutation)
+                let snapshot = try await client.write(mutation, version: version)
                 guard let self, self.saveID == id else { return }
                 self.updateLocalWeatherPlace(for: mutation, acknowledged: snapshot.cards.weather)
                 self.finishRemoteReview()
@@ -1043,15 +1351,15 @@ extension NativeHomeBrief {
         case let .reschedule(.weather, revision, schedule):
             // The schedule edit preserves the assignment and point.
             guard weather.revision != revision, weather.enabled == settings(.weather).isOn,
-                  weather.nodeId == remoteNodes[.weather], weather.schedule == schedule,
+                  weather.nodeId == remoteNodes[.weather], weather.savedSchedule == schedule,
                   let name = weatherPlacePreferences.name(for: revision) else { return }
             weatherPlacePreferences.save(name: name, revision: weather.revision)
         case let .change(action, .weather, revision) where action != .remove:
             // An acknowledged pause or resume keeps the saved place even though the revision changes.
             let saved = settings(.weather)
+            let schedule = saved.hasSavedSchedule ? Self.remoteSchedule(time: saved.time, zone: saved.zone) : nil
             guard weather.revision != revision, weather.enabled == (action == .resume),
-                  weather.nodeId == remoteNodes[.weather],
-                  weather.schedule == Self.remoteSchedule(time: saved.time, zone: saved.zone),
+                  weather.nodeId == remoteNodes[.weather], weather.savedSchedule == schedule,
                   let name = weatherPlacePreferences.name(for: revision) else { return }
             weatherPlacePreferences.save(name: name, revision: weather.revision)
         default:

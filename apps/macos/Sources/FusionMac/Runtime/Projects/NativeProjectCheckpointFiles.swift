@@ -117,8 +117,6 @@ enum NativeProjectCheckpointFiles {
                     let provenance = try NativeAgentFileMetadata.requirePlainMetadata(stage)
                     expectedPublication = .init(path: path, data: bytes, mode: mode, groupID: groupID,
                                                 provenance: provenance, isDirectory: target.isDirectory)
-                } else {
-                    try NativeAgentFileMetadata.preserveProvenance(target.provenance, on: stage)
                 }
                 guard fsync(stage) == 0 else { throw systemFailure() }
                 let staged = try observe(parent: root, name: recoveryName.bytes, path: path, check: check)
@@ -269,8 +267,8 @@ enum NativeProjectCheckpointFiles {
                 bytes.append(chunk)
             }
         }
-        guard try NativeAgentFileMetadata.requirePlainMetadata(descriptor, stripPickerMarker: stripPickerMarker) == provenance,
-              fstat(descriptor, &attributes) == 0, UInt32(attributes.st_gid) == groupID else { throw Failure.changed }
+        _ = try NativeAgentFileMetadata.requirePlainMetadata(descriptor, stripPickerMarker: stripPickerMarker)
+        guard fstat(descriptor, &attributes) == 0, UInt32(attributes.st_gid) == groupID else { throw Failure.changed }
         guard directory || bytes.count == Int(named.byteCount), try fileSystem.metadata(of: descriptor) == named,
               try fileSystem.metadata(at: name, in: parent) == named else { throw Failure.changed }
         return .init(file: .init(path: path, data: bytes, mode: UInt16(named.mode & 0o777), groupID: groupID,
@@ -419,8 +417,6 @@ extension NativeProjectCheckpointFiles {
                         let provenance = try NativeAgentFileMetadata.requirePlainMetadata(descriptor)
                         after[index] = .init(path: target.path, data: target.data, mode: target.mode,
                                              groupID: target.groupID, provenance: provenance)
-                    } else {
-                        try NativeAgentFileMetadata.preserveProvenance(target.provenance, on: descriptor)
                     }
                     guard fsync(descriptor) == 0, fsync(parent.fd) == 0 else { throw systemFailure() }
                     guard try staged(index) == after[index] else { throw Failure.changed }

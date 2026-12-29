@@ -1049,6 +1049,8 @@ final class NativeChatPaneStore {
     @ObservationIgnored private let prepareBranchSelection: (@MainActor () throws -> (@MainActor (UUID) throws -> Void))?
     @ObservationIgnored var prepareBranchProjectAccess: (@MainActor () -> (@MainActor (UUID) async -> Void))?
     @ObservationIgnored private let browserBinding: (@MainActor () throws -> NativeBrowserSendTarget?)?
+    @ObservationIgnored private let browserOpening: (@MainActor (String, NativeBrowserSendTarget?) -> NativeBrowserSendTarget?)?
+    let browserNavigationReview = NativeBrowserNavigationReview()
     @ObservationIgnored private let browserPanePresent: @MainActor () -> Bool
     @ObservationIgnored private let workspaceBinding: (@MainActor () throws -> NativeWorkspaceRunBinding?)?
     @ObservationIgnored private let claudeAgentFallback: (@MainActor (UUID?, UInt64) -> Void)?
@@ -1276,6 +1278,7 @@ final class NativeChatPaneStore {
          workspaceBinding: (@MainActor () throws -> NativeWorkspaceRunBinding?)? = nil,
          claudeAgentFallback: (@MainActor (UUID?, UInt64) -> Void)? = nil,
          browserBinding: (@MainActor () throws -> NativeBrowserSendTarget?)? = nil,
+         browserOpening: (@MainActor (String, NativeBrowserSendTarget?) -> NativeBrowserSendTarget?)? = nil,
          browserPanePresent: @escaping @MainActor () -> Bool = { false },
          library: NativeChatLibraryService? = nil,
          archivePager: (any NativeChatArchivePaging)? = nil,
@@ -1303,6 +1306,7 @@ final class NativeChatPaneStore {
         self.invalidateContextProof = invalidateContextProof
         self.prepareBranchSelection = prepareBranchSelection
         self.browserBinding = browserBinding
+        self.browserOpening = browserOpening
         self.browserPanePresent = browserPanePresent
         self.workspaceBinding = workspaceBinding
         self.claudeAgentFallback = claudeAgentFallback
@@ -1485,7 +1489,7 @@ final class NativeChatPaneStore {
                 subscriptionPurpose: isSubscriptionSideChat
                     ? try NativeSubscriptionRequestContract.folderPurpose(requestID: requestID, history: history) : nil,
                 reasoningEffort: configuration.reasoningEffort,
-                browserBinding: bindBrowserTarget(captureBrowserTarget(configuration, usingFileAssistance: lease != nil),
+                browserBinding: bindBrowserTarget(captureBrowserTarget(configuration, usingFileAssistance: lease != nil, requestText: prompt),
                     configuration: configuration, workspace: workspaceRun),
                 extensionBinding: lease == nil ? try extensionBinding(for: sideExtensionProject, requestID: requestID,
                     configuration: configuration, prompt: prompt, skills: skills) : nil,
@@ -1847,30 +1851,33 @@ final class NativeChatPaneStore {
     }
 
     private func captureBrowserTarget(_ configuration: NativeModelConfiguration,
-                                      usingFileAssistance: Bool = false) -> NativeBrowserSendTarget? {
+                                      usingFileAssistance: Bool = false,
+                                      requestText: String? = nil) -> NativeBrowserSendTarget? {
         guard linkedPhoneRunIsCurrent == nil, configuration.admitsModelTools else { return nil }
+        let asksToBrowse = requestText.map(NativeBrowserIntent.isExplicit) ?? false
         guard !usingFileAssistance else {
-            if browserPanePresent() {
+            if asksToBrowse && browserPanePresent() {
                 providerCapabilityNotice = "Browser tools cannot be used with file assistance in the same turn."
             }
             return nil
         }
+        let existing: NativeBrowserSendTarget?
         do {
-            if let target = try browserBinding?() { return target }
-            if browserPanePresent() {
-                providerCapabilityNotice = "Allow agent access in the Browser pane to use browser tools."
-            }
+            existing = try browserBinding?()
         } catch {
-            providerCapabilityNotice = "Browser tools are unavailable until the shared page is visible and ready."
+            existing = nil
         }
-        return nil
+        guard !memoryToolsEnabled, runtime.supportsBrowserOpening(for: configuration.provider.kind) else { return existing }
+        return browserOpening?(requestText ?? "", existing) ?? existing
     }
 
     private func bindBrowserTarget(_ target: NativeBrowserSendTarget?, configuration: NativeModelConfiguration,
                                    workspace: NativeWorkspaceRunBinding?) -> NativeBrowserRunBinding? {
         guard let target else { return nil }
         if configuration.provider.kind.isSubscription, workspace == nil {
-            providerCapabilityNotice = "Allow project access to use browser tools with this subscription."
+            if !target.opensBrowserOnDemand {
+                providerCapabilityNotice = "Allow project access to use browser tools with this subscription."
+            }
             return nil
         }
         do {
@@ -1900,7 +1907,7 @@ final class NativeChatPaneStore {
         let prompt = retrySource?.prompt.content ?? composerPrompt
         do { try requireProjectSendAccess() }
         catch { errorMessage = Self.message(error); state = .failed; return false }
-        let browserTarget = captureBrowserTarget(configuration, usingFileAssistance: fileAssistance?.contextPresentation != nil)
+        let browserTarget = captureBrowserTarget(configuration, usingFileAssistance: fileAssistance?.contextPresentation != nil, requestText: prompt)
         do {
             if let retrySource { try validateSameChatRetrySource(retrySource, library: library) }
             guard let thread = library.thread(id: threadID) else { throw NativeChatLibraryServiceError.threadNotFound }
@@ -3691,7 +3698,6 @@ final class NativeChatPaneStore {
             return false
         }
         _ = applyModelToolCapability(configuration, hasFileAssistance: false)
-        let browserTarget = captureBrowserTarget(configuration)
         let adoptProjectAccess = prepareBranchProjectAccess?()
         activeProvider = configuration.provider
         fileAssistance?.invalidate()
@@ -3731,7 +3737,7 @@ final class NativeChatPaneStore {
                     guard isCurrentBranchOperation(owner, library: library) else { return }
                     await startCommittedBranchRun(branch, promptMessageID: promptID, prompt: prompt,
                         owner: owner, library: library, timeout: timeout, configuration: configuration,
-                        browserTarget: browserTarget, adoptProjectAccess: adoptProjectAccess)
+                        adoptProjectAccess: adoptProjectAccess)
                 } catch {
                     guard isCurrentBranchOperation(owner, library: library) else { return }
                     branchOperationOwner = nil
@@ -4074,8 +4080,8 @@ final class NativeChatPaneStore {
 
     /// Browser interactions need a visible surface. Project tools instead keep
     /// their captured conversation, grant and run fences while Chat is hidden.
-    func withdrawVisibleContextAuthority() {
-        browserCancellation?.binding.cancel()
+    func withdrawVisibleContextAuthority(keepingBrowser: Bool = false) {
+        if !keepingBrowser { browserCancellation?.binding.cancel() }
         if !isPreparingChatSend || fileAssistance?.contextPresentation != nil {
             fileAssistance?.invalidate()
         }
@@ -4143,7 +4149,6 @@ final class NativeChatPaneStore {
         library: NativeChatLibraryService,
         timeout: Duration?,
         configuration: NativeModelConfiguration,
-        browserTarget: NativeBrowserSendTarget?,
         adoptProjectAccess: (@MainActor (UUID) async -> Void)?
     ) async {
         guard isCurrentBranchOperation(branchOwner, library: library), selectionGeneration < UInt64.max else {
@@ -4160,6 +4165,7 @@ final class NativeChatPaneStore {
                   selectedThreadID == branch.id, selectionGeneration == branchOwner.selectionGeneration + 1,
                   state == .branching(operationID: branchOwner.operationID), library.isReady else { return }
         }
+        let browserTarget = captureBrowserTarget(configuration, requestText: prompt)
 
         var branchFolderCapture: NativeChatFolderContextCapture?
         var branchFolderPreparation: ArchiveSendPreparation?

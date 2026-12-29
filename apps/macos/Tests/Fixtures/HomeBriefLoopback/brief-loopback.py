@@ -14,8 +14,11 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 PROTOCOL = "account-raven-morning-brief-v1"
+LIVE_PROTOCOL = "account-raven-morning-brief-v2"
 ENDPOINT = "/api/native/v1/account-raven/morning-brief"
+AGENTS_ENDPOINT = "/api/native/v1/account-raven/agents"
 BEARER = "Bearer fusion-morning-brief-loopback"
+PICTURE_BEARER = "Bearer fna1_" + "A" * 43
 NODE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 CARDS = ("news", "weather")
 MAX_BODY = 1_024
@@ -61,10 +64,11 @@ def validate_schedule(schedule):
         check(False)
 
 
-def validate_mutation(body):
+def validate_mutation(body, live=False):
     check(type(body) is dict and body.get("card") in CARDS)
     action = body.get("action")
     card = body["card"]
+    check(not live or card == "weather")
     fields = {"action", "card", "revision"}
     revision = body.get("revision")
     check(type(revision) is str)
@@ -73,14 +77,16 @@ def validate_mutation(body):
     except ValueError:
         is_uuid = False
     if action in ("configure", "reschedule"):
-        fields.add("schedule")
+        if not live or action == "reschedule" or "schedule" in body:
+            fields.add("schedule")
         if action == "configure":
             fields.add("nodeId")
             if card == "weather":
                 fields.add("point")
         check(set(body) == fields)
         check(is_uuid or re.fullmatch(r"(?:[a-f0-9]{32}|setup-[0-9]{1,14})", revision))
-        validate_schedule(body["schedule"])
+        if "schedule" in fields:
+            validate_schedule(body["schedule"])
     else:
         check(action in ("pause", "resume", "remove") and set(body) == fields and is_uuid)
     if action == "configure":
@@ -90,7 +96,7 @@ def validate_mutation(body):
             point = body["point"]
             check(type(point) is dict and set(point) == {"latitudeE2", "longitudeE2", "provider"})
             check(integer(point["latitudeE2"], -9000, 9000) and integer(point["longitudeE2"], -18000, 18000))
-            check(point["provider"] in ("nws", "met-no"))
+            check(point["provider"] in (("nws",) if live else ("nws", "met-no")))
     return body
 
 
@@ -154,10 +160,10 @@ class Fixture:
             elif args.seed_status == "source-unavailable":
                 values["weather"] = {"kind": "unavailable", "reason": "source_unavailable"}
             self.points["weather"] = {"latitudeE2": 4481, "longitudeE2": -12072, "provider": "nws"}
-            for card in CARDS:
+            for card in (("weather",) if args.live else CARDS):
                 self.cards[card] = dict(
                     enabled=True, revision=str(uuid4()), nodeId=NODE,
-                    schedule=dict(hour=7, minute=0, timeZone="America/Denver"),
+                    schedule=dict(hour=7, minute=0, timeZone="America/New_York"),
                     result=dict(day=published.date().isoformat(), publishedAt=iso(published),
                                 expiresAt=iso(expires), value=values[card]),
                     lastAttemptAt=iso(attempt),
@@ -194,8 +200,9 @@ class Fixture:
             return "Waiting for the Node to return a result."
         return "The Node didn’t return a result." if stored["lastAttemptAt"] else "No recent attempt."
 
-    def handle(self, body):
+    def handle(self, body, protocol):
         now = datetime.now(timezone.utc)
+        live = protocol == LIVE_PROTOCOL
         self.sweep(now)
         if body is not None:
             self.change(body, now)
@@ -208,7 +215,28 @@ class Fixture:
                 cards[card].pop("lastAttemptAt")
             else:
                 cards[card]["noResultReason"] = self.no_result_reason(card, now)
-        return dict(protocol=PROTOCOL, cards=cards)
+        if live:
+            cards["news"]["noResultReason"] = "Good news is paused during this weather-only pilot."
+            weather = cards["weather"]
+            result = weather["result"]
+            has_weather = result is not None and result["value"]["kind"] == "weather"
+            weather_delivery = self.args.live_weather_delivery if weather["nodeId"] else "unknown"
+            hourly = weather_delivery == "hourly"
+            due = max(now, instant(result["publishedAt"]) + timedelta(hours=1)) if has_weather else now
+            weather.update(
+                schedule=None, delivery="hourly", dailySchedule=weather["schedule"],
+                weatherDelivery=weather_delivery, refresh="idle",
+                nextAttemptAt=iso(due) if hourly and weather["enabled"] else None,
+                basis=(self.args.live_weather_basis if hourly else "legacy") if has_weather else None,
+                forecastSummary="Sample clouds clearing by evening" if hourly and has_weather else None,
+            )
+        return dict(protocol=protocol, cards=cards)
+
+    def agents(self, protocol):
+        node = dict(id=NODE, name="Sample Node", status="online", models=[], defaultModelId=None)
+        if self.args.live and protocol == LIVE_PROTOCOL:
+            node["weatherDelivery"] = self.args.live_weather_delivery
+        return dict(agents=[node])
 
     def change(self, body, now):
         card = body["card"]
@@ -241,7 +269,8 @@ class Fixture:
             if point is not None:
                 self.points[card] = point
             self.removed_until.pop(card, None)
-            entry.update(enabled=True, revision=next_revision, nodeId=body["nodeId"], schedule=body["schedule"])
+            schedule = body.get("schedule") or entry["schedule"] or dict(hour=7, minute=0, timeZone="UTC")
+            entry.update(enabled=True, revision=next_revision, nodeId=body["nodeId"], schedule=schedule)
         elif action == "reschedule":
             entry.update(revision=next_revision, schedule=body["schedule"])
         elif action == "remove":
@@ -275,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def mutate_body(self):
+    def mutate_body(self, live):
         raw_length = self.headers.get("Content-Length", "")
         check(not self.headers.get("Transfer-Encoding") and re.fullmatch(r"[0-9]{1,4}", raw_length))
         length = int(raw_length)
@@ -283,24 +312,29 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         check(len(raw) == length)
         try:
-            return validate_mutation(json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys))
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys)
+            return validate_mutation(body, live=True) if live else validate_mutation(body)
         except (ValueError, RecursionError):
             raise RequestError(400, "invalid_request")
 
     def route(self, post):
         fixture = self.server.fixture
+        brief_protocol = self.headers.get("X-Fusion-Raven-Morning-Brief")
         request = None
         content_type = "application/json"
         try:
-            if self.path.split("?", 1)[0] != ENDPOINT:
+            agents = self.path == AGENTS_ENDPOINT and not post
+            if self.path.split("?", 1)[0] != ENDPOINT and not agents:
                 raise RequestError(404, "not_found")
-            if fixture.args.old_server:
+            if fixture.args.old_server and not agents:
                 status, response, content_type = 404, b"Not Found", "text/plain"
             else:
-                if self.headers.get("X-Fusion-Raven-Morning-Brief") != PROTOCOL or fixture.args.unavailable:
+                accepts_live = fixture.args.live and brief_protocol == LIVE_PROTOCOL
+                if not agents and (fixture.args.unavailable or (brief_protocol != PROTOCOL and not accepts_live)):
                     raise RequestError(404, "morning_brief_unavailable")
-                check(self.path == ENDPOINT)
-                if self.headers.get("Authorization") != BEARER:
+                check(agents or self.path == ENDPOINT)
+                bearer = PICTURE_BEARER if fixture.args.picture_proof else BEARER
+                if self.headers.get("Authorization") != bearer:
                     raise RequestError(401, "invalid_token")
                 protocol = self.headers.get("X-Fusion-Native-Protocol")
                 if protocol is not None and protocol != "1":
@@ -308,15 +342,21 @@ class Handler(BaseHTTPRequestHandler):
                 origin = self.headers.get("Origin")
                 if origin is not None and origin != f"https://127.0.0.1:{self.server.server_port}":
                     raise RequestError(403, "access_denied")
-                request = self.mutate_body() if post else None
+                request = self.mutate_body(accepts_live) if post else None
                 with fixture.lock:
-                    response = fixture.handle(request)
+                    response = fixture.agents(brief_protocol) if agents else fixture.handle(request, brief_protocol)
                 status = 200
         except RequestError as error:
-            status, response = error.status, {"error": {"code": error.code}}
+            detail = {"code": error.code}
+            if brief_protocol == LIVE_PROTOCOL and error.status == 404 and error.code == "morning_brief_unavailable":
+                detail["message"] = "Morning Brief is unavailable."
+            status, response = error.status, {"error": detail}
+        entry = {"method": self.command, "status": status, "body": request}
+        if fixture.args.picture_proof:
+            entry.update(path=self.path, protocol=brief_protocol)
         with fixture.lock:
             with fixture.args.journal.open("a") as journal:
-                journal.write(json.dumps({"method": self.command, "status": status, "body": request}) + "\n")
+                journal.write(json.dumps(entry) + "\n")
         self.reply(status, response, content_type)
 
 
@@ -330,6 +370,10 @@ def main():
     availability.add_argument("--old-server", action="store_true")
     availability.add_argument("--unavailable", action="store_true")
     availability.add_argument("--older-contract", action="store_true")
+    availability.add_argument("--live", action="store_true")
+    parser.add_argument("--picture-proof", action="store_true")
+    parser.add_argument("--live-weather-delivery", choices=("hourly", "daily", "unknown"), default="hourly")
+    parser.add_argument("--live-weather-basis", choices=("station", "hourly_forecast"), default="station")
     parser.add_argument("--conflict-once", action="store_true")
     seed = parser.add_mutually_exclusive_group()
     seed.add_argument("--seed-results", action="store_true")

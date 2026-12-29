@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -109,22 +110,87 @@ final class NativeMemoryVaultMetadataHistoryTests: XCTestCase {
             XCTAssertEqual(bytes, [1, 2, 3])
         })
     }
-    func testProvenanceChangeImmediatelyBeforeExchangeRefusesAndKeepsProvenance() async throws {
-        let fixture = ProvenanceFixture()
-        try await assertConcurrentChangeRefused(change: { file in
-            let bytes: [UInt8] = [1, 2, 3]
-            XCTAssertEqual(bytes.withUnsafeBytes { setxattr(file, "com.apple.provenance", $0.baseAddress, $0.count, 0, 0) }, 0)
-            try fixture.activate(file)
-        }, verify: { file in
-            XCTAssertGreaterThan(getxattr(file, "com.apple.provenance", nil, 0, 0, 0), 0)
-            XCTAssertGreaterThanOrEqual(fixture.readCount, 2)
-            let fd = open(file, O_RDONLY | O_CLOEXEC)
-            XCTAssertGreaterThanOrEqual(fd, 0)
-            if fd >= 0 {
-                defer { _ = close(fd) }
-                XCTAssertEqual(fixture.snapshot(fd), fixture.changed)
-            }
-        }, provenanceOverride: { fixture.snapshot($0) })
+    func testDifferentSourceAndStageProvenanceDoesNotBlockSaveOrRevision() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provenance = ProvenanceFixture()
+        let vault = try NativeMemoryVault(url: root, provenanceOverride: { provenance.snapshot($0) })
+        let path = "shared/Note.md"
+        _ = try await vault.save(path, text: "original", expectedHash: nil)
+        let opened = try await vault.read(path)
+        // Only this inode receives synthetic provenance. A replacement stage has
+        // a different inode; no protected attribute or macOS service is changed.
+        try provenance.activate(root.appendingPathComponent(path).path)
+        let current = try await vault.read(path)
+        XCTAssertEqual(current.revision, opened.revision)
+        let saved = try await vault.save(path, text: "replacement", expectedHash: opened.hash,
+                                         expectedRevision: opened.revision)
+        XCTAssertEqual(saved.text, "replacement")
+        XCTAssertEqual(provenance.readCount, 0, "Current writes do not depend on OS provenance")
+        let history = try await vault.history(path)
+        let revision = try await vault.readRevision(path, id: XCTUnwrap(history.first).id)
+        XCTAssertEqual(revision.text, "original")
+    }
+
+    func testProvenanceChangeImmediatelyBeforeExchangeSucceeds() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provenance = ProvenanceFixture()
+        let path = "shared/Note.md"
+        let file = root.appendingPathComponent(path).path
+        let vault = try NativeMemoryVault(url: root, beforeExchange: { changed in
+            XCTAssertEqual(changed, path)
+            try provenance.activate(file)
+        }, provenanceOverride: { provenance.snapshot($0) })
+        let original = try await vault.save(path, text: "original", expectedHash: nil)
+        let saved = try await vault.save(path, text: "replacement", expectedHash: original.hash)
+        XCTAssertEqual(saved.text, "replacement")
+        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), "replacement")
+        let history = try await vault.history(path)
+        XCTAssertEqual(history.count, 1)
+        let archived = try await vault.readRevision(path, id: XCTUnwrap(history.first).id)
+        XCTAssertEqual(archived.text, "original")
+    }
+
+    func testVersionOneHistoryKeepsLegacyValidationAndVersionTwoSurvivesRestart() async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provenance = Data([7, 8, 9])
+        let vault = try NativeMemoryVault(url: root, provenanceOverride: { _ in provenance })
+        let path = "shared/Note.md"
+        let original = try await vault.save(path, text: "original", expectedHash: nil)
+        _ = try await vault.save(path, text: "replacement", expectedHash: original.hash)
+        let historyRoot = root.appendingPathComponent(".fusion-native-vault/history")
+        let noteFolder = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: historyRoot,
+            includingPropertiesForKeys: nil).first)
+        let capsule = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: noteFolder,
+            includingPropertiesForKeys: nil).first)
+        let receiptURL = capsule.appendingPathComponent("destination")
+        let noteURL = capsule.appendingPathComponent("note")
+        var receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: receiptURL)) as? [String: Any])
+        XCTAssertEqual(receipt["version"] as? Int, 2)
+        let restarted = try NativeMemoryVault(url: root, provenanceOverride: { _ in Data([10]) })
+        let currentHistory = try await restarted.history(path)
+        XCTAssertEqual(currentHistory.count, 1)
+        let currentRevision = try await restarted.readRevision(path, id: XCTUnwrap(currentHistory.first).id)
+        XCTAssertEqual(currentRevision.text, "original")
+
+        // Reproduce the exact v1 on-disk receipt; only fixture JSON is changed.
+        var value = stat()
+        XCTAssertEqual(lstat(noteURL.path, &value), 0)
+        let fingerprint = "\(value.st_dev):\(value.st_ino):\(value.st_gen):\(value.st_mode):\(value.st_uid):\(value.st_gid):\(value.st_flags):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec):\(value.st_ctimespec.tv_sec):\(value.st_ctimespec.tv_nsec):\(provenance.base64EncodedString())"
+        receipt["version"] = 1
+        receipt["revision"] = SHA256.hash(data: Data(fingerprint.utf8)).map { String(format: "%02x", $0) }.joined()
+        try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]).write(to: receiptURL)
+        let legacy = try NativeMemoryVault(url: root, provenanceOverride: { _ in provenance })
+        let legacyHistory = try await legacy.history(path)
+        XCTAssertEqual(legacyHistory.count, 1)
+        let legacyRevision = try await legacy.readRevision(path, id: XCTUnwrap(legacyHistory.first).id)
+        XCTAssertEqual(legacyRevision.text, "original")
+        // Old receipts retain their full legacy fingerprint authentication.
+        XCTAssertEqual(chmod(noteURL.path, 0o644), 0)
+        let changedHistory = try await legacy.history(path)
+        XCTAssertTrue(changedHistory.isEmpty)
     }
 
     func testGroupChangeImmediatelyBeforeExchangeRefusesAndKeepsGroup() async throws {

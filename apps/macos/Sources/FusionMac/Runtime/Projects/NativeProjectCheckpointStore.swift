@@ -21,6 +21,17 @@ struct NativeProjectCheckpointFile: Equatable, Sendable {
         self.provenance = provenance
         self.isDirectory = isDirectory
     }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path == rhs.path && lhs.mode == rhs.mode && lhs.groupID == rhs.groupID && lhs.hasSameContents(as: rhs)
+    }
+
+    func hasSameContents(as other: Self) -> Bool {
+        guard isDirectory == other.isDirectory else { return false }
+        if data == other.data { return true }
+        guard isDirectory, let data, let otherData = other.data else { return false }
+        return NativeProjectCheckpointTree.hasSameContents(data, otherData)
+    }
 }
 
 /// An app-private ledger, not a project access lease. Every operation gets its
@@ -219,11 +230,9 @@ actor NativeProjectCheckpointStore {
                   stagedAfter.allSatisfy({ valid($0, observed: true) }) else { throw Failure.invalidInput }
             let staged = Dictionary(uniqueKeysWithValues: stagedAfter.map { ($0.path, $0) })
             let entries = try saved.files.map { entry -> Entry in
-                guard let actual = staged[entry.before.path], actual.data == entry.plannedAfter.data,
-                      actual.mode == entry.plannedAfter.mode, actual.groupID == entry.plannedAfter.groupID,
-                      actual.isDirectory == entry.plannedAfter.isDirectory,
-                      (entry.before.data == nil && entry.plannedAfter.provenance == nil) ||
-                        actual.provenance == entry.plannedAfter.provenance else { throw Failure.invalidInput }
+                guard let actual = staged[entry.before.path], actual == entry.plannedAfter else {
+                    throw Failure.invalidInput
+                }
                 return Entry(before: entry.before, plannedAfter: actual, expectedAfter: nil)
             }
             let updated = Checkpoint(id: saved.id, project: saved.project, createdAt: saved.createdAt,
@@ -345,9 +354,8 @@ actor NativeProjectCheckpointStore {
     }
 
     private func matches(plan: NativeProjectCheckpointFile, actual: NativeProjectCheckpointFile) -> Bool {
-        plan.data == actual.data && plan.mode == actual.mode && plan.isDirectory == actual.isDirectory &&
-            (plan.groupID == nil || (plan.groupID == actual.groupID && plan.provenance == actual.provenance)) &&
-            (plan.provenance == nil || plan.provenance == actual.provenance)
+        plan.hasSameContents(as: actual) && plan.mode == actual.mode &&
+            (plan.groupID == nil || plan.groupID == actual.groupID)
     }
 
     private func valid(_ file: NativeProjectCheckpointFile, observed: Bool = false) -> Bool {

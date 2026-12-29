@@ -22,6 +22,63 @@ final class NativeBrowserAuthorityTests: XCTestCase {
         XCTAssertEqual(try owner.beginRun().grant, grant)
     }
 
+    func testTabAccessContinuesAcrossSitesButOldDocumentReferencesDoNot() throws {
+        let owner = NativeBrowserAuthority()
+        owner.documentSettled(at: page)
+        try owner.allowCurrentSite(tabScoped: true)
+        let run = try owner.beginRun()
+        let snapshot = try owner.begin(.snapshot, for: run, actualURL: page, isLoading: false)
+        let other = URL(string: "https://example.org/next")!
+        owner.navigationStarted(to: other)
+        XCTAssertFalse(owner.mayPublish(snapshot, actualURL: other, isLoading: true))
+        owner.finish(snapshot)
+        owner.documentSettled(at: other)
+        XCTAssertEqual(owner.run, run)
+        XCTAssertThrowsError(try owner.begin(.click, for: run, document: snapshot.documentID, actualURL: other, isLoading: false))
+        let current = try owner.begin(.snapshot, for: run, actualURL: other, isLoading: false)
+        XCTAssertTrue(owner.mayPublish(current, actualURL: other, isLoading: false))
+        owner.takeOver()
+        XCTAssertFalse(owner.mayPublish(current, actualURL: other, isLoading: false))
+    }
+
+    func testTabAccessStillRefusesAURLWithCredentials() throws {
+        let owner = NativeBrowserAuthority()
+        owner.documentSettled(at: page)
+        try owner.allowCurrentSite(tabScoped: true)
+        let run = try owner.beginRun()
+        let unexpected = URL(string: "https://person:example@example.org/")!
+        owner.navigationStarted(to: unexpected)
+        owner.documentSettled(at: unexpected)
+        XCTAssertThrowsError(try owner.begin(.snapshot, for: run, actualURL: unexpected, isLoading: false))
+    }
+
+    func testOpeningATabDoesNotAuthorizeAnotherChatOrAChangedSelection() {
+        let store = WorkspaceBrowserStore()
+        let pane = UUID(), tab = UUID()
+        let first = WorkspaceBrowserStore.ChatOwner(paneID: pane, threadID: UUID(), selection: 1)
+        let other = WorkspaceBrowserStore.ChatOwner(paneID: pane, threadID: UUID(), selection: 2)
+        let anotherPane = WorkspaceBrowserStore.ChatOwner(paneID: UUID(), threadID: first.threadID, selection: 1)
+        store.associate(tab, with: first)
+        XCTAssertEqual(store.visibleTab(for: first, isVisible: { $0 == tab }), tab)
+        XCTAssertNil(store.visibleTab(for: other, isVisible: { _ in true }))
+        XCTAssertNil(store.visibleTab(for: anotherPane, isVisible: { _ in true }))
+        XCTAssertNil(store.visibleTab(for: first, isVisible: { _ in false }))
+    }
+
+    func testStoppingTheOpeningTurnImmediatelyFencesItsAttachedTab() throws {
+        let opener = NativeBrowserPublicationPermit.opening()
+        let owner = NativeBrowserAuthority()
+        owner.documentSettled(at: page)
+        try owner.allowCurrentSite(tabScoped: true)
+        let run = try owner.beginRun(prerequisite: opener)
+        let action = try owner.begin(.click, for: run, actualURL: page, isLoading: false)
+        let result = try owner.publicationPermit(for: action)
+        XCTAssertTrue(result.authorize())
+        opener.revoke()
+        XCTAssertFalse(result.authorize())
+        XCTAssertFalse(owner.mayPublish(action, actualURL: page, isLoading: false))
+    }
+
     func testTakeControlRevokesPublicationButKeepsDrainingSlot() throws {
         let (owner, run) = try ready()
         let op = try owner.begin(.click, for: run, actualURL: page, isLoading: false)

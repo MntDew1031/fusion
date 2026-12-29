@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WebKit
 
-/// Retained public/local browser with explicitly granted local-agent access.
+/// Retained public/local browser for the current workspace.
 struct LocalPreviewPaneView: View {
     @Environment(\.workspacePaneRole) private var paneRole: WorkspacePaneRole
     let workspace: WorkspaceStore
@@ -10,10 +10,8 @@ struct LocalPreviewPaneView: View {
 
     var body: some View {
         if let session = workspace.browsers.session(for: paneID) {
-            LocalPreviewActiveSessionView(workspace: workspace, paneID: paneID, session: session, onAllowAgent: {
-                do { try workspace.browsers.allowAgent(on: paneID) }
-                catch { session.navigationIssue = "Agent access is unavailable while the page is loading or another browser action is finishing. Try again once it settles." }
-            }, onStopAgent: { workspace.browsers.stopAgentAccess() })
+            LocalPreviewActiveSessionView(workspace: workspace, paneID: paneID, session: session,
+                                          onStopAgent: { workspace.browsers.stopAgentAccess() })
         } else {
             VStack {
                 Spacer()
@@ -35,7 +33,6 @@ struct LocalPreviewActiveSessionView: View {
     let workspace: WorkspaceStore
     let paneID: UUID
     @Bindable var session: LocalPreviewSession
-    var onAllowAgent: () -> Void = {}
     var onStopAgent: () -> Void = {}
     @State private var previewScripts: [NativePreviewScriptCatalog.Script] = []
     @State private var previewReview: PreparedShellSnippet?
@@ -49,15 +46,14 @@ struct LocalPreviewActiveSessionView: View {
                 findBar
                 Divider()
             }
-            BrowserAgentAccessBar(
-                currentSite: session.currentURL.flatMap(NativeBrowserAuthority.origin),
-                isAllowed: session.isAgentControlConnected,
-                isWorking: session.browserAuthority.pending != nil,
-                isUserInControl: session.browserAuthority.isUserInControl,
-                canAllow: session.canAllowBrowserAgent,
-                onAllow: onAllowAgent, onStop: onStopAgent,
-                onTakeOver: { session.takeOverBrowser() },
-                onHandBack: { session.handBackBrowser() })
+            if session.browserAuthority.run != nil && session.browserAuthority.hasStartedUsingBrowser {
+                BrowserAgentAccessBar(
+                    isWorking: !session.browserAuthority.isUserInControl,
+                    isUserInControl: session.browserAuthority.isUserInControl,
+                    onStop: onStopAgent,
+                    onTakeOver: { session.takeOverBrowser() },
+                    onHandBack: { session.handBackBrowser() })
+            }
             if session.currentURL?.scheme?.lowercased() == "http" {
                 Label("Not encrypted", systemImage: "lock.slash")
                     .font(.caption2)
@@ -233,12 +229,6 @@ struct LocalPreviewActiveSessionView: View {
         session.navigate(to: session.addressInput)
     }
 
-    private func navigateFromToolbar() {
-        guard workspace.admitsBrowserFocus(paneID: paneID, session: session) else { return }
-        workspace.recordKeyboardFocus(paneID)
-        navigateFromAddress()
-    }
-
     private var toolbar: some View {
         HStack(spacing: 6) {
             Button {
@@ -262,19 +252,6 @@ struct LocalPreviewActiveSessionView: View {
             .disabled(!session.canGoForward)
             .accessibilityLabel("Go forward")
             .help("Go Forward (⌘])")
-
-            Menu {
-                ForEach(Array(session.historyItems.enumerated()), id: \.offset) { _, item in
-                    Button(item.title ?? item.url.absoluteString) { session.goToHistory(item) }
-                }
-            } label: {
-                Image(nsImage: NSImage(systemSymbolName: "clock.arrow.circlepath",
-                                       accessibilityDescription: "Browser history")!)
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 32)
-            .disabled(session.historyItems.count < 2)
-            .accessibilityLabel("Browser history")
 
             let isLoading = session.isLoading
             Button {
@@ -317,23 +294,10 @@ struct LocalPreviewActiveSessionView: View {
                     workspace.retireBrowserAddressFocusRequest(requestID)
                 }
             )
-            .frame(minWidth: 80, minHeight: 32)
+            .frame(minWidth: 120, maxWidth: .infinity, minHeight: 32)
+            .layoutPriority(1)
             .padding(.horizontal, 10)
             .background(Spectrum.interactive, in: Capsule())
-
-            Button("Go") {
-                navigateFromToolbar()
-            }
-            .buttonStyle(.borderless)
-            .frame(minWidth: 32, minHeight: 32)
-            .background(Spectrum.interactive, in: Circle())
-            .disabled(!workspace.admitsBrowserFocus(paneID: paneID, session: session))
-            .accessibilityLabel("Go to address")
-            .help("Go to address")
-
-            if workspace.previewScriptSelection != nil {
-                previewScriptMenu
-            }
 
             Button {
                 workspace.browsers.onCreateNewTab?(paneID)
@@ -346,65 +310,11 @@ struct LocalPreviewActiveSessionView: View {
             .accessibilityLabel("New browser tab")
             .help("New Browser Tab")
 
-            Button("Import Page Snapshot as Copy", systemImage: "doc.on.doc") {
-                workspace.recordKeyboardFocus(paneID)
-                Task { await workspace.importBrowserSnapshot(from: session, paneID: paneID) }
-            }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.borderless)
-            .frame(width: 32, height: 32)
-            .disabled(!workspace.admitsBrowserFocus(paneID: paneID, session: session) ||
-                      !session.canImportPageSnapshot || !workspace.canCreateNewFile)
-            .help("Import the current page’s bounded text snapshot as a separate editable copy")
-            .accessibilityIdentifier("browser.importPageSnapshot")
-
-            Menu {
-                if session.downloadRecords.isEmpty {
-                    Text("No downloads this session")
-                } else {
-                    ForEach(session.downloadRecords) { record in
-                        Text("\(record.filename) — \(record.status)")
-                        if record.canCancel {
-                            Button("Cancel") { session.cancelBrowserDownload(record.id) }
-                                .accessibilityLabel("Cancel download \(record.filename)")
-                        }
-                    }
-                }
-            } label: {
-                Image(nsImage: NSImage(systemSymbolName: "arrow.down.circle",
-                                       accessibilityDescription: "Downloads")!)
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 32)
-            .accessibilityLabel("Downloads")
-            .help("Downloads in this browser tab")
+            moreActionsMenu
         }
         .padding(.horizontal, 8)
         .frame(height: Spectrum.Metric.toolbar)
         .background(Spectrum.surface)
-    }
-
-    private var previewScriptMenu: some View {
-        Menu {
-            ForEach(previewScripts) { script in
-                Button(script.command) {
-                    workspace.recordKeyboardFocus(paneID)
-                    previewReview = workspace.preparePreviewScript(script, paneID: paneID)
-                    if previewReview == nil {
-                        previewIssue = "The project changed or a terminal is unavailable. Refresh the scripts and try again."
-                    }
-                }
-            }
-            if previewScripts.isEmpty { Text("No dev, start, preview, or serve script found.") }
-            Button("Refresh Scripts", action: refreshPreviewScripts)
-        } label: {
-            Image(systemName: "play.rectangle")
-        }
-        .menuStyle(.borderlessButton)
-        .frame(width: 32)
-        .accessibilityLabel("Project preview scripts")
-        .accessibilityIdentifier("browser.previewScripts")
-        .help("Discover and review a project preview script")
         .popover(item: $previewReview) { review in
             ReviewedShellSnippetView(review: review, confirmIdentifier: "browser.previewScripts.run",
                 cancel: { previewReview = nil }, run: {
@@ -416,6 +326,68 @@ struct LocalPreviewActiveSessionView: View {
                     }
                 })
         }
+    }
+
+    private var moreActionsMenu: some View {
+        Menu {
+            Menu("Browser history") {
+                if session.historyItems.count < 2 {
+                    Text("No browser history")
+                } else {
+                    ForEach(Array(session.historyItems.enumerated()), id: \.offset) { _, item in
+                        Button(item.title ?? item.url.absoluteString) { session.goToHistory(item) }
+                    }
+                }
+            }
+            if workspace.previewScriptSelection != nil { previewScriptMenu }
+            Button("Import Page Snapshot as Copy", systemImage: "doc.on.doc") {
+                workspace.recordKeyboardFocus(paneID)
+                Task { await workspace.importBrowserSnapshot(from: session, paneID: paneID) }
+            }
+            .disabled(!workspace.admitsBrowserFocus(paneID: paneID, session: session) ||
+                      !session.canImportPageSnapshot || !workspace.canCreateNewFile)
+            .accessibilityIdentifier("browser.importPageSnapshot")
+            Menu("Downloads") {
+                if session.downloadRecords.isEmpty {
+                    Text("No downloads this session")
+                } else {
+                    ForEach(session.downloadRecords) { record in
+                        Text("\(record.filename) — \(record.status)")
+                        if record.canCancel {
+                            Button("Cancel") { session.cancelBrowserDownload(record.id) }
+                                .accessibilityLabel("Cancel download \(record.filename)")
+                        }
+                    }
+                }
+            }
+        } label: {
+            if let icon = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "More browser actions") {
+                Image(nsImage: icon)
+            } else {
+                Image(systemName: "ellipsis.circle")
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: 32)
+        .accessibilityLabel("More browser actions")
+        .help("Browser history, project preview, page copy, and downloads")
+    }
+
+    private var previewScriptMenu: some View {
+        Menu("Project preview scripts") {
+            ForEach(previewScripts) { script in
+                Button(script.command) {
+                    workspace.recordKeyboardFocus(paneID)
+                    previewReview = workspace.preparePreviewScript(script, paneID: paneID)
+                    if previewReview == nil {
+                        previewIssue = "The project changed or a terminal is unavailable. Refresh the scripts and try again."
+                    }
+                }
+            }
+            if previewScripts.isEmpty { Text("No dev, start, preview, or serve script found.") }
+            Button("Refresh Scripts", action: refreshPreviewScripts)
+        }
+        .accessibilityIdentifier("browser.previewScripts")
     }
 
     private func refreshPreviewScripts() {

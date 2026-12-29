@@ -158,6 +158,7 @@ extension AgentWorkspaceRoot {
         let parentPath = parts.count == 1 ? "." : parts.dropLast().joined(separator: "/")
         let leaf = parts.last!
         let (parent, chain) = try open(path: parentPath, directory: true)
+        try requireWritableMutationParent(parent)
         var original: String?, originalIdentity: AgentWorkspaceMetadata?
         var sourceIdentity: ProjectFileIdentity?
         var provenance: Data?
@@ -178,6 +179,9 @@ extension AgentWorkspaceRoot {
             let (file, _) = try open(path: call.arguments.path, directory: false)
             let identity = try file.metadata()
             provenance = try requirePlainMetadata(file)
+            if call.toolName != "movePath", case .project = recoveryLocation {
+                try NativeAgentFileMetadata.requireReproducibleGroup(identity.group, inherited: self.identity.group)
+            }
             guard identity.links == 1 else { throw NativeAgentMutationFailure.unavailable }
             guard try readMutationBytes(file) == contents.bytes else { throw NativeAgentMutationFailure.conflict }
             var metadata = stat()
@@ -203,6 +207,7 @@ extension AgentWorkspaceRoot {
             let targetParent = targetParts.count == 1 ? "." : targetParts.dropLast().joined(separator: "/")
             guard let targetLeaf = targetParts.last else { throw AgentWorkspaceFailure.invalidPath }
             let (directory, targetChain) = try open(path: targetParent, directory: true)
+            try requireWritableMutationParent(directory)
             try requireAbsent(directory.value, targetLeaf)
             try verify(path: targetParent, directory: true, chain: targetChain)
             destination = .init(path: target, parentPath: targetParent, leaf: targetLeaf, parentChain: targetChain)
@@ -267,7 +272,6 @@ extension AgentWorkspaceRoot {
                 guard Darwin.fchown(stage.value, originalIdentity.owner, originalIdentity.group) == 0,
                       Darwin.fchmod(stage.value, originalIdentity.mode & 0o777) == 0, Darwin.fsync(stage.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             }
-            if pending.originalIdentity != nil { try preserveProvenance(pending.provenance, on: stage) }
             let stageProvenance = try requirePlainMetadata(stage)
             let stageIdentity = try stage.metadata()
             if let original = pending.review.oldText {
@@ -292,21 +296,21 @@ extension AgentWorkspaceRoot {
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
             try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
-            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
+            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes)
             try checkpoint(.beforeCommit)
             try Task.checkCancellation()
             // Recheck after test/coordination hook, immediately before syscall.
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
             try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
-            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
+            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes)
             try recoverySession.revalidate()
             let archive = try recovery.recoveryArchive(create: true)
             let archiveIdentity = try recovery.authenticateRecoveryArchive(archive)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             try validateMutationDestination(pending, parent: parent)
             try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
-            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
+            try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: stageIdentity, bytes: newBytes)
             let flags = UInt32(RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
                 | UInt32(pending.review.toolName == "createFile" ? RENAME_EXCL : RENAME_SWAP)
             let renamed = try authorization.performAuthorized(grantID: pending.review.grantID) {
@@ -322,9 +326,9 @@ extension AgentWorkspaceRoot {
             try checkpoint(.afterCommit)
             // No cancellation can be reported as a clean failure after this point.
             guard Darwin.fsync(parent.value) == 0, Darwin.fsync(journal.value) == 0, Darwin.fsync(recovery.descriptor.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
-            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
+            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes)
             if let originalIdentity = pending.originalIdentity, let oldText = pending.review.oldText {
-                try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: originalIdentity, bytes: Data(oldText.utf8), provenance: pending.provenance)
+                try authenticateMutationFile(parent: journal.value, leaf: "proposed", expected: originalIdentity, bytes: Data(oldText.utf8))
             }
             try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: recoveryLeaf, expected: journalIdentity)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
@@ -350,7 +354,7 @@ extension AgentWorkspaceRoot {
             }
             try recovery.rotateVerifiedRecovery(leaf: recoveryLeaf, journal: journal, expected: journalIdentity,
                 files: journalFiles, recoveryPath: &recoveryPath, archive: archive)
-            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes, provenance: stageProvenance)
+            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             let sha256 = mutationHash(newBytes)
             let partial = pending.review.selectedHunkCount.map {
@@ -496,22 +500,23 @@ extension AgentWorkspaceRoot {
         for (name, bytes) in files {
             let file = try AgentWorkspaceDescriptor(Darwin.openat(journal.value, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
             let expected = try file.metadata()
-            let provenance = try requirePlainMetadata(file)
-            try authenticateMutationFile(parent: journal.value, leaf: name, expected: expected, bytes: bytes, provenance: provenance)
+            try authenticateMutationFile(parent: journal.value, leaf: name, expected: expected, bytes: bytes)
         }
     }
     func requirePlainMetadata(_ file: AgentWorkspaceDescriptor) throws -> Data? {
         try NativeAgentFileMetadata.requirePlainMetadata(file.value)
     }
-    func preserveProvenance(_ expected: Data?, on file: AgentWorkspaceDescriptor) throws {
-        try NativeAgentFileMetadata.preserveProvenance(expected, on: file.value)
+    func requireWritableMutationParent(_ directory: AgentWorkspaceDescriptor) throws {
+        guard faccessat(directory.value, ".", W_OK | X_OK, AT_EACCESS) == 0 else {
+            throw NativeAgentMutationFailure.unavailable
+        }
     }
     func validateMutationDestination(_ pending: NativeAgentPreparedMutation, parent: AgentWorkspaceDescriptor) throws {
         if let identity = pending.originalIdentity, let text = pending.review.oldText {
             var named = stat()
             guard Darwin.fstatat(parent.value, pending.leaf, &named, AT_SYMLINK_NOFOLLOW) == 0,
                   AgentWorkspaceMetadata(named) == identity else { throw NativeAgentMutationFailure.conflict }
-            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: identity, bytes: Data(text.utf8), provenance: pending.provenance)
+            try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: identity, bytes: Data(text.utf8))
         } else { try requireAbsent(parent.value, pending.leaf) }
     }
     func requireAbsent(_ parent: Int32, _ leaf: String) throws {
@@ -549,12 +554,12 @@ extension AgentWorkspaceRoot {
         guard before == (try file.metadata()), result.count == before.size else { throw NativeAgentMutationFailure.conflict }
         return result
     }
-    func authenticateMutationFile(parent: Int32, leaf: String, expected: AgentWorkspaceMetadata, bytes: Data, provenance: Data?) throws {
+    func authenticateMutationFile(parent: Int32, leaf: String, expected: AgentWorkspaceMetadata, bytes: Data) throws {
         var named = stat()
         guard Darwin.fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) == 0,
               AgentWorkspaceMetadata(named).sameIdentity(as: expected), named.st_mode == expected.mode, named.st_uid == expected.owner, named.st_gid == expected.group, named.st_nlink == 1 else { throw NativeAgentMutationFailure.conflict }
         let file = try AgentWorkspaceDescriptor(Darwin.openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
-        guard try requirePlainMetadata(file) == provenance else { throw NativeAgentMutationFailure.metadata }
+        _ = try requirePlainMetadata(file)
         guard try file.metadata().sameIdentity(as: expected), try readMutationBytes(file) == bytes else { throw NativeAgentMutationFailure.conflict }
         guard Darwin.fstatat(parent, leaf, &named, AT_SYMLINK_NOFOLLOW) == 0,
               AgentWorkspaceMetadata(named).sameIdentity(as: expected) else { throw NativeAgentMutationFailure.conflict }
@@ -569,6 +574,17 @@ extension AgentWorkspaceRoot {
 
 /// Shared plain-file boundary used by agent writes and local checkpoint restore.
 enum NativeAgentFileMetadata {
+    static let systemProvenanceAttribute = Data("com.apple.provenance".utf8)
+
+    static func requireReproducibleGroup(_ group: gid_t, inherited: gid_t) throws {
+        if group == inherited || group == getegid() || geteuid() == 0 { return }
+        let count = getgroups(0, nil)
+        guard count > 0 else { throw NativeAgentMutationFailure.metadata }
+        var groups = [gid_t](repeating: 0, count: Int(count))
+        let actual = getgroups(count, &groups)
+        guard actual > 0, groups.prefix(Int(actual)).contains(group) else { throw NativeAgentMutationFailure.metadata }
+    }
+
     static func requirePlainMetadata(_ descriptor: Int32, stripPickerMarker: Bool = false) throws -> Data? {
         var value = stat()
         guard Darwin.fstat(descriptor, &value) == 0, value.st_uid == geteuid(),
@@ -592,7 +608,7 @@ enum NativeAgentFileMetadata {
     static func provenancePresent(in names: [UInt8], stripPickerMarker: Bool) throws -> Bool {
         if names.isEmpty { return false }
         let attributes = names.dropLast().split(separator: 0, omittingEmptySubsequences: false)
-        let provenance = Array("com.apple.provenance".utf8)
+        let provenance = systemProvenanceAttribute
         let pickerMarker = Array("com.apple.macl".utf8)
         // A picker access marker is local authorization, never copy it or read its value.
         guard names.last == 0, Set(attributes).count == attributes.count,
@@ -610,18 +626,10 @@ enum NativeAgentFileMetadata {
         let nameBytes = names.map { UInt8(bitPattern: $0) }
         guard try provenancePresent(in: nameBytes, stripPickerMarker: stripPickerMarker) else { return nil }
         let size = fgetxattr(descriptor, "com.apple.provenance", nil, 0, 0, 0)
-        guard size >= 0, size <= 256 else { throw NativeAgentMutationFailure.metadata }
+        // The value is informational in old receipts. macOS manages it on each inode.
+        guard size >= 0, size <= 256 else { return nil }
         var bytes = [UInt8](repeating: 0, count: max(size, 1))
-        guard fgetxattr(descriptor, "com.apple.provenance", &bytes, size, 0, 0) == size else { throw NativeAgentMutationFailure.metadata }
+        guard fgetxattr(descriptor, "com.apple.provenance", &bytes, size, 0, 0) == size else { return nil }
         return Data(bytes.prefix(size))
-    }
-    static func preserveProvenance(_ expected: Data?, on descriptor: Int32) throws {
-        let current = try readProvenance(descriptor)
-        guard current != expected else { return }
-        let result: Int32
-        if let expected {
-            result = expected.withUnsafeBytes { fsetxattr(descriptor, "com.apple.provenance", $0.baseAddress, $0.count, 0, 0) }
-        } else { result = fremovexattr(descriptor, "com.apple.provenance", 0) }
-        guard result == 0, try readProvenance(descriptor) == expected, Darwin.fsync(descriptor) == 0 else { throw NativeAgentMutationFailure.metadata }
     }
 }

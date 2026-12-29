@@ -142,23 +142,19 @@ final class NativeProjectCheckpointFilesTests: XCTestCase {
         XCTAssertEqual(try fixture.capture("file"), before)
     }
 
-    func testPreservesAllowedProvenanceWithoutAcceptingOtherMetadata() throws {
+    func testRestoresAnOlderCheckpointWithoutTryingToRestoreItsProvenance() throws {
         let fixture = try Fixture(); defer { fixture.close() }
         try fixture.write("file", Data("checkpoint".utf8))
-        let provenance = Data([1, 2, 3, 4])
-        let result = provenance.withUnsafeBytes {
-            setxattr(fixture.url.appendingPathComponent("file").path, "com.apple.provenance", $0.baseAddress, $0.count, 0, 0)
-        }
-        if result != 0, errno == EPERM || errno == EACCES {
-            throw XCTSkip("This host reserves provenance xattr creation to the OS")
-        }
-        XCTAssertEqual(result, 0)
-        let before = try fixture.capture("file")
-        XCTAssertNotNil(before.provenance, "The OS may normalize the assigned provenance bytes")
+        let saved = try fixture.capture("file")
+        let earlierProvenance = Data([9, 3, 2, 1])
+        let before = NativeProjectCheckpointFile(path: saved.path, data: saved.data, mode: saved.mode,
+                                                 groupID: saved.groupID, provenance: earlierProvenance)
         try fixture.write("file", Data("current".utf8))
         let expected = try fixture.capture("file")
         _ = try fixture.restore(before, expected: expected)
-        XCTAssertEqual(try fixture.capture("file"), before)
+        let restored = try fixture.capture("file")
+        XCTAssertEqual(restored, before)
+        XCTAssertNotEqual(restored.provenance, earlierProvenance)
     }
 
     func testExpectedFileIdentityRejectsReplacedFileEvenWithSameBytes() throws {

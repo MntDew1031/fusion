@@ -2199,3 +2199,31 @@ test("authenticated composer attachment admission retains relative paths and byt
     rejected.runtime.close();
   }
 });
+
+test("tab-scoped browser wire opens without a document and accepts a later cross-origin snapshot", async () => {
+  const scoped: NativeBrowser = { ...browser, tabScoped: true, tools: ["browser_open", "browser_snapshot"] };
+  const harness = createHarness(async (input, _signal, delta, _execute, executeBrowser) => {
+    assert.deepEqual(input.browser, scoped);
+    const opened = await executeBrowser({ ...browserCall, toolName: "browser_open", arguments: { text: "coffee shops" } });
+    assert.deepEqual(JSON.parse(opened.output), { status: "opened" });
+    const inspected = await executeBrowser(browserCall);
+    assert.equal(JSON.parse(inspected.output).origin, "https://other.example");
+    await delta("Inspected");
+    return { text: "Inspected" };
+  });
+  try {
+    send(harness, request({ browser: scoped }));
+    const open = await waitForPayload(harness, value => value.type === "browser-tool-call" || value.type === "failure");
+    assert.equal(open.type, "browser-tool-call");
+    assert.equal(open.toolName, "browser_open");
+    assert.deepEqual(open.arguments, { text: "coffee shops" });
+    send(harness, browserReply(open, { output: JSON.stringify({ status: "opened" }) }));
+    const inspect = await waitForPayload(harness, value => value.type === "browser-tool-call" && value.callId !== open.callId);
+    assert.equal(inspect.toolName, "browser_snapshot");
+    send(harness, browserReply(inspect, { output: snapshotOutput({ origin: "https://other.example", url: "https://other.example/coffee" }) }));
+    const terminal = await waitForPayload(harness, value => value.type === "result" || value.type === "failure");
+    assert.equal(terminal.type, "result", JSON.stringify(terminal));
+  } finally {
+    harness.runtime.close();
+  }
+});

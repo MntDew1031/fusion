@@ -38,7 +38,11 @@ final class NativeBrowserRunBindingTests: XCTestCase {
         try await exerciseUpload(approve: false)
     }
 
-    private func exerciseUpload(approve: Bool) async throws {
+    func testTabScopedUploadUsesTheExactPickerChoiceWithoutASecondReview() async throws {
+        try await exerciseUpload(approve: true, tabScoped: true)
+    }
+
+    private func exerciseUpload(approve: Bool, tabScoped: Bool = false) async throws {
         let session = LocalPreviewSession(paneID: UUID())
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
             styleMask: [.titled], backing: .buffered, defer: false)
@@ -59,6 +63,7 @@ final class NativeBrowserRunBindingTests: XCTestCase {
             XCTAssertTrue(owner === window)
             XCTAssertFalse(panel.canChooseDirectories)
             XCTAssertFalse(panel.allowsMultipleSelection)
+            if tabScoped { XCTAssertEqual(panel.prompt, "Choose for Upload") }
             complete(.OK)
         }
         session.chosenUploadURLs = { _ in [fixture] }
@@ -72,7 +77,7 @@ final class NativeBrowserRunBindingTests: XCTestCase {
             reviews.append(request)
             return approve
         }
-        try session.allowBrowserAgentOnCurrentSite()
+        try session.allowBrowserAgentOnCurrentSite(tabScoped: tabScoped)
         let binding = try NativeBrowserRunBinding(session: session)
         defer { binding.cancel() }
         let snapshot = try decodeSnapshot(try await binding.execute(snapshotCall(for: binding)))
@@ -81,7 +86,7 @@ final class NativeBrowserRunBindingTests: XCTestCase {
             grantID: binding.configuration.grantId, toolName: "browser_upload",
             arguments: .init(documentId: snapshot.documentID, ref: control.ref)))
 
-        XCTAssertEqual(reviews.count, 1)
+        XCTAssertEqual(reviews.count, tabScoped ? 0 : 1)
         XCTAssertEqual(result.success, approve, result.output)
         let content = try await session.webView.callAsyncJavaScript("""
             const input = document.querySelector('input');

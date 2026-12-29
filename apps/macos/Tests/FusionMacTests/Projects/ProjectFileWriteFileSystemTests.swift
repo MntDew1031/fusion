@@ -28,6 +28,32 @@ final class ProjectFileWriteFileSystemTests: XCTestCase {
         XCTAssertFalse(String(describing: observed).contains("41"))
     }
 
+    func testSystemProvenanceValueIsNeverReadAndOtherXattrsRemainExact() throws {
+        let baseline = Data("source\n".utf8)
+        let provenance = NativeAgentFileMetadata.systemProvenanceAttribute
+        let retained = Data("com.fusion.accepted".utf8)
+        let similar = Data("com.apple.provenance.extra".utf8)
+        let fs = ObservationFake(bytes: baseline)
+        fs.list = provenance + Data([0]) + retained + Data([0]) + similar + Data([0])
+        // A read would fail the value ceiling; provenance must not even be sized.
+        fs.reportedValueSizes[provenance] = Int.max
+        fs.values[retained] = Data("retained".utf8)
+        fs.values[similar] = Data("distinct".utf8)
+        let observer = ProjectFileWriteSourceObserver(
+            fileSystem: fs, userID: 501, groups: [20])
+
+        let observed = try baseline.withUnsafeBytes {
+            try observer.observe(descriptor: 41,
+                expectedIdentity: fs.stableStatus.identity, baseline: $0)
+        }
+
+        XCTAssertEqual(observed.metadata.xattrs, fs.values)
+        XCTAssertNil(fs.valueSizeQueryCounts[provenance])
+        XCTAssertEqual(fs.valueSizeQueryCounts[retained], 2)
+        XCTAssertEqual(fs.valueSizeQueryCounts[similar], 2)
+        XCTAssertEqual(fs.valueReadRequests, [8, 8])
+    }
+
     func testSourcePolicyRefusalsFailBeforePayloadAllocation() throws {
         let baseline = Data("source\n".utf8)
         let cases: [(String, (inout Darwin.stat) -> Void)] = [

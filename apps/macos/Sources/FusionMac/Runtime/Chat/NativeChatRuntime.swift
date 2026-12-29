@@ -4,6 +4,7 @@ protocol NativeChatRuntime: Sendable {
     /// Reports implementation support only. Admission and request validation
     /// remain the responsibility of `prepareRun` and the returned run.
     func supportsPreparedRuns(for request: NativeRuntimeGenerateRequest) -> Bool
+    func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool
     func prepareRun(for request: NativeRuntimeGenerateRequest,
                     toolHandler: NativeWorkspaceToolHandler?,
                     subscriptionBinding: NativeSubscriptionRunBinding?,
@@ -29,6 +30,8 @@ protocol NativeChatRuntime: Sendable {
 }
 
 extension NativeChatRuntime {
+    func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool { false }
+
     func supportsPreparedRuns(for request: NativeRuntimeGenerateRequest) -> Bool {
         false
     }

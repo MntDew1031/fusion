@@ -57,7 +57,7 @@ enum NativeProjectCheckpointTree {
                 }
                 try validateChild()
                 if !verifying {
-                    let provenance = try NativeAgentFileMetadata.requirePlainMetadata(fd)
+                    _ = try NativeAgentFileMetadata.requirePlainMetadata(fd)
                     var attributes = stat()
                     guard fstat(fd, &attributes) == 0 else { throw Failure.unavailable }
                     var bytes: Data?
@@ -76,7 +76,7 @@ enum NativeProjectCheckpointTree {
                         bytes = content
                     }
                     nodes.append(Node(path: child.components.map(\.bytes), mode: UInt16(named.mode & 0o777),
-                                      group: attributes.st_gid, provenance: provenance, bytes: bytes))
+                                      group: attributes.st_gid, provenance: nil, bytes: bytes))
                 }
                 if isDirectory { try walk(fd, child, verifying: verifying, validateParent: validateChild) }
                 try validateChild()
@@ -101,6 +101,14 @@ enum NativeProjectCheckpointTree {
     }
 
     static func valid(_ data: Data) -> Bool { (try? decode(data)) != nil }
+
+    static func hasSameContents(_ first: Data, _ second: Data) -> Bool {
+        guard let lhs = try? decode(first), let rhs = try? decode(second), lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { left, right in
+            left.path == right.path && left.node.mode == right.node.mode && left.node.group == right.node.group &&
+                left.node.bytes == right.node.bytes
+        }
+    }
 
     /// Only populate an empty staging directory. Publication and recovery are
     /// owned by the checkpoint writer, which reobserves the stage before rename.
@@ -146,14 +154,13 @@ enum NativeProjectCheckpointTree {
                 }
                 try validateChild()
                 guard fchown(fd, geteuid(), node.group) == 0, fchmod(fd, node.mode) == 0 else { throw Files.systemFailure() }
-                try NativeAgentFileMetadata.preserveProvenance(node.provenance, on: fd)
                 guard fsync(fd) == 0 else { throw Files.systemFailure() }
                 try validateChild()
             }
         }
         try fill(directory, .root, validateParent: check)
         guard fsync(directory) == 0 else { throw Files.systemFailure() }
-        guard try capture(directory: directory, check: check) == data else { throw Failure.changed }
+        guard hasSameContents(try capture(directory: directory, check: check), data) else { throw Failure.changed }
     }
 
     private static func encode(_ nodes: [Node]) throws -> Data {

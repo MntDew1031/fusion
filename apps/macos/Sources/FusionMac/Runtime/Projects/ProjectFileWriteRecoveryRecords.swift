@@ -31,6 +31,12 @@ struct ProjectFileWriteSourceContractMetadata: Equatable, Sendable {
     let flags: UInt32
     let acl: ProjectFileWriteSourceContractACL
     let xattrs: [ProjectFileWriteSourceContractXattr]
+
+    /// Keep historical wire data intact for checksum/graph validation, but do
+    /// not reproduce or compare the system-managed provenance value.
+    var reproducibleXattrs: [ProjectFileWriteSourceContractXattr] {
+        xattrs.filter { $0.name != NativeAgentFileMetadata.systemProvenanceAttribute }
+    }
 }
 
 /// Inert, bounded recovery input. It contains no URL, descriptor or filesystem

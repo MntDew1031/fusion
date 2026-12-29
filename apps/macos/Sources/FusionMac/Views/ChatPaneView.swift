@@ -658,6 +658,7 @@ struct ChatPaneView: View {
                 }
 
                 projectChatContextControls(chat)
+                BrowserNavigationQuestionView(review: chat.browserNavigationReview)
                 if let threadID = chat.selectedThreadID, chats.archivedChatIDs.contains(threadID) {
                     Text("Restore this chat to send new messages.")
                         .font(.caption).foregroundStyle(Spectrum.secondary)
@@ -2360,5 +2361,31 @@ struct ChatTerminalExecutionStatusView: View {
         .fusionKeyboardFocusRing(isFocused: focusedElement == "container", cornerRadius: Spectrum.Radius.sm)
         .accessibilityElement(children: .contain)
         .onChange(of: presentation.failureDetails) { _, _ in showingFailureDetails = false }
+    }
+}
+
+struct BrowserNavigationQuestionView: View {
+    let review: NativeBrowserNavigationReview
+
+    var body: some View {
+        if let question = review.pending {
+            ViewThatFits(in: .horizontal) {
+                HStack { contents(question) }
+                VStack(alignment: .leading) { contents(question) }
+            }
+            .padding(Spectrum.Space.sm)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm))
+            .accessibilityIdentifier("chat.browser.openQuestion")
+        }
+    }
+
+    @ViewBuilder private func contents(_ question: NativeBrowserNavigationReview.Question) -> some View {
+        Text(question.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+        HStack {
+            Button("Not now") { review.resolve(question.id, allow: false) }
+                .accessibilityIdentifier("chat.browser.notNow")
+            Button("Open") { review.resolve(question.id, allow: true) }
+                .accessibilityIdentifier("chat.browser.open")
+        }
     }
 }

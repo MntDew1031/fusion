@@ -95,6 +95,7 @@ enum NativeAgentOutsideWorkspace {
         let parentURL = canonicalURL.deletingLastPathComponent()
         let leaf = canonicalURL.lastPathComponent
         let parent = try openCanonicalDirectory(parentURL, protectedPaths: protectedPaths)
+        try root.requireWritableMutationParent(parent)
         try protectedPaths?.validateRestrictedWrite(canonicalURL, projectRoot: root.url, parentDescriptor: parent.value)
         var original: String?, originalIdentity: AgentWorkspaceMetadata?
         var sourceIdentity: ProjectFileIdentity?
@@ -118,6 +119,9 @@ enum NativeAgentOutsideWorkspace {
             }
             let identity = try file.metadata()
             provenance = try root.requirePlainMetadata(file)
+            if call.toolName != "movePath" {
+                try NativeAgentFileMetadata.requireReproducibleGroup(identity.group, inherited: parent.metadata().group)
+            }
             guard identity.links == 1 else { throw NativeAgentMutationFailure.unavailable }
             guard try root.readMutationBytes(file) == contents.bytes else { throw NativeAgentMutationFailure.conflict }
             var metadata = stat()
@@ -151,6 +155,7 @@ enum NativeAgentOutsideWorkspace {
             let destParentURL = resolvedDest.deletingLastPathComponent()
             let destLeaf = resolvedDest.lastPathComponent
             let destParentFD = try openCanonicalDirectory(destParentURL, protectedPaths: protectedPaths)
+            try root.requireWritableMutationParent(destParentFD)
             try protectedPaths?.validateRestrictedWrite(resolvedDest, projectRoot: root.url, parentDescriptor: destParentFD.value)
             try root.requireAbsent(destParentFD.value, destLeaf)
             destinationCanonical = resolvedDest
@@ -202,7 +207,6 @@ enum NativeAgentOutsideWorkspace {
                       Darwin.fsync(stage.value) == 0 else {
                     throw NativeAgentMutationFailure.unavailable
                 }
-                try root.preserveProvenance(pending.provenance, on: stage)
             }
             let stageProvenance = try root.requirePlainMetadata(stage)
             let stageIdentity = try stage.metadata()
@@ -210,7 +214,7 @@ enum NativeAgentOutsideWorkspace {
             try Task.checkCancellation()
             try validateDestination(pending, parent: parent, root: root)
             try root.authenticateMutationFile(parent: parent.value, leaf: stageName, expected: stageIdentity,
-                                              bytes: newBytes, provenance: stageProvenance)
+                                              bytes: newBytes)
             let flags = UInt32(RENAME_NOFOLLOW_ANY) | UInt32(pending.review.toolName == "createFile" ? RENAME_EXCL : RENAME_SWAP)
             let renamed = try authorization.performAuthorized(grantID: pending.review.grantID) {
                 try Task.checkCancellation()
@@ -224,7 +228,7 @@ enum NativeAgentOutsideWorkspace {
             stagedLeaf = nil
             guard Darwin.fsync(parent.value) == 0 else { throw NativeAgentMutationFailure.unavailable }
             try root.authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity,
-                                              bytes: newBytes, provenance: stageProvenance)
+                                              bytes: newBytes)
             let committedFile = try AgentWorkspaceDescriptor(
                 Darwin.openat(parent.value, pending.leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             )
@@ -388,7 +392,7 @@ enum NativeAgentOutsideWorkspace {
                 throw NativeAgentMutationFailure.conflict
             }
             try root.authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: identity,
-                                              bytes: Data(text.utf8), provenance: pending.provenance)
+                                              bytes: Data(text.utf8))
         } else {
             try root.requireAbsent(parent.value, pending.leaf)
         }

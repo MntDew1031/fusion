@@ -116,7 +116,7 @@ struct ProjectFileWriteStageWorker: Sendable {
         try reproduceACL(metadata.acl, descriptor: descriptor, grant: grant)
 
         try checkpoint(.reproduceStageXattr)
-        let expectedNames = Set(metadata.xattrs.map(\.name))
+        let expectedNames = Set(metadata.reproducibleXattrs.map(\.name))
         for name in try currentXattrNames(descriptor) where !expectedNames.contains(name) {
             let result = try withName(name) { pointer in
                 try grant.performStageMutation {
@@ -125,7 +125,7 @@ struct ProjectFileWriteStageWorker: Sendable {
             }
             guard result == 0 else { throw ProjectFileWriteRecoveryStore.failure() }
         }
-        for xattr in metadata.xattrs {
+        for xattr in metadata.reproducibleXattrs {
             let result = try xattr.name.withUnsafeBytes { nameRaw -> Int32 in
                 let name = nameRaw.bindMemory(to: UInt8.self)
                 guard !name.isEmpty, !name.contains(0) else {
@@ -182,7 +182,9 @@ struct ProjectFileWriteStageWorker: Sendable {
             guard !name.isEmpty else {
                 throw ProjectFileWriteRecoveryStoreError.changed
             }
-            result.append(name)
+            if name != NativeAgentFileMetadata.systemProvenanceAttribute {
+                result.append(name)
+            }
             start = bytes.index(after: index)
         }
         guard start == bytes.endIndex else {
@@ -299,7 +301,7 @@ struct ProjectFileWriteStageWorker: Sendable {
               observation.metadata.group == contract.metadata.group,
               observation.metadata.flags == contract.metadata.flags,
               expectedACL == contract.metadata.acl,
-              expectedXattrs == contract.metadata.xattrs,
+              expectedXattrs == contract.metadata.reproducibleXattrs,
               try ProjectFileWriteRecoveryStore.readExact(
                 descriptor, maximum: EditorTextLimits.maximumFileBytes) == bytes else {
             throw ProjectFileWriteRecoveryStoreError.changed

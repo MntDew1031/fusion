@@ -3,6 +3,7 @@ import { hasValidUnicode } from "./native-file-proposal-schema";
 
 export const NATIVE_BROWSER_TOOL_NAMES = [
   "browser_snapshot",
+  "browser_open",
   "browser_click",
   "browser_fill",
   "browser_select_option",
@@ -38,6 +39,7 @@ export const NATIVE_BROWSER_SCROLL_DELTA_LIMIT = 4_000;
 export const NATIVE_BROWSER_WAIT_TEXT_BYTES = 256;
 export const NATIVE_BROWSER_WAIT_MIN_TIMEOUT_MS = 250;
 export const NATIVE_BROWSER_WAIT_MAX_TIMEOUT_MS = 30_000;
+export const NATIVE_BROWSER_OPEN_TEXT_BYTES = 256;
 export const NATIVE_BROWSER_FORM_FIELDS = 16;
 export const NATIVE_BROWSER_FORM_TEXT_BYTES = 32_768;
 
@@ -92,6 +94,12 @@ const formFieldSchema = z.object({ ref: nativeBrowserRefSchema, text: utf8String
 
 export const nativeBrowserInputSchemas = {
   browser_snapshot: z.object({}).strict(),
+  browser_open: z.union([
+    z.object({ url: nativeBrowserURLSchema }).strict(),
+    z.object({ text: utf8String(NATIVE_BROWSER_OPEN_TEXT_BYTES)
+      .refine((value) => value.trim().length > 0 && !/[\p{Cc}\p{Cf}]/u.test(value),
+        "Search text must be nonempty and contain no control or format characters.") }).strict(),
+  ]),
   browser_click: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema }).strict(),
   browser_fill: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema, text: utf8String(NATIVE_BROWSER_FILL_TEXT_BYTES) }).strict(),
   browser_select_option: z.object({ documentId: nativeBrowserIDSchema, ref: nativeBrowserRefSchema, optionRef: nativeBrowserOptionRefSchema }).strict(),
@@ -124,6 +132,7 @@ export const nativeBrowserInputSchemas = {
   browser_wait_for: waitInput,
   browser_upload: controlInput,
 };
+export type NativeBrowserOpenInput = z.infer<typeof nativeBrowserInputSchemas.browser_open>;
 export type NativeBrowserSnapshotInput = z.infer<typeof nativeBrowserInputSchemas.browser_snapshot>;
 export type NativeBrowserClickInput = z.infer<typeof nativeBrowserInputSchemas.browser_click>;
 export type NativeBrowserFillInput = z.infer<typeof nativeBrowserInputSchemas.browser_fill>;
@@ -140,6 +149,7 @@ export const nativeBrowserSchema = z.object({
   version: z.literal(1),
   grantId: nativeBrowserIDSchema,
   origin: nativeBrowserOriginSchema,
+  tabScoped: z.literal(true).optional(),
   tools: z.array(nativeBrowserToolNameSchema).min(1).max(NATIVE_BROWSER_TOOL_NAMES.length)
     .refine((names) => new Set(names).size === names.length, "Duplicate browser tool."),
 }).strict();
@@ -149,6 +159,7 @@ export const nativeBrowserResultSchema = z.object({ success: z.boolean(), output
 export type NativeBrowser = z.infer<typeof nativeBrowserSchema>;
 export type NativeBrowserResult = z.infer<typeof nativeBrowserResultSchema>;
 export const nativeBrowserCallSchema = z.discriminatedUnion("toolName", [
+  z.object({ callId: nativeBrowserIDSchema, grantId: nativeBrowserIDSchema, toolName: z.literal("browser_open"), arguments: nativeBrowserInputSchemas.browser_open }).strict(),
   z.object({ callId: nativeBrowserIDSchema, grantId: nativeBrowserIDSchema, toolName: z.literal("browser_snapshot"), arguments: nativeBrowserInputSchemas.browser_snapshot }).strict(),
   z.object({ callId: nativeBrowserIDSchema, grantId: nativeBrowserIDSchema, toolName: z.literal("browser_click"), arguments: nativeBrowserInputSchemas.browser_click }).strict(),
   z.object({ callId: nativeBrowserIDSchema, grantId: nativeBrowserIDSchema, toolName: z.literal("browser_fill"), arguments: nativeBrowserInputSchemas.browser_fill }).strict(),
@@ -237,6 +248,7 @@ const navigateResultSchema = z.object({
   url: nativeBrowserURLSchema,
   navigationMayFollow: z.literal(true),
 }).strict();
+const openResultSchema = z.object({ status: z.literal("opened") }).strict();
 const actionResultSchema = z.object({
   status: z.literal("submitted"),
   documentId: nativeBrowserIDSchema,
@@ -279,14 +291,18 @@ export const nativeBrowserScreenshotResultSchema = z.object({
   capturedAtMilliseconds: z.number().int().nonnegative(),
 }).strict();
 
-/** Validates authorization and same-origin navigation before a native side effect is dispatched. */
+/** Validates tool authority and the applicable origin/tab scope before native dispatch. */
 export function validateNativeBrowserCall(grant: NativeBrowser, call: NativeBrowserCall): NativeBrowserCall {
   const parsedGrant = nativeBrowserSchema.parse(grant);
   const parsedCall = nativeBrowserCallSchema.parse(call);
   if (parsedCall.grantId !== parsedGrant.grantId || !parsedGrant.tools.includes(parsedCall.toolName)) {
     throw new Error("Browser call is outside its grant.");
   }
-  if (parsedCall.toolName === "browser_navigate" && new URL(parsedCall.arguments.url).origin !== parsedGrant.origin) {
+  if (parsedCall.toolName === "browser_open" && parsedGrant.tabScoped !== true) {
+    throw new Error("Opening a browser requires a tab-scoped grant.");
+  }
+  if (parsedCall.toolName === "browser_navigate" && parsedGrant.tabScoped !== true
+    && new URL(parsedCall.arguments.url).origin !== parsedGrant.origin) {
     throw new Error("Browser navigation is outside the granted origin.");
   }
   if (parsedCall.toolName === "browser_tabs" && parsedCall.arguments.action === "new"
@@ -309,8 +325,12 @@ export function validateNativeBrowserResult(grant: NativeBrowser, call: NativeBr
   if (parsedCall.toolName === "browser_snapshot") {
     const snapshot = nativeBrowserSnapshotResultSchema.parse(JSON.parse(result.output));
     const url = new URL(snapshot.url);
-    if (snapshot.origin !== parsedGrant.origin || url.origin !== parsedGrant.origin) throw new Error("Browser snapshot is outside the granted origin.");
+    if (snapshot.origin !== url.origin || (parsedGrant.tabScoped !== true && snapshot.origin !== parsedGrant.origin)) {
+      throw new Error("Browser snapshot is outside the applicable origin scope.");
+    }
     if (new Set(snapshot.controls.map((control) => control.ref)).size !== snapshot.controls.length) throw new Error("Browser snapshot has duplicate control references.");
+  } else if (parsedCall.toolName === "browser_open") {
+    openResultSchema.parse(JSON.parse(result.output));
   } else if (parsedCall.toolName === "browser_click" || parsedCall.toolName === "browser_fill" || parsedCall.toolName === "browser_select_option") {
     const input = parsedCall.arguments;
     const receipt = (parsedCall.toolName === "browser_click" ? clickResultSchema : fillResultSchema).parse(JSON.parse(result.output));
@@ -327,7 +347,9 @@ export function validateNativeBrowserResult(grant: NativeBrowser, call: NativeBr
     if (navigation.documentId !== parsedCall.arguments.documentId || navigation.url !== parsedCall.arguments.url) {
       throw new Error("Browser navigation receipt does not match its input.");
     }
-    if (new URL(navigation.url).origin !== parsedGrant.origin) throw new Error("Browser navigation receipt is outside the granted origin.");
+    if (parsedGrant.tabScoped !== true && new URL(navigation.url).origin !== parsedGrant.origin) {
+      throw new Error("Browser navigation receipt is outside the granted origin.");
+    }
   } else if (parsedCall.toolName === "browser_wait" || parsedCall.toolName === "browser_wait_for") {
     const receipt = waitResultSchema.parse(JSON.parse(result.output));
     if (receipt.documentId !== parsedCall.arguments.documentId) {

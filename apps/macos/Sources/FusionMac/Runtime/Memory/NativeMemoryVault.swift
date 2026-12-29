@@ -88,29 +88,29 @@ actor NativeMemoryVault {
 
     private struct SecurityMetadata: Equatable {
         let mode: mode_t; let owner: uid_t; let group: gid_t; let flags: UInt32
-        let provenance: Data?
     }
 
     private func securityMetadata(_ file: AgentWorkspaceDescriptor) throws -> SecurityMetadata {
         let before = try descriptorIO.metadata(of: file.value)
         _ = try root.requirePlainMetadata(file)
-        let provenance = try provenance(file)
         var value = stat()
         guard Darwin.fstat(file.value, &value) == 0,
               try descriptorIO.metadata(of: file.value) == before else { throw Failure.conflict }
         // Nonempty ACLs, flags, special mode bits and other xattrs are refused, never discarded.
         return .init(mode: value.st_mode, owner: value.st_uid, group: value.st_gid,
-                     flags: value.st_flags, provenance: provenance)
+                     flags: value.st_flags)
     }
 
-    private func provenance(_ file: AgentWorkspaceDescriptor) throws -> Data? {
-        // macOS can hide provenance from flistxattr, so compare the named attribute directly.
+    private func legacyProvenance(_ file: AgentWorkspaceDescriptor) throws -> Data? {
+        // Only v1 history receipts require the historical provenance fingerprint.
+        // Current editing and v2 receipts leave this OS-managed attribute alone.
+        if let overridden = provenanceOverride?(file.value) { return overridden }
         let count = fgetxattr(file.value, "com.apple.provenance", nil, 0, 0, 0)
-        if count < 0, errno == ENOATTR { return provenanceOverride?(file.value) }
+        if count < 0, errno == ENOATTR { return nil }
         guard count >= 0, count <= 256 else { throw Failure.unavailable }
         var bytes = [UInt8](repeating: 0, count: max(count, 1))
         guard fgetxattr(file.value, "com.apple.provenance", &bytes, count, 0, 0) == count else { throw Failure.conflict }
-        return provenanceOverride?(file.value) ?? Data(bytes.prefix(count))
+        return Data(bytes.prefix(count))
     }
 
     static let scopes = ["shared", "workspaces", "handoffs"]
@@ -133,6 +133,7 @@ actor NativeMemoryVault {
         let receipt: HistoryReceipt
         let receiptMetadata: ProjectContentMetadata
         let noteMetadata: ProjectContentMetadata
+        let noteRevision: String
     }
     private let importID = UUID()
     private let importWitnessDirectory: URL
@@ -142,7 +143,7 @@ actor NativeMemoryVault {
     private let rootIdentity: ProjectDescriptorIdentity
     private let lease: Lease
     private let beforeExchange: (@Sendable (String) throws -> Void)?
-    // Tests model a protected provenance change on the original descriptor after the exchange seam.
+    // Deterministic v1 compatibility fixtures; current writes never consult provenance.
     private let provenanceOverride: (@Sendable (Int32) -> Data?)?
     private let descriptorIO = ProjectContentPOSIXFileSystem()
     private let editorInventoryBudget = ProjectResourceBudget()
@@ -412,12 +413,13 @@ actor NativeMemoryVault {
         return (.init(path: path, text: result.text, hash: hash(result.bytes), revision: revision), before)
     }
 
-    private func revision(of file: AgentWorkspaceDescriptor, expected: ProjectContentMetadata) throws -> String {
-        let provenance = try provenance(file)
+    private func revision(of file: AgentWorkspaceDescriptor, expected: ProjectContentMetadata,
+                          legacy: Bool = false) throws -> String {
+        let suffix = legacy ? ":\(try legacyProvenance(file)?.base64EncodedString() ?? "absent")" : ""
         var value = stat()
         guard Darwin.fstat(file.value, &value) == 0,
               try descriptorIO.metadata(of: file.value) == expected else { throw Failure.conflict }
-        return hash(Data("\(value.st_dev):\(value.st_ino):\(value.st_gen):\(value.st_mode):\(value.st_uid):\(value.st_gid):\(value.st_flags):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec):\(value.st_ctimespec.tv_sec):\(value.st_ctimespec.tv_nsec):\(provenance?.base64EncodedString() ?? "absent")".utf8))
+        return hash(Data("\(value.st_dev):\(value.st_ino):\(value.st_gen):\(value.st_mode):\(value.st_uid):\(value.st_gid):\(value.st_flags):\(value.st_size):\(value.st_mtimespec.tv_sec):\(value.st_mtimespec.tv_nsec):\(value.st_ctimespec.tv_sec):\(value.st_ctimespec.tv_nsec)\(suffix)".utf8))
     }
 
     private func plainMarkdownContent(_ path: String, at location: Parent) throws -> (Document, ProjectContentMetadata) {
@@ -699,9 +701,10 @@ actor NativeMemoryVault {
             guard try descriptorIO.metadata(of: original.value) == old.1 else { throw Failure.conflict }
             let snapshot = try securityMetadata(original)
             originalSecurity = snapshot
-            guard fcopyfile(original.value, staged.value, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0,
+            guard fcopyfile(original.value, staged.value, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_ACL)) == 0,
                   try securityMetadata(staged) == snapshot else { throw Failure.unavailable }
-            // Copy metadata only; the staged text and expected hash stay independent.
+            // Plain files have no reproducible xattrs. Copy stat/ACL metadata only;
+            // macOS owns provenance, and the staged text/hash stay independent.
             guard try descriptorIO.metadata(of: original.value) == old.1 else { throw Failure.conflict }
         }
         guard Darwin.fsync(staged.value) == 0, Darwin.fsync(stage.fd.value) == 0
@@ -763,7 +766,7 @@ actor NativeMemoryVault {
                 try lease.active {
                     try root.verify(path: stage.path, directory: true, chain: stage.chain)
                     guard try content(stagingPath + "/note").0.revision == historyDocument.revision else { throw Failure.conflict }
-                    let receipt = HistoryReceipt(version: 1, id: token, path: path, created: Date(),
+                    let receipt = HistoryReceipt(version: 2, id: token, path: path, created: Date(),
                         directoryIdentity: stagingIdentity.fileIdentity.bytes,
                         noteIdentity: old.1.identity.fileIdentity.bytes, hash: old.0.hash, revision: historyDocument.revision)
                     let data = try JSONEncoder().encode(receipt)
@@ -798,16 +801,19 @@ actor NativeMemoryVault {
         let data = try root.read(path: entry.path + "/destination", maximumBytes: 4096).bytes
         try StrictLocalJSONDocument.validate(data)
         let receipt = try JSONDecoder().decode(HistoryReceipt.self, from: data)
-        guard receipt.version == 1, receipt.id == entry.name, receipt.path == path,
+        guard (receipt.version == 1 || receipt.version == 2), receipt.id == entry.name, receipt.path == path,
               receipt.directoryIdentity == (try descriptorIO.metadata(of: directory.value)).identity.fileIdentity.bytes,
               try descriptorIO.metadata(of: receiptFile.value) == receiptMetadata else { return nil }
         let note = try content(entry.path + "/note")
         let (noteFile, _) = try root.open(path: entry.path + "/note", directory: false)
         _ = try securityMetadata(noteFile)
+        let recordedRevision = receipt.version == 1
+            ? try revision(of: noteFile, expected: note.1, legacy: true) : note.0.revision
         guard note.1.identity.fileIdentity.bytes == receipt.noteIdentity, note.0.hash == receipt.hash,
-              note.0.revision == receipt.revision,
+              recordedRevision == receipt.revision,
               note.1 == (try descriptorIO.metadata(of: noteFile.value)) else { return nil }
-        return .init(receipt: receipt, receiptMetadata: receiptMetadata, noteMetadata: note.1)
+        return .init(receipt: receipt, receiptMetadata: receiptMetadata,
+                     noteMetadata: note.1, noteRevision: note.0.revision)
     }
 
     private func revisions(_ path: String) throws -> [HistoryWitness] {
@@ -863,7 +869,7 @@ actor NativeMemoryVault {
               current.noteMetadata == witness.noteMetadata else { throw Failure.conflict }
         let archived = try content(entry.path + "/note")
         guard archived.1 == witness.noteMetadata, archived.0.hash == witness.receipt.hash,
-              archived.0.revision == witness.receipt.revision else { throw Failure.conflict }
+              archived.0.revision == witness.noteRevision else { throw Failure.conflict }
         try check()
         return .init(id: id, path: path, created: witness.receipt.created, text: archived.0.text)
     }
@@ -1442,7 +1448,7 @@ actor NativeMemoryVault {
                         let directoryIdentity = try transaction.addDirectory(folder)
                         let backingPath = try transaction.addFile(folder + "/note", bytes: Data(revision.content.utf8), container: folder)
                         let (document, item) = try content(backingPath)
-                        let receipt = HistoryReceipt(version: 1, id: id, path: group.path,
+                        let receipt = HistoryReceipt(version: 2, id: id, path: group.path,
                             created: Date(timeIntervalSince1970: Double(revision.createdAt) / 1000),
                             directoryIdentity: directoryIdentity, noteIdentity: item.identity.fileIdentity.bytes,
                             hash: document.hash, revision: document.revision)
@@ -1618,7 +1624,7 @@ extension NativeMemoryVault {
                     let (document, item) = try content(itemPath)
                     guard document.hash == version.hash else { throw Failure.conflict }
                     let dir = try root.open(path: folder, directory: true).0
-                    let receipt = HistoryReceipt(version: 1, id: id, path: group.path,
+                    let receipt = HistoryReceipt(version: 2, id: id, path: group.path,
                         created: Date(timeIntervalSince1970: Double(version.createdAt) / 1000),
                         directoryIdentity: try descriptorIO.metadata(of: dir.value).identity.fileIdentity.bytes,
                         noteIdentity: item.identity.fileIdentity.bytes, hash: document.hash, revision: document.revision)

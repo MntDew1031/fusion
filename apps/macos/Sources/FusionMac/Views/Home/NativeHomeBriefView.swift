@@ -13,6 +13,7 @@ struct NativeHomeBriefView: View {
     @State private var detail: Detail?
 
     var body: some View {
+        let readerTask = ReaderTaskID(revision: model.readerRevision, active: scenePhase == .active)
         GeometryReader { geometry in
             let width = max(0, min(geometry.size.width, 1_000) - 2 * Spectrum.Space.xxl)
             ScrollViewReader { proxy in
@@ -46,13 +47,19 @@ struct NativeHomeBriefView: View {
         .foregroundStyle(Spectrum.text)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("homeBrief.reader")
-        .task(id: model.readerRevision) { await model.refresh() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { model.expireResults() }
+        .task(id: readerTask) {
+            guard readerTask.active else { return }
+            model.expireResults()
+            await model.runReaderForeground()
         }
         .sheet(item: $detail) { detail in
             detailSheet(detail)
         }
+    }
+
+    private struct ReaderTaskID: Equatable {
+        let revision: UUID
+        let active: Bool
     }
 
     private var firstStart: some View {
@@ -139,9 +146,9 @@ struct NativeHomeBriefView: View {
 
     private var displayDate: Date {
 #if DEBUG && !FUSION_RELEASE_BUILD
-        return model.isPreview ? sampleDate : .now
+        return model.isPreview ? sampleDate : model.readerDate
 #else
-        return .now
+        return model.readerDate
 #endif
     }
 
@@ -168,14 +175,21 @@ struct NativeHomeBriefView: View {
     }
 
     private var backButton: some View {
-        Button(action: onBack) {
-            Label(backTitle, systemImage: "chevron.left")
+        Button {
+            if !model.goBackWithinHome() { onBack() }
+        } label: {
+            Label(currentBackTitle, systemImage: "chevron.left")
                 .font(font(Spectrum.TypeSize.control, weight: .medium))
                 .frame(minHeight: 24)
         }
         .buttonStyle(.bordered)
         .disabled(model.isSaving)
         .accessibilityIdentifier("homeBrief.back")
+    }
+
+    private var currentBackTitle: String {
+        if model.confirmation != nil || model.isEditingLocation { return "Back to Customize" }
+        return model.isCustomizing ? "Back to Home" : backTitle
     }
 
     @ViewBuilder
@@ -258,7 +272,7 @@ struct NativeHomeBriefView: View {
             } else if model.enabledCards.isEmpty {
                 welcomePanel(
                     "All cards are off",
-                    message: model.isRemote ? "Choose when your Node checks the weather." : "Turn on the cards you want Raven to update."
+                    message: allCardsOffMessage
                 ) { chooseCardsButton }
                 .frame(maxWidth: 600)
                 if model.isRemote {
@@ -269,6 +283,11 @@ struct NativeHomeBriefView: View {
                 cards(width: width)
             }
         }
+    }
+
+    private var allCardsOffMessage: String {
+        if model.usesLiveWeather { return "Turn on Weather to see updates from your Node." }
+        return model.isRemote ? "Choose when your Node checks the weather." : "Turn on the cards you want Raven to update."
     }
 
     private func welcomePanel<Action: View>(
@@ -442,17 +461,23 @@ struct NativeHomeBriefView: View {
     }
 
     private var weather: some View {
-        VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+        let usesLiveWeather = model.usesLiveWeather
+        let sample = model.weatherSample
+        return VStack(alignment: .leading, spacing: Spectrum.Space.md) {
             cardHeading(.weather)
-            if model.isRemote, !model.settings(.weather).isOn, model.weatherSample != nil {
-                Text("Saved forecast")
+            if let notice = model.weatherDeliveryNotice {
+                weatherDetail(notice)
+                    .accessibilityIdentifier("homeBrief.weather.dailyDelivery")
+            }
+            if model.isRemote, !model.settings(.weather).isOn, sample != nil {
+                Text(usesLiveWeather ? "Saved weather" : "Saved forecast")
                     .font(font(Spectrum.TypeSize.small))
                     .foregroundStyle(Spectrum.secondary)
             }
-            if let state = cardState(.weather) {
+            if let state = cardState(.weather), !usesLiveWeather || sample == nil {
                 if model.isRemote, let place = model.weatherPlaceName { weatherPlaceHeading(place) }
                 stateText(state)
-            } else if let sample = model.weatherSample {
+            } else if let sample {
                 let place = model.weatherPlaceName
                 if model.scenario == .staleForecast {
                     Text("Forecast may be out of date")
@@ -476,11 +501,15 @@ struct NativeHomeBriefView: View {
                     if !temperatures.isEmpty {
                         weatherDetail(temperatures.joined(separator: " / "))
                     }
-                    if let valid = sample.validTime {
-                        weatherDetail("Forecast valid \(valid.formatted(locale: locale, localTimeZone: localTimeZone))")
-                    }
-                    if let observed = sample.observedTime {
-                        weatherDetail("Forecast issued \(observed.formatted(locale: locale, localTimeZone: localTimeZone))")
+                    if model.showsLiveWeatherReading {
+                        liveWeatherDetails(sample)
+                    } else {
+                        if let valid = sample.validTime {
+                            weatherDetail("Forecast valid \(valid.formatted(locale: locale, localTimeZone: localTimeZone))")
+                        }
+                        if let observed = sample.observedTime {
+                            weatherDetail("Forecast issued \(observed.formatted(locale: locale, localTimeZone: localTimeZone))")
+                        }
                     }
                 }
             } else {
@@ -500,6 +529,34 @@ struct NativeHomeBriefView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("homeBrief.card.weather")
+    }
+
+    private func liveWeatherDetails(_ sample: HomeBriefWeatherSample) -> some View {
+        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+            if sample.isHourlyForecast {
+                Text("Hourly forecast")
+                    .font(font(Spectrum.TypeSize.small, weight: .medium))
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("homeBrief.weather.hourlyForecast")
+            }
+            if let update = sample.updateTime {
+                Text("Updated \(update.formatted(locale: locale, localTimeZone: localTimeZone))")
+                    .font(font(Spectrum.TypeSize.small))
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("homeBrief.weather.updated")
+            }
+            if let age = sample.previousUpdateAge {
+                Text("Previous update · \(age) ago")
+                    .font(font(Spectrum.TypeSize.small, weight: .semibold))
+                    .foregroundStyle(Spectrum.warning)
+                    .accessibilityIdentifier("homeBrief.weather.previousUpdate")
+            }
+            if let forecast = sample.forecastSummary, forecast != sample.conditions {
+                weatherDetail("Forecast · \(forecast)")
+                    .accessibilityIdentifier("homeBrief.weather.forecastSummary")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func temperature(_ value: String) -> some View {
@@ -556,20 +613,29 @@ struct NativeHomeBriefView: View {
     }
 
     private func cardFooter(_ card: HomeBriefCard) -> some View {
-        VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+        let usesLiveWeather = card == .weather && model.usesLiveWeather
+        return VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
             if model.scenario == .late {
                 Text("Scheduled for \(scheduledTime(for: card))")
                     .font(font(Spectrum.TypeSize.small))
                     .foregroundStyle(Spectrum.warning)
             }
-            if let attempt = model.settings(card).lastAttempt {
+            if let attempt = model.settings(card).lastAttempt, !usesLiveWeather || model.weatherSample == nil {
                 Text("Last attempt \(attempt.formatted(locale: locale, localTimeZone: localTimeZone))")
                     .font(font(Spectrum.TypeSize.small))
                     .foregroundStyle(Spectrum.subtleText)
                     .accessibilityIdentifier(card == .weather ? "homeBrief.weather.lastAttempt" : "homeBrief.goodNews.lastAttempt")
             }
             if card == .weather {
-                lastUpdateLabel(card)
+                if let timing = model.dailyWeatherTiming {
+                    weatherDetail("Updates by \(dailyClockTime(timing.deadline))")
+                        .accessibilityIdentifier("homeBrief.weather.updateDeadline")
+                }
+                if model.weatherSample != nil, let waiting = waitingForDailyWeatherMessage {
+                    weatherDetail(waiting)
+                        .accessibilityIdentifier("homeBrief.weather.waiting")
+                }
+                if !usesLiveWeather { lastUpdateLabel(card) }
                 sourceButton(card)
             } else {
                 ViewThatFits(in: .horizontal) {
@@ -644,6 +710,9 @@ struct NativeHomeBriefView: View {
             return "Home shows sample data. This preview sends no requests and stores nothing outside the app. ZIP codes entered for a local lookup are cleared when the lookup closes."
         }
 #endif
+        if model.usesLiveWeather {
+            return "Fusion looks up ZIP codes on this Mac. Your ZIP code is never sent or saved. Your Fusion server stores the rounded Weather location, a schedule for older Nodes, and the latest result. The National Weather Service sees weather requests from your Node."
+        }
         return "Fusion looks up ZIP codes on this Mac. Your ZIP code is never sent or saved. Your Fusion server stores the rounded Weather location, schedule, and latest result. The National Weather Service sees forecast requests from your Node."
     }
 
@@ -719,7 +788,9 @@ struct NativeHomeBriefView: View {
         case "MET Norway":
             return "This saved forecast came from MET Norway."
         case "National Weather Service":
-            return "The selected Node requests the forecast from the National Weather Service (NOAA)."
+            return model.usesLiveWeather
+                ? "The selected Node requests current conditions and forecasts from the National Weather Service (NOAA)."
+                : "The selected Node requests the forecast from the National Weather Service (NOAA)."
         default:
             return "The forecast provider is unavailable."
         }
@@ -743,12 +814,20 @@ struct NativeHomeBriefView: View {
 
     private func cardState(_ card: HomeBriefCard) -> CardState? {
         if model.isRemote {
-            let reason = model.noResultReason(for: card)
+            if card == .weather, model.usesLiveWeather, let status = model.liveWeatherStatus {
+                return CardState(status)
+            }
+            let dailyWaiting = card == .weather ? waitingForDailyWeatherMessage : nil
+            let reason = dailyWaiting ?? model.noResultReason(for: card)
             if model.expiredCards.contains(card) {
-                return CardState("Update expired", reason ?? "Waiting for the next scheduled update.")
+                let waiting = card == .weather && model.usesLiveWeather
+                    ? "Waiting for the next update."
+                    : "Waiting for the next scheduled update."
+                return CardState("Update expired", reason ?? waiting)
             }
             switch model.result(for: card)?.value {
             case .none:
+                if let dailyWaiting { return CardState(dailyWaiting) }
                 return CardState("No brief yet", reason ?? "Waiting for the next update.")
             case .unavailable:
                 return CardState(card == .weather ? "Forecast unavailable" : "Good news unavailable", reason)
@@ -776,6 +855,15 @@ struct NativeHomeBriefView: View {
         default:
             model.settings(card).lastUpdate == .never ? CardState("No update yet") : nil
         }
+    }
+
+    private var waitingForDailyWeatherMessage: String? {
+        guard let scheduled = model.waitingForDailyWeatherUpdate else { return nil }
+        return "Waiting for the \(dailyClockTime(scheduled)) update"
+    }
+
+    private func dailyClockTime(_ timestamp: HomeBriefTimestamp) -> String {
+        timestamp.formatted(.dateTime.hour().minute(), locale: locale, localTimeZone: localTimeZone)
     }
 
     private func lastUpdate(for card: HomeBriefCard) -> String {

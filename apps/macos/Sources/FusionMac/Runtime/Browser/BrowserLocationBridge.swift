@@ -32,7 +32,7 @@ final class BrowserLocationBridge: NSObject, WKScriptMessageHandlerWithReply {
         }
         if kind == "error", let code = body["code"] as? Int, [1, 2].contains(code) {
             if session.mayReuseSavedSiteAllow,
-               session.sitePreferences.decision(for: origin, kind: .location, profileID: session.profileID) == .allow {
+               session.permission(for: origin, kind: .location) == .allow {
                 session.noteSystemLocationFailure(code)
             }
             replyHandler(1, nil)

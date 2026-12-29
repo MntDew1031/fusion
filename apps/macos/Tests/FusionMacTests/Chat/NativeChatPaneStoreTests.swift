@@ -8,7 +8,15 @@ import XCTest
 @MainActor
 final class NativeChatPaneStoreTests: XCTestCase {
 
-    func testLocalTurnReadsGrantedLoopbackPageAndStopRemovesBrowserTools() async throws {
+    func testLocalTurnReadsUserOpenedLoopbackPageAndStopRemovesBrowserTools() async throws {
+        try await exerciseUserOwnedBrowser(usingInlinePage: false)
+    }
+
+    func testLocalTurnReadsUserOpenedFixturePageAndStopRemovesBrowserTools() async throws {
+        try await exerciseUserOwnedBrowser(usingInlinePage: true)
+    }
+
+    private func exerciseUserOwnedBrowser(usingInlinePage: Bool) async throws {
         let server = try await AdmissionLoopbackServer(
             body: "<html><body><main>Distance is 12 km</main></body></html>", contentType: "text/html")
         let url = URL(string: "http://127.0.0.1:\(server.port)/fixture")!
@@ -32,16 +40,20 @@ final class NativeChatPaneStoreTests: XCTestCase {
         window.orderFront(nil)
         defer { window.orderOut(nil); _ = workspace.finishNativeClose() }
         session.navigate(to: url.absoluteString)
+        if usingInlinePage {
+            try await eventually(timeout: .seconds(4)) {
+                session.navigationIssue != nil || session.canAllowBrowserAgent
+            }
+            session.webView.loadHTMLString("<html><body><main>Distance is 12 km</main></body></html>", baseURL: url)
+        }
         do {
             try await eventually(timeout: .seconds(8)) { session.webView.url == url && session.canAllowBrowserAgent }
         } catch {
             XCTFail("Loopback page did not become ready. Requests: \(server.requestCount).")
             return
         }
-        try workspace.browsers.allowAgent(on: browserID)
         workspace.focus(UUID())
         XCTAssertNil(workspace.errorMessage)
-        XCTAssertTrue(workspace.browsers.agentSession === session)
 
         let pane = try XCTUnwrap(workspace.chatStore(for: chatID))
         pane.draft = "Read the shared page"
@@ -71,16 +83,146 @@ final class NativeChatPaneStoreTests: XCTestCase {
         await runtime.emit(.accepted, requestID: first.requestID)
         await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: first.requestID)
         try await eventually { !pane.isRunning }
-        XCTAssertGreaterThan(server.requestCount, 0)
+        if !usingInlinePage { XCTAssertGreaterThan(server.requestCount, 0) }
 
         workspace.browsers.stopAgentAccess()
         pane.draft = "Next turn"
         XCTAssertTrue(pane.send())
         let next = try await runtime.nextRequest(after: first.requestID)
-        XCTAssertNil(next.browserBinding)
-        XCTAssertEqual(pane.providerCapabilityNotice, "Allow agent access in the Browser pane to use browser tools.")
+        let opener = try XCTUnwrap(next.browserBinding)
+        XCTAssertTrue(opener.configuration.tools.contains("browser_open"))
+        let closedPage = try await opener.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: opener.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
+        XCTAssertFalse(closedPage.success, "A stopped page cannot be used without opening a new one")
+        XCTAssertNil(pane.providerCapabilityNotice)
         await runtime.emit(.accepted, requestID: next.requestID)
         await runtime.emit(.completed(text: "Fixture text", finishReason: "stop", usage: nil), requestID: next.requestID)
+        try await eventually { !pane.isRunning }
+    }
+
+    func testExplicitBrowseRequestOpensPrivateLoopbackTabWithoutAnExistingPane() async throws {
+        try await exerciseOpeningPrivateBrowser(compact: false)
+    }
+
+    func testExplicitBrowseRequestKeepsItsChatWhenCompactLayoutShowsOnlyTheBrowser() async throws {
+        try await exerciseOpeningPrivateBrowser(compact: true)
+    }
+
+    private func exerciseOpeningPrivateBrowser(compact: Bool) async throws {
+        let server = try await AdmissionLoopbackServer(
+            body: "<html><body><main>Cedar Cafe</main></body></html>", contentType: "text/html")
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        workspace.setWorkPanelCompactMode(compact)
+        defer { _ = workspace.finishNativeClose() }
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: chatID))
+        XCTAssertFalse(workspace.layout.panes.contains { $0.kind == .browser })
+
+        let url = "http://127.0.0.1:\(server.port)/fixture"
+        pane.draft = "Find good coffee shops using the browser at \(url)"
+        XCTAssertTrue(pane.send())
+        let request = try await runtime.nextRequest()
+        let binding = try XCTUnwrap(request.browserBinding)
+        XCTAssertEqual(binding.configuration.tabScoped, true)
+        await runtime.emit(.accepted, requestID: request.requestID)
+        let open = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
+        XCTAssertTrue(open.success)
+        XCTAssertEqual(open.output, #"{"status":"opened"}"#)
+        let browserID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser })?.id)
+        let session = try XCTUnwrap(workspace.browsers.session(for: browserID))
+        XCTAssertTrue(session.isAgentOwned)
+        XCTAssertFalse(session.webView.configuration.websiteDataStore.isPersistent)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 620, height: 420),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = session.webView
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+        XCTAssertEqual(session.addressInput, url)
+        try await eventually(timeout: .seconds(4)) {
+            session.navigationIssue != nil || session.canAllowBrowserAgent
+        }
+        session.webView.loadHTMLString("<html><body><main>Cedar Cafe</main></body></html>",
+                                       baseURL: try XCTUnwrap(URL(string: url)))
+        try await eventually { session.canAllowBrowserAgent }
+        let read = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
+        XCTAssertTrue(read.success)
+        XCTAssertTrue(read.output.contains("Cedar Cafe"))
+        await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: request.requestID)
+        try await eventually { !pane.isRunning }
+    }
+
+    func testBrowserOpeningRequiresAnExplicitCurrentRequest() {
+        XCTAssertTrue(NativeBrowserIntent.isExplicit("Use a browser to find coffee shops"))
+        XCTAssertTrue(NativeBrowserIntent.isExplicit("Please search the web for coffee shops"))
+        XCTAssertFalse(NativeBrowserIntent.isExplicit("Write a script without opening a browser"))
+        XCTAssertFalse(NativeBrowserIntent.isExplicit("Use a browser only if I ask later. Do not browse now."))
+        XCTAssertFalse(NativeBrowserIntent.isExplicit("Open a file named browser.swift"))
+    }
+
+    func testBrowsingCanBeMentionedAnywhereInTheUsersMessage() {
+        let prompts = [
+            "Can you please use a browser and find coffee shops",
+            "Find good coffee shops in Washington using a browser",
+            "Find good coffee shops online",
+            "Go to python.org and tell me the latest version",
+            "Open github.com",
+            "Use your browser to find the opening hours",
+            "I need you to use a browser for this",
+            "Use a browser to find a cafe, but do not book anything",
+            "Por favor, busca en internet cafeterías abiertas",
+            "近くのカフェをウェブで探して",
+        ]
+        for prompt in prompts {
+            XCTAssertTrue(NativeBrowserIntent.isExplicit(prompt), prompt)
+        }
+    }
+
+    func testOrdinaryChatOffersBrowserOpenBeforeItNeedsApproval() async throws {
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        defer { _ = workspace.finishNativeClose() }
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: chatID))
+        pane.draft = "Find a cafe with outdoor seating"
+        XCTAssertTrue(pane.send())
+        let request = try await runtime.nextRequest()
+        XCTAssertTrue(request.browserBinding?.configuration.tools.contains("browser_open") == true)
+        XCTAssertFalse(workspace.layout.panes.contains { $0.kind == .browser })
+        await runtime.emit(.accepted, requestID: request.requestID)
+        let binding = try XCTUnwrap(request.browserBinding)
+        let opening = NativeBrowserToolCall(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(text: "outdoor cafes"))
+        let openingTask = Task { try await binding.execute(opening) }
+        try await eventually { pane.browserNavigationReview.pending != nil }
+        let question = try XCTUnwrap(pane.browserNavigationReview.pending)
+        XCTAssertEqual(question.text, "Open a browser to search for outdoor cafes?")
+        XCTAssertFalse(workspace.layout.panes.contains { $0.kind == .browser })
+        pane.browserNavigationReview.resolve(question.id, allow: false)
+        let declined = try await openingTask.value
+        XCTAssertFalse(declined.success)
+        let repeated = try await binding.execute(opening)
+        XCTAssertFalse(repeated.success)
+        XCTAssertNil(pane.browserNavigationReview.pending)
+        XCTAssertFalse(workspace.layout.panes.contains { $0.kind == .browser })
+        await runtime.emit(.completed(text: "Fixture text", finishReason: "stop", usage: nil), requestID: request.requestID)
         try await eventually { !pane.isRunning }
     }
 
@@ -3469,6 +3611,8 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     private let cancellationGate: ChatPaneAsyncGate?
     private let finishesOnCancel: Bool
     private let admitsBrowserFixture: Bool
+
+    nonisolated func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool { admitsBrowserFixture }
 
     init(beforeCancellationRecord: ChatPaneAsyncGate? = nil, cancellationGate: ChatPaneAsyncGate? = nil,
          finishesOnCancel: Bool = true, admitsBrowserFixture: Bool = false,

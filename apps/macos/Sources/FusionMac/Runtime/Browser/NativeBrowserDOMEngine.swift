@@ -382,7 +382,7 @@ final class NativeBrowserDOMEngine {
         ) { _ in }
     }
 
-    func snapshot(expectedURL: URL) async throws -> NativeBrowserDOMSnapshot {
+    func snapshot(expectedURL: URL, allowCrossSiteLink: Bool = false) async throws -> NativeBrowserDOMSnapshot {
         guard activeOperationID == nil else { throw NativeBrowserDOMEngineError.busy }
         invalidate()
         let context = try expectedContext(for: expectedURL)
@@ -408,6 +408,7 @@ final class NativeBrowserDOMEngine {
                     "documentId": documentID,
                     "expectedURL": context.url,
                     "expectedOrigin": context.origin,
+                    "allowCrossSiteLink": allowCrossSiteLink,
                     "refCandidates": refs,
                     "optionRefCandidates": optionRefs,
                 ],
@@ -442,8 +443,8 @@ final class NativeBrowserDOMEngine {
         return accepted
     }
 
-    func click(ref: String, expectedURL: URL) async throws {
-        try await performAction(ref: ref, expectedURL: expectedURL, text: nil)
+    func click(ref: String, expectedURL: URL, allowCrossSiteLink: Bool = false) async throws {
+        try await performAction(ref: ref, expectedURL: expectedURL, text: nil, allowCrossSiteLink: allowCrossSiteLink)
     }
 
     func openUpload(ref: String, expectedURL: URL) async throws {
@@ -669,7 +670,7 @@ final class NativeBrowserDOMEngine {
         return value as? Bool == true
     }
 
-    private func performAction(ref: String?, expectedURL: URL, text: String?, selectedOptionRef: String? = nil, navigationURL: String? = nil, scroll: (Int, Int)? = nil, upload: Bool = false) async throws {
+    private func performAction(ref: String?, expectedURL: URL, text: String?, selectedOptionRef: String? = nil, navigationURL: String? = nil, scroll: (Int, Int)? = nil, upload: Bool = false, allowCrossSiteLink: Bool = false) async throws {
         let context = try expectedContext(for: expectedURL)
         try validateNativeDocument(expectedURL: context.url)
         guard webView != nil else { throw NativeBrowserDOMEngineError.rendererUnavailable }
@@ -698,6 +699,7 @@ final class NativeBrowserDOMEngine {
                     "documentId": state.documentID,
                     "expectedURL": context.url,
                     "expectedOrigin": context.origin,
+                    "allowCrossSiteLink": allowCrossSiteLink,
                     "ref": ref ?? "",
                     "destination": navigationURL ?? "",
                     "action": navigationURL != nil ? "navigateFragment" : scroll != nil ? "scroll" : selectedOptionRef != nil ? "selectOption" : upload ? "upload" : text == nil ? "click" : "fill",
@@ -1382,7 +1384,7 @@ final class NativeBrowserDOMEngine {
           element.hasAttribute("command") || element.hasAttribute("commandfor") ||
           element.getRootNode() !== document || (element.assignedSlot ?? null) !== null) return false;
       if (element instanceof HTMLAnchorElement) {
-        try { const url = new URL(element.href); return ["http:","https:"].includes(url.protocol) && url.origin === documentOrigin && !url.username && !url.password; }
+        try { const url = new URL(element.href); return ["http:","https:"].includes(url.protocol) && (allowCrossSiteLink === true || url.origin === documentOrigin) && !url.username && !url.password; }
         catch { return false; }
       }
       if (element instanceof HTMLButtonElement) return element.type !== "reset" || element.form === null;
@@ -1867,7 +1869,7 @@ final class NativeBrowserDOMEngine {
     if (target instanceof HTMLAnchorElement) {
       let destination;
       try { destination = new URL(target.href); } catch { return response("unsupportedControl"); }
-      if (!["http:","https:"].includes(destination.protocol) || destination.origin !== expectedOrigin || destination.username || destination.password) return response("unsupportedControl");
+      if (!["http:","https:"].includes(destination.protocol) || (allowCrossSiteLink !== true && destination.origin !== expectedOrigin) || destination.username || destination.password) return response("unsupportedControl");
     }
     if (target.form) {
       let destination;

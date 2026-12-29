@@ -220,7 +220,7 @@ actor NativeAgentWorkspaceHost {
                 if case .verified(let receipt) = result.disposition, let path = after.first?.path {
                     let actual = try captureCheckpointFile(path, root: root, expectedIdentity: receipt.committedIdentity)
                     guard actual.data == receipt.committedBytes, actual.mode == receipt.committedMode,
-                          actual.groupID == receipt.committedGroupID, actual.provenance == receipt.committedProvenance else {
+                          actual.groupID == receipt.committedGroupID else {
                         throw NativeAgentMutationFailure.conflict
                     }
                     observed = [actual]
@@ -254,7 +254,7 @@ actor NativeAgentWorkspaceHost {
         let current = try captureCheckpointFile(path, root: root, expectedIdentity: pending.review.sourceIdentity)
         guard current.data == pending.review.oldText.map({ Data($0.utf8) }),
               current.mode == pending.originalIdentity.map({ UInt16($0.mode & 0o777) }),
-              current.groupID == pending.originalIdentity?.group, current.provenance == pending.provenance else {
+              current.groupID == pending.originalIdentity?.group else {
             throw NativeAgentMutationFailure.conflict
         }
         if let destination = pending.review.destination {
@@ -263,7 +263,7 @@ actor NativeAgentWorkspaceHost {
             guard absent.data == nil else { throw NativeAgentMutationFailure.conflict }
             return ([current, absent], [.init(path: path, data: nil, mode: nil),
                 .init(path: target, data: current.data, mode: current.mode,
-                      groupID: current.groupID, provenance: current.provenance)])
+                      groupID: current.groupID, provenance: pending.provenance)])
         }
         return ([current], [.init(path: path, data: Data(pending.review.newText.utf8), mode: current.mode ?? 0o600)])
     }

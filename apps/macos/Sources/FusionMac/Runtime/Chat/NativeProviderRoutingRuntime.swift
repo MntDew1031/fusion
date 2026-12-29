@@ -32,6 +32,11 @@ actor NativeProviderRoutingRuntime: NativeChatRuntime {
         return local.supportsPreparedRuns(for: request)
     }
 
+    nonisolated func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool {
+        if provider.isSubscription { return preparedSubscriptions.contains(provider) }
+        return local.supportsBrowserOpening(for: provider)
+    }
+
     nonisolated func prepareRun(
         for request: NativeRuntimeGenerateRequest,
         toolHandler: NativeWorkspaceToolHandler?,

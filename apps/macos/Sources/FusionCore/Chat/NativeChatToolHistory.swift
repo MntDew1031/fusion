@@ -14,7 +14,7 @@ public enum NativeChatToolDelivery: String, Codable, Sendable {
 /// Browser receipts retain the complete bounded observation; workspace tools
 /// retain their existing excerpts. These names are also the runtime allowlist.
 public enum NativeChatBrowserToolHistory {
-    public static let toolNames = ["browser_snapshot", "browser_click", "browser_fill", "browser_select_option", "browser_navigate", "browser_scroll", "browser_navigate_back", "browser_navigate_forward", "browser_reload", "browser_wait", "browser_drag", "browser_fill_form", "browser_find", "browser_handle_dialog", "browser_hover", "browser_mouse_wheel", "browser_press_key", "browser_resize", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_wait_for", "browser_upload"]
+    public static let toolNames = ["browser_snapshot", "browser_open", "browser_click", "browser_fill", "browser_select_option", "browser_navigate", "browser_scroll", "browser_navigate_back", "browser_navigate_forward", "browser_reload", "browser_wait", "browser_drag", "browser_fill_form", "browser_find", "browser_handle_dialog", "browser_hover", "browser_mouse_wheel", "browser_press_key", "browser_resize", "browser_tabs", "browser_take_screenshot", "browser_type", "browser_wait_for", "browser_upload"]
     public static let maximumOutputBytes = 65_536
     public static let maximumOutputBytesPerExecution = 524_288
 }

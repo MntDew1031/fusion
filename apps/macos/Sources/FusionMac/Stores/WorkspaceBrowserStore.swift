@@ -13,6 +13,14 @@ final class WorkspaceBrowserStore {
     @ObservationIgnored var onAgentResize: ((UUID, Int, Int) throws -> Void)?
     @ObservationIgnored var onTransferReview: ((BrowserTransferRequest) async -> Bool)?
 
+    struct ChatOwner: Equatable {
+        let paneID: UUID
+        let threadID: UUID?
+        let selection: UInt64
+    }
+
+    private var owners: [UUID: ChatOwner] = [:]
+    private var privatePanes: Set<UUID> = []
     private let profileID: String
 
     init(profileID: String = "default") {
@@ -23,6 +31,46 @@ final class WorkspaceBrowserStore {
         guard !isRetired, let agentPaneID, let session = sessions[agentPaneID],
               session.browserAuthority.grant != nil else { return nil }
         return session
+    }
+
+    func associate(_ paneID: UUID, with owner: ChatOwner?, privateTab: Bool = false) {
+        owners[paneID] = owner
+        if privateTab { privatePanes.insert(paneID) }
+    }
+
+    func owner(of paneID: UUID) -> ChatOwner? { owners[paneID] }
+
+    func visibleTab(for owner: ChatOwner, preferred: UUID? = nil, isVisible: (UUID) -> Bool) -> UUID? {
+        func matches(_ paneID: UUID) -> Bool {
+            guard let current = owners[paneID], current.paneID == owner.paneID, isVisible(paneID) else { return false }
+            if let threadID = current.threadID { return threadID == owner.threadID }
+            return current.selection == owner.selection
+        }
+        if let preferred, matches(preferred) { return preferred }
+        if let agentPaneID, matches(agentPaneID) { return agentPaneID }
+        return owners.keys.filter(matches).min { $0.uuidString < $1.uuidString }
+    }
+
+    func reserveAgentPane(_ paneID: UUID) throws {
+        guard !isRetired, sessions[paneID] != nil else { throw NativeBrowserAuthority.Failure.unavailable }
+        guard sessions.values.allSatisfy({ $0.browserAuthority.pending == nil }),
+              drainingSessions.allSatisfy({ $0.browserAuthority.pending == nil }) else { throw NativeBrowserAuthority.Failure.busy }
+        drainingSessions.removeAll()
+        for (id, session) in sessions where id != paneID { session.stopBrowserAgentAccess() }
+        agentPaneID = paneID
+    }
+
+    func target(for paneID: UUID, owner: ChatOwner,
+                approvalOwner: NativeBrowserAuthority.TransferApprovalOwner) throws -> NativeBrowserSendTarget {
+        guard let session = sessions[paneID], session.isBrowserAgentVisible(), session.canAllowBrowserAgent else {
+            throw NativeBrowserAuthority.Failure.unavailable
+        }
+        try reserveAgentPane(paneID)
+        owners[paneID] = owner
+        if session.browserAuthority.grant?.tabScoped != true {
+            try session.allowBrowserAgentOnCurrentSite(tabScoped: true)
+        }
+        return try session.captureBrowserAgentTarget(transferApprovalOwner: approvalOwner)
     }
 
     /// One browser owner per window. Switching panes cannot bypass a dispatched
@@ -38,7 +86,8 @@ final class WorkspaceBrowserStore {
         agentPaneID = paneID
     }
 
-    func stopAgentAccess() {
+    func stopAgentAccess(keepSelectedTab: Bool = false) {
+        if !keepSelectedTab, let agentPaneID { owners[agentPaneID] = nil }
         for session in sessions.values { session.stopBrowserAgentAccess() }
         agentPaneID = nil
     }
@@ -58,7 +107,7 @@ final class WorkspaceBrowserStore {
         if let existing = sessions[paneID] {
             return existing
         }
-        let session = LocalPreviewSession(paneID: paneID, profileID: profileID)
+        let session = LocalPreviewSession(paneID: paneID, profileID: profileID, isAgentOwned: privatePanes.contains(paneID))
         session.onOpenNewTab = { [weak self] url in self?.onOpenNewTab?(paneID, url) }
         session.performBrowserTabAction = { [weak self] action, tabID, url in
             guard let self, let handler = self.onAgentTabAction else { throw NativeBrowserAuthority.Failure.unavailable }
@@ -77,6 +126,8 @@ final class WorkspaceBrowserStore {
 
     func retire(paneIDs: Set<UUID>) {
         for id in paneIDs {
+            owners[id] = nil
+            privatePanes.remove(id)
             if let session = sessions.removeValue(forKey: id) {
                 session.tearDown()
                 if session.browserAuthority.pending != nil { drainingSessions.append(session) }
@@ -93,5 +144,7 @@ final class WorkspaceBrowserStore {
             session.tearDown()
         }
         sessions.removeAll()
+        owners.removeAll()
+        privatePanes.removeAll()
     }
 }

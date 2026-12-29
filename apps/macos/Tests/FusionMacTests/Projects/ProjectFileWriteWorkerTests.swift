@@ -683,6 +683,34 @@ final class ProjectFileWriteWorkerTests: XCTestCase {
                        .stageReadyPreCommit)
     }
 
+    func testHistoricalProvenanceContractStagesAndRecoversWithoutReproduction() throws {
+        let retained = Data("com.fusion.accepted".utf8)
+        let harness = try T4Harness(
+            proposal: Data("proposal\n".utf8),
+            xattrs: [retained: Data("retained".utf8)],
+            persistedProvenance: Data("historical-system-value".utf8))
+        defer { harness.remove() }
+        let prepared = try harness.armed.prepareStage()
+        let staged = try observeT4File(harness.stageURL, expectedBytes: harness.proposal)
+        XCTAssertEqual(staged.metadata, harness.sourceObservation.metadata)
+        XCTAssertEqual(staged.metadata.xattrs[retained], Data("retained".utf8))
+        XCTAssertEqual(try Data(contentsOf: harness.sourceURL), harness.baseline)
+        prepared.close(); harness.closeOwnership()
+
+        let store = ProjectFileWriteRecoveryStore(
+            appRoot: harness.fixture.appRoot, budget: ProjectResourceBudget())
+        let startup = try store.classifyStartup(profileID: harness.profileID)
+        guard case .projectReauthorizationRequired(let candidate) = startup else {
+            return XCTFail("expected project reauthorization, got \(startup)")
+        }
+        let request = try store.projectSelectionRequest(
+            for: candidate, scoping: RecoveryTestScoping())
+        let grant = try request.selectedProjectFolder(harness.fixture.projectRoot)
+        defer { grant.close() }
+        XCTAssertEqual(try store.classifyProject(candidate: candidate, using: grant),
+                       .stageReadyPreCommit)
+    }
+
     func testPrepareIsOneUseAndExposesNoCommitOrExchangeSurface() throws {
         let harness = try T4Harness(proposal: Data("proposal\n".utf8))
         defer { harness.remove() }
@@ -3620,6 +3648,7 @@ private final class T4Harness: @unchecked Sendable {
         mode: mode_t = 0o644,
         group: gid_t? = nil,
         xattrs: [Data: Data] = [:],
+        persistedProvenance: Data? = nil,
         installACL: Bool = false,
         relativeDirectories: [String] = [],
         fixture suppliedFixture: RecoveryStoreFixture? = nil,
@@ -3698,6 +3727,23 @@ private final class T4Harness: @unchecked Sendable {
             relativeDirectories.map {
                 try ProjectRawName(bytes: Data($0.utf8))
             } + [ProjectRawName(bytes: Data("source.txt".utf8))])
+        var sourceContract = try ProjectFileWriteSourceContractCodec.encode(
+            path: path, observation: observation)
+        if let persistedProvenance {
+            // Model an old recovery record without setting any OS provenance.
+            let decoded = try ProjectFileWriteSourceContractCodec.decode(sourceContract)
+            let metadata = decoded.metadata
+            let historicalXattrs = (metadata.xattrs + [ProjectFileWriteSourceContractXattr(
+                name: NativeAgentFileMetadata.systemProvenanceAttribute,
+                value: persistedProvenance)]).sorted {
+                    $0.name.lexicographicallyPrecedes($1.name)
+                }
+            sourceContract = try ProjectFileWriteSourceContractCodec.encode(
+                ProjectFileWriteSourceContract(path: decoded.path,
+                    metadata: ProjectFileWriteSourceContractMetadata(
+                        mode: metadata.mode, owner: metadata.owner, group: metadata.group,
+                        flags: metadata.flags, acl: metadata.acl, xattrs: historicalXattrs)))
+        }
         let transactionID = UUID()
         let input = ProjectFileWriteRecoveryAttemptInput(
             attemptKey: executionAttemptKey ?? t5AttemptKey(attemptID: attemptID),
@@ -3707,8 +3753,7 @@ private final class T4Harness: @unchecked Sendable {
             sourceParentIdentity: parentIdentity,
             baseline: baseline,
             proposal: proposal,
-            sourceContract: try ProjectFileWriteSourceContractCodec.encode(
-                path: path, observation: observation))
+            sourceContract: sourceContract)
         let leaf = try ProjectFileWriteRecoveryRecordCodec.transactionDirectoryLeaf(
             transactionID: transactionID.uuidString.lowercased())
         attempt = RecoveryAttemptFixture(

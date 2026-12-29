@@ -34,7 +34,12 @@ enum BrowserSearchEngine: String, CaseIterable, Identifiable {
             authority.hasPrefix("[") || authority.lowercased() == "localhost")
         let looksLikeAddress = explicitAddress || bareAddress
         if looksLikeAddress { return LocalPreviewURLPolicy.normalizeAndValidate(value) }
-        guard value.utf8.count <= 2_048,
+        return search(for: value)
+    }
+
+    func search(for value: String) -> Result<URL, LocalPreviewURLPolicy.PolicyViolation> {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.utf8.count <= 2_048,
+              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
               let base = URL(string: searchURL),
               var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return .failure(.malformedURL)

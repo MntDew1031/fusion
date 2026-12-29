@@ -32,7 +32,7 @@ final class NativeMemoryGalaxyMarkdownVaultTests: XCTestCase {
 struct MarkdownGalaxyFixture {
     let root: URL
     let notePaths = ["Home.md", "Notes/Note.md", "Notes/Space Name.md", "Notes/Embed.md", "Notes/Café.md", "Other/dup.md", "More/dup.md", "Oversize.md"]
-    let folderPaths = ["Notes", "Other", "More", "Evidence", "Important Stuff", "Important Stuff/Colorado Move"]
+    let folderPaths = ["Notes", "Other", "More", "Evidence", "Important Stuff", "Important Stuff/Sample Move"]
 
     init() throws {
         root = URL(fileURLWithPath: "/private/tmp/fusion-markdown260-\(UUID().uuidString.lowercased())", isDirectory: true)
@@ -54,7 +54,7 @@ struct MarkdownGalaxyFixture {
             try Data("excluded".utf8).write(to: root.appendingPathComponent(path))
         }
         guard symlink("/nonexistent-outside-vault", root.appendingPathComponent("Shortcut").path) == 0,
-              symlink("/nonexistent-outside-vault", root.appendingPathComponent("Important Stuff/Colorado Move/node_modules").path) == 0 else {
+              symlink("/nonexistent-outside-vault", root.appendingPathComponent("Important Stuff/Sample Move/node_modules").path) == 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
         try Data("hard link excluded".utf8).write(to: root.appendingPathComponent("Linked.md"))

@@ -66,7 +66,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
                 replyHandler("denied", nil); return
             }
             let id = UUID(), epoch = session.browserTransferReviewEpoch
-            let saved = session.sitePreferences.decision(for: origin, kind: .notifications, profileID: session.profileID)
+            let saved = session.permission(for: origin, kind: .notifications)
             if saved == .deny { replyHandler("denied", nil); return }
             if saved == .allow && session.mayReuseSavedSiteAllow {
                 authorizeSystemNotifications(session: session, origin: origin, pageURL: pageURL,
@@ -76,7 +76,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
             }
             let alert = NSAlert()
             alert.messageText = "Allow page notifications?"
-            alert.informativeText = "\(origin) may show notifications. This choice is remembered for this site."
+            alert.informativeText = "\(origin) may show notifications. \(session.permissionDuration)"
             BrowserDecisionAlert.configure(alert, allow: "Allow", deny: "Deny")
             pending[id] = (alert, replyHandler)
             BrowserDecisionAlert.beginSheet(alert, for: window) { [weak self] choice in
@@ -87,8 +87,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
                       session.webView.url == pageURL else { reply("denied", nil); return }
                 if session.browserAuthority.run != nil { session.takeOverBrowser() }
                 guard choice == .alertFirstButtonReturn else {
-                    session.sitePreferences.setDecision(.deny, for: origin, kind: .notifications,
-                                                        profileID: session.profileID)
+                    session.rememberPermission(.deny, for: origin, kind: .notifications)
                     reply("denied", nil)
                     return
                 }
@@ -104,8 +103,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
             return
         }
         guard kind == "show", allowedOrigin == origin,
-              session.sitePreferences.decision(for: origin, kind: .notifications,
-                                               profileID: session.profileID) == .allow,
+              session.permission(for: origin, kind: .notifications) == .allow,
               let title = body["title"] as? String, let text = body["body"] as? String,
               title.utf8.count <= 512, text.utf8.count <= 2_048 else {
             replyHandler("denied", nil); return
@@ -134,8 +132,7 @@ final class BrowserNotificationBridge: NSObject, WKScriptMessageHandlerWithReply
                   session.webView.url == pageURL else { reply("denied", nil); return }
             // The user's Allow is kept even when macOS has not authorised Fusion yet.
             if remember {
-                session.sitePreferences.setDecision(.allow, for: origin, kind: .notifications,
-                                                    profileID: session.profileID)
+                session.rememberPermission(.allow, for: origin, kind: .notifications)
             }
             guard status == .authorized || status == .provisional else {
                 self.allowedOrigin = nil

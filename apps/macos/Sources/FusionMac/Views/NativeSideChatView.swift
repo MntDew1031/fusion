@@ -140,6 +140,7 @@ struct NativeSideChatView: View {
         let font = Font.system(size: proseSize, design: monospacedComposer ? .monospaced : .default)
         return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             NativeModelLimitNotice(chat: chat)
+            BrowserNavigationQuestionView(review: chat.browserNavigationReview)
             if let connectionNotice {
                 NativeDismissibleNoticeStrip(identity: "sideChatConnection:\(connectionNotice)") {
                     Text(connectionNotice).font(.caption)

@@ -22,6 +22,8 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     let paneID: UUID
     let profileID: String
+    let isAgentOwned: Bool
+    @ObservationIgnored private var privateDecisions: [String: [BrowserPermissionKind: BrowserSiteDecision]] = [:]
     let dataMode: BrowserDataMode
     let webView: WKWebView
     @ObservationIgnored let sitePreferences: BrowserSitePreferences
@@ -63,6 +65,10 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored var performBrowserResize: ((Int, Int) throws -> Void)?
     @ObservationIgnored var onTransferReview: ((BrowserTransferRequest) async -> Bool)?
     @ObservationIgnored var isBrowserAgentVisible: () -> Bool = { true }
+    @ObservationIgnored var onUserNavigation: (() -> Void)?
+    @ObservationIgnored var agentNavigationConsent: NativeBrowserNavigationConsent?
+    @ObservationIgnored private var userNavigatedAddress: URL?
+    @ObservationIgnored private var humanNavigationDeadline: ContinuousClock.Instant?
 
     func noteBrowserNeedsUser() {
         enterBrowserUserControl()
@@ -392,7 +398,17 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         let unambiguous = browserAuthority.pending == nil && !browserDOM.hasPendingAction &&
             agentNavigationSource == nil && issuedNavigation == nil
         browserHumanInputID = unambiguous ? UUID() : nil
+        humanNavigationDeadline = unambiguous ? ContinuousClock.now + .seconds(2) : nil
         if browserAuthority.run != nil { takeOverBrowser() }
+    }
+
+    func recordHumanNavigation(to url: URL, navigationType: WKNavigationType, isMainFrame: Bool) {
+        guard isMainFrame, let deadline = humanNavigationDeadline, ContinuousClock.now < deadline,
+              browserAuthority.run == nil || browserAuthority.isUserInControl,
+              [.linkActivated, .formSubmitted].contains(navigationType),
+              case .success = LocalPreviewURLPolicy.validate(url) else { return }
+        humanNavigationDeadline = nil
+        userNavigatedAddress = url
     }
 
     func waitForBrowserAgentTransfer(_ source: BrowserAgentTransferSource) async throws {
@@ -525,12 +541,12 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         let needsHumanControl = browserAuthority.run != nil && !browserAuthority.isUserInControl
         if needsHumanControl { noteBrowserNeedsUser() }
         guard let documentID = browserAuthority.documentID else { complete(.deny); return }
-        let decisions = kinds.map { sitePreferences.decision(for: origin, kind: $0, profileID: profileID) }
+        let decisions = kinds.map { permission(for: origin, kind: $0) }
         if decisions.contains(.deny) { complete(.deny); return }
         if mayReuseSavedSiteAllow && decisions.allSatisfy({ $0 == .allow }) { complete(.grant); return }
         let alert = NSAlert()
         alert.messageText = "Allow \(capability)?"
-        alert.informativeText = "\(origin) requests \(capability.lowercased()). This choice is remembered for this site."
+        alert.informativeText = "\(origin) requests \(capability.lowercased()). \(permissionDuration)"
         BrowserDecisionAlert.configure(alert, allow: "Allow", deny: "Deny")
         let id = UUID(), epoch = browserTransferReviewEpoch
         pendingPermissionPrompts[id] = (alert, complete)
@@ -541,8 +557,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             if valid {
                 if self.browserAuthority.run != nil { self.takeOverBrowser() }
                 for kind in kinds {
-                    self.sitePreferences.setDecision(response == .alertFirstButtonReturn ? .allow : .deny,
-                                                     for: origin, kind: kind, profileID: self.profileID)
+                    self.rememberPermission(response == .alertFirstButtonReturn ? .allow : .deny, for: origin, kind: kind)
                 }
             }
             finish(valid && response == .alertFirstButtonReturn ? .grant : .deny)
@@ -628,14 +643,33 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         return URL(string: "\(scheme)://\(formattedHost)\(port)").flatMap(NativeBrowserAuthority.origin)
     }
 
-    init(paneID: UUID, profileID: String = "default", sitePreferences: BrowserSitePreferences = .shared) {
+    var permissionDuration: String {
+        isAgentOwned ? "This choice applies to this private tab." : "This choice is remembered for this site."
+    }
+
+    func permission(for origin: String, kind: BrowserPermissionKind) -> BrowserSiteDecision? {
+        if isAgentOwned { return privateDecisions[origin]?[kind] }
+        return sitePreferences.decision(for: origin, kind: kind, profileID: profileID)
+    }
+
+    func rememberPermission(_ decision: BrowserSiteDecision, for origin: String, kind: BrowserPermissionKind) {
+        if isAgentOwned {
+            privateDecisions[origin, default: [:]][kind] = decision
+        } else {
+            sitePreferences.setDecision(decision, for: origin, kind: kind, profileID: profileID)
+        }
+    }
+
+    init(paneID: UUID, profileID: String = "default", sitePreferences: BrowserSitePreferences = .shared,
+         isAgentOwned: Bool = false) {
         self.paneID = paneID
         self.profileID = profileID
         self.sitePreferences = sitePreferences
-        self.dataMode = sitePreferences.dataMode(for: profileID)
+        self.isAgentOwned = isAgentOwned
+        self.dataMode = isAgentOwned ? .private : sitePreferences.dataMode(for: profileID)
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = sitePreferences.websiteDataStore(for: profileID)
+        config.websiteDataStore = isAgentOwned ? .nonPersistent() : sitePreferences.websiteDataStore(for: profileID)
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 #if DEBUG && !FUSION_RELEASE_BUILD
         NativeTestWebKitNetwork.configure(config)
@@ -759,11 +793,15 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         )
     }
 
-    func navigate(to input: String) {
+    func navigate(to input: String, asAgent: Bool = false) {
         guard !isTornDown else { return }
         switch BrowserSearchEngine.current.resolve(input) {
         case .success(let validURL):
             guard Self.permitsFixtureNavigation(to: validURL) else { return }
+            if !asAgent {
+                userNavigatedAddress = validURL
+                if !isAgentOwned { onUserNavigation?() }
+            }
             navigationIssue = nil
             addressInput = validURL.absoluteString
             isBrowserDocumentAvailable = false
@@ -780,6 +818,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     func goBack() {
         guard !isTornDown, webView.canGoBack,
               Self.permitsFixtureNavigation(to: webView.backForwardList.backItem?.url) else { return }
+        userNavigatedAddress = webView.backForwardList.backItem?.url
         isBrowserDocumentAvailable = false
         invalidateDownloadConversionOwnership()
         invalidateBrowserDocument(to: webView.backForwardList.backItem?.url)
@@ -791,6 +830,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     func goForward() {
         guard !isTornDown, webView.canGoForward,
               Self.permitsFixtureNavigation(to: webView.backForwardList.forwardItem?.url) else { return }
+        userNavigatedAddress = webView.backForwardList.forwardItem?.url
         isBrowserDocumentAvailable = false
         invalidateDownloadConversionOwnership()
         invalidateBrowserDocument(to: webView.backForwardList.forwardItem?.url)
@@ -809,6 +849,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard !isTornDown, historyItems.contains(where: { $0 === item }),
               case .success = LocalPreviewURLPolicy.validate(item.url),
               Self.permitsFixtureNavigation(to: item.url) else { return }
+        userNavigatedAddress = item.url
         isBrowserDocumentAvailable = false
         invalidateDownloadConversionOwnership()
         invalidateBrowserDocument(to: item.url)
@@ -822,6 +863,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         navigationIssue = nil
         if let url = webView.url, url.absoluteString != "about:blank" {
             guard Self.permitsFixtureNavigation(to: url) else { return }
+            userNavigatedAddress = url
             crashRecoveryAttempts.remove(url)
             isBrowserDocumentAvailable = false
             invalidateDownloadConversionOwnership()
@@ -1023,6 +1065,8 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         NativeBrowserRendererPIDDiagnostic.clear(paneID: paneID)
         #endif
         browserTransferReviewEpoch += 1
+        agentNavigationConsent?.cancel()
+        agentNavigationConsent = nil
         revokeAgentTransferSource()
         dismissPendingBrowserDialog()
         dismissPendingUploadPanels()
@@ -1035,12 +1079,12 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         browserDOM.invalidate()
     }
 
-    @discardableResult func allowBrowserAgentOnCurrentSite() throws -> NativeBrowserAuthority.Grant {
+    @discardableResult func allowBrowserAgentOnCurrentSite(tabScoped: Bool = false) throws -> NativeBrowserAuthority.Grant {
         refreshSettledBrowserDocument()
         guard !isTornDown, isBrowserDocumentAvailable, !awaitingNavigationStart,
               issuedNavigation == nil, !webView.isLoading, webView.url == browserAuthority.documentURL else { throw NativeBrowserAuthority.Failure.unavailable }
         revokeAgentTransferSource()
-        return try browserAuthority.allowCurrentSite()
+        return try browserAuthority.allowCurrentSite(tabScoped: tabScoped)
     }
 
     func captureBrowserAgentTarget(transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner? = nil) throws -> NativeBrowserSendTarget {
@@ -1048,12 +1092,13 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         return try NativeBrowserSendTarget(session: self, transferApprovalOwner: transferApprovalOwner)
     }
 
-    func beginBrowserAgentRun(transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner? = nil) throws -> NativeBrowserAuthority.Run {
+    func beginBrowserAgentRun(transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner? = nil,
+                              prerequisite: NativeBrowserPublicationPermit? = nil) throws -> NativeBrowserAuthority.Run {
         refreshSettledBrowserDocument()
         guard !isTornDown, isBrowserDocumentAvailable, !awaitingNavigationStart,
               issuedNavigation == nil, !webView.isLoading, webView.url == browserAuthority.documentURL else { throw NativeBrowserAuthority.Failure.unavailable }
         revokeAgentTransferSource()
-        let run = try browserAuthority.beginRun(transferApprovalOwner: transferApprovalOwner)
+        let run = try browserAuthority.beginRun(transferApprovalOwner: transferApprovalOwner, prerequisite: prerequisite)
         rendererRecoveryReport = nil
         rendererTerminationObserver = nil
         #if FUSION_QA_PROFILE && !FUSION_VISUAL_QA_PROFILE && !FUSION_CHATGPT_CATALOG_QA
@@ -1119,7 +1164,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             browserDOM.retireControlRefsPreservingAction()
             browserSnapshotOwner = (run.id, ticket.documentID)
             let page = NativeBrowserDOMSnapshot(documentID: ticket.documentID.uuidString.lowercased(),
-                origin: run.grant.origin, url: ticket.url.absoluteString, title: "Page dialog",
+                origin: NativeBrowserAuthority.origin(of: ticket.url) ?? run.grant.origin, url: ticket.url.absoluteString, title: "Page dialog",
                 text: "", controls: [], dialog: browserDialogSnapshot)
             return BrowserSnapshot(documentID: ticket.documentID, page: page,
                 publicationPermit: runPermit)
@@ -1139,10 +1184,10 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
            dialog.runID == run.id {
             browserDOM.retireControlRefsPreservingAction()
             page = NativeBrowserDOMSnapshot(documentID: ticket.documentID.uuidString.lowercased(),
-                origin: run.grant.origin, url: ticket.url.absoluteString, title: "Page dialog",
+                origin: NativeBrowserAuthority.origin(of: ticket.url) ?? run.grant.origin, url: ticket.url.absoluteString, title: "Page dialog",
                 text: "", controls: [], dialog: browserDialogSnapshot)
         } else {
-            page = try await browserDOM.snapshot(expectedURL: ticket.url)
+            page = try await browserDOM.snapshot(expectedURL: ticket.url, allowCrossSiteLink: run.grant.tabScoped)
         }
         try Task.checkCancellation()
         guard browserAuthority.mayPublish(ticket, actualURL: webView.url, isLoading: webView.isLoading) else {
@@ -1164,7 +1209,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         let authority = browserAuthority
         defer { browserDOM.finishAfterActionDrains { authority.finish(ticket) } }
         try beginBrowserAgentTransferSource(for: ticket)
-        try await browserDOM.click(ref: ref, expectedURL: ticket.url)
+        try await browserDOM.click(ref: ref, expectedURL: ticket.url, allowCrossSiteLink: run.grant.tabScoped)
         consumeBrowserSnapshot(documentID: documentID, for: run)
         try Task.checkCancellation()
         guard browserAuthority.mayPublish(ticket, actualURL: webView.url, isLoading: webView.isLoading) else {
@@ -1381,7 +1426,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             : webView.backForwardList.forwardItem
         guard let item else { throw NativeBrowserDOMEngineError.noHistory }
         guard case .success = LocalPreviewURLPolicy.validate(item.url),
-              NativeBrowserAuthority.origin(of: item.url) == run.grant.origin else {
+              run.grant.allows(item.url) else {
             throw NativeBrowserAuthority.Failure.accessRequired
         }
         let sourceItem = webView.backForwardList.currentItem
@@ -1448,8 +1493,15 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         try Task.checkCancellation()
         if pendingBrowserDialog != nil { throw NativeBrowserDOMEngineError.dialogPending }
         guard case .success = LocalPreviewURLPolicy.validate(url), url.absoluteString.utf8.count <= 4096,
-              NativeBrowserAuthority.origin(of: url) == run.grant.origin else {
+              run.grant.allows(url) else {
             throw NativeBrowserAuthority.Failure.accessRequired
+        }
+        if navigationRequiresLocalConsent(url) {
+            guard let consent = agentNavigationConsent,
+                  await consent.authorize(url, userAddress: userNavigatedAddress),
+                  agentNavigationConsent === consent else {
+                throw NativeBrowserAuthority.Failure.accessRequired
+            }
         }
         let ticket = try browserAuthority.begin(.navigate, for: run, document: documentID,
                                                actualURL: webView.url, isLoading: webView.isLoading)
@@ -1623,6 +1675,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         panel.canChooseDirectories = allowsDirectories
         panel.allowsMultipleSelection = agent == nil && parameters.allowsMultipleSelection
         panel.message = "Choose files to upload to \(NativeBrowserAuthority.origin(of: pageURL) ?? "this page")"
+        if agent?.run.grant.tabScoped == true { panel.prompt = "Choose for Upload" }
         let id = UUID(), epoch = browserTransferReviewEpoch
         pendingUploadPanels[id] = (panel, completionHandler)
         if let agent { pendingAgentUploads[id] = agent.requestID }
@@ -1658,9 +1711,13 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                     agentRequestID: agent.requestID, expiresAt: agent.expiresAt)
                 self.registerBrowserTransfer(request, source: agent)
                 defer { self.finishBrowserTransfer(request) }
-                guard self.canApproveBrowserTransfer(request),
-                      await self.requestBrowserTransferReview(request),
-                      self.canApproveBrowserTransfer(request),
+                guard self.canApproveBrowserTransfer(request) else {
+                    self.completeUploadPanel(id, urls: nil); return
+                }
+                // In a chat-owned tab the picker names the receiving site and
+                // the person selects the only file this action may expose.
+                let approved = agent.run.grant.tabScoped ? true : await self.requestBrowserTransferReview(request)
+                guard approved, self.canApproveBrowserTransfer(request),
                       self.pendingUploadPanels[id] != nil, self.isBrowserAgentVisible(),
                       self.agentUpload?.requestID == agent.requestID,
                       self.browserAuthority.pending?.id == agent.requestID,
@@ -1731,6 +1788,51 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
+        if let url = navigationAction.request.url {
+            recordHumanNavigation(to: url, navigationType: navigationAction.navigationType,
+                isMainFrame: navigationAction.sourceFrame.isMainFrame && navigationAction.targetFrame?.isMainFrame != false)
+        }
+        if let url = navigationAction.request.url, navigationRequiresLocalConsent(url) {
+            guard case .success = LocalPreviewURLPolicy.validate(url), let consent = agentNavigationConsent,
+                  navigationAction.targetFrame?.isMainFrame == true else {
+                decisionHandler(.cancel)
+                return
+            }
+            let epoch = navigationEpoch
+            let userHadControl = browserAuthority.isUserInControl
+            Task { @MainActor [weak self] in
+                guard let self, await consent.authorize(url, userAddress: self.userNavigatedAddress),
+                      !self.isTornDown, self.agentNavigationConsent === consent, self.navigationEpoch == epoch,
+                      self.browserAuthority.isUserInControl == userHadControl else {
+                    decisionHandler(.cancel)
+                    return
+                }
+                self.finishNavigationPolicy(for: navigationAction, decisionHandler: decisionHandler)
+            }
+            return
+        }
+        finishNavigationPolicy(for: navigationAction, decisionHandler: decisionHandler)
+    }
+
+    func navigationRequiresLocalConsent(_ url: URL) -> Bool {
+        guard isAgentOwned || agentNavigationConsent != nil && browserAuthority.run != nil,
+              NativeBrowserPrivateNetwork.isPrivate(url) else { return false }
+        if let userNavigatedAddress, let host = NativeBrowserPrivateNetwork.canonicalHost(of: url),
+           host == NativeBrowserPrivateNetwork.canonicalHost(of: userNavigatedAddress) { return false }
+        return agentNavigationConsent?.allowsNavigation(to: url, userAddress: userNavigatedAddress) != true
+    }
+
+    func authorizeCurrentAgentPage() async -> Bool {
+        guard let url = webView.url, navigationRequiresLocalConsent(url) else { return true }
+        guard let consent = agentNavigationConsent,
+              await consent.authorize(url, userAddress: userNavigatedAddress),
+              webView.url == url, agentNavigationConsent === consent, !isTornDown else { return false }
+        return true
+    }
+
+    private func finishNavigationPolicy(for navigationAction: WKNavigationAction,
+                                        decisionHandler: (WKNavigationActionPolicy) -> Void) {
+        guard !isTornDown else { decisionHandler(.cancel); return }
         let agentSource = navigationAction.sourceFrame.isMainFrame && navigationAction.targetFrame?.isMainFrame == true
             ? agentSourceForNavigation(to: navigationAction.request.url) : nil
         let (policy, issue) = decidePolicyFor(
@@ -1781,6 +1883,10 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
+        if let url = navigationResponse.response.url, navigationRequiresLocalConsent(url) {
+            decisionHandler(.cancel)
+            return
+        }
         let http = navigationResponse.response as? HTTPURLResponse
         let disposition = http?.value(forHTTPHeaderField: "Content-Disposition")
         let (policy, issue) = decidePolicyFor(
@@ -1795,7 +1901,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         if policy == .allow, navigationResponse.isForMainFrame,
            let url = navigationResponse.response.url,
            let grant = browserAuthority.grant,
-           NativeBrowserAuthority.origin(of: url) != grant.origin {
+           !grant.allows(url) {
             stopBrowserAgentAccess()
         }
         if policy == .download {
@@ -2076,6 +2182,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard !isTornDown, webView === self.webView,
               let destination = navigationAction.request.url,
               case .success = LocalPreviewURLPolicy.validate(destination),
+              !navigationRequiresLocalConsent(destination),
               let sourceURL = webView.url,
               let origin = Self.browserSecurityOrigin(navigationAction.sourceFrame.securityOrigin),
               browserAuthority.documentID != nil,
@@ -2086,7 +2193,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         let needsHumanControl = browserAuthority.run != nil && !browserAuthority.isUserInControl
         if needsHumanControl { noteBrowserNeedsUser() }
         guard let documentID = browserAuthority.documentID else { return nil }
-        let saved = sitePreferences.decision(for: origin, kind: .popUps, profileID: profileID)
+        let saved = permission(for: origin, kind: .popUps)
         if saved == .deny { return nil }
         if saved == .allow && mayReuseSavedSiteAllow {
             onOpenNewTab?(destination)
@@ -2094,15 +2201,14 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         let alert = NSAlert()
         alert.messageText = "Open new browser tab?"
-        alert.informativeText = "\(origin) wants to open \(destination.absoluteString). This choice is remembered for this site."
+        alert.informativeText = "\(origin) wants to open \(destination.absoluteString). \(permissionDuration)"
         BrowserDecisionAlert.configure(alert, allow: "Open Tab", deny: "Cancel")
         BrowserDecisionAlert.beginSheet(alert, for: window) { [weak self] response in
             guard let self, !self.isTornDown, self.webView.url == sourceURL,
                   self.browserAuthority.documentID == documentID else { return }
             if self.browserAuthority.run != nil { self.takeOverBrowser() }
             let allowed = response == .alertFirstButtonReturn
-            self.sitePreferences.setDecision(allowed ? .allow : .deny, for: origin,
-                                             kind: .popUps, profileID: self.profileID)
+            self.rememberPermission(allowed ? .allow : .deny, for: origin, kind: .popUps)
             if allowed { self.onOpenNewTab?(destination) }
         }
         return nil

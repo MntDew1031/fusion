@@ -45,6 +45,29 @@ final class BrowserSitePreferencesTests: XCTestCase {
         }
     }
 
+    func testAgentTabUsesFreshCookiesAndDoesNotInheritOrSaveProfilePermissions() throws {
+        let suite = "BrowserSitePreferencesTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = BrowserSitePreferences(defaults: defaults)
+        settings.setDataMode(.persistent, for: "owner")
+        let origin = "https://example.invalid"
+        for kind in BrowserPermissionKind.allCases {
+            settings.setDecision(.allow, for: origin, kind: kind, profileID: "owner")
+        }
+        let tab = LocalPreviewSession(paneID: UUID(), profileID: "owner", sitePreferences: settings, isAgentOwned: true)
+        let another = LocalPreviewSession(paneID: UUID(), profileID: "owner", sitePreferences: settings, isAgentOwned: true)
+        defer { tab.tearDown(); another.tearDown() }
+        XCTAssertFalse(tab.webView.configuration.websiteDataStore.isPersistent)
+        for kind in BrowserPermissionKind.allCases {
+            XCTAssertNil(tab.permission(for: origin, kind: kind))
+            tab.rememberPermission(.deny, for: origin, kind: kind)
+            XCTAssertEqual(tab.permission(for: origin, kind: kind), .deny)
+            XCTAssertNil(another.permission(for: origin, kind: kind))
+            XCTAssertEqual(settings.decision(for: origin, kind: kind, profileID: "owner"), .allow)
+        }
+    }
+
     func testProfileChoicePersistsAndControlsNewWebViewDataStore() throws {
         let suite = "BrowserSitePreferencesTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

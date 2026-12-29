@@ -1152,7 +1152,7 @@ struct NativeRuntimeOutputEnvelope: Decodable {
                 maximumCallsPerTurn = try values.decode(Int.self, forKey: .maximumCallsPerTurn)
             }
             var isAllowed: Bool {
-                version == 1 && toolNames == NativeBrowserToolLimits.names
+                version == 1 && (toolNames == NativeBrowserToolLimits.names || toolNames == NativeBrowserToolLimits.siteTools)
                     && maximumResultUTF8Bytes == NativeBrowserToolLimits.maximumResultBytes
                     && maximumResultUTF8BytesPerTurn == NativeBrowserToolLimits.maximumResultBytesPerTurn
                     && maximumCallsPerTurn == NativeBrowserToolLimits.maximumCalls

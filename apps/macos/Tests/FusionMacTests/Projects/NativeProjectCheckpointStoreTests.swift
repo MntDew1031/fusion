@@ -88,12 +88,13 @@ final class NativeProjectCheckpointStoreTests: XCTestCase {
         XCTAssertEqual(loaded.files[0].plannedAfter, tree)
         for wrong in [
             NativeProjectCheckpointFile(path: path, data: bytes, mode: 0o755, groupID: 20),
-            NativeProjectCheckpointFile(path: path, data: bytes, mode: 0o755, groupID: 21, isDirectory: true),
-            NativeProjectCheckpointFile(path: path, data: bytes, mode: 0o755, groupID: 20, provenance: Data([1]), isDirectory: true)
+            NativeProjectCheckpointFile(path: path, data: bytes, mode: 0o755, groupID: 21, isDirectory: true)
         ] {
             await XCTAssertThrowsErrorAsync(try await reopened.markVerified(id: pending.id, project: project, expectedAfter: [wrong]))
         }
-        _ = try await reopened.markVerified(id: pending.id, project: project, expectedAfter: [tree])
+        let sameTree = NativeProjectCheckpointFile(path: path, data: bytes, mode: 0o755,
+                                                   groupID: 20, provenance: Data([1]), isDirectory: true)
+        _ = try await reopened.markVerified(id: pending.id, project: project, expectedAfter: [sameTree])
         let verified = try await store.load(id: pending.id, project: project)
         XCTAssertEqual(verified.files[0].expectedAfter, tree)
         let bad = NativeProjectCheckpointFile(path: path, data: Data(), mode: 0o700, groupID: 20, isDirectory: true)

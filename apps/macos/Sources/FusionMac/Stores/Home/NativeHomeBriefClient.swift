@@ -33,11 +33,24 @@ struct HomeBriefRemotePoint: Encodable, Sendable {
     }
 }
 
+enum HomeBriefProtocol: String, Decodable, Sendable {
+    case daily = "account-raven-morning-brief-v1"
+    case live = "account-raven-morning-brief-v2"
+}
+
+enum HomeBriefWeatherDelivery: String, Sendable {
+    case hourly, daily, unknown
+
+    fileprivate init(wireValue: String?) {
+        self = wireValue.flatMap(Self.init(rawValue:)) ?? .unknown
+    }
+}
+
 enum HomeBriefMutation: Sendable {
     enum Action: String, Sendable { case pause, resume, remove }
 
     case configure(card: HomeBriefCard, revision: String, nodeId: UUID,
-                   schedule: HomeBriefSchedule, point: HomeBriefRemotePoint?)
+                   schedule: HomeBriefSchedule?, point: HomeBriefRemotePoint?)
     case reschedule(card: HomeBriefCard, revision: String, schedule: HomeBriefSchedule)
     case change(action: Action, card: HomeBriefCard, revision: String)
 
@@ -50,20 +63,24 @@ enum HomeBriefMutation: Sendable {
         let point: HomeBriefRemotePoint?
     }
 
-    fileprivate func encoded() throws -> Data {
+    fileprivate func encoded(version: HomeBriefProtocol) throws -> Data {
         let body: Body
         switch self {
         case let .configure(card, revision, nodeId, schedule, point):
-            guard schedule.isValid, (point != nil) == (card == .weather), point?.isValid != false else {
+            guard (version == .daily || card == .weather), (version == .live || schedule != nil),
+                  schedule?.isValid != false, (point != nil) == (card == .weather), point?.isValid != false else {
                 throw HomeBriefClientError.invalidConfiguration
             }
             body = Body(action: "configure", card: card.wireName, revision: revision,
                         nodeId: nodeId.uuidString.lowercased(), schedule: schedule, point: point)
         case let .reschedule(card, revision, schedule):
-            guard schedule.isValid else { throw HomeBriefClientError.invalidConfiguration }
+            guard (version == .daily || card == .weather), schedule.isValid else {
+                throw HomeBriefClientError.invalidConfiguration
+            }
             body = Body(action: "reschedule", card: card.wireName, revision: revision,
                         nodeId: nil, schedule: schedule, point: nil)
         case let .change(action, card, revision):
+            guard version == .daily || card == .weather else { throw HomeBriefClientError.invalidConfiguration }
             body = Body(action: action.rawValue, card: card.wireName, revision: revision,
                         nodeId: nil, schedule: nil, point: nil)
         }
@@ -78,40 +95,83 @@ private extension HomeBriefCard {
 }
 
 struct HomeBriefSnapshot: Decodable, Sendable {
-    struct Cards: Decodable, Sendable {
+    struct Cards: Sendable {
         let news: HomeBriefRemoteCard
         let weather: HomeBriefRemoteCard
     }
 
-    fileprivate static let protocolVersion = "account-raven-morning-brief-v1"
-    private let version: String
+    let version: HomeBriefProtocol
     let cards: Cards
 
     private enum CodingKeys: String, CodingKey { case version = "protocol", cards }
+    private enum CardKeys: CodingKey { case news, weather }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        version = try fields.decode(HomeBriefProtocol.self, forKey: .version)
+        let cards = try fields.nestedContainer(keyedBy: CardKeys.self, forKey: .cards)
+        self.cards = try Cards(
+            news: HomeBriefRemoteCard(from: cards.superDecoder(forKey: .news), version: .daily),
+            weather: HomeBriefRemoteCard(from: cards.superDecoder(forKey: .weather), version: version)
+        )
+    }
 
     subscript(_ card: HomeBriefCard) -> HomeBriefRemoteCard {
         card == .goodNews ? cards.news : cards.weather
     }
 
     fileprivate var isValid: Bool {
-        version == Self.protocolVersion && cards.news.isValid(for: .goodNews) && cards.weather.isValid(for: .weather)
+        cards.news.isValid(for: .goodNews) && cards.weather.isValid(for: .weather)
     }
 }
 
-struct HomeBriefRemoteCard: Decodable, Sendable {
+struct HomeBriefLiveWeather: Decodable, Sendable {
+    enum Refresh: String, Decodable, Sendable { case idle, queued, fetching }
+    enum Basis: String, Decodable, Sendable {
+        case station
+        case hourlyForecast = "hourly_forecast"
+        case legacy
+    }
+
+    let refresh: Refresh
+    let nextAttemptAt: Date?
+    let basis: Basis?
+    let forecastSummary: String?
+
+    private enum Delivery: String, Decodable { case hourly }
+    private enum CodingKeys: CodingKey { case delivery, refresh, nextAttemptAt, basis, forecastSummary }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        _ = try values.decode(Delivery.self, forKey: .delivery)
+        refresh = try values.decode(Refresh.self, forKey: .refresh)
+        nextAttemptAt = try values.decode(Date?.self, forKey: .nextAttemptAt)
+        basis = try values.decode(Basis?.self, forKey: .basis)
+        forecastSummary = try values.decode(String?.self, forKey: .forecastSummary)
+        guard forecastSummary?.isBriefText(maximum: 160) != false else { throw HomeBriefClientError.invalidResponse }
+    }
+}
+
+struct HomeBriefRemoteCard: Sendable {
     let enabled: Bool
     let revision: String
     let nodeId: UUID?
     let schedule: HomeBriefSchedule?
+    let dailySchedule: HomeBriefSchedule?
+    let weatherDelivery: HomeBriefWeatherDelivery
     let result: HomeBriefRemoteResult?
     let lastAttemptAt: Date?
     let noResultReason: String?
+    let liveWeather: HomeBriefLiveWeather?
+
+    var savedSchedule: HomeBriefSchedule? { schedule ?? dailySchedule }
 
     private enum CodingKeys: CodingKey {
         case enabled, revision, nodeId, schedule, result, lastAttemptAt, noResultReason
+        case dailySchedule, weatherDelivery
     }
 
-    init(from decoder: any Decoder) throws {
+    fileprivate init(from decoder: any Decoder, version: HomeBriefProtocol) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try values.decode(Bool.self, forKey: .enabled)
         revision = try values.decode(String.self, forKey: .revision)
@@ -125,12 +185,26 @@ struct HomeBriefRemoteCard: Decodable, Sendable {
         } else {
             noResultReason = nil
         }
+        if version == .live {
+            liveWeather = try HomeBriefLiveWeather(from: decoder)
+            dailySchedule = try values.decodeIfPresent(HomeBriefSchedule.self, forKey: .dailySchedule)
+            weatherDelivery = .init(wireValue: try? values.decode(String.self, forKey: .weatherDelivery))
+        } else {
+            liveWeather = nil
+            dailySchedule = nil
+            weatherDelivery = .unknown
+        }
     }
 
     fileprivate func isValid(for card: HomeBriefCard) -> Bool {
         guard !revision.isEmpty, revision.utf8.count <= 256,
-              (nodeId != nil) == (schedule != nil), schedule?.isValid != false else { return false }
-        guard schedule != nil || (!enabled && result == nil) else { return false }
+              nodeId != nil || (!enabled && result == nil) else { return false }
+        if liveWeather != nil {
+            guard schedule == nil, dailySchedule?.isValid != false,
+                  nodeId != nil || (dailySchedule == nil && weatherDelivery == .unknown) else { return false }
+        } else {
+            guard (nodeId != nil) == (schedule != nil), schedule?.isValid != false else { return false }
+        }
         guard let result else { return true }
         let lifetime = result.expiresAt.timeIntervalSince(result.publishedAt)
         return lifetime > 0 && lifetime <= 48 * 60 * 60 && result.value.isValid(for: card)
@@ -250,6 +324,7 @@ private extension String {
 enum HomeBriefClientError: Error, Equatable, Sendable {
     case invalidConfiguration
     case unavailable
+    case legacyProtocolRequired
     case conflict
     case scheduleEditingUnavailable
     case unauthorized
@@ -344,6 +419,8 @@ private final class HomeBriefLoopbackTransport: NativeHTTPTransport, @unchecked 
 #endif
 
 final class NativeHomeBriefClient: Sendable {
+    private static let maximumResponseBytes = 32_768
+    private static let maximumRosterResponseBytes = 262_144
     private let endpoint: URL
     private let bearer: String
     private let transport: any NativeHTTPTransport
@@ -386,14 +463,70 @@ final class NativeHomeBriefClient: Sendable {
 
     func checkReadAuthority() throws { try authorized {} }
 
-    func read() async throws -> HomeBriefSnapshot { try await send(body: nil) }
+    func read(version: HomeBriefProtocol = .daily) async throws -> HomeBriefSnapshot {
+        try await send(to: endpoint, version: version, body: nil)
+    }
 
-    func write(_ mutation: HomeBriefMutation) async throws -> HomeBriefSnapshot {
+    func write(_ mutation: HomeBriefMutation, version: HomeBriefProtocol = .daily) async throws -> HomeBriefSnapshot {
         let isReschedule = switch mutation {
         case .reschedule: true
         default: false
         }
-        return try await send(body: mutation.encoded(), isReschedule: isReschedule)
+        return try await send(to: endpoint, version: version, body: mutation.encoded(version: version),
+                              isReschedule: isReschedule)
+    }
+
+    private struct RefreshBody: Encodable { let revision: String }
+
+    func requestRefresh(revision: String) async throws -> HomeBriefSnapshot {
+        guard !revision.isEmpty else { throw HomeBriefClientError.invalidConfiguration }
+        let body = try JSONEncoder().encode(RefreshBody(revision: revision))
+        guard body.count <= 256 else { throw HomeBriefClientError.invalidConfiguration }
+        let refreshEndpoint = endpoint.deletingLastPathComponent()
+            .appendingPathComponent("morning-brief-refresh", isDirectory: false)
+        return try await send(to: refreshEndpoint, version: .live, body: body)
+    }
+
+    private struct WeatherRoster: Decodable {
+        struct Agent: Decodable {
+            let id: String
+            let weatherDelivery: HomeBriefWeatherDelivery
+
+            private enum CodingKeys: CodingKey { case id, weatherDelivery }
+
+            init(from decoder: any Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                id = try fields.decode(String.self, forKey: .id)
+                weatherDelivery = .init(wireValue: try? fields.decode(String.self, forKey: .weatherDelivery))
+            }
+        }
+
+        let agents: [Agent]
+    }
+
+    func readWeatherNodeDelivery() async throws -> [UUID: HomeBriefWeatherDelivery] {
+        let rosterEndpoint = endpoint.deletingLastPathComponent().appendingPathComponent("agents", isDirectory: false)
+        let limit = Self.maximumRosterResponseBytes
+        return try await receive(from: rosterEndpoint, version: .live, body: nil, maximumResponseBytes: limit) { response in
+            switch response.statusCode {
+            case 200: break
+            case 404: throw HomeBriefClientError.unavailable
+            default: throw HomeBriefClientError.rejected(status: response.statusCode)
+            }
+            guard response.mimeType == "application/json", response.data.count <= limit,
+                  let roster = try? JSONDecoder().decode(WeatherRoster.self, from: response.data),
+                  roster.agents.count <= 256, Set(roster.agents.map(\.id)).count == roster.agents.count else {
+                throw HomeBriefClientError.invalidResponse
+            }
+            var delivery: [UUID: HomeBriefWeatherDelivery] = [:]
+            for agent in roster.agents {
+                guard let id = UUID(uuidString: agent.id) else { continue }
+                guard delivery.updateValue(agent.weatherDelivery, forKey: id) == nil else {
+                    throw HomeBriefClientError.invalidResponse
+                }
+            }
+            return delivery
+        }
     }
 
     private struct ErrorEnvelope: Decodable {
@@ -401,7 +534,18 @@ final class NativeHomeBriefClient: Sendable {
         let error: Code
     }
 
-    private func send(body: Data?, isReschedule: Bool = false) async throws -> HomeBriefSnapshot {
+    private func send(to endpoint: URL, version: HomeBriefProtocol, body: Data?,
+                      isReschedule: Bool = false) async throws -> HomeBriefSnapshot {
+        try await receive(from: endpoint, version: version, body: body,
+                          maximumResponseBytes: Self.maximumResponseBytes) { response in
+            try decode(response, version: version, allowsLegacySignal: endpoint == self.endpoint && body == nil,
+                       isReschedule: isReschedule)
+        }
+    }
+
+    private func receive<T: Sendable>(from endpoint: URL, version: HomeBriefProtocol, body: Data?,
+                                      maximumResponseBytes: Int,
+                                      decode: (NativeHTTPResult) throws -> T) async throws -> T {
         try authorized {}
         guard endpoint.scheme == "https" else { throw HomeBriefClientError.invalidConfiguration }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
@@ -410,14 +554,21 @@ final class NativeHomeBriefClient: Sendable {
         request.httpShouldHandleCookies = false
         request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
         request.setValue("1", forHTTPHeaderField: "X-Fusion-Native-Protocol")
-        request.setValue(HomeBriefSnapshot.protocolVersion, forHTTPHeaderField: "X-Fusion-Raven-Morning-Brief")
+        request.setValue(version.rawValue, forHTTPHeaderField: "X-Fusion-Raven-Morning-Brief")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
 
         try authorized {}
         do {
-            let response = try await transport.send(request, maximumResponseBytes: 32_768)
-            return try authorized { try decode(response, isReschedule: isReschedule) }
+            let response = try await transport.send(request, maximumResponseBytes: maximumResponseBytes)
+            return try authorized {
+                guard response.url == endpoint else { throw HomeBriefClientError.invalidResponse }
+                if response.statusCode == 401 || response.statusCode == 403 {
+                    onAuthorizationDenied()
+                    throw HomeBriefClientError.unauthorized
+                }
+                return try decode(response)
+            }
         } catch let rejection as NativeHTTPResponseFailure {
             try authorized {}
             // A bounded or redirected response still carries its HTTP status.
@@ -432,20 +583,23 @@ final class NativeHomeBriefClient: Sendable {
         }
     }
 
-    private func decode(_ response: NativeHTTPResult, isReschedule: Bool) throws -> HomeBriefSnapshot {
-        guard response.url == endpoint else { throw HomeBriefClientError.invalidResponse }
+    private func decode(_ response: NativeHTTPResult, version: HomeBriefProtocol, allowsLegacySignal: Bool,
+                        isReschedule: Bool) throws -> HomeBriefSnapshot {
         switch response.statusCode {
-        case 404: throw HomeBriefClientError.unavailable
-        case 401, 403:
-            onAuthorizationDenied()
-            throw HomeBriefClientError.unauthorized
+        case 404:
+            if version == .live, allowsLegacySignal, response.mimeType == "application/json",
+               response.data.count <= Self.maximumResponseBytes,
+               let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: response.data),
+               envelope.error.code == "morning_brief_unavailable" {
+                throw HomeBriefClientError.legacyProtocolRequired
+            }
+            throw HomeBriefClientError.unavailable
         case 200, 409: break
         case 400 where isReschedule: break
         default: throw HomeBriefClientError.rejected(status: response.statusCode)
         }
-        let limit = 32_768
         let invalidBody: HomeBriefClientError = response.statusCode == 400 ? .rejected(status: 400) : .invalidResponse
-        guard response.mimeType == "application/json", response.data.count <= limit else {
+        guard response.mimeType == "application/json", response.data.count <= Self.maximumResponseBytes else {
             throw invalidBody
         }
         let data = response.data
@@ -465,7 +619,8 @@ final class NativeHomeBriefClient: Sendable {
             else { throw HomeBriefClientError.invalidResponse }
             return parsed
         }
-        guard let snapshot = try? decoder.decode(HomeBriefSnapshot.self, from: data), snapshot.isValid else {
+        guard let snapshot = try? decoder.decode(HomeBriefSnapshot.self, from: data),
+              snapshot.version == version, snapshot.isValid else {
             throw HomeBriefClientError.invalidResponse
         }
         return snapshot

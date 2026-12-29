@@ -22,6 +22,18 @@ final class BrowserKeyboardFocusTests: XCTestCase {
         super.tearDown()
     }
 
+    func testNewBrowserTabRequestsAddressFocusForItsOwnPane() throws {
+        let workspace = WorkspaceStore()
+        defer { _ = workspace.finishNativeClose() }
+        workspace.add(.browser)
+        let sourceID = workspace.layout.focusedPaneID
+        let create = try XCTUnwrap(workspace.browsers.onCreateNewTab)
+        create(sourceID)
+        let destinationID = workspace.layout.focusedPaneID
+        XCTAssertNotEqual(destinationID, sourceID)
+        XCTAssertEqual(workspace.browserAddressFocusRequest?.paneID, destinationID)
+    }
+
     func testFocusedBrowserDisabledWhenActivePaneIsCode() async {
         let workspace = WorkspaceStore()
         defer { _ = workspace.finishNativeClose() }

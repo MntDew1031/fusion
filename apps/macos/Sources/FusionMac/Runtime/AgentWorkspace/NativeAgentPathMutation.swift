@@ -36,22 +36,19 @@ extension AgentWorkspaceRoot {
 
             let endpoint: AgentWorkspaceDescriptor
             let endpointIdentity: AgentWorkspaceMetadata
-            let endpointProvenance: Data?
             switch pending.review.operation {
             case .createDirectory:
                 // Match the first file writer's private-by-default permissions.
                 guard Darwin.mkdirat(journal.value, "directory", 0o700) == 0 else { throw NativeAgentMutationFailure.unavailable }
                 endpoint = try AgentWorkspaceDescriptor(Darwin.openat(journal.value, "directory", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
                 endpointIdentity = try endpoint.metadata()
-                endpointProvenance = try requirePlainMetadata(endpoint)
-                try authenticateEmptyMutationDirectory(parent: journal.value, leaf: "directory", expected: endpointIdentity, provenance: endpointProvenance)
+                try authenticateEmptyMutationDirectory(parent: journal.value, leaf: "directory", expected: endpointIdentity)
             case .moveFile:
                 guard let original = pending.review.oldText, let expected = pending.originalIdentity,
                       pending.destination != nil else { throw NativeAgentMutationFailure.unsupportedMove }
                 _ = try createMutationFile(parent: journal.value, name: "original", bytes: Data(original.utf8))
                 (endpoint, _) = try open(path: pending.review.path, directory: false)
                 endpointIdentity = expected
-                endpointProvenance = pending.provenance
             default: throw NativeAgentMutationFailure.unavailable
             }
 
@@ -66,19 +63,19 @@ extension AgentWorkspaceRoot {
             try Task.checkCancellation()
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
                 recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
-                endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
+                endpointIdentity: endpointIdentity)
             try checkpoint(.beforeCommit)
             try Task.checkCancellation()
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
                 recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
-                endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
+                endpointIdentity: endpointIdentity)
 
             try recoverySession.revalidate()
             let archive = try recovery.recoveryArchive(create: true)
             let archiveIdentity = try recovery.authenticateRecoveryArchive(archive)
             try validatePathMutation(pending, sourceParent: sourceParent, targetParent: targetParent,
                 recovery: recovery, journal: journal, journalLeaf: leaf, journalIdentity: journalIdentity,
-                endpointIdentity: endpointIdentity, endpointProvenance: endpointProvenance)
+                endpointIdentity: endpointIdentity)
             let renameParent = pending.review.operation == .createDirectory ? journal : sourceParent
             let renameLeaf = pending.review.operation == .createDirectory ? "directory" : pending.leaf
             let targetLeaf = pending.destination?.leaf ?? pending.leaf
@@ -99,12 +96,12 @@ extension AgentWorkspaceRoot {
             switch pending.review.operation {
             case .createDirectory:
                 try authenticateEmptyMutationDirectory(parent: targetParent.value, leaf: targetLeaf,
-                    expected: endpointIdentity, provenance: endpointProvenance)
+                    expected: endpointIdentity)
                 try requireAbsent(journal.value, "directory")
             case .moveFile:
                 guard let original = pending.review.oldText else { throw NativeAgentMutationFailure.unsupportedMove }
                 try authenticateMutationFile(parent: targetParent.value, leaf: targetLeaf,
-                    expected: endpointIdentity, bytes: Data(original.utf8), provenance: endpointProvenance)
+                    expected: endpointIdentity, bytes: Data(original.utf8))
                 try requireAbsent(sourceParent.value, pending.leaf)
             default: throw NativeAgentMutationFailure.unavailable
             }
@@ -127,10 +124,10 @@ extension AgentWorkspaceRoot {
             try recovery.rotateVerifiedRecovery(leaf: leaf, journal: journal, expected: journalIdentity, files: files, recoveryPath: &recoveryPath, archive: archive)
             if pending.review.operation == .createDirectory {
                 try authenticateEmptyMutationDirectory(parent: targetParent.value, leaf: targetLeaf,
-                    expected: endpointIdentity, provenance: endpointProvenance)
+                    expected: endpointIdentity)
             } else if let original = pending.review.oldText {
                 try authenticateMutationFile(parent: targetParent.value, leaf: targetLeaf,
-                    expected: endpointIdentity, bytes: Data(original.utf8), provenance: endpointProvenance)
+                    expected: endpointIdentity, bytes: Data(original.utf8))
                 try requireAbsent(sourceParent.value, pending.leaf)
             }
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
@@ -156,8 +153,7 @@ extension AgentWorkspaceRoot {
     private func validatePathMutation(_ pending: NativeAgentPreparedMutation,
                                      sourceParent: AgentWorkspaceDescriptor, targetParent: AgentWorkspaceDescriptor,
                                      recovery: AgentWorkspaceRoot, journal: AgentWorkspaceDescriptor, journalLeaf: String,
-                                     journalIdentity: AgentWorkspaceMetadata, endpointIdentity: AgentWorkspaceMetadata,
-                                     endpointProvenance: Data?) throws {
+                                     journalIdentity: AgentWorkspaceMetadata, endpointIdentity: AgentWorkspaceMetadata) throws {
         try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
         try validateMutationDestination(pending, parent: sourceParent)
         if let destination = pending.destination {
@@ -166,18 +162,18 @@ extension AgentWorkspaceRoot {
         }
         try authenticateMutationDirectory(parent: recovery.descriptor.value, leaf: journalLeaf, expected: journalIdentity)
         if pending.review.operation == .createDirectory {
-            try authenticateEmptyMutationDirectory(parent: journal.value, leaf: "directory", expected: endpointIdentity, provenance: endpointProvenance)
+            try authenticateEmptyMutationDirectory(parent: journal.value, leaf: "directory", expected: endpointIdentity)
         }
     }
 
     private func authenticateEmptyMutationDirectory(parent: Int32, leaf: String,
-                                                    expected: AgentWorkspaceMetadata, provenance: Data?) throws {
+                                                    expected: AgentWorkspaceMetadata) throws {
         try authenticateMutationDirectory(parent: parent, leaf: leaf, expected: expected)
         let directory = try AgentWorkspaceDescriptor(Darwin.openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
         let actual = try directory.metadata()
         guard actual.kind == "directory", actual.sameIdentity(as: expected), actual.mode == expected.mode,
-              actual.owner == expected.owner, actual.group == expected.group,
-              try requirePlainMetadata(directory) == provenance else { throw NativeAgentMutationFailure.conflict }
+              actual.owner == expected.owner, actual.group == expected.group else { throw NativeAgentMutationFailure.conflict }
+        _ = try requirePlainMetadata(directory)
         let streamFD = Darwin.openat(directory.value, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard streamFD >= 0 else { throw NativeAgentMutationFailure.unavailable }
         guard let stream = Darwin.fdopendir(streamFD) else {

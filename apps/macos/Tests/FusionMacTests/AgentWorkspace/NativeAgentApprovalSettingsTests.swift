@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class NativeAgentApprovalSettingsTests: XCTestCase {
     func testPermissionSummariesMatchTheDesktopPicker() {
-        XCTAssertEqual(NativeAgentApprovalMode.askForApproval.summary, "Always ask to edit external files and use the internet")
+        XCTAssertEqual(NativeAgentApprovalMode.askForApproval.summary, "Ask before external edits and shell internet access")
         XCTAssertEqual(NativeAgentApprovalMode.approveForMe.summary, "Only ask for actions detected as potentially unsafe")
         XCTAssertEqual(NativeAgentApprovalMode.fullAccess.summary, "Full computer access (elevated risk)")
     }

@@ -220,7 +220,7 @@ final class NativeHomeBriefTests: XCTestCase {
         let clock = BriefClock(Date())
         let grant = try grant(expiry: clock.now.addingTimeInterval(5))
         let client = NativeHomeBriefClient(grant: grant, transport: transport, now: { clock.now })
-        let model = NativeHomeBrief(client: client)
+        let model = NativeHomeBrief(client: client, initialReadProtocol: .daily)
         model.retry()
         await transport.waitForRequest()
         try await Task.sleep(for: .milliseconds(20))
@@ -354,7 +354,7 @@ final class NativeHomeBriefTests: XCTestCase {
         let transport = BriefTransport(body: snapshot())
         let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
             managedNodes: [.init(id: Self.node, name: "Node")],
-            clock: { Self.instant }, localZone: { TimeZone(identifier: "UTC")! })
+            clock: { Self.instant }, localZone: { TimeZone(identifier: "UTC")! }, initialReadProtocol: .daily)
         await model.refresh()
         XCTAssertEqual(model.weatherZIPListState, .idle)
         model.toggle(.weather, on: true)
@@ -395,7 +395,7 @@ final class NativeHomeBriefTests: XCTestCase {
     func testWeatherZIPValidationAndCancellationNeverSend() async throws {
         let transport = BriefTransport(body: snapshot())
         let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
-            managedNodes: [.init(id: Self.node, name: "Node")])
+            managedNodes: [.init(id: Self.node, name: "Node")], initialReadProtocol: .daily)
         await model.refresh()
         model.startLocation()
         try await waitForZIPList(model)
@@ -420,6 +420,81 @@ final class NativeHomeBriefTests: XCTestCase {
     }
 
     @MainActor
+    func testBackClosesOneHomeLevelAndCancelsUnsubmittedZIPAndConfirmation() async throws {
+        let transport = BriefTransport(body: snapshot(savedWeather: true, weatherEnabled: true))
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            managedNodes: [.init(id: Self.node, name: "Sample Node")], initialReadProtocol: .daily)
+        await model.refresh()
+
+        XCTAssertFalse(model.goBackWithinHome())
+        model.openCustomize()
+        model.startLocation()
+        try await waitForZIPList(model)
+        model.weatherZIP = Self.landmarkZIP
+        XCTAssertEqual(model.confirmation, .enable(.weather))
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertTrue(model.isCustomizing)
+        XCTAssertNil(model.confirmation)
+        XCTAssertEqual(model.weatherZIP, "")
+        XCTAssertEqual(model.weatherZIPListState, .idle)
+
+        model.toggle(.weather, on: false)
+        XCTAssertEqual(model.confirmation, .pause(.weather))
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertTrue(model.isCustomizing)
+        XCTAssertNil(model.confirmation)
+        XCTAssertTrue(model.settings(.weather).isOn)
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertFalse(model.isCustomizing)
+        XCTAssertFalse(model.goBackWithinHome())
+
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET"])
+    }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @MainActor
+    func testBackClosesLocationEditorBeforeCustomize() {
+        let model = NativeHomeBrief(scenario: .ready)
+        model.openCustomize()
+        model.startLocation()
+        model.query = "Sample place"
+        XCTAssertTrue(model.isEditingLocation)
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertFalse(model.isEditingLocation)
+        XCTAssertTrue(model.query.isEmpty)
+        XCTAssertTrue(model.isCustomizing)
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertFalse(model.goBackWithinHome())
+    }
+#endif
+
+    @MainActor
+    func testBackDuringSaveKeepsConfirmationAndLetsTheWriteFinish() async throws {
+        let saved = snapshot(savedWeather: true).replacingOccurrences(of: "weather-r1", with: "weather-r2")
+        let transport = BriefTransport(body: saved)
+        await transport.enqueue(body: snapshot(savedWeather: true, weatherEnabled: true), status: 200)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), initialReadProtocol: .daily)
+        await model.refresh()
+        model.openCustomize()
+        model.toggle(.weather, on: false)
+        model.confirm()
+
+        XCTAssertTrue(model.isSaving)
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertTrue(model.isSaving)
+        XCTAssertTrue(model.isCustomizing)
+        XCTAssertEqual(model.confirmation, .pause(.weather))
+        await model.waitForPendingWrite()
+        XCTAssertFalse(model.settings(.weather).isOn)
+        XCTAssertNil(model.confirmation)
+        XCTAssertTrue(model.goBackWithinHome())
+        XCTAssertFalse(model.goBackWithinHome())
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST"])
+    }
+
+    @MainActor
     func testWeatherZIPListLoadsOnlyForSetupAndFailsClosed() async throws {
         let transport = BriefTransport(body: snapshot(savedWeather: true))
         let attempts = ZIPLoadAttempts()
@@ -427,7 +502,7 @@ final class NativeHomeBriefTests: XCTestCase {
             managedNodes: [.init(id: Self.node, name: "Node")], loadWeatherZIPDirectory: {
                 attempts.record()
                 return nil
-            })
+            }, initialReadProtocol: .daily)
         await model.refresh()
         model.openCustomize()
         model.edit(.weather)
@@ -449,7 +524,7 @@ final class NativeHomeBriefTests: XCTestCase {
         let transport = BriefTransport(body: snapshot(savedWeather: true))
         let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
             managedNodes: [.init(id: Self.node, name: "Node")], clock: { Self.instant },
-            localZone: { TimeZone(identifier: "Pacific/Auckland")! })
+            localZone: { TimeZone(identifier: "Pacific/Auckland")! }, initialReadProtocol: .daily)
         await model.refresh()
         model.startLocation()
         try await waitForZIPList(model)
@@ -469,7 +544,7 @@ final class NativeHomeBriefTests: XCTestCase {
     func testGoodNewsStaysPausedAndCannotMutateOnTheServer() async throws {
         let transport = BriefTransport(body: snapshot(newsResult: true))
         let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
-            managedNodes: [.init(id: Self.node, name: "Node")], clock: { Self.instant })
+            managedNodes: [.init(id: Self.node, name: "Node")], clock: { Self.instant }, initialReadProtocol: .daily)
         await model.refresh()
         XCTAssertFalse(model.settings(.goodNews).isOn)
         XCTAssertFalse(model.canConfigureNews)
@@ -485,7 +560,8 @@ final class NativeHomeBriefTests: XCTestCase {
     @MainActor
     func testMissingOrRemovedManagedNodePreventsConfiguration() async throws {
         let transport = BriefTransport(body: snapshot())
-        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport))
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
+                                    initialReadProtocol: .daily)
         await model.refresh()
         model.toggle(.weather, on: true)
         model.confirm()
@@ -504,7 +580,7 @@ final class NativeHomeBriefTests: XCTestCase {
         let clock = BriefClock(Self.instant)
         let transport = BriefTransport(body: snapshot(newsResult: true))
         let client = NativeHomeBriefClient(grant: try grant(), transport: transport)
-        let model = NativeHomeBrief(client: client, clock: { clock.now })
+        let model = NativeHomeBrief(client: client, clock: { clock.now }, initialReadProtocol: .daily)
         await model.refresh()
         XCTAssertNotNil(model.result(for: .goodNews))
         model.rebind(client: client, managedNodes: [])
@@ -523,7 +599,8 @@ final class NativeHomeBriefTests: XCTestCase {
     @MainActor
     func testAuthorizationLossAndInvalidateClearCachedOwnerState() async throws {
         let transport = BriefTransport(body: snapshot(newsResult: true))
-        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport), clock: { Self.instant })
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
+                                    clock: { Self.instant }, initialReadProtocol: .daily)
         await model.refresh()
         await transport.respond(body: "{}", status: 401)
         await model.refresh()
@@ -541,7 +618,8 @@ final class NativeHomeBriefTests: XCTestCase {
     func testOldReadCannotPublishAfterRebind() async throws {
         let old = BriefTransport(body: snapshot(newsResult: true), suspended: true)
         let fresh = BriefTransport(body: snapshot())
-        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: old), clock: { Self.instant })
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: old),
+                                    clock: { Self.instant }, initialReadProtocol: .daily)
         let read = Task { await model.refresh() }
         await old.waitForRequest()
         model.rebind(client: NativeHomeBriefClient(grant: try grant(), transport: fresh), managedNodes: [])
@@ -555,7 +633,8 @@ final class NativeHomeBriefTests: XCTestCase {
     @MainActor
     func testConflictRefreshesCurrentRevisionAndRequiresFreshConfirmation() async throws {
         let transport = BriefTransport(body: snapshot(savedWeather: true, weatherEnabled: true))
-        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport), clock: { Self.instant })
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
+                                    clock: { Self.instant }, initialReadProtocol: .daily)
         await model.refresh()
         model.openCustomize()
         model.toggle(.weather, on: false)
@@ -582,7 +661,7 @@ final class NativeHomeBriefTests: XCTestCase {
         """
         let transport = BriefTransport(body: snapshot(savedWeather: true, weatherEnabled: true, weatherResult: result))
         let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
-                                    clock: { Self.instant })
+                                    clock: { Self.instant }, initialReadProtocol: .daily)
         await model.refresh()
         XCTAssertEqual(model.weatherSample?.conditions, "Cloudy")
         XCTAssertEqual(model.source(.weather), "MET Norway")
@@ -592,7 +671,8 @@ final class NativeHomeBriefTests: XCTestCase {
     @MainActor
     func testSavedWeatherScheduleCanBeEditedWhilePausedWithoutPointOrNodeCatalog() async throws {
         let transport = BriefTransport(body: snapshot(savedWeather: true))
-        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport), clock: { Self.instant })
+        let model = NativeHomeBrief(client: NativeHomeBriefClient(grant: try grant(), transport: transport),
+                                    clock: { Self.instant }, initialReadProtocol: .daily)
         await model.refresh()
         model.openCustomize()
         model.edit(.weather)
@@ -607,6 +687,507 @@ final class NativeHomeBriefTests: XCTestCase {
         XCTAssertEqual(object["action"] as? String, "reschedule")
         XCTAssertEqual(Set(object.keys), ["action", "card", "revision", "schedule"])
         XCTAssertEqual(object["schedule"] as? [String: AnyHashable], ["hour": 8, "minute": 15, "timeZone": "UTC"])
+    }
+
+    @MainActor
+    func testLiveNodeOnOldServerProbesDailyExactlyOnce() async throws {
+        let daily = snapshot(savedWeather: true, weatherEnabled: true)
+        let transport = BriefTransport(body: daily)
+        await transport.enqueue(body: #"{"error":{"code":"morning_brief_unavailable"}}"#, status: 404)
+        let sleeps = BriefPollSleeps(allowed: 0)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+        await model.runReaderForeground()
+        await model.refresh()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .daily, .daily])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET", "GET"])
+        XCTAssertFalse(model.usesLiveWeather)
+        XCTAssertTrue(model.canEdit(.weather))
+        XCTAssertTrue(model.settings(.weather).configured)
+    }
+
+    @MainActor
+    func testDailyTimingShowsWaitingThroughFiveMinuteDeadlineAndStopsAfterward() async throws {
+        let scheduled = try Date.ISO8601FormatStyle().parse("2026-12-28T07:00:00Z")
+        let deadline = scheduled.addingTimeInterval(5 * 60)
+        let clock = BriefClock(scheduled.addingTimeInterval(-60))
+        let transport = BriefTransport(body: snapshot(savedWeather: true, weatherEnabled: true))
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), clock: { clock.now },
+                                    initialReadProtocol: .daily)
+        await model.refresh()
+
+        XCTAssertEqual(model.dailyWeatherTiming?.scheduled.date, scheduled)
+        XCTAssertEqual(model.dailyWeatherTiming?.deadline.date, deadline)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+        clock.advance(60)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+        clock.advance(5 * 60)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+        clock.advance(1)
+        XCTAssertNil(model.waitingForDailyWeatherUpdate)
+        XCTAssertEqual(model.dailyWeatherTiming?.deadline.date, deadline)
+    }
+
+    @MainActor
+    func testDailyTimingKeepsOneWindowAcrossMidnightInTheSavedZone() async throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let scheduled = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 58)))
+        let deadline = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 29, minute: 3)))
+        let nextScheduled = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: scheduled))
+        let clock = BriefClock(scheduled.addingTimeInterval(-60))
+        let transport = BriefTransport(body: liveSnapshot(weatherDelivery: "daily", dailyHour: 23, dailyMinute: 58,
+                                                         dailyZone: zone.identifier))
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), clock: { clock.now })
+        await model.refresh()
+
+        XCTAssertEqual(model.dailyWeatherTiming?.scheduled.timeZone, zone)
+        XCTAssertEqual(model.dailyWeatherTiming?.deadline.timeZone, zone)
+        XCTAssertEqual(model.dailyWeatherTiming?.deadline.date, deadline)
+        clock.advance(4 * 60)
+        XCTAssertEqual(model.dailyWeatherTiming?.scheduled.date, scheduled)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+        clock.advance(2 * 60)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+        clock.advance(1)
+        XCTAssertEqual(model.dailyWeatherTiming?.scheduled.date, nextScheduled)
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, nextScheduled)
+    }
+
+    @MainActor
+    func testKnownDailyWaitingStopsAfterAnAttemptAndExcludesPausedUnknownAndHourly() async throws {
+        let scheduled = try Date.ISO8601FormatStyle().parse("2026-12-28T07:00:00Z")
+        let now = scheduled.addingTimeInterval(60)
+        let transport = BriefTransport(body: liveSnapshot(weatherDelivery: "daily"))
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), clock: { now })
+        await model.refresh()
+        XCTAssertEqual(model.waitingForDailyWeatherUpdate?.date, scheduled)
+
+        await transport.respond(body: liveSnapshot(weatherDelivery: "daily", lastAttemptAt: scheduled))
+        await model.refresh()
+        XCTAssertEqual(model.dailyWeatherTiming?.scheduled.date, scheduled)
+        XCTAssertNil(model.waitingForDailyWeatherUpdate)
+
+        await transport.respond(body: liveSnapshot(enabled: false, weatherDelivery: "daily"))
+        await model.refresh()
+        XCTAssertNil(model.waitingForDailyWeatherUpdate)
+
+        for delivery in ["unknown", "hourly"] {
+            await transport.respond(body: liveSnapshot(weatherDelivery: delivery))
+            await model.refresh()
+            XCTAssertNil(model.dailyWeatherTiming)
+            XCTAssertNil(model.waitingForDailyWeatherUpdate)
+        }
+    }
+
+    @MainActor
+    func testOpenV1ReaderShowsTheNextPublicationFromOnePollWithoutWriting() async throws {
+        let updatedAt = Self.instant.addingTimeInterval(60)
+        let previous = currentWeather(observedAt: Self.instant)
+        let next = currentWeather(observedAt: updatedAt, publishedAt: updatedAt)
+        let transport = BriefTransport(body: snapshot(savedWeather: true, weatherEnabled: true, weatherResult: next), suspended: true)
+        await transport.enqueue(body: snapshot(savedWeather: true, weatherEnabled: true, weatherResult: previous), status: 200)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), clock: { updatedAt },
+            sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) }, initialReadProtocol: .daily)
+
+        let reader = Task { await model.runReaderForeground() }
+        await transport.waitForRequest()
+        await transport.resume()
+        for _ in 0..<200 {
+            if await transport.requests.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let reachedPoll = await transport.requests.count >= 2
+        XCTAssertTrue(reachedPoll)
+        XCTAssertEqual(model.result(for: .weather)?.publishedAt, Self.instant)
+        if !reachedPoll { reader.cancel() }
+        await transport.resume()
+        await reader.value
+
+        XCTAssertEqual(model.result(for: .weather)?.publishedAt, updatedAt)
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.daily, .daily])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+        let intervals = await sleeps.intervals
+        XCTAssertEqual(intervals, [.seconds(60), .seconds(60)])
+    }
+
+    @MainActor
+    func testNonHourlyV2DeliveryKeepsSavedScheduleWithoutRefresh() async throws {
+        let reading = currentWeather(observedAt: Self.instant)
+        let zone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        for delivery in ["daily", "unknown", nil, "future-delivery"] {
+            let transport = BriefTransport(body: liveSnapshot(result: reading, basis: "station", weatherDelivery: delivery))
+            let sleeps = BriefPollSleeps(allowed: 0)
+            let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+                managedNodes: [.init(id: Self.node, name: "Sample Node", weatherDelivery: .hourly)],
+                clock: { Self.instant.addingTimeInterval(4 * 3_600) },
+                sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+            await model.runReaderForeground()
+
+            let requests = await transport.requests
+            XCTAssertEqual(protocols(requests), [.live])
+            XCTAssertEqual(requests.map(\.httpMethod), ["GET"])
+            XCTAssertFalse(model.usesLiveWeather)
+            XCTAssertTrue(model.canEdit(.weather))
+            let weather = model.settings(.weather)
+            XCTAssertTrue(weather.configured)
+            XCTAssertTrue(weather.isOn)
+            XCTAssertEqual(weather.zone, "UTC")
+            XCTAssertEqual(calendar.component(.hour, from: weather.time), 7)
+            XCTAssertEqual(calendar.component(.minute, from: weather.time), 0)
+            XCTAssertNotNil(model.result(for: .weather))
+        }
+    }
+
+    @MainActor
+    func testHourlyToDailySwitchKeepsTheSameV2SessionAndStopsRefreshWrites() async throws {
+        let clock = BriefClock(Self.instant)
+        let reading = currentWeather(observedAt: Self.instant)
+        let transport = BriefTransport(body: liveSnapshot(result: reading, basis: "station", weatherDelivery: "daily"))
+        await transport.enqueue(body: liveSnapshot(result: reading, basis: "station"), status: 200)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            clock: { clock.now }, sleepBetweenWeatherReads: { interval in
+                try await sleeps.sleep(for: interval)
+                clock.advance(15 * 60)
+            })
+
+        await model.runReaderForeground()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+        XCTAssertFalse(model.usesLiveWeather)
+        XCTAssertTrue(model.canEdit(.weather))
+        XCTAssertEqual(model.result(for: .weather)?.publishedAt, Self.instant)
+        XCTAssertEqual(model.weatherSample?.updateTime?.date, Self.instant)
+    }
+
+    @MainActor
+    func testLiveProbeDoesNotDowngradeOnAnotherRefusalOrOnAnUnreadableReply() async throws {
+        for (code, body) in [
+            (404, #"{"error":{"code":"wrong_route"}}"#), (401, "{}"), (403, "{}"), (409, "{}"),
+            (429, "{}"), (503, "{}"), (200, snapshot()), (200, #"{"protocol":"account-raven-morning-brief-v2"}"#),
+        ] {
+            let transport = BriefTransport(body: snapshot())
+            await transport.enqueue(body: body, status: code)
+            let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport))
+
+            await model.refresh()
+
+            let requests = await transport.requests
+            XCTAssertEqual(protocols(requests), [.live], "unexpected downgrade for \(code)")
+            XCTAssertFalse(model.canChangeSettings)
+        }
+    }
+
+    @MainActor
+    func testAcceptedLiveSessionDoesNotDowngradeOnLaterRefusal() async throws {
+        let transport = BriefTransport(body: liveSnapshot())
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport))
+        await model.refresh()
+        await transport.respond(body: #"{"error":{"code":"morning_brief_unavailable"}}"#, status: 404)
+        await model.refresh()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live])
+    }
+
+    @MainActor
+    func testLiveConfigureUsesTheExactZIPPointWithoutSchedule() async throws {
+        let transport = BriefTransport(body: liveSnapshot())
+        await transport.enqueue(body: liveSnapshot(configured: false), status: 200)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            managedNodes: [.init(id: Self.node, name: "Sample Node", weatherDelivery: .hourly)])
+        await model.refresh()
+        model.toggle(.weather, on: true)
+        try await waitForZIPList(model)
+        XCTAssertTrue(model.usesLiveWeather(for: model.proposedNodeID))
+        model.weatherZIP = Self.landmarkZIP
+        model.confirm()
+        await model.waitForPendingWrite()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live])
+        let body = try XCTUnwrap(requests.last?.httpBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? NSDictionary)
+        XCTAssertEqual(object, [
+            "action": "configure", "card": "weather", "revision": "weather-r1",
+            "nodeId": Self.node.uuidString.lowercased(),
+            "point": ["latitudeE2": 3887, "longitudeE2": -7703, "provider": "nws"],
+        ] as NSDictionary)
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains(Self.landmarkZIP))
+        XCTAssertTrue(model.settings(.weather).configured)
+        XCTAssertFalse(model.canEdit(.weather))
+    }
+
+    @MainActor
+    func testPausedDailyV2ScheduleEditKeepsTheNodeAndSendsNoPoint() async throws {
+        let transport = BriefTransport(body: liveSnapshot(enabled: false, weatherDelivery: "daily",
+                                                          dailyHour: 8, dailyMinute: 15))
+        await transport.enqueue(body: liveSnapshot(enabled: false, weatherDelivery: "daily"), status: 200)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport), clock: { Self.instant })
+        await model.refresh()
+        model.edit(.weather)
+        let zone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        model.proposedTime = try XCTUnwrap(calendar.date(bySettingHour: 8, minute: 15, second: 0, of: Self.instant))
+        model.confirm()
+        await model.waitForPendingWrite()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST"])
+        let body = try XCTUnwrap(requests.last?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? NSDictionary,
+                       ["action": "reschedule", "card": "weather", "revision": "weather-r1",
+                        "schedule": ["hour": 8, "minute": 15, "timeZone": "UTC"]] as NSDictionary)
+        XCTAssertFalse(model.settings(.weather).isOn)
+        XCTAssertTrue(model.settings(.weather).hasSavedSchedule)
+    }
+
+    @MainActor
+    func testV2RosterUnknownReplacesAFormerHourlyChoiceAndUsesTheFallbackSchedule() async throws {
+        let transport = BriefTransport(body: liveSnapshot(weatherDelivery: "unknown"))
+        await transport.enqueue(body: liveSnapshot(configured: false), status: 200)
+        let nodeID = Self.node.uuidString.lowercased()
+        await transport.enqueue(body: """
+            {"agents":[{"id":"\(nodeID)","weatherDelivery":"unknown"}]}
+            """, status: 200)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            managedNodes: [.init(id: Self.node, name: "Sample Node", weatherDelivery: .hourly)],
+            clock: { Self.instant }, localZone: { TimeZone(identifier: "UTC")! })
+
+        await model.refresh()
+        model.openCustomize()
+        model.toggle(.weather, on: true)
+        await model.waitForWeatherNodes()
+        try await waitForZIPList(model)
+        XCTAssertFalse(model.usesLiveWeather(for: model.proposedNodeID))
+        model.proposedZone = "UTC"
+        model.weatherZIP = Self.landmarkZIP
+        model.confirm()
+        await model.waitForPendingWrite()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live, .live])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET", "POST"])
+        XCTAssertEqual(requests[1].url?.path, "/api/native/v1/account-raven/agents")
+        let body = try XCTUnwrap(requests.last?.httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? NSDictionary,
+            ["action": "configure", "card": "weather", "revision": "weather-r1", "nodeId": nodeID,
+             "point": ["latitudeE2": 3887, "longitudeE2": -7703, "provider": "nws"],
+             "schedule": ["hour": 7, "minute": 0, "timeZone": "UTC"]] as NSDictionary)
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains(Self.landmarkZIP))
+        XCTAssertTrue(model.settings(.weather).isOn)
+        XCTAssertFalse(model.usesLiveWeather)
+    }
+
+    @MainActor
+    func testForegroundReopensAnUnsubmittedSetupWithFreshNodeDelivery() async throws {
+        let nodeID = Self.node.uuidString.lowercased()
+        let transport = BriefTransport(body: """
+            {"agents":[{"id":"\(nodeID)","weatherDelivery":"daily"}]}
+            """)
+        await transport.enqueue(body: liveSnapshot(configured: false), status: 200)
+        await transport.enqueue(body: """
+            {"agents":[{"id":"\(nodeID)","weatherDelivery":"hourly"}]}
+            """, status: 200)
+        await transport.enqueue(body: "{}", status: 503)
+        await transport.enqueue(body: liveSnapshot(configured: false), status: 200)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            managedNodes: [.init(id: Self.node, name: "Sample Node")], sleepBetweenWeatherReads: { interval in
+                do { try await sleeps.sleep(for: interval) }
+                catch { try await Task.sleep(for: .seconds(120)) }
+            })
+
+        await model.refresh()
+        model.openCustomize()
+        await model.waitForWeatherNodes()
+        model.toggle(.weather, on: true)
+        try await waitForZIPList(model)
+        model.weatherZIP = Self.landmarkZIP
+        XCTAssertTrue(model.usesLiveWeather(for: model.proposedNodeID))
+
+        let reader = Task { await model.runReaderForeground() }
+        for _ in 0..<200 {
+            if await transport.requests.count >= 5 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await model.waitForWeatherNodes()
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.url?.lastPathComponent }, ["morning-brief", "agents", "morning-brief", "morning-brief", "agents"])
+        XCTAssertEqual(protocols(requests), [.live, .live, .live, .live, .live])
+        XCTAssertEqual(model.confirmation, .enable(.weather))
+        XCTAssertEqual(model.weatherZIP, Self.landmarkZIP)
+        XCTAssertFalse(model.usesLiveWeather(for: model.proposedNodeID))
+        reader.cancel()
+        await reader.value
+    }
+
+    @MainActor
+    func testForegroundRequestsOneRefreshThenPollsQueuedWeatherWithoutReposting() async throws {
+        let transport = BriefTransport(body: liveSnapshot(refresh: "fetching"))
+        await transport.enqueue(body: liveSnapshot(), status: 200)
+        await transport.enqueue(body: liveSnapshot(refresh: "queued"), status: 200)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            clock: { Self.instant }, sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+        await model.runReaderForeground()
+
+        let requests = await transport.requests
+        XCTAssertEqual(protocols(requests), [.live, .live, .live])
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST", "GET"])
+        XCTAssertEqual(requests[1].url?.path, "/api/native/v1/account-raven/morning-brief-refresh")
+        let body = try XCTUnwrap(requests[1].httpBody)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["revision": "weather-r1"])
+        let intervals = await sleeps.intervals
+        XCTAssertEqual(intervals, [.seconds(15), .seconds(15)])
+    }
+
+    @MainActor
+    func testFreshWeatherUsesOneMinutePollAndKeepsEarlierResultWhenReadFails() async throws {
+        let original = currentWeather(observedAt: Self.instant.addingTimeInterval(-4 * 3600))
+        let transport = BriefTransport(body: "{}")
+        await transport.enqueue(body: liveSnapshot(result: original, basis: "hourly_forecast"), status: 200)
+        await transport.enqueue(body: "{}", status: 503)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            clock: { Self.instant }, localZone: { zone }, sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+        await model.runReaderForeground()
+
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+        let intervals = await sleeps.intervals
+        XCTAssertEqual(intervals, [.seconds(60), .seconds(60)])
+        let reading = try XCTUnwrap(model.weatherSample)
+        XCTAssertEqual(reading.updateTime?.date, Self.instant)
+        XCTAssertEqual(reading.updateTime?.timeZone, zone)
+        XCTAssertNotNil(reading.previousUpdateAge)
+        XCTAssertTrue(reading.isHourlyForecast)
+        XCTAssertEqual(model.scenario, .ready)
+    }
+
+    @MainActor
+    func testLiveRefreshFailureDoesNotReplaceTheLastReading() async throws {
+        let clock = BriefClock(Self.instant.addingTimeInterval(15 * 60))
+        let original = currentWeather(observedAt: Self.instant)
+        let transport = BriefTransport(body: "{}")
+        await transport.enqueue(body: liveSnapshot(result: original, basis: "station"), status: 200)
+        await transport.enqueue(body: "{}", status: 503)
+        let sleeps = BriefPollSleeps(allowed: 0)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            clock: { clock.now }, sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+        await model.runReaderForeground()
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "POST"])
+        XCTAssertEqual(model.weatherSample?.updateTime?.date, Self.instant)
+        XCTAssertEqual(model.scenario, .ready)
+        clock.advance(48 * 3600)
+        model.expireResults()
+        XCTAssertNil(model.weatherSample)
+    }
+
+    @MainActor
+    func testLiveAuthorizationRefusalClearsWeatherAndStopsForegroundPolling() async throws {
+        let original = currentWeather(observedAt: Self.instant)
+        let transport = BriefTransport(body: "{}")
+        await transport.enqueue(body: liveSnapshot(result: original, basis: "station"), status: 200)
+        await transport.enqueue(body: "{}", status: 401)
+        let sleeps = BriefPollSleeps(allowed: 1)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport),
+            clock: { Self.instant }, sleepBetweenWeatherReads: { try await sleeps.sleep(for: $0) })
+
+        await model.runReaderForeground()
+        let requests = await transport.requests
+        let intervals = await sleeps.intervals
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET", "GET"])
+        XCTAssertEqual(intervals, [.seconds(60)])
+        XCTAssertNil(model.weatherSample)
+        XCTAssertEqual(model.scenario, .signIn)
+    }
+
+    @MainActor
+    func testClosingHomeDuringLiveReadDiscardsReplyAndSendsNoRefresh() async throws {
+        let transport = BriefTransport(body: liveSnapshot(), suspended: true)
+        let model = NativeHomeBrief(client: .init(grant: try grant(), transport: transport))
+        let reader = Task { await model.runReaderForeground() }
+        await transport.waitForRequest()
+        model.leaveReader()
+        reader.cancel()
+        await transport.resume()
+        await reader.value
+
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map(\.httpMethod), ["GET"])
+        XCTAssertFalse(model.settings(.weather).configured)
+    }
+
+    @MainActor
+    func testTemperatureUsesRegionAndRemembersDeviceChoiceWithoutARequest() throws {
+        let suite = "FusionHomeTemperature-\(UUID())"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let us = NativeHomeBrief(client: nil, temperatureDefaults: preferences, temperatureLocale: Locale(identifier: "en_US"))
+        let uk = NativeHomeBrief(client: nil, temperatureDefaults: preferences, temperatureLocale: Locale(identifier: "en_GB"))
+        XCTAssertEqual(us.temperatureUnit, .fahrenheit)
+        XCTAssertEqual(uk.temperatureUnit, .celsius)
+        us.temperatureUnit = .celsius
+        let reopened = NativeHomeBrief(client: nil, temperatureDefaults: preferences, temperatureLocale: Locale(identifier: "en_US"))
+        XCTAssertEqual(reopened.temperatureUnit, .celsius)
+        XCTAssertEqual(HomeBriefTemperatureUnit.celsius.degrees(10), "10°")
+        XCTAssertEqual(HomeBriefTemperatureUnit.fahrenheit.degrees(10), "50°")
+    }
+
+    private func protocols(_ requests: [URLRequest]) -> [HomeBriefProtocol] {
+        requests.compactMap { $0.value(forHTTPHeaderField: "X-Fusion-Raven-Morning-Brief") }
+            .compactMap(HomeBriefProtocol.init(rawValue:))
+    }
+
+    private func liveSnapshot(configured: Bool = true, enabled: Bool? = nil, refresh: String = "idle",
+                              result: String = "null", basis: String? = nil,
+                              weatherDelivery: String? = "hourly", dailyHour: Int = 7, dailyMinute: Int = 0,
+                              dailyZone: String = "UTC", lastAttemptAt: Date? = nil) -> String {
+        let node = "\"\(Self.node.uuidString.lowercased())\""
+        let basisJSON = basis.map { "\"\($0)\"" } ?? "null"
+        let fallback = "{\"hour\":\(dailyHour),\"minute\":\(dailyMinute),\"timeZone\":\"\(dailyZone)\"}"
+        let assignedDelivery = configured ? weatherDelivery : "unknown"
+        let deliveryField = assignedDelivery.map { "\"weatherDelivery\":\"\($0)\"," } ?? ""
+        let attempt = lastAttemptAt.map { "\"\($0.ISO8601Format())\"" } ?? "null"
+        return """
+        {"protocol":"account-raven-morning-brief-v2","cards":{
+          "news":{"enabled":false,"revision":"news-r1","nodeId":null,"schedule":null,"result":null},
+          "weather":{"enabled":\(enabled ?? configured),"revision":"weather-r1","nodeId":\(configured ? node : "null"),
+          "schedule":null,"dailySchedule":\(configured ? fallback : "null"),\(deliveryField)
+          "result":\(result),"delivery":"hourly","refresh":"\(refresh)","lastAttemptAt":\(attempt),
+          "nextAttemptAt":null,"basis":\(basisJSON),"forecastSummary":null}
+        }}
+        """
+    }
+
+    private func currentWeather(observedAt: Date, publishedAt: Date? = nil) -> String {
+        let time = publishedAt ?? Self.instant
+        return """
+        {"day":"2026-12-27","publishedAt":"\(time.ISO8601Format())",
+         "expiresAt":"\(time.addingTimeInterval(48 * 3600).ISO8601Format())",
+         "value":{"kind":"weather","provider":"nws","temperatureC":8,"summary":"Cloudy",
+                  "observedAt":"\(observedAt.ISO8601Format())"}}
+        """
     }
 
     @MainActor
@@ -644,6 +1225,16 @@ private final class BriefClock: @unchecked Sendable {
     init(_ value: Date) { self.value = value }
     var now: Date { lock.withLock { value } }
     func advance(_ seconds: TimeInterval) { lock.withLock { value.addTimeInterval(seconds) } }
+}
+
+private actor BriefPollSleeps {
+    private let allowed: Int
+    private(set) var intervals: [Duration] = []
+    init(allowed: Int) { self.allowed = allowed }
+    func sleep(for interval: Duration) throws {
+        intervals.append(interval)
+        if intervals.count > allowed { throw CancellationError() }
+    }
 }
 
 private actor BriefTransport: NativeHTTPTransport {

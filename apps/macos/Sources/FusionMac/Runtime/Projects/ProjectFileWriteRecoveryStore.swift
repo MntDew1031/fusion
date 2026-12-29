@@ -4355,7 +4355,7 @@ fileprivate final class ProjectFileWriteRecoveryArmedOwner: @unchecked Sendable 
             ProjectFileWriteSourceContractXattr(name: $0.key, value: $0.value)
         }.sorted { $0.name.lexicographicallyPrecedes($1.name) }
         return acl == context.contract.metadata.acl
-            && xattrs == context.contract.metadata.xattrs
+            && xattrs == context.contract.metadata.reproducibleXattrs
     }
 
     func closeArmed() {

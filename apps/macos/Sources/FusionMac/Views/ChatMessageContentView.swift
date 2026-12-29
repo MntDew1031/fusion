@@ -448,6 +448,7 @@ private struct ChatMarkdownDocumentView: View {
                             .frame(minWidth: 18, alignment: .trailing)
                         Text(inlineLinkPresentation(item.content))
                             .lineSpacing(ChatMessageContentView.proseLineSpacing)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }

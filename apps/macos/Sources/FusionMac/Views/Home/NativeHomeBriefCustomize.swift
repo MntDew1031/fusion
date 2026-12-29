@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct NativeHomeBriefCustomize: View {
-    let model: NativeHomeBrief
+    @Bindable var model: NativeHomeBrief
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var localTimeZone
 
@@ -16,9 +16,13 @@ struct NativeHomeBriefCustomize: View {
                         .accessibilityHidden(true)
                     cardRow(card)
                         .padding(.vertical, Spectrum.Space.sm)
+                        .disabled(model.confirmation != nil || model.isSaving || !model.canChangeSettings)
+                    if card == .weather, model.confirmation == nil {
+                        temperaturePicker
+                            .padding(.bottom, Spectrum.Space.sm)
+                    }
                 }
             }
-            .disabled(model.confirmation != nil || model.isSaving || !model.canChangeSettings)
 
             if let confirmation = model.confirmation {
                 HomeBriefReview(model: model, confirmation: confirmation)
@@ -75,6 +79,7 @@ struct NativeHomeBriefCustomize: View {
         let settings = model.settings(card)
         let identifier = card == .weather ? "weather" : "goodNews"
         let isPausedNews = card == .goodNews && model.isRemote
+        let usesLiveWeather = card == .weather && model.usesLiveWeather
 
         return VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             HStack(alignment: .top, spacing: Spectrum.Space.md) {
@@ -85,11 +90,11 @@ struct NativeHomeBriefCustomize: View {
                     if !isPausedNews {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: Spectrum.Space.sm) {
-                                lastUpdate(settings)
+                                lastUpdate(settings, showsLiveWeatherReading: card == .weather && model.showsLiveWeatherReading)
                                 customizeSource(card, identifier: identifier)
                             }
                             VStack(alignment: .leading, spacing: 2) {
-                                lastUpdate(settings)
+                                lastUpdate(settings, showsLiveWeatherReading: card == .weather && model.showsLiveWeatherReading)
                                 customizeSource(card, identifier: identifier)
                             }
                         }
@@ -136,7 +141,7 @@ struct NativeHomeBriefCustomize: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 if settings.configured {
-                    scheduleDetails(settings, identifier: identifier, card: card)
+                    configuredDetails(settings, identifier: identifier, card: card, usesLiveWeather: usesLiveWeather)
                 }
                 if let attempt = settings.lastAttempt {
                     Text("Last attempt \(attempt.formatted(locale: locale, localTimeZone: localTimeZone))")
@@ -144,7 +149,13 @@ struct NativeHomeBriefCustomize: View {
                         .foregroundStyle(Spectrum.subtleText)
                         .accessibilityIdentifier("homeBrief.customize.\(identifier).lastAttempt")
                 }
-                if let reason = model.noResultReason(for: card) {
+                if card == .weather, let scheduled = model.waitingForDailyWeatherUpdate {
+                    Text("Waiting for the \(dailyClockTime(scheduled)) update")
+                        .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+                        .foregroundStyle(Spectrum.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("homeBrief.customize.weather.waiting")
+                } else if let reason = model.noResultReason(for: card) {
                     Text(verbatim: reason)
                         .homeBriefCustomizeFont(Spectrum.TypeSize.small)
                         .foregroundStyle(Spectrum.secondary)
@@ -171,12 +182,38 @@ struct NativeHomeBriefCustomize: View {
                                  identifier: "homeBrief.customize.\(identifier).source")
     }
 
-    private func lastUpdate(_ settings: HomeBriefCardSettings) -> some View {
-        let update = settings.lastUpdate.formatted(locale: locale, localTimeZone: localTimeZone)
-        return Text("Last update \(update)")
-            .homeBriefCustomizeFont(Spectrum.TypeSize.small)
-            .foregroundStyle(Spectrum.subtleText)
-            .fixedSize(horizontal: false, vertical: true)
+    private func lastUpdate(_ settings: HomeBriefCardSettings, showsLiveWeatherReading: Bool) -> some View {
+        let update = showsLiveWeatherReading ? model.weatherSample?.updateTime : nil
+        return Group {
+            if let update {
+                Text("Updated \(update.formatted(locale: locale, localTimeZone: localTimeZone))")
+            } else {
+                Text("Last update \(settings.lastUpdate.formatted(locale: locale, localTimeZone: localTimeZone))")
+            }
+        }
+        .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+        .foregroundStyle(Spectrum.subtleText)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var temperaturePicker: some View {
+        HStack(spacing: Spectrum.Space.sm) {
+            Text("Temperature unit")
+                .foregroundStyle(Spectrum.secondary)
+                .accessibilityHidden(true)
+            Picker("Temperature unit", selection: $model.temperatureUnit) {
+                ForEach(HomeBriefTemperatureUnit.allCases, id: \.self) { unit in
+                    Text(verbatim: unit.title).tag(unit)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.regular)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("Temperature unit")
+            .accessibilityIdentifier("homeBrief.customize.weather.temperatureUnit")
+        }
+        .homeBriefCustomizeFont(Spectrum.TypeSize.small)
     }
 
     private func weatherLocation(_ location: HomeBriefPlace?, savedName: String?, configured: Bool) -> some View {
@@ -208,23 +245,45 @@ struct NativeHomeBriefCustomize: View {
         }
     }
 
-    private func scheduleDetails(_ settings: HomeBriefCardSettings, identifier: String, card: HomeBriefCard) -> some View {
-        let time = settings.scheduledTime.formatted(.dateTime.hour().minute(),
-                                                    locale: locale, localTimeZone: localTimeZone)
+    private func configuredDetails(_ settings: HomeBriefCardSettings, identifier: String, card: HomeBriefCard,
+                                   usesLiveWeather: Bool) -> some View {
+        let time = dailyClockTime(settings.scheduledTime)
 
         return VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Node: \(settings.node)")
-                Text("Daily at \(time)")
+                if usesLiveWeather {
+                    Text("Updates about once an hour")
+                } else if card == .weather && model.usesLiveWeatherProtocol {
+                    if let notice = model.weatherDeliveryNotice {
+                        Text(verbatim: notice)
+                            .accessibilityIdentifier("homeBrief.customize.weather.dailyDelivery")
+                    }
+                    if settings.hasSavedSchedule {
+                        if model.weatherDelivery == .daily {
+                            Text("Daily at \(time)")
+                        } else {
+                            Text("Scheduled for \(time)")
+                        }
+                    }
+                } else {
+                    Text("Daily at \(time)")
+                }
+                if card == .weather, let timing = model.dailyWeatherTiming {
+                    Text("Updates by \(dailyClockTime(timing.deadline))")
+                        .accessibilityIdentifier("homeBrief.customize.weather.updateDeadline")
+                }
             }
             .homeBriefCustomizeFont(Spectrum.TypeSize.small)
             .foregroundStyle(Spectrum.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: Spectrum.Space.sm) {
-                if model.canEdit(card) {
-                    Button("Edit") { model.edit(card) }
-                        .accessibilityLabel("Edit \(card.title)")
+                if !usesLiveWeather && model.canEdit(card) {
+                    Button(card == .weather && model.usesLiveWeatherProtocol ? "Edit schedule" : "Edit") {
+                        model.edit(card)
+                    }
+                    .accessibilityLabel("Edit \(card.title)")
                         .accessibilityIdentifier("homeBrief.customize.\(identifier).edit")
                 }
                 Button("Remove card") { model.remove(card) }
@@ -234,6 +293,10 @@ struct NativeHomeBriefCustomize: View {
             .buttonStyle(.bordered)
             .controlSize(.large)
         }
+    }
+
+    private func dailyClockTime(_ timestamp: HomeBriefTimestamp) -> String {
+        timestamp.formatted(.dateTime.hour().minute(), locale: locale, localTimeZone: localTimeZone)
     }
 
     private var footer: some View {
@@ -464,8 +527,8 @@ private struct HomeBriefReview: View {
                 Button(model.isSaving ? "Saving…" : confirmation.submitTitle, action: model.confirm)
                     .buttonStyle(.borderedProminent)
                     .tint(Spectrum.primaryButton)
-                    .disabled(model.isSaving || (needsNode && !hasChosenNode) ||
-                              (isWeatherSetup && model.weatherZIPListState != .ready))
+                    .disabled(model.isSaving || (model.isRemote && !model.canChangeSettings) || (needsNode && !hasChosenNode) ||
+                              (isWeatherSetup && (model.weatherZIPListState != .ready || model.isReadingWeatherNodes)))
                     .accessibilityIdentifier("homeBrief.customize.review.confirm")
                 Button("Cancel", action: model.cancelConfirmation)
                     .buttonStyle(.bordered)
@@ -505,10 +568,17 @@ private struct HomeBriefReview: View {
         case .enable(.weather) where isWeatherSetup:
             HomeBriefCustomizeSource(card: .weather, source: HomeBriefWeatherProvider.nws.title,
                                      isRemote: true, identifier: "homeBrief.customize.review.source")
-            // Today's server requires a schedule. A negotiated live-weather
-            // mode can omit those rows without changing ZIP and Node setup.
-            scheduleFields(includeNode: true, includeZIP: true, includeSchedule: true)
-            Text("Your ZIP code is looked up on this Mac and never sent or saved. The forecast uses the rounded location sent to your Fusion server.")
+            let usesLiveWeather = model.usesLiveWeather(for: model.proposedNodeID)
+            scheduleFields(includeNode: true, includeZIP: true,
+                           includeSchedule: !model.isReadingWeatherNodes && !usesLiveWeather)
+            if model.isReadingWeatherNodes {
+                Text("Checking Raven Nodes…")
+                    .homeBriefCustomizeFont(Spectrum.TypeSize.small)
+                    .foregroundStyle(Spectrum.secondary)
+            }
+            Text(usesLiveWeather
+                 ? "Your ZIP code is looked up on this Mac and never sent or saved. Weather uses the rounded location sent to your Fusion server."
+                 : "Your ZIP code is looked up on this Mac and never sent or saved. The forecast uses the rounded location sent to your Fusion server.")
                 .homeBriefCustomizeFont(Spectrum.TypeSize.small)
                 .foregroundStyle(Spectrum.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -548,9 +618,13 @@ private struct HomeBriefReview: View {
 #endif
         case .resume(let card):
             let setting = model.settings(card)
-            let time = setting.scheduledTime.formatted(.dateTime.hour().minute(),
-                                                       locale: .current, localTimeZone: .current)
-            Text("Resume daily at \(time) on \(setting.node).")
+            if card == .weather && model.usesLiveWeatherProtocol && model.weatherDelivery != .daily {
+                Text("Resume weather updates on \(setting.node).")
+            } else {
+                let time = setting.scheduledTime.formatted(.dateTime.hour().minute(),
+                                                           locale: .current, localTimeZone: .current)
+                Text("Resume daily at \(time) on \(setting.node).")
+            }
         case .pause:
             Text("Its settings stay available in Customize.")
         case .remove:
