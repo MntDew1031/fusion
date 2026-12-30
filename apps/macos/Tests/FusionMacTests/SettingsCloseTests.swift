@@ -58,19 +58,11 @@ import XCTest
         repeat {
             window.contentView?.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            let application = AXUIElementCreateApplication(getpid())
-            var windowsValue: CFTypeRef?
-            if AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsValue) == .success,
-               let windows = windowsValue as? [AXUIElement] {
-                for candidate in windows {
-                    var title: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &title) == .success,
-                          title as? String == window.title else { continue }
-                    var close: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(candidate, kAXCloseButtonAttribute as CFString, &close) == .success,
-                       let close, CFGetTypeID(close) == AXUIElementGetTypeID() {
-                        return close as! AXUIElement
-                    }
+            if let candidate = fixtureAXWindow(window) {
+                var close: CFTypeRef?
+                if AXUIElementCopyAttributeValue(candidate, kAXCloseButtonAttribute as CFString, &close) == .success,
+                   let close, CFGetTypeID(close) == AXUIElementGetTypeID() {
+                    return close as! AXUIElement
                 }
             }
             try await Task.sleep(for: .milliseconds(25))

@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import FusionCore
 import SwiftUI
+import Vision
 import XCTest
 @testable import FusionMac
 
@@ -71,6 +72,38 @@ final class ChatHostedGeometryTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testNumberedReplyShowsTheEndOfLongInlineCodeAtBothWindowWidths() async throws {
+        let words = String(repeating: "workspace configuration ", count: 13)
+        let tag = "<title-" + String(repeating: "configuration", count: 20) + "</title> "
+        let cases = [words, tag].flatMap { code in [CGFloat(900), CGFloat(440)].map { (code, $0) } }
+        for (code, width) in cases {
+            let source = "1. **Sample heading** `\(code)final checkpoint`\n2. Next item"
+            let content = ChatMessageContentView(source: source, isStreaming: false, isRavenReply: true)
+                .frame(width: width - 24, alignment: .topLeading)
+                .padding(12)
+                .frame(width: width, height: 300, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+            let host = NSHostingView(rootView: content)
+            host.frame = CGRect(x: 0, y: 0, width: width, height: 300)
+            host.appearance = NSAppearance(named: .aqua)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let recognize = VNRecognizeTextRequest()
+            recognize.recognitionLevel = .accurate
+            try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([recognize])
+            let visible = (recognize.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ").lowercased()
+            XCTAssertTrue(visible.replacingOccurrences(of: " ", with: "").contains("sampleheading"), "Drawing and recognition control at \(width): \(visible)")
+            XCTAssertTrue(visible.contains("next item"), "The next list item stays visible at \(width): \(visible)")
+            XCTAssertTrue(visible.contains("final checkpoint"), "The inline code must wrap to show its end at \(width): \(visible)")
+        }
+    }
+
     @MainActor func testUnchangedCanvasInputsDoNotInvalidateLayoutButPaneCountDoes() async throws {
         let workspace = WorkspaceStore(makeChatRuntime: { GeometryRuntime() })
         workspace.requestPreset(.code)
@@ -92,6 +125,81 @@ final class ChatHostedGeometryTests: XCTestCase {
         container.configure(workspace: workspace)
         XCTAssertTrue(container.needsLayout)
         _ = workspace.finishNativeClose()
+    }
+
+    @MainActor func testStreamingReplyHidesOnlyTheMarkedInternalHandoff() async throws {
+        let samples = [
+            ("Answer stays visible.\n\n<fusion-task-handoff>\nInternal planning text", false),
+            ("Answer stays visible.\n\n## Task handoff\nInternal planning text", true),
+        ]
+        for (source, showsOrdinaryText) in samples {
+            let owner = LocalProfileID()
+            let library = NativeChatLibraryService(ownerID: owner, profile: GeometryProfile(owner),
+                storage: NativeChatThreadMemoryStorage())
+            await library.load()
+            let thread = try await library.createThread()
+            let runtime = Native73SHeldRuntime()
+            let pane = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: .developerDefault,
+                library: library)
+            pane.select(threadID: thread.id)
+            pane.draft = "A synthetic question"
+            XCTAssertTrue(pane.send())
+            let active = await runtime.waitForRequestID()
+            let requestID = try XCTUnwrap(active)
+            defer { pane.cancel() }
+            await runtime.emitDelta(source, requestID: requestID)
+            let deadline = ContinuousClock.now + .seconds(3)
+            while pane.streamingResponse != source, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(pane.streamingResponse, source)
+            let view = StreamingChatMessage(message: pane.streamingMessage, proseSize: 16, didUpdate: {})
+                .frame(width: 600, height: 220, alignment: .topLeading)
+                .padding(14)
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+                .environment(\.fusionMotionDisabled, true)
+            let host = NSHostingView(rootView: view)
+            let window = NSWindow(contentRect: .init(x: -2000, y: -2000, width: 628, height: 248),
+                styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.close() }
+            host.appearance = NSAppearance(named: .aqua)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let recognize = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([recognize])
+            let text = (recognize.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ").lowercased()
+            XCTAssertTrue(text.contains("answer stays visible"), text)
+            XCTAssertEqual(text.contains("internal planning text"), showsOrdinaryText, text)
+        }
+    }
+
+    @MainActor func testNarrowChatGivesSoleEmptyCodePaneSpaceBackWithoutChangingWorkspaceLayout() throws {
+        let workspace = WorkspaceStore(makeChatRuntime: { GeometryRuntime() })
+        workspace.requestPreset(.chatCode)
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        let codeID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .code })?.id)
+        XCTAssertNil(workspace.projects?.editors.pane(paneID: codeID)?.selectedBuffer)
+        let original = workspace.layout
+        let container = NativePaneScrollView.PaneScrollContainer(workspace: workspace)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 620),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = container
+        defer { window.orderOut(nil); _ = workspace.finishNativeClose() }
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(workspace.layout, original, "The fold is presentation only")
+        XCTAssertTrue(container.visiblePaneIDs.contains(chatID))
+        XCTAssertFalse(container.visiblePaneIDs.contains(codeID),
+            "An empty sole Code pane should fold before squeezing the chat and composer")
+        XCTAssertGreaterThan(try XCTUnwrap(container.paneHost(for: chatID)).frame.width, 760)
     }
 
     @MainActor func testHostedCanvasWorker() async throws {

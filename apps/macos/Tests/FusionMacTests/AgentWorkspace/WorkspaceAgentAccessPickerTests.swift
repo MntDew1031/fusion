@@ -72,13 +72,12 @@ final class WorkspaceAgentAccessPickerTests: XCTestCase {
         }
         XCTAssertFalse(read.contains("file edits"))
         XCTAssertFalse(read.contains("commands"))
-        XCTAssertTrue(edit.contains("move, or rename project files"))
-        XCTAssertTrue(edit.contains("without per-action approval"))
+        XCTAssertTrue(edit.contains("review before applying each proposed file change"))
+        XCTAssertTrue(edit.contains("Nothing moves before you apply it"))
         XCTAssertFalse(edit.contains("commands"))
-        XCTAssertTrue(command.contains("move, or rename project files"))
-        XCTAssertTrue(command.contains("create, modify, or delete project files"))
-        XCTAssertTrue(command.contains("Ordinary commands can run without per-command approval"))
-        XCTAssertTrue(command.contains("asks before other commands run"))
+        XCTAssertTrue(command.contains("project read-only"))
+        XCTAssertTrue(command.contains("Commands that only read run without a question"))
+        XCTAssertTrue(command.contains("asks before running that exact command once with write access"))
         XCTAssertTrue(command.contains("limited Docker builds or port-mapped containers"))
         XCTAssertTrue(command.contains("asks before each external Docker action runs"))
     }

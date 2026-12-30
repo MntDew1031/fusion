@@ -31,7 +31,7 @@ final class ChatCommandOutputCardTests: XCTestCase {
         defer { window.orderOut(nil); window.close() }
         try await settle(host)
         XCTAssertNil(visibleOutput(host))
-        let disclosure = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title, label: nil,
+        let disclosure = try XCTUnwrap(sidebarCleanupFindAX(window: window, label: nil,
             role: kAXDisclosureTriangleRole))
         let pressed = AXUIElementPerformAction(disclosure, kAXPressAction as CFString)
         if pressed != .success {

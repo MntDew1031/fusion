@@ -396,10 +396,12 @@ enum NativeChatStorageMutation: Sendable {
         let createdAt: Int64
         let fileAssistance: NativeChatFileAssistanceMarker?
         let previousAttemptMessageID: UUID?
+        let localTaskHandoff: NativeChatLocalTaskHandoff?
         init(_ message: NativeChatMessageRecord) {
             id = message.id; role = message.role.rawValue; content = message.content
             createdAt = message.createdAtMilliseconds; fileAssistance = message.fileAssistance
             previousAttemptMessageID = message.previousAttemptMessageID
+            localTaskHandoff = message.localTaskHandoff
         }
     }
 

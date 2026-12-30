@@ -458,13 +458,21 @@ struct NativeLocalModelProvider: Codable, Equatable, Sendable {
 
     // Only NativeRuntimeWireProvider encodes the one-request route lease.
     private(set) var networkRoute: NativeModelNetworkRoute? = nil
+    private(set) var namedReplyRoute: NativeNamedModelReplyRoute? = nil
     private enum CodingKeys: String, CodingKey { case kind, providerId, modelId, baseUrl, namedAdapter }
 
     init(kind: NativeLocalProviderKind, providerId: String, modelId: String, baseUrl: String,
-         networkRoute: NativeModelNetworkRoute? = nil, namedAdapter: NativeNamedModelConnectionType? = nil) {
+         networkRoute: NativeModelNetworkRoute? = nil, namedAdapter: NativeNamedModelConnectionType? = nil,
+         namedReplyRoute: NativeNamedModelReplyRoute? = nil) {
         self.kind = kind; self.providerId = providerId; self.modelId = modelId
         self.baseUrl = baseUrl; self.networkRoute = networkRoute
         self.namedAdapter = namedAdapter
+        self.namedReplyRoute = namedReplyRoute
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.kind == rhs.kind && lhs.providerId == rhs.providerId && lhs.modelId == rhs.modelId &&
+            lhs.baseUrl == rhs.baseUrl && lhs.networkRoute == rhs.networkRoute && lhs.namedAdapter == rhs.namedAdapter
     }
 
     var withoutNetworkRoute: Self {

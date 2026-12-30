@@ -6,7 +6,7 @@ import { generateNativeLocalResponse } from "../mastra-engine";
 import { type NativeBrowser, type NativeBrowserExecute, type NativeBrowserCall, NATIVE_BROWSER_MAX_CALLS, NATIVE_BROWSER_RESULT_BYTES, NATIVE_BROWSER_TOOL_NAMES } from "../../../../src/mastra/tools/native-browser-tool-schema";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { NATIVE_WORKSPACE_MAX_CALLS, NATIVE_WORKSPACE_TOOL_NAMES, NativeWorkspaceResultBudget, nativeWorkspaceReadContextBytes, nativeWorkspaceSchema, nativeWorkspaceInputSchemas, nativeWorkspaceResultSchema, parseNativeWorkspaceInput } from "../../../../src/mastra/tools/native-workspace-tool-schema";
+import { NATIVE_WORKSPACE_MAX_CALLS, NATIVE_WORKSPACE_TOOL_NAMES, NativeWorkspaceResultBudget, nativeWorkspaceReadContextBytes, nativeWorkspaceSchema, nativeWorkspaceInputSchemas, nativeWorkspaceFullAccessInputSchemas, nativeWorkspaceResultSchema, parseNativeWorkspaceInput } from "../../../../src/mastra/tools/native-workspace-tool-schema";
 import { NATIVE_MEMORY_MAX_CALLS, NATIVE_MEMORY_TOOL_NAMES } from "../../../../src/mastra/tools/native-memory-tool-schema";
 import { NATIVE_FAILURE_MESSAGES } from "../diagnostics";
 import {
@@ -33,7 +33,7 @@ const fileContext = { version: 1 as const, contextId: "12345678-1234-1234-1234-1
 
 const browserCapabilities = { version: 1, toolNames: [...NATIVE_BROWSER_TOOL_NAMES], maximumResultUTF8Bytes: 65536, maximumResultUTF8BytesPerTurn: 524288, maximumCallsPerTurn: NATIVE_BROWSER_MAX_CALLS };
 const memoryCapabilities = { version: 1, toolNames: [...NATIVE_MEMORY_TOOL_NAMES], maximumCallsPerTurn: NATIVE_MEMORY_MAX_CALLS };
-const workspaceCapabilities = { version: 6, maximumFileUTF8Bytes: 262144, maximumFragmentUTF8Bytes: 16384, maximumReadContextUTF8BytesPerTurn: 1048576, maximumResultUTF8BytesPerTurn: 8388608, maximumFrameBytes: 4194304, approvalToolNames: ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "runCommand"], toolNames: [...NATIVE_WORKSPACE_TOOL_NAMES], maximumResultUTF8Bytes: 2097152, maximumCallsPerTurn: NATIVE_WORKSPACE_MAX_CALLS, maximumApprovalWaitMs: 600000, maximumExecutionWaitMs: 605000 };
+const workspaceCapabilities = { version: 6, maximumFileUTF8Bytes: 262144, maximumFragmentUTF8Bytes: 16384, maximumReadContextUTF8BytesPerTurn: 1048576, maximumResultUTF8BytesPerTurn: 8388608, maximumFrameBytes: 4194304, approvalToolNames: ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"], toolNames: [...NATIVE_WORKSPACE_TOOL_NAMES], maximumResultUTF8Bytes: 2097152, maximumCallsPerTurn: NATIVE_WORKSPACE_MAX_CALLS, maximumApprovalWaitMs: 600000, maximumExecutionWaitMs: 605000 };
 const workspace = { version: 1 as const, grantId: "12345678-1234-1234-1234-123456789abc", tools: ["listDirectory", "readFile", "searchFiles"] as ("listDirectory" | "readFile" | "searchFiles")[] };
 const localWorkerWorkspace = {
   version: 2 as const,
@@ -263,6 +263,32 @@ const mutationCall = { ...workspaceCall, toolName: "createFile" as const, argume
 const flushMicrotasks = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
 const approvalFrame = (call: Record<string, unknown>, state = "waiting") => ({
   type: "tool-approval", requestId: call.requestId, callId: call.callId, grantId: call.grantId, state,
+});
+
+test("delete keeps its project boundary and accepts a declined native review", async () => {
+  assert(!nativeWorkspaceFullAccessInputSchemas.trashPath.safeParse({ path: "/tmp/sample" }).success);
+  assert(!nativeWorkspaceInputSchemas.trashPath.safeParse({ path: "../sample" }).success);
+  const deletion = { ...workspaceCall, toolName: "trashPath" as const, arguments: { path: "folder/sample.txt" } };
+  const harness = createHarness(async (_request, _signal, delta, execute) => {
+    const result = await execute(deletion);
+    assert.deepEqual(result, { success: false, output: "The delete was declined." });
+    await delta("The file was kept.");
+    return { text: "The file was kept.", finishReason: "stop" };
+  });
+  try {
+    send(harness, request({ workspace: { ...workspace, tools: ["trashPath"] } }));
+    const call = await waitForPayload(harness, (payload) => payload.type === "tool-call");
+    assert.equal(call.toolName, "trashPath");
+    send(harness, approvalFrame(call));
+    send(harness, approvalFrame(call, "resumed"));
+    send(harness, { type: "tool-result", requestId: call.requestId, callId: call.callId,
+      grantId: call.grantId, success: false, output: "The delete was declined." });
+    const terminal = await waitForPayload(harness, (payload) => payload.type === "result" || payload.type === "failure");
+    assert.equal(terminal.type, "result", JSON.stringify(terminal));
+    assert.equal(terminal.text, "The file was kept.");
+  } finally {
+    harness.runtime.close();
+  }
 });
 
 test("native approval pauses a 120sec generation across 5min and resumes only its remaining budget", async (t) => {

@@ -38,6 +38,10 @@ struct NativeGitChangesView: View {
     let onSelectPreview: (NativeGitChangesPresentation.Row.ID) -> Void
     let onOpenCurrentFile: () -> Void
     let onMutate: (NativeGitSession.MutationSelection?) -> Void
+    var canStageAll: () -> Bool = { false }
+    var onStageAll: () -> Void = {}
+    var canCommitAll: (String) -> Bool = { _ in false }
+    var onCommitAll: (String) -> Void = { _ in }
     let onFocus: () -> Void
     let onCancel: () -> Void
     let onFinishCleanup: () -> Void
@@ -85,18 +89,6 @@ struct NativeGitChangesView: View {
                 .padding(10)
                 Divider()
             }
-            if let session,
-               let mutation = NativeGitMutationPresentation(isMutating: session.isMutating,
-                                                             outcome: session.mutationOutcome) {
-                if mutation.tone == .working {
-                    mutationBanner(mutation)
-                } else {
-                    NativeDismissibleNoticeStrip(identity: "gitMutation:\(mutation.title):\(mutation.detail)") {
-                        mutationBanner(mutation)
-                    }
-                }
-                Divider()
-            }
             if let session, session.isCurrent, session.receipt != nil, let repositoryContext {
                 Picker("Git view", selection: $section) {
                     ForEach(NativeGitRepositoryDetailsView.Section.allCases, id: \.self) {
@@ -114,8 +106,31 @@ struct NativeGitChangesView: View {
             } else {
                 content.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if let session,
+               let mutation = NativeGitMutationPresentation(isMutating: session.isMutating,
+                                                             outcome: session.mutationOutcome) {
+                Divider()
+                if mutation.tone == .working {
+                    mutationBanner(mutation)
+                } else {
+                    NativeDismissibleNoticeStrip(identity: "gitMutation:\(mutation.title):\(mutation.detail)") {
+                        mutationBanner(mutation)
+                    }
+                }
+            }
         }
         .accessibilityIdentifier("fusion.git.changes")
+        .onAppear {
+            if (session == nil || session?.phase == .stale) && canRead { onRead() }
+        }
+        .onChange(of: canRead) { _, authorized in
+            if authorized && (session == nil || session?.phase == .stale) { onRead() }
+        }
+        .onChange(of: session?.receipt?.operationID, initial: true) { _, _ in
+            guard let session, session.isCurrent, session.previewSelection == nil,
+                  canSelectPreview, let rowID = session.suggestedPreviewRowID else { return }
+            onSelectPreview(rowID)
+        }
         .onChange(of: session?.id) { _, id in
             recoveryExpansion.adopt(id)
             commitMessage = ""
@@ -151,8 +166,8 @@ struct NativeGitChangesView: View {
                         }
                     } else {
                         VSplitView {
-                            status(changes).frame(minHeight: 120, idealHeight: 220, maxHeight: 300)
-                            previewView(session).frame(minHeight: 140, maxHeight: .infinity)
+                            status(changes).frame(minHeight: 220, idealHeight: 360)
+                            previewView(session).frame(minHeight: 100, maxHeight: .infinity)
                         }
                     }
                 }
@@ -166,7 +181,7 @@ struct NativeGitChangesView: View {
             case .cancelling: notice("Cancelling…", "Waiting for the Git operation to finish closing.").padding(20)
             case .cleanupIncomplete:
                 VStack(alignment: .leading, spacing: 12) {
-                    notice("Git cleanup needs attention", session.isMutating ? "The Git operation has not finished closing. Its index outcome is shown above." : "The previous read has not finished closing. Its results have not been applied.")
+                    notice("Git cleanup needs attention", session.isMutating ? "The Git operation has not finished closing. Its index outcome is shown below." : "The previous read has not finished closing. Its results have not been applied.")
                     Button("Finish Cleanup") { onFocus(); onFinishCleanup() }
                 }.padding(20)
             case .stale: stale
@@ -198,7 +213,7 @@ struct NativeGitChangesView: View {
             Text("Source Control").font(.headline)
             Text("Read this project’s Git metadata and files locally to see what changed.")
                 .foregroundStyle(Spectrum.secondary)
-            Button("Read Git Changes") { onFocus(); onRead() }.disabled(!canRead)
+            if canRead { Button("Try Again", action: onRead).controlSize(.small) }
             if !canRead { Text("Choose a project, or wait for the current operation to finish.").font(.caption).foregroundStyle(Spectrum.secondary) }
             Spacer(minLength: 0)
         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -207,7 +222,7 @@ struct NativeGitChangesView: View {
     private var stale: some View {
         VStack(alignment: .leading, spacing: 12) {
             notice("Project access changed", "Read changes again for the current project.")
-            Button("Read Git Changes") { onFocus(); onRead() }.disabled(!canRead)
+            Button("Try Again") { onFocus(); onRead() }.disabled(!canRead)
         }.padding(20)
     }
 
@@ -225,8 +240,16 @@ struct NativeGitChangesView: View {
                 Text(verbatim: changes.branch).lineLimit(1).truncationMode(.middle)
                     .help(changes.branch)
                 Spacer(minLength: 0)
-                if let detail = changes.headDetail { Text(verbatim: detail).foregroundStyle(Spectrum.secondary).font(.caption) }
-            }.padding(12)
+                if let detail = changes.headDetail {
+                    Text(verbatim: detail).foregroundStyle(Spectrum.secondary).font(.caption).lineLimit(1)
+                }
+                if changes.sections.contains(where: { $0.id == .unstaged || $0.id == .untracked }) {
+                    Button("Stage all") { onFocus(); onStageAll() }
+                        .controlSize(.small).disabled(!canStageAll())
+                        .help("Stage the saved changes listed here")
+                        .accessibilityIdentifier("fusion.git.stageAll")
+                }
+            }.padding(.horizontal, 10).padding(.vertical, 6)
             Divider()
             commitArea(changes)
             Divider()
@@ -269,6 +292,21 @@ struct NativeGitChangesView: View {
                                             .help(row.originalPath.map { "\($0) → \(row.path)" } ?? row.path)
                                         Spacer(minLength: 4)
                                         Text(verbatim: row.status).font(.caption).foregroundStyle(Spectrum.secondary)
+                                        if (row.id.group == .unstaged || row.id.group == .untracked),
+                                           mutationSelection != nil {
+                                            Button {
+                                                onFocus()
+                                                onMutate(mutationSelection)
+                                            } label: {
+                                                Image(systemName: "plus")
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .controlSize(.small)
+                                            .disabled(!rowCanMutate)
+                                            .help("Stage \(row.path)")
+                                            .accessibilityLabel("Stage \(row.path)")
+                                            .accessibilityIdentifier("fusion.git.stage.\(row.id.path.base64EncodedString())")
+                                        }
                                     }
                                     .tag(row.id)
                                     .contextMenu {
@@ -281,7 +319,7 @@ struct NativeGitChangesView: View {
                                         }
                                     }
                                     .disabled(!canSelectPreview && !rowCanMutate)
-                                    .accessibilityElement(children: .combine)
+                                    .accessibilityElement(children: .contain)
                                     .accessibilityHint(rowHint(row, canMutate: rowCanMutate))
                                 }
                             } header: {
@@ -300,34 +338,59 @@ struct NativeGitChangesView: View {
                 }
             }
             Divider()
-            Text("\(changes.statusSummary) · Last refresh")
-                .font(.caption).foregroundStyle(Spectrum.secondary).padding(10)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(changes.statusSummary)
+                    Spacer(minLength: 6)
+                    refreshTime
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(changes.statusSummary)
+                    refreshTime
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.caption).foregroundStyle(Spectrum.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+        }
+    }
+
+    @ViewBuilder private var refreshTime: some View {
+        if let refreshed = session?.lastStatusRefreshAt {
+            Text("Updated \(refreshed.formatted(.dateTime.hour().minute().second()))")
+                .accessibilityIdentifier("fusion.git.lastRefresh")
         }
     }
 
     private func commitArea(_ changes: NativeGitChangesPresentation) -> some View {
         let count = changes.sections.first { $0.id == .staged }?.rows.count ?? 0
         let request = session?.commitMutationSelection(message: commitMessage)
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(count == 0 ? "No staged files" : "\(count) staged \(count == 1 ? "file" : "files")")
-                .font(.caption.weight(.semibold))
-                .accessibilityIdentifier("fusion.git.commit.summary")
-            TextField("Commit message", text: $commitMessage, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(1...3)
-                .accessibilityIdentifier("fusion.git.commit.message")
-            HStack {
-                Text(count == 0 ? "Stage a file to commit."
-                     : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         ? "Enter a commit message." : "Repository hooks run on Commit.")
+        let allIsAvailable = count == 0 && session?.canCommitAll(message: commitMessage) == true
+        let hasConflicts = changes.sections.contains { $0.id == .conflicts }
+        let commitHelp = count == 0
+            ? "Stage the saved changes and commit them together. Repository hooks can run when you commit."
+            : "Commit the staged files. Repository hooks can run when you commit."
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                TextField("Commit message", text: $commitMessage, axis: .vertical)
+                    .textFieldStyle(.roundedBorder).lineLimit(1...2)
+                    .accessibilityIdentifier("fusion.git.commit.message")
+                Button(count == 0 ? "Commit all" : "Commit") {
+                    onFocus()
+                    if count == 0 { onCommitAll(commitMessage) }
+                    else { onMutate(request) }
+                }
+                .controlSize(.small)
+                .disabled(count == 0 ? !allIsAvailable || !canCommitAll(commitMessage) : !canMutate(request))
+                .help(commitHelp)
+                .accessibilityHint(commitHelp)
+                .accessibilityIdentifier("fusion.git.commit")
+            }
+            if hasConflicts {
+                Text("Resolve conflicts before committing.")
                     .font(.caption).foregroundStyle(Spectrum.secondary)
-                Spacer(minLength: 4)
-                Button("Commit") { onFocus(); onMutate(request) }
-                    .controlSize(.small)
-                    .disabled(!canMutate(request))
-                    .accessibilityIdentifier("fusion.git.commit")
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 
     private var previewRowSelection: Binding<NativeGitChangesPresentation.Row.ID?> {
@@ -422,13 +485,18 @@ struct NativeGitChangesView: View {
                 Text(verbatim: presentation.detail).font(.caption).foregroundStyle(Spectrum.body)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
+            if let retry = session?.retryStageSelection() {
+                Button("Try again") { onFocus(); onMutate(retry) }
+                    .controlSize(.small).disabled(!canMutate(retry))
+                    .accessibilityIdentifier("fusion.git.retryStage")
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Spectrum.raised)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: "\(presentation.title). \(presentation.detail)"))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fusion.git.mutation-status")
     }
 

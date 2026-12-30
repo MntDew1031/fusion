@@ -679,7 +679,7 @@ final class NativeChatWorkspaceIntegrationTests: XCTestCase {
         XCTAssertTrue(chat.send())
         let request = try await runtime.nextRequest()
         await runtime.emit(.delta("First "), requestID: request.requestID)
-        try await eventually { workspace.chatStore(for: paneID)?.streamingResponse == "First " }
+        try await eventually { workspace.chatStore(for: paneID)?.streamingResponse == "First" }
 
         workspace.selectChat(threadID: second.id)
         await runtime.emit(.delta("second"), requestID: request.requestID)
@@ -716,7 +716,7 @@ final class NativeChatWorkspaceIntegrationTests: XCTestCase {
             XCTAssertTrue(source.send())
             let request = try await runtime.nextRequest()
             await runtime.emit(.delta("Before "), requestID: request.requestID)
-            try await eventually { source.streamingResponse == "Before " }
+            try await eventually { source.streamingResponse == "Before" }
             let reopened: WorkspaceStore
             if closeWindow {
                 if let close = workspace.finishNativeClose() { await close.value }
@@ -854,7 +854,7 @@ final class NativeChatWorkspaceIntegrationTests: XCTestCase {
         XCTAssertTrue(source.send())
         let request = try await runtime.nextRequest()
         await runtime.emit(.delta("First "), requestID: request.requestID)
-        try await eventually { source.streamingResponse == "First " }
+        try await eventually { source.streamingResponse == "First" }
         workspace.add(.code)
         XCTAssertFalse(workspace.isPaneVisible(sourceID))
         XCTAssertTrue(workspace.chatStore(for: sourceID) === source)
@@ -862,13 +862,13 @@ final class NativeChatWorkspaceIntegrationTests: XCTestCase {
         workspace.selectChat(threadID: thread.id)
         let otherPane = try XCTUnwrap(workspace.chatStore(for: primaryID))
         XCTAssertFalse(otherPane === source)
-        XCTAssertEqual(otherPane.streamingResponse, "First ")
+        XCTAssertEqual(otherPane.streamingResponse, "First")
         XCTAssertTrue(otherPane.isRunning)
         let otherWindow = WorkspaceStore(makeChatRuntime: { WorkspaceRuntimeStub() })
         otherWindow.bindChatLibrary(library)
         otherWindow.selectChat(threadID: thread.id)
         let otherWindowPane = try XCTUnwrap(otherWindow.chatStore(for: otherWindow.layout.focusedPaneID))
-        XCTAssertEqual(otherWindowPane.streamingResponse, "First ")
+        XCTAssertEqual(otherWindowPane.streamingResponse, "First")
         await runtime.emit(.delta("last"), requestID: request.requestID)
         try await eventually { otherPane.streamingResponse == "First last" && otherWindowPane.streamingResponse == "First last" }
         otherWindow.stopFocusedChat()
@@ -941,12 +941,12 @@ final class NativeChatWorkspaceIntegrationTests: XCTestCase {
             let request = try await engine.nextRequest()
             XCTAssertEqual(request.provider.kind, kind)
             await engine.emit(.delta("One "), requestID: request.requestID)
-            try await eventually { source.streamingResponse == "One " }
+            try await eventually { source.streamingResponse == "One" }
             await source.closePresentation().value
             let rejoined = NativeChatPaneStore(paneID: UUID(), runtime: WorkspaceRuntimeStub(),
                 provider: provider, library: library, requiresDurableLibrary: true)
             rejoined.select(threadID: thread.id)
-            XCTAssertEqual(rejoined.streamingResponse, "One ")
+            XCTAssertEqual(rejoined.streamingResponse, "One")
             await engine.emit(.delta("two"), requestID: request.requestID)
             try await eventually { rejoined.streamingResponse == "One two" }
             await engine.emit(.completed(text: "One two", finishReason: "stop", usage: nil), requestID: request.requestID)

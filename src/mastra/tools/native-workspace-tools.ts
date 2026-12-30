@@ -13,7 +13,7 @@ const descriptions: Record<NativeWorkspaceToolName, string> = {
   createDirectory: "Create one empty directory within the selected project. Its parent must already exist; any destination collision fails. Fusion applies the user-selected review or Full Access mode.",
   movePath: "Move or rename one regular UTF-8 project file, at most 262144 bytes, to an unused project-relative destination with an existing parent. Directory moves, binary files, links, overwrites and case-only renames are unavailable. Fusion applies the user-selected review or Full Access mode.",
   runCommand: "Run one native command in the selected project directory (path may be dot). command is at most 8192 UTF-8 bytes; timeoutSeconds is 1–120, default 30. Ordinary commands run offline with a fixed PATH. Set requestsNetwork to true when this exact shell command needs outbound network access. Fusion applies the chat's approval policy and retains the workspace, scratch and credential protections for the run. Direct Node scripts use `node relative.cjs` with a project-relative entry path and the signed bundled Node runtime. That offline form is limited to 115 seconds and supports no extra flags, shell syntax, npm/npx, addons, FFI or child commands. Local Worker declared commands stay offline. Check the receipt before retrying a command or Docker action.",
-  trashPath: "Move a project item to Trash after native approval. Never use this to permanently delete data.",
+  trashPath: "Propose moving one project file or folder to Trash. Fusion reviews every file name and complete content before Apply or Decline; a changed item needs a new review. Nothing moves before Apply. Never use this to permanently delete data.",
 };
 
 const fullAccessDescriptions: Partial<Record<NativeWorkspaceToolName, string>> = {
@@ -27,7 +27,7 @@ const fullAccessDescriptions: Partial<Record<NativeWorkspaceToolName, string>> =
   createDirectory: "Create one empty directory at a project-relative or accessible absolute path. Its parent must already exist; any destination collision fails.",
   movePath: "Move or rename one regular UTF-8 file, at most 262144 bytes, using project-relative or accessible absolute paths with an existing parent. Directory moves, binary files, links, overwrites and case-only renames are unavailable.",
   runCommand: "Run one native command directly under Full Access from a working directory inside the selected project. command is at most 8192 UTF-8 bytes; timeoutSeconds is 1–120, default 30. Commands run without review with network access and full user-account reach including Fusion's own data. Check every exit receipt; a failed command may still change files.",
-  trashPath: "Move an item (project-relative or accessible absolute path) to Trash. Never use this to permanently delete data.",
+  trashPath: "Propose moving one project-relative file or folder to Trash for native review. Never use this to permanently delete data.",
 };
 
 type DockerApprovalMode = NonNullable<Extract<NativeWorkspace, { version: 1 }>["dockerApprovalMode"]>;

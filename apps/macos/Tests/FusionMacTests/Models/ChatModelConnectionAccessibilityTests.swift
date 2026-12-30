@@ -26,7 +26,7 @@ import XCTest
             while ContinuousClock.now < deadline {
                 host.layoutSubtreeIfNeeded()
                 _ = window.accessibilityChildren()
-                if let found = try sidebarCleanupFindAX(windowTitle: window.title,
+                if let found = try sidebarCleanupFindAX(window: window,
                     label: label, role: kAXButtonRole) { return found }
                 try await Task.sleep(for: .milliseconds(25))
             }
@@ -46,7 +46,7 @@ import XCTest
         XCTAssertEqual(route.provider, .codex)
         XCTAssertEqual(route.selected, .chatGPTRegistration(route.registration))
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title,
+        XCTAssertNil(try sidebarCleanupFindAX(window: window,
             label: "chat.connection.chatGPT", role: kAXButtonRole),
             "Choosing the connection should collapse the in-sheet list")
     }

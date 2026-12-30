@@ -9,6 +9,7 @@ import XCTest
 @MainActor final class NativeMemoryGalaxyControlsLayoutTests: XCTestCase {
     private static var didFinishLaunching = false
     private let fixtureWindowTitle = "Galaxy 264 controls — synthetic fixture"
+    private weak var axFixtureWindow: NSWindow?
     private var previousActivationPolicy: NSApplication.ActivationPolicy?
 
     override func setUp() {
@@ -272,6 +273,7 @@ import XCTest
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.title = fixtureWindowTitle
+        axFixtureWindow = window
         window.makeKeyAndOrderFront(nil)
         print("GALAXY264-STAGE hosted-window-created visible=\(window.isVisible)")
         return window
@@ -289,7 +291,8 @@ import XCTest
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while (!NSApp.isActive || !window.isKeyWindow), ContinuousClock.now < deadline {
             for _ in 0..<64 {
-                guard let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default,
+                guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined],
+                    until: Date(), inMode: .default,
                     dequeue: true) else { break }
                 NSApp.sendEvent(event)
             }
@@ -315,15 +318,7 @@ import XCTest
                 throw Galaxy264ControlsFixtureError.ax("Initial own AXWindows status \(status.rawValue)")
             }
             count = windows.count
-            for candidate in windows {
-                var title: CFTypeRef?
-                let titleStatus = AXUIElementCopyAttributeValue(candidate, kAXTitleAttribute as CFString, &title)
-                try hostedAppKitSkipIfAXUnavailable(titleStatus, test: self, operation: "initial own AXTitle")
-                guard titleStatus == .success else {
-                    throw Galaxy264ControlsFixtureError.ax("Initial own AXTitle status \(titleStatus.rawValue)")
-                }
-                if title as? String == fixtureWindowTitle { return }
-            }
+            if fixtureAXWindow(window) != nil { return }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < axDeadline
         let diagnostic = "Synthetic window absent from own PID AXWindows after readiness deadline (count \(count)); visible=\(window.isVisible) key=\(window.isKeyWindow) active=\(NSApp.isActive) trusted=\(AXIsProcessTrusted())"
@@ -346,7 +341,10 @@ import XCTest
     }
 
     private func queryAX(_ name: String, press: Bool) throws -> Galaxy264AXResult {
-        let result = galaxy264QueryOwnAX(pid: getpid(), windowTitle: fixtureWindowTitle, name: name, press: press)
+        guard let window = axFixtureWindow else {
+            throw Galaxy264ControlsFixtureError.ax("Synthetic fixture window was released")
+        }
+        let result = galaxy264QueryOwnAX(window: window, name: name, press: press)
         print("GALAXY264-AX \(press ? "press" : "query") \(name): \(result.diagnostic)")
         if let status = result.unavailableStatus {
             try hostedAppKitSkipIfAXUnavailable(status, test: self, operation: result.diagnostic)
@@ -433,9 +431,9 @@ private struct Galaxy264AXResult: Sendable {
 }
 
 // Query only this XCTest process on the main actor; AppKit may lay out views while answering AX.
-@MainActor private func galaxy264QueryOwnAX(pid: pid_t, windowTitle: String, name: String, press: Bool) -> Galaxy264AXResult {
+@MainActor private func galaxy264QueryOwnAX(window: NSWindow, name: String, press: Bool) -> Galaxy264AXResult {
     let deadline = ProcessInfo.processInfo.systemUptime + 10
-    let application = AXUIElementCreateApplication(pid)
+    let application = AXUIElementCreateApplication(getpid())
     let timeout = AXUIElementSetMessagingTimeout(application, 0.25)
     guard timeout == .success else {
         return .init(complete: false, node: nil, pressed: false, diagnostic: "AX timeout setup \(timeout.rawValue)",
@@ -456,16 +454,7 @@ private struct Galaxy264AXResult: Sendable {
         return .init(complete: false, node: nil, pressed: false, diagnostic: "Own PID AXWindows \(windowsStatus.rawValue)",
                      unavailableStatus: windowsStatus)
     }
-    var targetWindow: AXUIElement?
-    for window in windows {
-        let (status, value) = read(window, kAXTitleAttribute as CFString)
-        if failure(status) {
-            return .init(complete: false, node: nil, pressed: false, diagnostic: "Own window AXTitle \(status.rawValue)",
-                         unavailableStatus: status)
-        }
-        if value as? String == windowTitle { targetWindow = window; break }
-    }
-    guard let targetWindow else {
+    guard let targetWindow = fixtureAXWindow(window) else {
         return .init(complete: false, node: nil, pressed: false,
             diagnostic: "Synthetic window absent from own PID AXWindows (count \(windows.count))")
     }
@@ -479,7 +468,13 @@ private struct Galaxy264AXResult: Sendable {
         guard depth <= 20 else { truncated = true; continue }
         _ = AXUIElementSetMessagingTimeout(element, 0.25)
         var fields: [String] = []
+        let (roleStatus, roleValue) = read(element, kAXRoleAttribute as CFString)
+        if failure(roleStatus) {
+            return .init(complete: false, node: nil, pressed: false,
+                diagnostic: "AX role \(roleStatus.rawValue) after \(cursor) nodes", unavailableStatus: roleStatus)
+        }
         for attribute in [kAXDescriptionAttribute, kAXTitleAttribute, kAXIdentifierAttribute, kAXValueAttribute] {
+            if roleValue as? String == kAXWindowRole && attribute == kAXTitleAttribute { continue }
             let (status, value) = read(element, attribute as CFString)
             if failure(status) {
                 return .init(complete: false, node: nil, pressed: false,

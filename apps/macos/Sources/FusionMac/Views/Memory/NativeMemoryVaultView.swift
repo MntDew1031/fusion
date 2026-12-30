@@ -422,13 +422,14 @@ struct NativeMemoryVaultView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12).padding(.vertical, 8)
-            } else if isActive {
+                Divider()
+            } else if isActive, let vault {
                 NativeVaultSyncPanel(profile: profileID, vault: vault, bookmarks: bookmarks,
                                      canChangeVault: { !hasDraft && !isFrozen && !isWorking }) {
-                    if let vault { try? await refresh(vault) }
+                    try? await refresh(vault)
                 }
+                Divider()
             }
-            Divider()
             if let errorMessage {
                 NativeDismissibleNoticeStrip(identity: "memoryVaultError:\(errorMessage)") {
                 Label(errorMessage, systemImage: "exclamationmark.triangle")
@@ -488,9 +489,9 @@ struct NativeMemoryVaultView: View {
                     .buttonStyle(.fusionProminent)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if vault == nil {
-                ContentUnavailableView("No writable vault chosen",
+                ContentUnavailableView("No vault chosen",
                     systemImage: "folder.badge.questionmark",
-                    description: Text("Choose a local folder for Shared, Workspaces, Handoffs and Galaxy."))
+                    description: Text("Notes Fusion and your models can read, kept in a folder you choose."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Button("Choose vault…", action: chooseVault)
                     .help("Choose a Memory vault folder")
@@ -627,7 +628,7 @@ struct NativeMemoryVaultView: View {
     }
 
     @ViewBuilder private var headerActions: some View {
-        if !hasLegacySelection {
+        if vault != nil && !hasLegacySelection {
             NativeMemoryHeaderActionsLayout {
                 Button("Choose vault…", action: chooseVault).disabled(isDirty || !editorState.canLeaveVault)
                     .help("Choose a Memory vault folder").accessibilityLabel("Choose vault")

@@ -82,6 +82,7 @@ extension NativeChatPaneStore {
                             charges = settlement.charges
                         case .completed(_, _, let usage), .fileProposal(_, _, let usage, _):
                             if !settled {
+                                modelUsage.noteSuccessfulReply(provider: request.provider)
                                 await Self.settleUsage(modelUsage, reservation, with: usage, charges: charges)
                                 settled = true
                             }

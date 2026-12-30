@@ -21,6 +21,38 @@ enum FusionMacEntry {
         guard CommandLine.arguments.dropFirst().isEmpty else { Darwin.exit(EX_USAGE) }
 #endif
         let arguments = Array(CommandLine.arguments.dropFirst())
+#if DEBUG && !FUSION_RELEASE_BUILD
+#if FUSION_QA_PROFILE
+        // An absolute argument interferes with SwiftUI's normal workspace launch.
+        let fixtureRole = ProcessInfo.processInfo.environment["FUSION_MAC_LINK_WORKSPACE_ROLE"]
+        let fixtureRoot = ProcessInfo.processInfo.environment["FUSION_MAC_LINK_WORKSPACE_ROOT"]
+        if fixtureRole != nil || fixtureRoot != nil {
+            guard arguments.isEmpty, let fixtureRole, let fixtureRoot,
+                  let fixture = NativeMacPeerTwoAppProofApp.Configuration(
+                    arguments: [fixtureRole, fixtureRoot]) else { Darwin.exit(EX_USAGE) }
+            let home = fixture.root.appendingPathComponent("\(fixture.role.rawValue)-home").path
+            let profile = NativeQAProfile.configuration.root.path
+            guard profile.hasPrefix(home + "/"),
+                  ProcessInfo.processInfo.environment["HOME"] == home,
+                  ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] == home else { Darwin.exit(EX_USAGE) }
+            NativeMacLinkedDevices.workspaceFixture = fixture
+        }
+#endif
+        if arguments.first == "--mac-peer-loopback-proof-headless" ||
+            arguments.first == "--mac-peer-loopback-proof-capture" {
+            guard let configuration = NativeMacPeerTwoAppProofApp.Configuration(
+                arguments: Array(arguments.dropFirst())) else { Darwin.exit(EX_USAGE) }
+            NativeMacPeerTwoAppHeadless.run(configuration: configuration,
+                capture: arguments.first == "--mac-peer-loopback-proof-capture")
+        }
+        if arguments.first == "--mac-peer-loopback-proof" {
+            guard let configuration = NativeMacPeerTwoAppProofApp.Configuration(
+                arguments: Array(arguments.dropFirst())) else { Darwin.exit(EX_USAGE) }
+            NativeMacPeerTwoAppProofApp.configuration = configuration
+            NativeMacPeerTwoAppProofApp.main()
+            return
+        }
+#endif
         if arguments.first == NativeVendorExec.switchName {
             Darwin.exit(NativeVendorExec.run(Array(arguments.dropFirst())))
         }

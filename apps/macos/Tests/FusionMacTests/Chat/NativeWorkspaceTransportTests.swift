@@ -1152,7 +1152,7 @@ ready = {"type": "ready", "requestId": auth["requestId"], "sessionId": session_i
          "capabilities": {"generate": True, "cancel": True, "tools": True, "filesystem": False,
              "toolNames": ["proposeNativeFile"],
              "fileProposals": {"version": 1, "modes": ["create", "replace"], "maximumTextUTF8Bytes": 16384, "maximumProposalsPerTurn": 1},
-             "workspaceTools": {"version": 6,"maximumFileUTF8Bytes":262144,"maximumFragmentUTF8Bytes":16384,"maximumReadContextUTF8BytesPerTurn":1048576,"maximumResultUTF8BytesPerTurn":8388608,"maximumFrameBytes":4194304, "approvalToolNames": ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "runCommand"], "toolNames": tools, "maximumResultUTF8Bytes": 2097152, "maximumCallsPerTurn": 96, "maximumApprovalWaitMs": 600000, "maximumExecutionWaitMs": 605000}},
+             "workspaceTools": {"version": 6,"maximumFileUTF8Bytes":262144,"maximumFragmentUTF8Bytes":16384,"maximumReadContextUTF8BytesPerTurn":1048576,"maximumResultUTF8BytesPerTurn":8388608,"maximumFrameBytes":4194304, "approvalToolNames": ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"], "toolNames": tools, "maximumResultUTF8Bytes": 2097152, "maximumCallsPerTurn": 96, "maximumApprovalWaitMs": 600000, "maximumExecutionWaitMs": 605000}},
          "limits": {"maxFrameBytes": 65536}}
 if mode == "bad-capabilities":
     ready["capabilities"]["workspaceTools"]["maximumCallsPerTurn"] = 25

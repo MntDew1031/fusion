@@ -7,25 +7,23 @@ struct NativeAgentMutationReviewView: View {
     let stop: () -> Void
     var isSavingDecision = false
     var hunkPlan: NativeAgentMutationHunkPlan? = nil
-    var onChooseHunks: (Set<Int>) -> Void = { _ in }
+    var onApplyHunks: (Set<Int>) -> Void = { _ in }
     var onRejectHunks: () -> Void = {}
+    var isInline = false
     @State private var showCompleteFiles = false
+    @State private var choosingParts = false
+    @State private var selectedHunks: Set<Int> = []
 
     var body: some View {
-        if let hunkPlan, hunkPlan.hunks.count > 1 {
-            NativeAgentMutationHunkChooser(path: review.path, plan: hunkPlan,
-                isSavingDecision: isSavingDecision, choose: onChooseHunks,
-                reject: onRejectHunks, stop: stop)
-                .id(review.id)
-        } else {
-            completeReview
-        }
+        completeReview
     }
 
     private var completeReview: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(title).font(.title2.weight(.semibold))
-            if review.operation == .moveFile {
+            if review.operation == .trashPath {
+                deleteContents
+            } else if review.operation == .moveFile {
                 pathRow("From", path: review.path)
                 pathRow("To", path: review.destination ?? "")
                 Text("Move this file to the new path. Its contents stay the same; an existing destination will not be replaced.")
@@ -59,7 +57,7 @@ struct NativeAgentMutationReviewView: View {
                         NativeAgentReviewText(text: diff.text, accessibilityTitle: "Changes to \(review.path)",
                             wrapsLines: true, initialScrollLocation: diff.firstChangeUTF16,
                             highlights: diff.highlights)
-                            .frame(maxWidth: 620, maxHeight: .infinity)
+                            .frame(maxWidth: 620, maxHeight: isInline ? 210 : .infinity)
                             .background(.background)
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
                             .accessibilityIdentifier("agentReview.unifiedDiff")
@@ -70,12 +68,33 @@ struct NativeAgentMutationReviewView: View {
                         contents("Proposed", text: review.newText)
                     }
                 }
+                if let hunkPlan, hunkPlan.hunks.count > 1 {
+                    Button("Choose parts") {
+                        choosingParts.toggle()
+                        if choosingParts { selectedHunks = Set(hunkPlan.hunks.map(\.id)) }
+                    }
+                    .disabled(isSavingDecision)
+                    .accessibilityIdentifier("agentReview.chooseParts")
+                    if choosingParts {
+                        Text("Choose the changes to apply. The exact selected bytes are checked before anything is written.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        ScrollView {
+                            NativeReviewedHunkChoices(plan: hunkPlan, selected: $selectedHunks,
+                                disabled: isSavingDecision)
+                        }
+                        .frame(maxHeight: 220)
+                    }
+                }
             }
             Text("Stopping ends the turn.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if isInline, review.operation != .createDirectory, review.operation != .trashPath {
+                Text("\(displayedByteCount.formatted()) bytes")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             HStack {
-                if review.operation != .createDirectory {
+                if !isInline, review.operation != .createDirectory, review.operation != .trashPath {
                     Text("\(displayedByteCount.formatted()) bytes").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -86,20 +105,33 @@ struct NativeAgentMutationReviewView: View {
                 Button("Stop response", systemImage: "stop.fill", action: stop)
                     .help("Stop this response; the proposed change is not applied and the agent turn ends")
                     .accessibilityIdentifier("agentReview.stopResponse")
-                Button("Decline change") { decide(false) }.keyboardShortcut(.cancelAction)
+                Button(review.operation == .trashPath ? "Decline deletion" : "Decline change") {
+                    if review.operation != .trashPath, hunkPlan?.hunks.count ?? 0 > 1 { onRejectHunks() }
+                    else { decide(false) }
+                }.keyboardShortcut(.cancelAction)
                     .disabled(isSavingDecision)
-                    .help("Decline this change and let the agent respond")
-                Button("Apply change") { decide(true) }
+                    .help(review.operation == .trashPath
+                        ? "Leave every reviewed file and folder in place and let the agent respond"
+                        : "Decline this change and let the agent respond")
+                    .accessibilityIdentifier(review.operation == .trashPath ? "agentReview.declineDeletion" : "agentReview.declineChange")
+                Button(review.operation == .trashPath ? "Apply deletion" : "Apply change") {
+                    if review.operation != .trashPath, let hunkPlan, hunkPlan.hunks.count > 1 {
+                        onApplyHunks(choosingParts ? selectedHunks : Set(hunkPlan.hunks.map(\.id)))
+                    } else { decide(true) }
+                }
                     .buttonStyle(.fusionProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
-                    .disabled(isSavingDecision)
-                    .accessibilityIdentifier("agentReview.applyChange")
+                    .disabled(isSavingDecision || (review.operation == .trashPath && !deleteReviewIsComplete) ||
+                        (choosingParts && selectedHunks.isEmpty))
+                    .accessibilityIdentifier(review.operation == .trashPath ? "agentReview.applyDeletion" : "agentReview.applyChange")
             }
+            .controlSize(isInline ? .small : .regular)
         }
         .padding(24)
-        .frame(minWidth: 620, idealWidth: review.operation == .createDirectory ? 680 : 900,
-               minHeight: review.operation == .createDirectory ? 250 : 420,
-               idealHeight: review.operation == .createDirectory ? 300 : 620)
+        .frame(minWidth: isInline ? 0 : 620,
+               idealWidth: isInline ? 620 : (review.operation == .createDirectory ? 680 : 900),
+               minHeight: isInline ? 260 : (review.operation == .createDirectory ? 250 : 420),
+               idealHeight: isInline ? 420 : (review.operation == .createDirectory ? 300 : 620))
         .interactiveDismissDisabled()
     }
 
@@ -109,7 +141,69 @@ struct NativeAgentMutationReviewView: View {
         case .replaceFile: "Review file changes"
         case .createDirectory: "Create folder"
         case .moveFile: "Move or rename file"
+        case .trashPath: "Move to Trash"
         }
+    }
+
+    private var deleteReviewIsComplete: Bool {
+        guard let deletion = review.deleteReview,
+              (1...128).contains(deletion.entries.count),
+              deletion.entries.count == deletion.fileCount + deletion.directoryCount,
+              deletion.entries.contains(where: { Data($0.path.utf8) == Data(review.path.utf8) }),
+              Set(deletion.entries.map { Data($0.path.utf8) }).count == deletion.entries.count else { return false }
+        return deletion.entries.allSatisfy { entry in
+            if entry.isDirectory { return entry.content == nil && entry.contentEncoding == nil }
+            guard let content = entry.content, let encoding = entry.contentEncoding else { return false }
+            switch encoding {
+            case .utf8: return content.utf8.count == entry.byteCount
+            case .base64: return Data(base64Encoded: content)?.count == entry.byteCount
+            }
+        }
+    }
+
+    private var deleteContents: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            pathRow("Item", path: review.path)
+            if let deletion = review.deleteReview, deleteReviewIsComplete {
+                Text("\(deletion.fileCount) \(deletion.fileCount == 1 ? "file" : "files") and \(deletion.directoryCount) \(deletion.directoryCount == 1 ? "folder" : "folders") will move to Trash.")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("agentReview.deleteCounts")
+                Text("Review every name and the complete contents below. Nothing moves until you apply. Fusion checks the same files again before moving them; a changed item needs a new review.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        ForEach(deletion.entries.indices, id: \.self) { index in
+                            deleteEntry(deletion.entries[index])
+                        }
+                    }
+                }
+                .frame(maxHeight: isInline ? 260 : 480)
+            } else {
+                Text("The complete file list is unavailable. Decline this deletion.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func deleteEntry(_ entry: NativeAgentDeleteReview.Entry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(entry.path).font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+            if entry.isDirectory {
+                Text("Folder").foregroundStyle(.secondary)
+            } else if let content = entry.content, let encoding = entry.contentEncoding {
+                Text("\(entry.byteCount.formatted()) bytes · \(encoding == .base64 ? "complete Base64 bytes" : "complete UTF-8 contents")")
+                    .font(.caption).foregroundStyle(.secondary)
+                NativeAgentReviewText(text: content,
+                    accessibilityTitle: "Complete \(encoding == .base64 ? "Base64 bytes" : "contents") of \(entry.path)")
+                    .frame(height: isInline ? 150 : 220)
+                    .background(.background)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("agentReview.deleteEntry.\(entry.path)")
     }
 
     private var displayedByteCount: Int {
@@ -129,61 +223,12 @@ struct NativeAgentMutationReviewView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.subheadline.weight(.semibold))
             NativeAgentReviewText(text: text, accessibilityTitle: "\(title) file contents")
+            .frame(maxHeight: isInline ? 210 : .infinity)
             .background(.background)
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-}
-
-private struct NativeAgentMutationHunkChooser: View {
-    let path: String
-    let plan: NativeAgentMutationHunkPlan
-    let isSavingDecision: Bool
-    let choose: (Set<Int>) -> Void
-    let reject: () -> Void
-    let stop: () -> Void
-    @State private var selected: Set<Int>
-
-    init(path: String, plan: NativeAgentMutationHunkPlan, isSavingDecision: Bool,
-         choose: @escaping (Set<Int>) -> Void, reject: @escaping () -> Void, stop: @escaping () -> Void) {
-        self.path = path; self.plan = plan; self.isSavingDecision = isSavingDecision
-        self.choose = choose; self.reject = reject; self.stop = stop
-        _selected = State(initialValue: Set(plan.hunks.map(\.id)))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Choose file changes").font(.title2.weight(.semibold))
-            Text(path).font(.headline).textSelection(.enabled)
-            Text("Choose changes to include. The next review shows the complete file for approval before anything is written.")
-                .foregroundStyle(.secondary)
-            ScrollView {
-                NativeReviewedHunkChoices(plan: plan, selected: $selected, disabled: isSavingDecision)
-            }
-            HStack {
-                Text("\(selected.count) of \(plan.hunks.count) changes selected")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Stop response", systemImage: "stop.fill", action: stop)
-                    .help("Stop this response; no change is applied and the agent turn ends")
-                    .accessibilityIdentifier("agentReview.stopResponse")
-                Button("Decline change", action: reject)
-                    .keyboardShortcut(.cancelAction).disabled(isSavingDecision)
-                    .help("Decline all changes in this file and let the agent respond")
-                Button("Review All") { choose(Set(plan.hunks.map(\.id))) }
-                    .disabled(isSavingDecision)
-                    .accessibilityIdentifier("agentReview.reviewAll")
-                Button("Review Selected Hunks") { choose(selected) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selected.isEmpty || isSavingDecision)
-                    .accessibilityIdentifier("agentReview.reviewSelectedHunks")
-            }
-        }
-        .padding(24)
-        .frame(minWidth: 900, idealWidth: 1_040, minHeight: 420, idealHeight: 620)
-    }
-
 }
 
 struct NativeReviewedHunkChoices: View {

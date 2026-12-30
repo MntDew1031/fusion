@@ -10,8 +10,12 @@ struct NativeGitRecoveryView: View {
     let canRunActions: Bool
     let unavailableMessage: String?
     let errorMessage: String?
+    let refusedActionMessage: String?
+    let canRetryRefusedAction: Bool
     let canClose: Bool
     let onRefresh: () -> Void
+    let onReadChanges: () -> Void
+    let onRetryRefusedAction: () -> Void
     let onCancel: () -> Void
     let onInspectFolder: () -> Void
     let onReviewRemoval: (NativeGitIndexRecoverySnapshot, NativeGitIndexRecoverySnapshot.Entry) -> Void
@@ -48,6 +52,7 @@ struct NativeGitRecoveryView: View {
             Divider()
             HStack(spacing: 12) {
                 Button("Show Recovery Folder", systemImage: "folder", action: onInspectFolder)
+                    .disabled(snapshot == nil || !canRunActions)
                 Spacer()
                 Button("Done", action: onClose).keyboardShortcut(.cancelAction).disabled(!canClose)
             }.padding(16)
@@ -114,9 +119,23 @@ struct NativeGitRecoveryView: View {
             }.listStyle(.inset)
         } else if snapshot != nil {
             VStack(spacing: 10) {
-                Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: refusedActionMessage == nil ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.largeTitle).foregroundStyle(.secondary).accessibilityHidden(true)
                 Text("No recovery backups").font(.headline)
-                Text("Backups will appear here after Git operations.").foregroundStyle(.secondary)
+                if let refusedActionMessage {
+                    Text("No recovery backup is available here for the last refused Git action.")
+                        .multilineTextAlignment(.center)
+                    Text(verbatim: refusedActionMessage).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).textSelection(.enabled)
+                    HStack(spacing: 12) {
+                        Button("Read Git Changes Again", action: onReadChanges)
+                        if canRetryRefusedAction {
+                            Button("Try Stage Again", action: onRetryRefusedAction)
+                        }
+                    }.padding(.top, 6)
+                } else {
+                    Text("Backups will appear here after Git operations.").foregroundStyle(.secondary)
+                }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(24)
         } else {
             VStack(spacing: 10) {

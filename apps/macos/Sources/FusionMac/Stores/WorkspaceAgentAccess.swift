@@ -287,9 +287,13 @@ final class NativeAgentWorkspaceAccessStore {
         }
     }
     private(set) var lastCommandOutput: String?
+    private(set) var lastCommand: String?
+    private(set) var lastVerifiedChangeSummary: String?
     private(set) var lastCommandStatus: NativeAgentCommandOutputStatus?
     private(set) var lastCommandOutputID: UUID?
+    private(set) var commandOutputOwner: NativeChatCommandOutputOwner?
     private var commandOutputSelection: ProjectSelectionContext?
+    @ObservationIgnored private weak var commandOutputPublication: NativeWorkspacePublicationFence?
     @ObservationIgnored var acquireCommandLease: (@MainActor (ProjectSelectionContext) throws -> NativeAgentEditorMutationLease)?
     @ObservationIgnored var commandEditorControls: NativeAgentCommandEditorControls?
     @ObservationIgnored var openGitCommitReview: (@MainActor (UUID, ProjectSelectionContext, String) -> Bool)?
@@ -311,7 +315,7 @@ final class NativeAgentWorkspaceAccessStore {
         }
     }
     private(set) var pendingHunkPlan: NativeAgentMutationHunkPlan?
-    private enum HunkChoice { case selected(Set<Int>), rejected }
+    private enum HunkChoice { case selected(Set<Int>), approved(Set<Int>), rejected }
     @ObservationIgnored private var hunkChoice: CheckedContinuation<HunkChoice?, Never>?
     @ObservationIgnored private var hunkTimeout: Task<Void, Never>?
     private(set) var isApplying = false {
@@ -544,6 +548,11 @@ final class NativeAgentWorkspaceAccessStore {
     /// Presentation provenance survives disconnect; this does not grant tools.
     func hasCommandOutput(for current: ProjectSelectionContext?) -> Bool {
         current != nil && commandOutputSelection == current && lastCommandOutput != nil
+    }
+
+    func hasCommandOutput(for current: ProjectSelectionContext?, publication: NativeWorkspacePublicationFence?) -> Bool {
+        guard let publication else { return false }
+        return commandOutputPublication === publication && hasCommandOutput(for: current)
     }
 
     func isPreparingReadAccess(for current: ProjectSelectionContext?) -> Bool {
@@ -811,9 +820,13 @@ final class NativeAgentWorkspaceAccessStore {
         editingGranted = candidate.enabledToolNames.contains("createFile")
         commandHost = commands; dockerHost = docker; commandsGranted = commands != nil
         lastCommandOutput = nil
+        lastCommand = nil
+        lastVerifiedChangeSummary = nil
         lastCommandStatus = nil
         lastCommandOutputID = nil
         commandOutputSelection = nil
+        commandOutputPublication = nil
+        commandOutputOwner = nil
         await previous?.revoke(); await previousCommands?.revoke(); await previousDocker?.revoke()
     }
 
@@ -888,6 +901,10 @@ final class NativeAgentWorkspaceAccessStore {
                 }
                 return await owner.performCommand(host: commands, call: call, context: context, epoch: capturedEpoch, isCurrent: admissionIsCurrent)
             }
+            if call.toolName == "trashPath" {
+                return await owner.performDelete(host: host, call: call, context: context,
+                                                 epoch: capturedEpoch, isCurrent: admissionIsCurrent)
+            }
             if NativeAgentMutationOperation.toolNames.contains(call.toolName) {
                 return await owner.performMutation(host: host, call: call, context: context, epoch: capturedEpoch, isCurrent: admissionIsCurrent)
             }
@@ -918,7 +935,8 @@ final class NativeAgentWorkspaceAccessStore {
         let fullFileAccess = full && allowsEditing
         let allowsDocker = dockerHost != nil && commandHost != nil && (linkedPhoneReview == nil || full)
         return try NativeWorkspaceConfiguration(grantID: host.grantID,
-            tools: host.enabledToolNames + (commandHost == nil ? [] : ["runCommand"]),
+            tools: host.enabledToolNames.filter { $0 != "trashPath" || (approvalMode == .askForApproval && linkedPhoneReview == nil) }
+                + (commandHost == nil ? [] : ["runCommand"]),
             projectName: Self.projectLabel(selection?.displayName ?? host.displayName),
             allowsOutsidePaths: fullFileAccess ? true : nil,
             allowsOutsideEdits: allowsEditing && !fullFileAccess && linkedPhoneReview == nil ? true : nil,
@@ -990,6 +1008,14 @@ final class NativeAgentWorkspaceAccessStore {
         finishReview(approved: false, hunkResult: hunkIDs.map(HunkChoice.selected) ?? .rejected)
     }
 
+    /// One explicit Apply on the displayed selection. The durable exact-byte
+    /// receipt is still prepared and accepted before the writer is admitted.
+    func approveHunkReview(id: UUID, hunkIDs: Set<Int>) {
+        guard pendingReview?.id == id, let plan = pendingHunkPlan, hunkChoice != nil,
+              !hunkIDs.isEmpty, hunkIDs.isSubset(of: Set(plan.hunks.map(\.id))) else { return }
+        finishReview(approved: false, hunkResult: .approved(hunkIDs))
+    }
+
     private func finishReview(approved: Bool, durableResult: DurableReviewResult? = nil,
                               hunkResult: HunkChoice? = nil) {
         let continuation = approvalContinuation
@@ -1013,7 +1039,7 @@ final class NativeAgentWorkspaceAccessStore {
     private func awaitDurableReview(call: NativeWorkspaceToolCall, request: NativeChatToolReviewRequest,
                                     bridge: NativeChatToolReviewBridge, fence: NativeWorkspacePublicationFence,
                                     deadline: ContinuousClock.Instant, isCurrent: @escaping @MainActor () -> Bool,
-                                    declineOnPrepare: Bool = false,
+                                    declineOnPrepare: Bool = false, autoApprove: Bool = false,
                                     present: @MainActor () -> Void) async -> DurableReviewResult {
         do {
             let saved = try await bridge.prepare(call, request)
@@ -1034,6 +1060,12 @@ final class NativeAgentWorkspaceAccessStore {
             guard saved.expiresAtMilliseconds > wallNow else { return .expired }
             let effectiveDeadline = min(deadline, ContinuousClock.now.advanced(by:
                 .milliseconds(saved.expiresAtMilliseconds - max(wallNow, saved.preparedAtMilliseconds))))
+            if autoApprove {
+                guard isCurrent(), ContinuousClock.now < effectiveDeadline else { return .cancelled }
+                try await bridge.decide(saved, .acceptedForThisAttempt)
+                guard !Task.isCancelled, isCurrent() else { return .cancelled }
+                return ContinuousClock.now < effectiveDeadline ? .accepted : .expired
+            }
             if declineOnPrepare {
                 guard isCurrent(), ContinuousClock.now < effectiveDeadline else { return .cancelled }
                 try await bridge.decide(saved, .declined)
@@ -1168,8 +1200,11 @@ final class NativeAgentWorkspaceAccessStore {
             }
             executionStarted = true
             activeCommandID = prepared.id; lastCommandOutput = ""; lastCommandStatus = .running
+            lastCommand = prepared.command; lastVerifiedChangeSummary = nil
             lastCommandOutputID = prepared.id
             commandOutputSelection = selected
+            commandOutputPublication = fence
+            commandOutputOwner = fence.chatOutputOwner
             let progress = "Running Docker. Stop cancels the client. Containers keep running."
             mutationStatus = automaticReason.map { "Auto-approved. \($0) \(progress)" } ?? progress
             let outcome = await host.executeWithSettlement(reviewID: prepared.id, authorization: fence) { [weak self] output in
@@ -1190,6 +1225,16 @@ final class NativeAgentWorkspaceAccessStore {
             nativeResult = result
             activeCommandID = nil
             let receipt = try? JSONDecoder().decode(CommandPresentation.self, from: Data(result.output.utf8))
+            if receipt?.launched == true {
+                if settlement.state == .confirmed {
+                    mutationDidSettle(selected.rootIdentity)
+                } else if settlement.state == .pending {
+                    Task { @MainActor [weak self] in
+                        guard await settlement.waitForSettlement() else { return }
+                        self?.mutationDidSettle(selected.rootIdentity)
+                    }
+                }
+            }
             lastCommandOutput = receipt?.output ?? result.output
             lastCommandStatus = outcome.settlement.state == .confirmed
                 ? Self.commandOutputStatus(resultJSON: result.output, success: result.success) : .resultUnverified
@@ -1252,7 +1297,8 @@ final class NativeAgentWorkspaceAccessStore {
             review = prepared
             try Task.checkCancellation()
             guard epoch == captured, commandHost === host, isCurrent() else { throw NativeRuntimeError.cancelled }
-            let sandboxVerified = (!scopedPhoneRun && requiresApprovalForSession || useFullAccess)
+            let shouldProbe = mode == .askForApproval && !useFullAccess && prepared.isOfflineProjectCommand
+            let sandboxVerified = (!scopedPhoneRun && (requiresApprovalForSession || shouldProbe) || useFullAccess)
                 ? false
                 : await host.verifyAutomaticSandbox(reviewID: prepared.id)
             if scopedPhoneRun && (!sandboxVerified || prepared.networkRequest != nil || prepared.shellNetwork != nil ||
@@ -1263,6 +1309,49 @@ final class NativeAgentWorkspaceAccessStore {
             guard epoch == captured, commandHost === host, selection == selected,
                   chatApprovalRevision == policyRevision, approvalMode == mode, isCurrent(),
                   fence.authorize(grantID: host.grantID) else { throw NativeRuntimeError.cancelled }
+            let reviewDeadline = ContinuousClock.now.advanced(by: NativeRuntimeProtocolV3.maximumApprovalWait)
+            if shouldProbe {
+                try await context.beginApproval()
+                approvalOpen = true
+                let probeLease = try editorControls?.acquire(selected, .readOnly) ?? NativeAgentEditorMutationLease {}
+                isApplying = true
+                commandSettlementID = prepared.id
+                mutationStatus = "Checking the command with project writes blocked…"
+                let trial = await host.probeProjectWrites(reviewID: prepared.id, authorization: fence)
+                let probeSettlement = makeCommandSettlement(trial, call: call, selection: selected,
+                    publication: fence, commandID: prepared.id, lease: probeLease)
+                let stillCurrent = !Task.isCancelled && epoch == captured && chatApprovalRevision == policyRevision &&
+                    approvalMode == mode && selection == selected && commandHost === host && isCurrent() &&
+                    fence.authorize(grantID: host.grantID)
+                if trial.readOnlyWriteDenied && probeSettlement.state == .confirmed && stillCurrent {
+                    context.registerCommandProbeSettlement(probeSettlement)
+                    prepared.projectWriteDeniedBeforeApproval = true
+                    review = prepared
+                } else {
+                    // A completed read-only command is the only execution of
+                    // this call. Record its exact ownership through the normal
+                    // receipt path. If Stop prevents that transition, still
+                    // retain its process through the separate proof registry.
+                    var registered = false
+                    defer {
+                        if !registered && trial.launched { context.registerCommandProbeSettlement(probeSettlement) }
+                    }
+                    await host.cancelPending(reviewID: prepared.id)
+                    approvalOpen = false
+                    try await context.endApproval()
+                    guard stillCurrent else { throw NativeRuntimeError.cancelled }
+                    if trial.launched {
+                        try await context.beginExecution()
+                        context.registerCommandSettlement(probeSettlement)
+                        registered = true
+                    }
+                    nativeResult = trial.result
+                    beginCommandDisplay(prepared, selection: selected, publication: fence)
+                    finishCommandDisplay(trial, state: probeSettlement.state)
+                    if trial.launched { try await context.endExecution() }
+                    return trial.result
+                }
+            }
             // The native HTTP transport only reads the project. A sandboxed
             // shell can affect this project; actual Full access can affect any
             // source file opened in Fusion.
@@ -1271,7 +1360,7 @@ final class NativeAgentWorkspaceAccessStore {
                 ? .readOnly : useFullAccess ? .fullAccess : .project(rootPath: prepared.projectRootPath)
             prepared.tabBlockers = try editorControls?.blockers(selected, editorScope) ?? []
             review = prepared
-            let required = requiresApprovalForSession || prepared.requiresApproval(
+            let required = prepared.projectWriteDeniedBeforeApproval || requiresApprovalForSession || prepared.requiresApproval(
                 mode: mode,
                 sandboxVerified: sandboxVerified
             )
@@ -1294,9 +1383,10 @@ final class NativeAgentWorkspaceAccessStore {
                         nodeRuntime: prepared.nodeRuntime?.observation), approvalMode: reviewMode,
                     reason: prepared.nodeRuntime == nil ? .approvalMode : .directNodeRuntime)
             } else { durableRequest = nil }
-            let reviewDeadline = ContinuousClock.now.advanced(by: NativeRuntimeProtocolV3.maximumApprovalWait)
-            try await context.beginApproval()
-            approvalOpen = true
+            if !approvalOpen {
+                try await context.beginApproval()
+                approvalOpen = true
+            }
             var accepted: Bool
             var durableResult: DurableReviewResult?
             var lateLocalDeclined = false
@@ -1339,6 +1429,7 @@ final class NativeAgentWorkspaceAccessStore {
                       fence.authorize(grantID: host.grantID) else { throw NativeRuntimeError.cancelled }
                 let lateBlockers = try editorControls?.blockers(selected, editorScope) ?? []
                 if !lateBlockers.isEmpty {
+                    if prepared.projectWriteDeniedBeforeApproval { throw NativeAgentEditorMutationError.commandTabsChanged }
                     prepared.tabBlockers = lateBlockers
                     review = prepared
                     let lateOffer = prepared
@@ -1388,7 +1479,11 @@ final class NativeAgentWorkspaceAccessStore {
                 try await context.endApproval()
                 await host.cancelPending(reviewID: prepared.id)
                 if !lateLocalDeclined, let durableResult, durableResult != .declined {
-                    return NativeAgentCommandReceipt.notLaunched(durableResult.refusalReason).result
+                    return NativeAgentCommandReceipt.notLaunched(durableResult.refusalReason,
+                        afterReadOnlyCheck: prepared.projectWriteDeniedBeforeApproval).result
+                }
+                if prepared.projectWriteDeniedBeforeApproval {
+                    return .init(success: false, output: "Write access was declined. The read-only check changed no project files.")
                 }
                 return .init(success: false, output: "The command was declined. No command was launched.")
             }
@@ -1452,14 +1547,13 @@ final class NativeAgentWorkspaceAccessStore {
                 await host.cancelPending(reviewID: prepared.id)
             }
             executionStarted = true
-            activeCommandID = prepared.id; lastCommandOutput = ""; lastCommandStatus = .running
-            lastCommandOutputID = prepared.id
-            commandOutputSelection = selected
+            beginCommandDisplay(prepared, selection: selected, publication: fence)
             commandSettlementID = prepared.id
             mutationStatus = prepared.shellNetwork == nil
                 ? "Running command in \(prepared.workingDirectory)…"
                 : "Running command with network access in \(prepared.workingDirectory)…"
-            let outcome = await host.executeWithSettlement(reviewID: prepared.id, authorization: fence) { [weak self] output in
+            let outcome = await host.executeWithSettlement(reviewID: prepared.id, authorization: fence,
+                approvedProjectWrite: prepared.projectWriteDeniedBeforeApproval) { [weak self] output in
                 Task { @MainActor in
                     guard let self, self.activeCommandID == prepared.id,
                           output.utf8.count >= (self.lastCommandOutput?.utf8.count ?? 0) else { return }
@@ -1468,33 +1562,13 @@ final class NativeAgentWorkspaceAccessStore {
             }
             // Register ownership synchronously before any parsing, cancellation
             // check, timing transition or await can prevent retention by a run.
-            let settlement = NativeAgentCommandAccessSettlement(
-                call: call, publicationFence: fence, process: outcome.settlement, lease: lease
-            ) { [weak self] state in
-                guard let self, self.commandSettlementID == prepared.id else { return }
-                if state == .confirmed {
-                    self.commandSettlementID = nil; self.isApplying = false
-                    self.mutationStatus = "Command processes stopped. Review project files before continuing."
-                } else {
-                    self.mutationStatus = "Command cleanup could not be verified. Project editing remains paused."
-                }
-            }
+            let settlement = makeCommandSettlement(outcome, call: call, selection: selected,
+                publication: fence, commandID: prepared.id, lease: lease)
             cleanupRetained = true
             context.registerCommandSettlement(settlement)
             let result = outcome.result
             nativeResult = result
-            activeCommandID = nil
-            // Native evidence survives cancellation or failed delivery to the model.
-            let receipt = try? JSONDecoder().decode(CommandPresentation.self, from: Data(result.output.utf8))
-            lastCommandOutput = receipt?.output ?? result.output
-            lastCommandStatus = settlement.state == .confirmed
-                ? Self.commandOutputStatus(resultJSON: result.output, success: result.success) : .resultUnverified
-            mutationStatus = receipt?.summary ?? "Command settlement returned; project files may have changed."
-            if settlement.state == .pending {
-                mutationStatus = "Stopping remaining command processes. Project editing remains paused."
-            } else if settlement.state == .lost {
-                mutationStatus = "Command cleanup could not be verified. Project editing remains paused."
-            }
+            finishCommandDisplay(outcome, state: settlement.state)
             try await context.endExecution()
             executionStarted = false
             return result
@@ -1522,7 +1596,9 @@ final class NativeAgentWorkspaceAccessStore {
                     : "The project folder changed. Open it again and grant project access."
             }
             if durableAttempt {
-                return NativeAgentCommandReceipt.notLaunched((error as? LocalizedError)?.errorDescription ?? "The review is unavailable.").result
+                return NativeAgentCommandReceipt.notLaunched(
+                    (error as? LocalizedError)?.errorDescription ?? "The review is unavailable.",
+                    afterReadOnlyCheck: review?.projectWriteDeniedBeforeApproval == true).result
             }
             if review?.initializesGitRepository == true {
                 return NativeAgentCommandReceipt.notLaunched(
@@ -1533,6 +1609,53 @@ final class NativeAgentWorkspaceAccessStore {
                 return NativeAgentCommandReceipt.notLaunched(failure.localizedDescription).result
             }
             return .init(success: false, output: (error as? LocalizedError)?.errorDescription ?? "The command could not proceed. No command was launched.")
+        }
+    }
+
+    private func beginCommandDisplay(_ prepared: NativeAgentCommandReview, selection: ProjectSelectionContext,
+                                     publication: NativeWorkspacePublicationFence) {
+        activeCommandID = prepared.id; lastCommandOutput = ""; lastCommandStatus = .running
+        lastCommand = prepared.command; lastVerifiedChangeSummary = nil
+        lastCommandOutputID = prepared.id
+        commandOutputSelection = selection
+        commandOutputPublication = publication
+        commandOutputOwner = publication.chatOutputOwner
+    }
+
+    private func makeCommandSettlement(_ outcome: NativeAgentCommandExecutionOutcome, call: NativeWorkspaceToolCall,
+                                       selection selected: ProjectSelectionContext,
+                                       publication: NativeWorkspacePublicationFence, commandID: UUID,
+                                       lease: NativeAgentEditorMutationLease) -> NativeAgentCommandAccessSettlement {
+        NativeAgentCommandAccessSettlement(call: call, publicationFence: publication, process: outcome.settlement,
+                                          lease: lease) { [weak self] state in
+            guard let self else { return }
+            if state == .confirmed && outcome.launched { self.mutationDidSettle(selected.rootIdentity) }
+            guard self.commandSettlementID == commandID else { return }
+            if state == .confirmed {
+                self.commandSettlementID = nil; self.isApplying = false
+                self.mutationStatus = "Command processes stopped. Review project files before continuing."
+            } else {
+                self.mutationStatus = "Command cleanup could not be verified. Project editing remains paused."
+            }
+        }
+    }
+
+    private func finishCommandDisplay(_ outcome: NativeAgentCommandExecutionOutcome,
+                                      state: NativeAgentCommandSettlementState) {
+        activeCommandID = nil
+        let result = outcome.result
+        let receipt = try? JSONDecoder().decode(CommandPresentation.self, from: Data(result.output.utf8))
+        lastCommandOutput = receipt?.output ?? result.output
+        lastVerifiedChangeSummary = state == .confirmed ? outcome.verifiedChangeSummary : nil
+        lastCommandStatus = state == .confirmed
+            ? Self.commandOutputStatus(resultJSON: result.output, success: result.success) : .resultUnverified
+        switch state {
+        case .confirmed:
+            mutationStatus = lastVerifiedChangeSummary ?? receipt?.summary ?? "Command result could not be verified."
+        case .pending:
+            mutationStatus = "Stopping remaining command processes. Project editing remains paused."
+        case .lost:
+            mutationStatus = "Command cleanup could not be verified. Project editing remains paused."
         }
     }
 
@@ -1583,6 +1706,92 @@ final class NativeAgentWorkspaceAccessStore {
         case "supervisionFailed": return .resultUnverified
         case "notLaunched", "timedOut", "outputLimit", "workspaceChanged": return .failed
         default: return .resultUnverified
+        }
+    }
+
+    /// A delete decision lives only in this attempt. Keep its displayed
+    /// inventory local and give a changed snapshot a different review ID. Old
+    /// readers can still decode the ordinary outcome without a new audit action.
+    private func performDelete(host: NativeAgentWorkspaceHost, call: NativeWorkspaceToolCall,
+                               context: NativeWorkspaceToolExecutionContext, epoch captured: UUID,
+                               isCurrent: @escaping @MainActor @Sendable () -> Bool) async -> NativeWorkspaceToolResult {
+        guard approvalMode == .askForApproval, linkedPhoneReview == nil, reviewOperationID == nil,
+              pendingReview == nil, pendingCommandReview == nil, pendingExternalActionReview == nil,
+              !isApplying, allowsEditing, let selection, let leaseFor = acquireMutationLease,
+              let fence = context.publicationFence, isCurrent() else {
+            return .init(success: false, output: "This delete cannot be reviewed in the current project.")
+        }
+        let operation = UUID()
+        let revision = chatApprovalRevision
+        let deadline = ContinuousClock.now.advanced(by: NativeRuntimeProtocolV3.maximumApprovalWait)
+        reviewOperationID = operation
+        defer { if reviewOperationID == operation { reviewOperationID = nil } }
+        func current() -> Bool {
+            !Task.isCancelled && epoch == captured && chatApprovalRevision == revision && self.selection == selection &&
+            self.host === host && approvalMode == .askForApproval && isCurrent() &&
+            ContinuousClock.now < deadline && fence.authorize(grantID: host.grantID)
+        }
+        var offeredID: UUID?
+        var approvalOpen = false
+        do {
+            try await context.beginApproval()
+            approvalOpen = true
+            while current() {
+                let candidate = try await host.prepareMutation(call)
+                offeredID = candidate.id
+                guard current(), candidate.deleteReview != nil else { throw NativeRuntimeError.cancelled }
+                let timeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                    self?.cancelReview(id: candidate.id)
+                }
+                let accepted = await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        guard current() else { continuation.resume(returning: false); return }
+                        reviewPublication = (candidate.id, fence)
+                        approvalContinuation = continuation
+                        pendingReview = candidate
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self] in self?.cancelReview(id: candidate.id) }
+                }
+                timeout.cancel()
+                guard current() else { throw NativeRuntimeError.cancelled }
+                if !accepted {
+                    await host.cancelPendingMutation(reviewID: candidate.id)
+                    approvalOpen = false
+                    try await context.endApproval()
+                    return .init(success: false, output: "The delete was declined. Nothing was deleted.")
+                }
+                let lease = try leaseFor(selection, candidate)
+                isApplying = true
+                mutationStatus = "Deleting \(candidate.path)…"
+                let committed = await host.commitMutationWithSettlement(reviewID: candidate.id, authorization: fence)
+                lease.settle(committed.disposition)
+                lease.release()
+                isApplying = false
+                offeredID = nil
+                if case .noCommit = committed.disposition {} else { mutationDidSettle(selection.rootIdentity) }
+                if committed.needsFreshDeleteReview, current() {
+                    mutationStatus = "The files changed. Review the current contents before deleting."
+                    continue
+                }
+                let result = committed.toolResult
+                mutationStatus = result.success ? "Moved to Trash: \(candidate.path)" : result.output
+                approvalOpen = false
+                // A completed native deletion is still factual if Stop races
+                // the approval-phase close and delivery to the model.
+                try? await context.endApproval()
+                return result
+            }
+            throw NativeRuntimeError.cancelled
+        } catch {
+            if let offeredID {
+                cancelReview(id: offeredID)
+                await host.cancelPendingMutation(reviewID: offeredID)
+            }
+            if approvalOpen { try? await context.endApproval() }
+            return .init(success: false, output: (error as? LocalizedError)?.errorDescription ??
+                "The delete was cancelled. Nothing was deleted.")
         }
     }
 
@@ -1650,6 +1859,7 @@ final class NativeAgentWorkspaceAccessStore {
                 approvalOpen = true
             }
             var rejection = false
+            var approvedAtHunkReview = false
             if required, linkedPhoneReview == nil, initial.operation == .replaceFile,
                let plan = try await host.mutationHunkPlan(reviewID: initial.id), plan.hunks.count > 1 {
                 let choice = await awaitHunkChoice(plan, for: initial, fence: fence, deadline: reviewDeadline, isCurrent: { [weak self] in
@@ -1661,6 +1871,18 @@ final class NativeAgentWorkspaceAccessStore {
                 switch choice {
                 case .selected(let ids):
                     review = try await host.selectMutationHunks(reviewID: initial.id, call: call, hunkIDs: ids)
+                case .approved(let ids):
+                    let exactText = try plan.selectedText(hunkIDs: ids)
+                    let selected = try await host.selectMutationHunks(reviewID: initial.id, call: call, hunkIDs: ids)
+                    guard selected.path == initial.path, selected.toolName == initial.toolName,
+                          selected.callID == initial.callID, selected.grantID == initial.grantID,
+                          selected.sourceIdentity == initial.sourceIdentity,
+                          selected.oldText == initial.oldText,
+                          selected.newText.utf8.elementsEqual(exactText.utf8) else {
+                        throw NativeAgentMutationFailure.unavailable
+                    }
+                    review = selected
+                    approvedAtHunkReview = true
                 case .rejected: rejection = true
                 case nil: throw NativeRuntimeError.cancelled
                 }
@@ -1695,10 +1917,13 @@ final class NativeAgentWorkspaceAccessStore {
                         return self.epoch == captured && self.host === host && self.selection == selected &&
                             self.chatApprovalRevision == policyRevision && self.approvalMode == mode &&
                             isCurrent() && fence.authorize(grantID: host.grantID)
-                    }, declineOnPrepare: rejection, present: { pendingReview = prepared })
+                    }, declineOnPrepare: rejection, autoApprove: approvedAtHunkReview,
+                    present: { pendingReview = prepared })
                 durableResult = result; accepted = result == .accepted
             } else if rejection {
                 accepted = false
+            } else if approvedAtHunkReview {
+                accepted = true
             } else {
                 accepted = await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
@@ -1750,6 +1975,7 @@ final class NativeAgentWorkspaceAccessStore {
                         ?? "Saved and verified: \(prepared.path)"
                 case .createDirectory: mutationStatus = "Folder created and verified: \(prepared.path)"
                 case .moveFile: mutationStatus = "Moved and verified: \(prepared.destination ?? prepared.path)"
+                case .trashPath: mutationStatus = "Moved to Trash: \(prepared.path)"
                 }
             } else {
                 mutationStatus = "\(prepared.path): \(result.output)"

@@ -25,12 +25,24 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         case staleSelection, repositoryChanged, unsupportedRepository, unsupportedTool
         case commandFailed, malformedResponse, tooLarge, unavailable, cleanupIncomplete
         case emptyMessage, emptyIndex, hookFailed
-        case recoveryRequired, storageFull, unsupportedStorage, recoveryMetadataProtected
+        case recoveryRequired, storageFull, unsupportedStorage, differentRecoveryVolume, recoveryMetadataProtected
+        case discardRecoveryUnavailable
     }
     enum IndexDisposition: Equatable, Sendable {
         case notCommitted, committed(NativeGitIndexLock.Published), publicationUnknown
     }
     struct Outcome: Sendable {
+        struct CommitAllStop: Sendable {
+            enum Reason: Sendable {
+                case accessChanged, readUnavailable, repositoryChanged, headChanged, indexChanged
+                case recoverySetChanged, conflictsAppeared, fileSetChanged
+                case stageFailed, stagePublicationUnknown, cleanupIncomplete, cancelled
+            }
+            let stagedCount: Int
+            let totalCount: Int
+            let reason: Reason
+            var stagesOnly = false
+        }
         let operationID: UUID
         let generation: UUID
         let selection: ProjectSelectionContext
@@ -45,6 +57,10 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         var discarded: Bool = false
         var branchResult: String? = nil
         var worktreeResult: String? = nil
+        // Session-owned batch context; the physical Stage/Commit receipt above
+        // stays intact even when a later continuation is refused.
+        var commitAllStop: CommitAllStop? = nil
+        var stageAllCompletedCount: Int? = nil
     }
     enum Phase: Equatable, Sendable {
         case notStarted, minting, claiming, locating, observing, preparing
@@ -67,6 +83,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
     private let service: any ProjectRepositoryIndexWriteServing
     private let registry: NativeGitRepositoryWriterRegistry
     private let journalRoot: URL
+    private let discardCheckpoints: NativeProjectCheckpointStore?
     private let deadline: ContinuousClock.Instant
     private let budget: ProjectResourceBudget
     private let hooks: TestHooks
@@ -101,6 +118,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
     init(authorization: ProjectRepositoryIndexAuthorization,
          actionScope: ProjectRepositoryIndexActionScope, anchor: NativeGitPreviewSelection,
          service: any ProjectRepositoryIndexWriteServing, journalRoot: URL,
+         discardCheckpoints: NativeProjectCheckpointStore? = nil,
          registry: NativeGitRepositoryWriterRegistry = .shared,
          operationID: UUID = UUID(), generation: UUID = UUID(),
          deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(15)),
@@ -108,6 +126,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         self.authorization = authorization; self.actionScope = actionScope; self.anchor = anchor
         selection = authorization.selection; intent = authorization.intent
         self.service = service; self.journalRoot = journalRoot; self.registry = registry
+        self.discardCheckpoints = discardCheckpoints
         self.operationID = operationID; self.generation = generation; self.deadline = deadline
         self.budget = budget; hooks = hooksForTesting
         self.hunk = hunk ?? authorization.intent.hunk
@@ -309,6 +328,8 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         }
         checkpoint(.observing)
         let original = try capture(lease)
+        if let expected = intent.expectedIndex,
+           !expected.matches(original.controls.indexSHA256) { throw Failure.repositoryChanged }
         let baseline = try original.controls.indexMutationBaseline()
         let originalProjection = try original.indexBytes.map { try GitIndexValidation.project($0, check: check) }
         let config = try await execute(.configuration, lease: lease, sandbox: sandbox, repository: repository, limit: 1_048_576)
@@ -439,7 +460,9 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
             action: intent.action == .resolve ? .resolve : intent.action == .stage ? .stage : (hunk == nil ? .unstage : .unstageHunk), rawPath: intent.rawPath,
             capturedHead: try capturedHead(), original: oldPayload, candidate: Self.payload(candidate),
             plannedBlob: newBlob.map { .init(objectID: $0.oid, content: Self.payload($0.bytes)) })
-        let journal = try NativeGitIndexJournal(intent: record, rootURL: journalRoot, budget: budget)
+        let recoveryRoot = try NativeGitIndexRecoveryLocation.resolve(preferredRoot: journalRoot,
+            repository: .init(url: repository, identity: selection.rootIdentity), budget: budget, check: check)
+        let journal = try NativeGitIndexJournal(intent: record, rootURL: recoveryRoot, budget: budget)
         self.journal = journal
         try journal.allocate(original: original.indexBytes, candidate: candidate, check: check)
         checkpoint(.acquiringLock)
@@ -474,6 +497,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         try refuseRecoveryStaging(lease, status: finalStatus)
         let finalConfig = try await execute(.configuration, lease: lease, sandbox: sandbox, repository: repository, limit: 1_048_576)
         guard config == finalConfig else { throw Failure.repositoryChanged }
+        checkpoint(.publishing)
         try await validate(lease)
         guard try capture(lease).controls.indexMutationBaseline() == baseline,
               Data(try repositoryPath(lease).path.utf8) == Data(repository.path.utf8) else { throw Failure.repositoryChanged }
@@ -487,7 +511,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
             guard !cancelled else { throw Failure.cancelled }
             commitGate = gate
         }
-        checkpoint(.publishing)
+        try journal.verifyPreparedCopy(handle, check: check)
         let published = try gate.publish(lock: writer, journal: journal, handle: handle)
         disposition = .committed(published)
         // Cancellation cannot turn committed into failed/no-change. Finalization
@@ -529,39 +553,91 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
             sandbox: sandbox, repository: repository, limit: NativeGitSelectedFileObservation.maximumBytes)
         var framed = Data("blob \(bytes.count)\0".utf8); framed.append(bytes)
         guard Data(Insecure.SHA1.hash(data: framed)) == entry.objectID else { throw Failure.malformedResponse }
-        checkpoint(.finalValidation)
-        try requireAnchor(await freshStatus(lease, sandbox: sandbox, repository: repository))
-        guard config == (try await execute(.configuration, lease: lease, sandbox: sandbox,
-            repository: repository, limit: 1_048_576)) else { throw Failure.repositoryChanged }
-        try await validate(lease)
-        guard try capture(lease).controls == original.controls,
-              Data(try repositoryPath(lease).path.utf8) == Data(repository.path.utf8) else {
-            throw Failure.repositoryChanged
-        }
-        try observer.revalidate(file, root: lease.descriptor, check: check)
-        try sandbox.revalidate()
-        checkpoint(.acquiringLock)
-        let writer = try NativeGitIndexLock.acquire(parent: lease.gitDescriptor,
-            expectedParent: .read(lease.gitDescriptor), budget: budget)
-        indexLock = writer
-        guard try capture(lease).controls.indexMutationBaseline() == baseline else {
-            throw Failure.repositoryChanged
-        }
-        checkpoint(.publishing)
-        try NativeGitDiscardOperation.restore(root: lease.descriptor, expectedRoot: selection.rootIdentity,
-            path: intent.rawPath, expectedFile: file, indexBytes: index, blobBytes: bytes,
-            budget: budget, check: check, admitPublication: { move in
-                try lease.actionLiveness.withAdmission {
-                    try lease.serviceLiveness.withAdmission {
-                        try stateLock.withLock {
-                            guard !cancelled else { throw Failure.cancelled }
-                            guard ContinuousClock.now < deadline else { throw Failure.timedOut }
+        guard let discardCheckpoints else { throw Failure.discardRecoveryUnavailable }
+        let relative = try ProjectRelativePath(components: intent.rawPath.split(separator: 47).map {
+            try ProjectRawName(bytes: Data($0))
+        })
+        let key = NativeProjectCheckpointStore.ProjectKey(profileID: selection.profileID, rootIdentity: selection.rootIdentity)
+        let before: NativeProjectCheckpointFile
+        do {
+            before = try NativeProjectCheckpointFiles.capture(root: lease.descriptor,
+                expectedRoot: selection.rootIdentity, path: relative,
+                expectedFileIdentity: file.file?.identity.fileIdentity, check: check)
+        } catch { throw Failure.discardRecoveryUnavailable }
+        guard before.data == file.bytes else { throw Failure.repositoryChanged }
+        let mode = NativeGitDiscardOperation.stagedPermissions(existingMode: file.file?.mode, indexMode: entry.mode)
+        let planned = NativeProjectCheckpointFile(path: relative, data: bytes, mode: UInt16(mode),
+            groupID: before.groupID, provenance: before.provenance)
+        let backup: NativeProjectCheckpointStore.Checkpoint
+        do {
+            backup = try await discardCheckpoints.createDurablyVerified(project: key, files: [before], plannedAfter: [planned])
+        } catch { throw Failure.discardRecoveryUnavailable }
+        var publicationAttempted = false
+        do {
+            checkpoint(.finalValidation)
+            try requireAnchor(await freshStatus(lease, sandbox: sandbox, repository: repository))
+            guard config == (try await execute(.configuration, lease: lease, sandbox: sandbox,
+                repository: repository, limit: 1_048_576)) else { throw Failure.repositoryChanged }
+            try await validate(lease)
+            guard try capture(lease).controls == original.controls,
+                  Data(try repositoryPath(lease).path.utf8) == Data(repository.path.utf8) else {
+                throw Failure.repositoryChanged
+            }
+            try observer.revalidate(file, root: lease.descriptor, check: check)
+            try sandbox.revalidate()
+            checkpoint(.acquiringLock)
+            let writer = try NativeGitIndexLock.acquire(parent: lease.gitDescriptor,
+                expectedParent: .read(lease.gitDescriptor), budget: budget)
+            indexLock = writer
+            checkpoint(.publishing)
+            let retained: NativeProjectCheckpointStore.Checkpoint
+            do { retained = try await discardCheckpoints.load(id: backup.id, project: key) }
+            catch { throw Failure.discardRecoveryUnavailable }
+            guard !retained.isVerified, retained.files == backup.files,
+                  retained.files.first?.before.provenance == before.provenance,
+                  retained.files.first?.plannedAfter.provenance == planned.provenance else {
+                throw Failure.discardRecoveryUnavailable
+            }
+            try await validate(lease)
+            guard try capture(lease).controls.indexMutationBaseline() == baseline,
+                  Data(try repositoryPath(lease).path.utf8) == Data(repository.path.utf8) else {
+                throw Failure.repositoryChanged
+            }
+            try sandbox.revalidate()
+            try NativeGitDiscardOperation.restore(root: lease.descriptor, expectedRoot: selection.rootIdentity,
+                path: intent.rawPath, expectedFile: file, indexBytes: index, blobBytes: bytes,
+                budget: budget, check: check, admitPublication: { move in
+                    try lease.actionLiveness.withAdmission {
+                        try lease.serviceLiveness.withAdmission {
+                            try stateLock.withLock {
+                                guard !cancelled else { throw Failure.cancelled }
+                                guard ContinuousClock.now < deadline else { throw Failure.timedOut }
+                            }
+                            publicationAttempted = true
+                            return move()
                         }
-                        return move()
                     }
+                })
+        } catch {
+            if !publicationAttempted {
+                do { try await discardCheckpoints.retireUnpublishedDiscard(backup) }
+                catch {
+                    needsInspection = true
+                    discardInspectionName = "Discard did not replace the file. Check Project Checkpoints for a saved copy that could not be cleared."
                 }
-            })
+            }
+            throw error
+        }
         discarded = true
+        checkpoint(.finalizing)
+        do {
+            let after = try NativeProjectCheckpointFiles.capture(root: lease.descriptor,
+                expectedRoot: selection.rootIdentity, path: relative, check: check)
+            _ = try await discardCheckpoints.markVerified(id: backup.id, project: key, expectedAfter: [after])
+        } catch {
+            needsInspection = true
+            discardInspectionName = "Fusion could not verify the final checkpoint. Review the saved copy in Project Checkpoints before retrying."
+        }
     }
 
     private func execute(_ command: NativeGitIndexMutationSandbox.Command,
@@ -655,14 +731,14 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
         checkpoint(.cleaning)
         // All synchronous workers and original process/EOF owners have returned.
         // Retained uncertain bytes are not live resources and are never replayed.
-        var inspect = needsInspection
+        var inspect = needsInspection || failure == .recoveryRequired
         if let installer {
             stateLock.withLock { blobReceipt = installer.receipt }
             if installer.closeAfterDrain() == .retainedForInspection { inspect = true }
         }
         if let indexLock, indexLock.closeAfterDrain() == .retainedForInspection { inspect = true }
         if let scratch, scratch.closeAfterDrain() == .retainedForInspection { inspect = true }
-        if disposition == .notCommitted, !inspect, let journal {
+        if disposition == .notCommitted, !inspect, let journal, journal.createdAttempt {
             let end = ContinuousClock.now.advanced(by: .seconds(5))
             let check: () throws -> Void = { if ContinuousClock.now >= end { throw Failure.timedOut } }
             do {
@@ -670,7 +746,7 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
                 else if journal.phase == .prepared, let handle = journalHandle { try journal.recordAborted(handle, check: check) }
                 else if journal.phase != .aborted { inspect = true }
             } catch { inspect = true }
-        } else if disposition == .notCommitted, journal != nil { inspect = true }
+        }
         journal?.closeAfterDrain()
         if let fd = objectsDescriptor { Darwin.close(fd) }
         objectsDescriptor = nil; objectsReservation?.release(); objectsReservation = nil
@@ -698,11 +774,21 @@ final class NativeGitIndexMutationOperation: NativeGitIndexMutationOperating, @u
             return error == .cancelled ? .cancelled : error == .timedOut ? .timedOut : .accessRevoked
         }
         if error is ProjectAccessError { return .accessRevoked }
+        if let value = error as? NativeGitRecoveryOperation.Failure {
+            switch value {
+            case .changed: return .repositoryChanged
+            case .unsafeStorage: return .unsupportedStorage
+            case .cancelled: return .cancelled
+            case .timedOut: return .timedOut
+            default: return .unavailable
+            }
+        }
         if let value = error as? NativeGitIndexJournal.Failure {
             switch value {
             case .recoveryRequired, .changed: return .recoveryRequired
             case .quota: return .storageFull
             case .unsafeStorage: return .unsupportedStorage
+            case .differentRepositoryVolume: return .differentRecoveryVolume
             case .busy: return .busy
             case .invalidState, .io: return .unavailable
             }

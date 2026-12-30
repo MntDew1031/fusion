@@ -4,6 +4,47 @@ import XCTest
 @testable import FusionMac
 
 @MainActor final class NativeNamedModelUsageTests: XCTestCase {
+    func testSuccessfulReplyReceiptRequiresTheExactNamedRoute() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        defer { try? fixture.remove() }
+        let completedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let store = NativeModelUsageStore(rootURL: fixture.root, ownerID: LocalProfileID(),
+            now: { completedAt }, namedConnections: true)
+        await store.load()
+        let id = UUID()
+        let endpoint = "https://example.invalid/v1"
+        let record = NativeNamedModelConnection(id: id, name: "Synthetic", type: .openAICompatible,
+            baseURL: endpoint, models: [.init(id: "synthetic-model", name: "Synthetic model")])
+        let provider = NativeLocalModelProvider(kind: .custom, providerId: id.uuidString.lowercased(),
+            modelId: "synthetic-model", baseUrl: endpoint, namedAdapter: .openAICompatible,
+            namedReplyRoute: .init(record))
+        let reservation = try store.reserve(modelID: provider.modelId, route: provider.providerId,
+            estimatedInputTokens: 12)
+        XCTAssertNil(store.lastSuccessfulReply(for: record), "A reserved or settled request is not a completed reply")
+        await store.settle(reservation, reportedInputTokens: 4)
+        XCTAssertNil(store.lastSuccessfulReply(for: record))
+        store.noteSuccessfulReply(provider: provider)
+        XCTAssertEqual(store.lastSuccessfulReply(for: record), completedAt)
+        var changed = record
+        changed.baseURL = "https://other.invalid/v1"
+        XCTAssertNil(store.lastSuccessfulReply(for: changed))
+        changed = record
+        changed.credentialRevision = UUID()
+        XCTAssertNil(store.lastSuccessfulReply(for: changed))
+        changed = record
+        changed.isEnabled = false
+        XCTAssertNil(store.lastSuccessfulReply(for: changed))
+        let awayProvider = NativeLocalModelProvider(kind: .custom, providerId: id.uuidString.lowercased(),
+            modelId: "synthetic-model", baseUrl: endpoint,
+            networkRoute: .init(path: .tailscale), namedAdapter: .openAICompatible)
+        store.noteSuccessfulReply(provider: awayProvider)
+        XCTAssertEqual(store.lastSuccessfulReply(for: record), completedAt,
+            "A request without native route evidence cannot overwrite a verified reply")
+        let reopened = NativeModelUsageStore(rootURL: fixture.root, ownerID: LocalProfileID(),
+            now: { completedAt }, namedConnections: true)
+        XCTAssertNil(reopened.lastSuccessfulReply(for: record), "Session evidence must not look durable")
+    }
+
     func testImportsHistoryAndLimitsOnceWithoutChangingTheOldLedger() async throws {
         let fixture = try ProjectDirectoryFixture()
         defer { try? fixture.remove() }

@@ -171,7 +171,10 @@ import XCTest
             seen.append(node)
             guard seen.count < 512 else { throw SidebarCleanupAXError.traversalLimit }
             _ = AXUIElementSetMessagingTimeout(node, 0.25)
+            var role: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &role)
             for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+                if role as? String == kAXWindowRole && attribute == kAXTitleAttribute { continue }
                 var value: CFTypeRef?
                 _ = AXUIElementCopyAttributeValue(node, attribute as CFString, &value)
                 if value as? String == label { return node }

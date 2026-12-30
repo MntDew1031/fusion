@@ -6,6 +6,135 @@ import XCTest
 
 @MainActor
 final class WorkspaceDurableReviewTests: XCTestCase {
+    func testCoveredReviewFallbackSourceWiringKeepsDetachedPaneException() throws {
+        let mac = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let root = try String(contentsOf: mac.appendingPathComponent("Sources/FusionMac/Views/WorkspaceRootView.swift"),
+                              encoding: .utf8)
+        let store = try String(contentsOf: mac.appendingPathComponent("Sources/FusionMac/Stores/WorkspaceStore.swift"),
+                               encoding: .utf8)
+        XCTAssertTrue(root.contains("mainCanvasCovered: showsHomeBrief || showsHiddenRavenLink"),
+            "Home and the hidden-Raven overlay must expose the exact review fallback")
+        XCTAssertTrue(store.contains("if mainCanvasCovered {"))
+        XCTAssertTrue(store.contains("layout.poppedPanes.keys.contains"),
+            "A detached owning chat must keep its inline decision")
+    }
+
+    func testDetachedReviewRemainsReachableWhileMainCanvasIsRaven() async throws {
+        let profile = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: profile, profile: ChatCleanupTestProfile(profile),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore()
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        chat.select(threadID: thread.id)
+        let access = workspace.chatAccess.session(for: .init(ownerID: profile, threadID: thread.id))
+        let f = try await fixture(store: access)
+        defer { f.store.disconnect(); try? FileManager.default.removeItem(at: f.url) }
+        workspace.togglePanePopOut(paneID)
+        XCTAssertNotNil(workspace.layout.poppedPanes[paneID])
+        workspace.selectRaven()
+
+        let audit = DurableReviewAudit()
+        let task = Task { await f.binding.handler(f.createCall, context(audit)) }
+        defer { task.cancel(); f.store.resolveReview(approved: false) }
+        let id = try await pendingID(f.store)
+        XCTAssertTrue(workspace.inlineAgentMutationReviewOwner(for: paneID) === access)
+        XCTAssertTrue(workspace.hasReachableInlineMutationReview(for: access, mainCanvasCovered: true))
+        XCTAssertEqual(access.pendingReview?.id, id)
+        XCTAssertFalse(exists(f))
+        f.store.resolveReview(id: id, approved: false)
+        let result = await task.value
+        XCTAssertFalse(result.success)
+        XCTAssertFalse(exists(f))
+        if let drain = workspace.finishNativeClose() { _ = await drain.value }
+    }
+
+    func testRavenUsesFallbackForAnEditReviewInTheHiddenChatAndKeepsItsOwner() async throws {
+        let profile = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: profile, profile: ChatCleanupTestProfile(profile),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore()
+        workspace.bindChatLibrary(library)
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        chat.select(threadID: thread.id)
+        let access = workspace.chatAccess.session(for: .init(ownerID: profile, threadID: thread.id))
+        let f = try await fixture(store: access)
+        defer {
+            f.store.disconnect()
+            try? FileManager.default.removeItem(at: f.url)
+        }
+        XCTAssertTrue(workspace.agentAccess(for: paneID) === access)
+
+        workspace.selectRaven()
+        let audit = DurableReviewAudit()
+        let task = Task { await f.binding.handler(f.createCall, context(audit)) }
+        defer { task.cancel(); f.store.resolveReview(approved: false) }
+        let id = try await pendingID(f.store)
+        XCTAssertNil(workspace.inlineAgentMutationReviewOwner(for: paneID))
+        XCTAssertFalse(workspace.hasReachableInlineMutationReview(for: access),
+            "The sheet must be reachable above Raven when the owning chat is hidden")
+        XCTAssertTrue(workspace.agentAccess === access)
+        XCTAssertEqual(access.pendingReview?.id, id)
+        XCTAssertEqual(chat.selectedThreadID, thread.id)
+
+        workspace.select(.chat)
+        XCTAssertTrue(workspace.inlineAgentMutationReviewOwner(for: paneID) === access)
+        workspace.pinInlineAgentMutationReview(id: id, paneID: paneID)
+        XCTAssertFalse(workspace.hasReachableInlineMutationReview(for: access, mainCanvasCovered: true),
+            "A covered main chat requires the exact fallback even while its card is pinned")
+        workspace.selectRaven()
+        XCTAssertFalse(workspace.hasReachableInlineMutationReview(for: access),
+            "A pinned review in the covered canvas cannot suppress the fallback")
+        XCTAssertEqual(access.pendingReview?.id, id)
+        f.store.resolveReview(id: id, approved: false)
+        let result = await task.value
+        XCTAssertFalse(result.success)
+        XCTAssertFalse(exists(f))
+        if let drain = workspace.finishNativeClose() { _ = await drain.value }
+    }
+
+    func testOneInlineApplyOfSelectedPartsPersistsExactDurableApprovalBeforeWrite() async throws {
+        let f = try await fixture()
+        defer { f.store.disconnect(); try? FileManager.default.removeItem(at: f.url) }
+        let target = f.url.appendingPathComponent("result.txt")
+        let middle = String(repeating: "keep\n", count: 3_000)
+        let original = "first\n" + middle + "last\n"
+        let partial = "FIRST\n" + middle + "last\n"
+        let proposed = "FIRST\n" + middle + "LAST\n"
+        try Data(original.utf8).write(to: target)
+        let audit = DurableReviewAudit()
+        let hash = SHA256.hash(data: Data(original.utf8)).map { String(format: "%02x", $0) }.joined()
+        let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: f.host.grantID,
+            toolName: "replaceFile", arguments: .init(path: "result.txt", text: proposed, expectedHash: hash))
+        let task = Task { await f.binding.handler(call, context(audit)) }
+        defer { task.cancel(); f.store.resolveReview(approved: false) }
+        let id = try await pendingID(f.store)
+        XCTAssertEqual(f.store.pendingHunkPlan?.hunks.count, 2)
+        let before = await audit.lastID()
+        XCTAssertNil(before)
+        XCTAssertEqual(try Data(contentsOf: target), Data(original.utf8))
+        f.store.approveHunkReview(id: id, hunkIDs: [0])
+        let result = await task.value
+        XCTAssertTrue(result.success, result.output)
+        XCTAssertEqual(try Data(contentsOf: target), Data(partial.utf8))
+        XCTAssertNil(f.store.pendingReview)
+        let decisions = await audit.decisionCount()
+        let disposition = await audit.lastDisposition()
+        let action = await audit.lastAction()
+        XCTAssertEqual(decisions, 1)
+        XCTAssertEqual(disposition, .acceptedForThisAttempt)
+        XCTAssertEqual(action?.proposedContent,
+            try NativeChatToolContentFingerprint(observedUTF8: partial))
+    }
+
     func testSelectedHunksGetNewDurableApprovalBeforeOnlyThoseBytesAreWritten() async throws {
         let f = try await fixture()
         defer { f.store.disconnect(); try? FileManager.default.removeItem(at: f.url) }
@@ -239,7 +368,7 @@ final class WorkspaceDurableReviewTests: XCTestCase {
             let outcome = try NativeChatToolHistoryCapture.validatedOutcome(call: call, result: result,
                 commandExecuted: false, observedAtMilliseconds: 1)
             if mode == 3 {
-                XCTAssertEqual(result.output, "The command was declined. No command was launched.")
+                XCTAssertEqual(result.output, "Write access was declined. The read-only check changed no project files.")
                 XCTAssertEqual(outcome.status, .denied)
                 let disposition = await audit.lastDisposition()
                 XCTAssertEqual(disposition, .declined)
@@ -248,7 +377,8 @@ final class WorkspaceDurableReviewTests: XCTestCase {
                 XCTAssertEqual(receipt["status"] as? String, "notLaunched")
                 XCTAssertEqual(receipt["launched"] as? Bool, false)
                 XCTAssertEqual(receipt["message"] as? String,
-                    (mode == 2 ? "The review expired." : "The review is unavailable.") + " No command was launched.")
+                    (mode == 2 ? "The review expired." : "The review is unavailable.") +
+                        " The read-only check changed no project files. No writable command was launched.")
                 XCTAssertEqual(outcome.status, .failed)
             }
         }
@@ -278,14 +408,14 @@ final class WorkspaceDurableReviewTests: XCTestCase {
         }
     }
 
-    private func fixture() async throws -> Fixture {
+    private func fixture(store suppliedStore: NativeAgentWorkspaceAccessStore? = nil) async throws -> Fixture {
         let url = URL(fileURLWithPath: "/private/tmp/FusionDurableReview-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         let host = try NativeAgentWorkspaceHost(rootURL: url, allowsEditing: true)
         let commands = try NativeAgentCommandHost(rootURL: url, grantID: host.grantID)
         let selection = ProjectSelectionContext(requestID: UUID(), windowID: UUID(), profileID: LocalProfileID(),
             grantID: ProjectGrantID(), grantRevision: 1, rootIdentity: host.rootIdentity, displayName: host.displayName, persistence: .sessionOnly)
-        let store = NativeAgentWorkspaceAccessStore()
+        let store = suppliedStore ?? NativeAgentWorkspaceAccessStore()
         store.acquireMutationLease = { _, _ in NativeAgentEditorMutationLease {} }
         store.acquireCommandLease = { _ in XCTFail("Refused command reached native launch lease"); return NativeAgentEditorMutationLease {} }
         await store.replaceHost(host, selection: selection, commands: commands)

@@ -105,10 +105,90 @@ final class NativeChatPaneStoreTests: XCTestCase {
     }
 
     func testExplicitBrowseRequestKeepsItsChatWhenCompactLayoutShowsOnlyTheBrowser() async throws {
-        try await exerciseOpeningPrivateBrowser(compact: true)
+        try await exerciseOpeningPrivateBrowser(compact: true, readPage: false)
     }
 
-    private func exerciseOpeningPrivateBrowser(compact: Bool) async throws {
+    // Renderer case: run only after the existing macOS system message is gone.
+    func testExplicitBrowseRequestReadsLoopbackPageInCompactLayout() async throws {
+        try await exerciseOpeningPrivateBrowser(compact: true, readPage: true)
+    }
+
+    func testExplicitBrowseRequestOpensWhenNewTabPageCoversChat() async throws {
+        try await exerciseOpeningWithConstrainedWorkPanel(coveringNewTabPage: true)
+    }
+
+    func testExplicitBrowseRequestOpensWithoutReplacingOccupiedSplit() async throws {
+        try await exerciseOpeningWithConstrainedWorkPanel(coveringNewTabPage: false)
+    }
+
+    private func exerciseOpeningWithConstrainedWorkPanel(coveringNewTabPage: Bool) async throws {
+        let server = try await AdmissionLoopbackServer(
+            body: "<html><body><main>Cedar Cafe</main></body></html>", contentType: "text/html")
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        defer { _ = workspace.finishNativeClose() }
+        let chatID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: chatID))
+        var oldSplitID: UUID?
+
+        if !coveringNewTabPage {
+            workspace.add(.code)
+            let codeID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .code })?.id)
+            workspace.usePaneAsPrimary(codeID)
+            workspace.add(.terminal)
+            let terminalID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .terminal })?.id)
+            workspace.toggleWorkbenchSplit(terminalID)
+            workspace.focus(chatID)
+            XCTAssertEqual(workspace.layout.workPanel.primaryPaneID, codeID)
+            XCTAssertEqual(workspace.layout.splitPaneID, terminalID)
+            XCTAssertEqual(workspace.layout.focusedPaneID, chatID)
+            oldSplitID = terminalID
+        }
+
+        let url = "http://127.0.0.1:\(server.port)/fixture"
+        pane.draft = "Use the browser to read \(url)"
+        XCTAssertTrue(pane.send())
+        let request = try await runtime.nextRequest()
+        let binding = try XCTUnwrap(request.browserBinding)
+        await runtime.emit(.accepted, requestID: request.requestID)
+        pane.draft = "Keep this draft"
+        if coveringNewTabPage {
+            workspace.setNewTabPagePresented(true)
+            XCTAssertTrue(workspace.isNewTabPagePresented)
+            XCTAssertEqual(workspace.layout.focusedPaneID, chatID)
+        }
+
+        let open = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
+        XCTAssertTrue(open.success, open.output)
+        XCTAssertEqual(open.output, #"{"status":"opened"}"#)
+        let browserID = try XCTUnwrap(workspace.layout.panes.last(where: { $0.kind == .browser })?.id)
+        XCTAssertTrue(workspace.isPaneVisible(browserID), "The agent-opened page must be shown")
+        XCTAssertEqual(workspace.layout.splitPaneID, oldSplitID, "Opening must keep the person's split pane")
+        if coveringNewTabPage {
+            XCTAssertFalse(workspace.isNewTabPagePresented, "Opening must remove the covering page")
+        }
+        XCTAssertEqual(pane.draft, "Keep this draft")
+        await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil),
+                           requestID: request.requestID)
+        try await eventually { !pane.isRunning }
+
+        XCTAssertTrue(workspace.canReturnToChat(fromAgentBrowser: browserID))
+        workspace.returnToChat(fromAgentBrowser: browserID)
+        XCTAssertTrue(workspace.isPaneVisible(chatID))
+        XCTAssertEqual(workspace.layout.focusedPaneID, chatID)
+        XCTAssertEqual(pane.draft, "Keep this draft")
+        XCTAssertTrue(workspace.canActivateChatSend(from: chatID))
+    }
+
+    private func exerciseOpeningPrivateBrowser(compact: Bool, readPage: Bool = true) async throws {
         let server = try await AdmissionLoopbackServer(
             body: "<html><body><main>Cedar Cafe</main></body></html>", contentType: "text/html")
         let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
@@ -133,11 +213,33 @@ final class NativeChatPaneStoreTests: XCTestCase {
         let binding = try XCTUnwrap(request.browserBinding)
         XCTAssertEqual(binding.configuration.tabScoped, true)
         await runtime.emit(.accepted, requestID: request.requestID)
+        pane.draft = "Keep this draft"
         let open = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
             grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
-        XCTAssertTrue(open.success)
+        XCTAssertTrue(open.success, open.output)
         XCTAssertEqual(open.output, #"{"status":"opened"}"#)
         let browserID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser })?.id)
+        XCTAssertTrue(workspace.isPaneVisible(browserID))
+        XCTAssertEqual(pane.draft, "Keep this draft")
+        if compact {
+            XCTAssertFalse(workspace.isPaneVisible(chatID))
+            XCTAssertEqual(workspace.layout.focusedPaneID, browserID)
+            if !readPage {
+                await runtime.emit(.completed(text: "Browser opened", finishReason: "stop", usage: nil),
+                                   requestID: request.requestID)
+                try await eventually { !pane.isRunning }
+                XCTAssertTrue(workspace.canReturnToChat(fromAgentBrowser: browserID))
+                workspace.returnToChat(fromAgentBrowser: browserID)
+                XCTAssertTrue(workspace.isPaneVisible(chatID))
+                XCTAssertEqual(pane.draft, "Keep this draft")
+                XCTAssertTrue(workspace.canActivateChatSend(from: chatID))
+                return
+            }
+        } else {
+            XCTAssertEqual(workspace.layout.focusedPaneID, chatID,
+                "An agent-opened browser must leave the chat selected")
+            XCTAssertTrue(workspace.isPaneVisible(chatID))
+        }
         let session = try XCTUnwrap(workspace.browsers.session(for: browserID))
         XCTAssertTrue(session.isAgentOwned)
         XCTAssertFalse(session.webView.configuration.websiteDataStore.isPersistent)
@@ -148,18 +250,89 @@ final class NativeChatPaneStoreTests: XCTestCase {
         window.orderFront(nil)
         defer { window.orderOut(nil) }
         XCTAssertEqual(session.addressInput, url)
-        try await eventually(timeout: .seconds(4)) {
-            session.navigationIssue != nil || session.canAllowBrowserAgent
+        if compact {
+            try await eventually(timeout: .seconds(12)) {
+                server.requestCount > 0 && session.webView.url?.absoluteString == url && session.canAllowBrowserAgent
+            }
+        } else {
+            try await eventually(timeout: .seconds(4)) {
+                session.navigationIssue != nil || session.canAllowBrowserAgent
+            }
+            session.webView.loadHTMLString("<html><body><main>Cedar Cafe</main></body></html>",
+                                           baseURL: try XCTUnwrap(URL(string: url)))
+            try await eventually { session.canAllowBrowserAgent }
         }
-        session.webView.loadHTMLString("<html><body><main>Cedar Cafe</main></body></html>",
-                                       baseURL: try XCTUnwrap(URL(string: url)))
-        try await eventually { session.canAllowBrowserAgent }
         let read = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
             grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
         XCTAssertTrue(read.success)
         XCTAssertTrue(read.output.contains("Cedar Cafe"))
+        XCTAssertFalse(binding.configuration.tools.contains("browser_tabs"),
+            "An agent-opened browser must keep its existing tab scope")
         await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: request.requestID)
         try await eventually { !pane.isRunning }
+        if compact {
+            XCTAssertTrue(workspace.canReturnToChat(fromAgentBrowser: browserID))
+            workspace.returnToChat(fromAgentBrowser: browserID)
+            XCTAssertTrue(workspace.isPaneVisible(chatID))
+            XCTAssertEqual(pane.draft, "Keep this draft")
+        }
+        pane.draft = "Follow up after browser open"
+        XCTAssertTrue(workspace.canActivateChatSend(from: chatID))
+        let send = ChatComposerPrimaryAction(isRunning: false, canContinue: false,
+            draftIsEmpty: false, canSend: workspace.canActivateChatSend(from: chatID),
+            stop: { XCTFail("Expected Send") }, continueResponse: { XCTFail("Expected Send") },
+            send: { workspace.activateChatSend(from: chatID, expectedChat: pane) })
+        XCTAssertTrue(send.isEnabled)
+        send.activate()
+        let followUp = try await runtime.nextRequest(after: request.requestID)
+        XCTAssertEqual(followUp.prompt, "Follow up after browser open")
+        let requestCount = await runtime.requestCount()
+        XCTAssertEqual(requestCount, 2)
+        await runtime.emit(.accepted, requestID: followUp.requestID)
+        await runtime.emit(.completed(text: "Done", finishReason: "stop", usage: nil), requestID: followUp.requestID)
+        try await eventually { !pane.isRunning }
+    }
+
+    func testVisibleUnfocusedComposerSendActionSelectsChatAndStartsOneTurn() async throws {
+        let runtime = NativeChatRuntimeStub()
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        defer { _ = workspace.finishNativeClose() }
+        let chatID = workspace.layout.focusedPaneID
+        let chat = try XCTUnwrap(workspace.chatStore(for: chatID))
+        workspace.add(.code)
+        XCTAssertTrue(workspace.isPaneVisible(chatID))
+        XCTAssertNotEqual(workspace.layout.focusedPaneID, chatID)
+        chat.draft = "One follow-up"
+        XCTAssertFalse(workspace.canSubmitChat(from: chatID))
+
+        // Exercise the composer's button gate and its Send callback as one activation.
+        let action = ChatComposerPrimaryAction(isRunning: false, canContinue: false,
+            draftIsEmpty: false, canSend: workspace.canActivateChatSend(from: chatID),
+            stop: { XCTFail("Stop is not the primary action") },
+            continueResponse: { XCTFail("Continue is not the primary action") },
+            send: { workspace.activateChatSend(from: chatID, expectedChat: chat) })
+        XCTAssertEqual(action.mode, .send)
+        XCTAssertTrue(action.isEnabled)
+        XCTAssertNil(workspace.chatSendUnavailableReason(from: chatID))
+        guard action.isEnabled else { return }
+        action.activate()
+        XCTAssertEqual(workspace.layout.focusedPaneID, chatID)
+        let request = try await runtime.nextRequest()
+        XCTAssertEqual(request.prompt, "One follow-up")
+        let requestsAfterClick = await runtime.requestCount()
+        XCTAssertEqual(requestsAfterClick, 1)
+        await runtime.emit(.accepted, requestID: request.requestID)
+        await runtime.emit(.completed(text: "Done", finishReason: "stop", usage: nil), requestID: request.requestID)
+        try await eventually { !chat.isRunning }
+        let finalRequests = await runtime.requestCount()
+        XCTAssertEqual(finalRequests, 1)
     }
 
     func testBrowserOpeningRequiresAnExplicitCurrentRequest() {
@@ -1256,7 +1429,7 @@ final class NativeChatPaneStoreTests: XCTestCase {
         store.cancel()
         await fulfillment(of: [beforeRecord], timeout: 2)
         XCTAssertEqual(store.state, .idle)
-        XCTAssertEqual(store.errorMessage, "You stopped this turn.")
+        XCTAssertEqual(store.errorMessage, "You stopped this reply.")
         let beforeCancellation = await runtime.cancelledIDs()
         XCTAssertTrue(beforeCancellation.isEmpty)
 

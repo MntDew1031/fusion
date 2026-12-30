@@ -70,7 +70,7 @@ import XCTest
             try await client.generateWorkspace(request, binding: binding) { events.append($0) }
         }
         do {
-            let names = NativeSubscriptionToolCatalog.mutationNames
+            let names = NativeSubscriptionToolCatalog.mutationNames.filter { $0 != "trashPath" }
             let large = String(repeating: "é🌱\u{1}\n", count: 32768)
             XCTAssertEqual(large.utf8.count, 262144)
             if mode == .reviewChanges {

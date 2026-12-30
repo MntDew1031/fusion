@@ -160,7 +160,7 @@ import XCTest
         let deadline = ContinuousClock.now + .seconds(5)
         repeat {
             window.contentView?.layoutSubtreeIfNeeded()
-            if let element = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) {
+            if let element = try sidebarCleanupFindAX(window: window, label: label, role: role) {
                 return element
             }
             try await Task.sleep(for: .milliseconds(25))

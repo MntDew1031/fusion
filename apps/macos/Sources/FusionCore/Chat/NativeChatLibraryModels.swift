@@ -815,6 +815,30 @@ public struct NativeChatHostedPresentation: Codable, Equatable, Sendable {
     }
 }
 
+/// Local run context, attached separately from the public assistant message in
+/// native folder transactions. It is eligible only in its original chat.
+public struct NativeChatLocalTaskHandoff: Codable, Equatable, Sendable {
+    public let threadID: UUID
+    public let text: String
+
+    public init?(threadID: UUID, text: String) {
+        guard !text.isEmpty, text.utf8.count <= 8_192 else { return nil }
+        self.threadID = threadID
+        self.text = text
+    }
+
+    private enum CodingKeys: String, CodingKey { case threadID, text }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard let value = try Self(threadID: values.decode(UUID.self, forKey: .threadID),
+                                   text: values.decode(String.self, forKey: .text)) else {
+            throw NativeChatLibraryError.invalidMessage
+        }
+        self = value
+    }
+}
+
 public struct NativeChatMessageRecord: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let role: NativeChatMessageRole
@@ -831,6 +855,13 @@ public struct NativeChatMessageRecord: Identifiable, Codable, Equatable, Sendabl
     public let hostedPresentation: NativeChatHostedPresentation?
     public let createdAtMilliseconds: Int64
     public var createdAt: Date { Date(timeIntervalSince1970: Double(createdAtMilliseconds) / 1_000) }
+    public private(set) var localTaskHandoff: NativeChatLocalTaskHandoff?
+
+    public func attachingLocalTaskHandoff(_ handoff: NativeChatLocalTaskHandoff?) -> Self {
+        var message = self
+        message.localTaskHandoff = role == .assistant && !isHostedWide ? handoff : nil
+        return message
+    }
 
     public func withoutRetryPredecessor() throws -> Self {
         guard retryPredecessorID != nil else { return self }
@@ -1127,9 +1158,9 @@ public struct NativeChatThreadRecord: Identifiable, Codable, Equatable, Sendable
                   isRetryableZeroOutputPrompt(sourceID) else { throw NativeChatLibraryError.invalidExecution }
         }
     }
-    public func retryPrompt(id: UUID) -> NativeChatMessageRecord? {
+    public func retryPrompt(id: UUID, allowingComposerAttachments: Bool = false) -> NativeChatMessageRecord? {
         guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].role == .user,
-              !messages[index].composerAttachmentsIncluded else { return nil }
+              allowingComposerAttachments || !messages[index].composerAttachmentsIncluded else { return nil }
         if let execution = executions.first(where: { $0.userMessageID == id }) {
             guard execution.status != .running, execution.failureCode != .providerFailedWithoutReplayableContext
             else { return nil }

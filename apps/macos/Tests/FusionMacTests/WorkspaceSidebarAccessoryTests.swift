@@ -23,7 +23,7 @@ final class WorkspaceSidebarAccessoryTests: XCTestCase {
         _ = window.accessibilityChildren()
         try await Task.sleep(for: .milliseconds(100))
         let control = try XCTUnwrap(sidebarCleanupFindAX(
-            windowTitle: window.title, label: "Hide Sidebar", role: kAXButtonRole))
+            window: window, label: "Hide Sidebar", role: kAXButtonRole))
         XCTAssertEqual(AXUIElementPerformAction(control, kAXPressAction as CFString), .success)
         XCTAssertEqual(current, .detailOnly)
         XCTAssertEqual(former, .all)

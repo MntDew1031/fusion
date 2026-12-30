@@ -5,6 +5,7 @@ struct NativeNamedModelsSettingsSection: View {
     let local: NativeModelConnectionStore
     let named: NativeNamedModelConnectionStore
     var selection: NativeChatModelSelectionStore? = nil
+    var modelUsage: NativeModelUsageStore? = nil
 
     @State private var presentation: Presentation?
     @State private var removal: NativeNamedModelConnection?
@@ -80,9 +81,13 @@ struct NativeNamedModelsSettingsSection: View {
                     .font(.body.weight(.semibold))
                     .lineLimit(1)
                 Spacer()
-                Text(record.isEnabled ? "On" : "Off")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Toggle("Enabled", isOn: Binding(get: { record.isEnabled }, set: { enabled in
+                    guard enabled != record.isEnabled else { return }
+                    run { try await named.setEnabled(enabled, for: record.id) }
+                }))
+                .labelsHidden()
+                .accessibilityLabel("\(record.name) enabled")
+                .accessibilityIdentifier("models.named.enabled")
                 Button("Edit") { presentation = .edit(record) }
                     .buttonStyle(.borderless)
                     .accessibilityIdentifier("models.named.edit")
@@ -91,9 +96,6 @@ struct NativeNamedModelsSettingsSection: View {
                     Button("Test connection") { test(record) }
                         .disabled(!record.isEnabled)
                     Button("Duplicate") { run { _ = try await named.duplicate(record.id) } }
-                    Button(record.isEnabled ? "Turn off" : "Turn on") {
-                        run { try await named.setEnabled(!record.isEnabled, for: record.id) }
-                    }
                     if NativeAwayRouting.isHomeAddress(record.baseURL) {
                         Button("Away settings") { presentation = .away(record) }
                     }
@@ -127,6 +129,10 @@ struct NativeNamedModelsSettingsSection: View {
 
     private func resultLabel(_ record: NativeNamedModelConnection) -> String {
         if named.testResult(for: record.id) == .testing { return "Testing…" }
+        if let completedAt = modelUsage?.lastSuccessfulReply(for: record),
+           record.lastTest.map({ $0.completedAt <= completedAt || $0.outcome == .passed }) ?? true {
+            return "Working · last used \(completedAt.formatted(.dateTime.year().month(.abbreviated).day().hour().minute()))"
+        }
         guard let test = record.lastTest else { return "Not tested" }
         let result: String
         switch test.outcome {

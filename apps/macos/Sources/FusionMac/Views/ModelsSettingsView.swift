@@ -275,9 +275,11 @@ enum NativeQwenCapacityVerificationControlState: Equatable {
 
 struct ModelsSettingsView: View {
     var showsSubscriptionAccounts = true
+    var modelUsage: NativeModelUsageStore? = nil
     private let vendorPrograms = NativeVendorProgramSettings.shared
     @Environment(NativeModelConnectionStore.self) private var connections
     @Environment(NativeChatModelSelectionStore.self) private var modelSelection: NativeChatModelSelectionStore?
+    @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeClaudeSubscriptionStore.self) private var claudeSubscription
     @Environment(\.chatGPTConnections) private var chatGPTConnections
     @State private var initializedDraft = false
@@ -466,7 +468,8 @@ struct ModelsSettingsView: View {
     var body: some View {
         Form {
             if let named = connections.named {
-                NativeNamedModelsSettingsSection(local: connections, named: named, selection: modelSelection)
+                NativeNamedModelsSettingsSection(local: connections, named: named, selection: modelSelection,
+                    modelUsage: modelUsage)
                 if let status {
                     HStack {
                         Label(status, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
@@ -726,6 +729,8 @@ struct ModelsSettingsView: View {
                 }
             }
             }
+            NativeChatModelLimitsSettingsSection(selection: modelSelection,
+                scope: settingsRouter?.modelLimitsScope ?? .defaultForNewChats, router: settingsRouter)
             Section("Advanced · Home networks") {
               DisclosureGroup(isExpanded: $showsAdvancedRouting) {
                 Picker("Network location", selection: Binding(get: { connections.networkLocation }, set: { location in

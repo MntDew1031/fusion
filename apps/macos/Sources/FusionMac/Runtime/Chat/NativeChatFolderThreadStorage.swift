@@ -159,17 +159,16 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
 
     private func hydrateOne(_ threadID: UUID) async throws {
         guard let head = metadata[threadID] else { throw NativeChatLibraryError.threadNotFound }
-        let page = try await store.page(threadID: threadID)
-        let after = try await store.metadata(threadID: threadID)
+        let saved = try await store.presentationSnapshot(threadID: threadID, expected: head)
         guard let current = metadata[threadID] else { throw NativeChatLibraryError.threadNotFound }
-        guard current.revision == head.revision else { throw NativeChatLibraryError.staleThread }
-        guard after == head else { throw NativeChatLibraryError.staleThread }
-        let projected = try Self.project(head, page.records)
+        guard current == head else { throw NativeChatLibraryError.staleThread }
+        let projected = try Self.project(saved.metadata, saved.page.records)
         // Startup leaves unopened threads cold. Reconcile an interrupted run
         // when the user next opens its owning thread, before accepting a Send.
         try advanceGeneration()
         threads[threadID] = projected
-        hydration.updateValue(page.nextBefore, forKey: threadID)
+        metadata[threadID] = saved.metadata
+        hydration.updateValue(saved.page.nextBefore, forKey: threadID)
         if let abandoned = projected.executions.last(where: { $0.status == .running }) {
             do {
                 let end = max(head.updatedAtMilliseconds, abandoned.startedAtMilliseconds,
@@ -323,7 +322,18 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         let target = try await message(threadID: sourceThreadID, id: messageID)
         _ = try current(sourceThreadID, revision: sourceRevision, requiresTail: false)
         guard let sourceMetadata = metadata[sourceThreadID] else { throw NativeChatLibraryError.staleThread }
-        let branch = NativeChatFolderMetadata(ownerID: owner, id: branchID, title: source.title,
+        let suffix = " (branch)"
+        let limit = NativeChatLibraryLimits.maximumHostedTitleBytes - suffix.utf8.count
+        var title = ""
+        var bytes = 0
+        for character in source.title {
+            let count = String(character).utf8.count
+            guard bytes + count <= limit else { break }
+            title.append(character)
+            bytes += count
+        }
+        if title.isEmpty { title = "Chat" }
+        let branch = NativeChatFolderMetadata(ownerID: owner, id: branchID, title: title + suffix,
             titleIsUserDefined: source.titleIsUserDefined,
             createdAtMilliseconds: source.createdAtMilliseconds,
             updatedAtMilliseconds: max(createdAtMilliseconds, target.createdAtMilliseconds),

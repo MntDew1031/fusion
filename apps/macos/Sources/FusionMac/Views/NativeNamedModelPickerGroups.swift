@@ -47,6 +47,7 @@ struct NativeNamedModelPickerGroups: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.named.groups")
+        .onAppear { searchFocused = true }
     }
 
     private func matchingModels(_ connection: NativeNamedModelConnection) -> [NativeNamedModelOption] {

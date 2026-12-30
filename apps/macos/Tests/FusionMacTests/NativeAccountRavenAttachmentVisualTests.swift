@@ -36,7 +36,7 @@ import XCTest
         repeat {
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            author = try sidebarCleanupFindAX(windowTitle: window.title, label: "Juniper")
+            author = try sidebarCleanupFindAX(window: window, label: "Juniper")
             if author != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline

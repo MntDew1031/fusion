@@ -162,6 +162,7 @@ struct NativePaneScrollView: NSViewRepresentable {
         private var panelExpanded = false
         private var lastExpanded = false
         private static let minimumChatWidth: CGFloat = 350
+        private static let readableChatWidth: CGFloat = 600
 
         private struct HorizontalMinimums: Equatable {
             let primary: CGFloat
@@ -196,6 +197,24 @@ struct NativePaneScrollView: NSViewRepresentable {
             }
             return HorizontalMinimums(primary: max(300, minimumContentWidth(for: layout.workPanel.primaryPaneID)),
                                       panel: max(280, panelContent + 2 * Spectrum.Space.md))
+        }
+
+        private var soleEmptyCodeCanFold: Bool {
+            let layout = workspace.layout
+            guard layout.workTabs.count == 1, layout.splitPaneID == nil,
+                  let primary = layout.panes.first(where: { $0.id == layout.workPanel.primaryPaneID }),
+                  primary.kind == .chat, layout.focusedPaneID == primary.id,
+                  let code = layout.workTabs.first, code.kind == .code,
+                  layout.workPanel.selectedTabID == code.id,
+                  !panelExpanded, !workspace.hasPendingConfirmation,
+                  workspace.canChangeWorkPanelPresentation,
+                  workspace.workPanelLabel(for: code) != "Git Changes",
+                  workspace.projects?.editors.pane(paneID: code.id)?.buffers.isEmpty != false else { return false }
+            if let projects = workspace.projects {
+                guard projects.phase == .idle else { return false }
+                if let preview = projects.filePreview, preview.state != .idle { return false }
+            }
+            return true
         }
 
         var workPanelTabBar: NativeWorkPanelTabBar { tabBar }
@@ -581,7 +600,8 @@ struct NativePaneScrollView: NSViewRepresentable {
             let showAccessory = tabBar.showsNewTab || tabBar.showsGalaxyTab || tabBar.showsSideChatTab
             let maximized = workspace.maximizedPaneID
             let minimums = horizontalMinimums
-            let twoPaneWidth = max(581, minimums.primary + minimums.panel + split.dividerThickness)
+            let twoPaneWidth = max(581, minimums.primary + minimums.panel + split.dividerThickness,
+                soleEmptyCodeCanFold ? Self.readableChatWidth + minimums.panel + split.dividerThickness : 0)
             let desiredCompact = (hasTabs || showAccessory) && usable.width < twoPaneWidth
             if workspace.workPanelCompactMode != desiredCompact {
                 workspace.setWorkPanelCompactMode(desiredCompact)

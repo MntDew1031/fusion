@@ -4,7 +4,7 @@ import FusionCore
 import Observation
 
 enum NativeExtensionsError: Error, LocalizedError {
-    case unavailable, changed, skillsChanged, invalid, capacity, disabled
+    case unavailable, changed, skillsChanged, invalid, capacity, disabled, differentProfile, newerSkills
     var errorDescription: String? {
         switch self {
         case .unavailable: "The private Extensions library is unavailable."
@@ -13,6 +13,8 @@ enum NativeExtensionsError: Error, LocalizedError {
         case .invalid: "Review the extension’s settings and try again."
         case .capacity: "This project exceeds the extension tool or context limits."
         case .disabled: "This runbook is no longer enabled for the chat’s project."
+        case .differentProfile: "The file belongs to another local profile."
+        case .newerSkills: "A newer version of Fusion saved this skills file. Update Fusion to open it."
         }
     }
 }
@@ -53,6 +55,7 @@ private struct NativeSkillsHeader: Decodable { let version: Int; let owner: Loca
 private actor NativeExtensionsDisk {
     private static let skillsFile = "skills.json"
     private static let keptPrefix = "skills-unreadable-"
+    static let movedPrefix = "skills-from-another-profile-"
     private let root: URL
     private let owner: LocalProfileID
     private typealias IO = NativeChatFolderIO
@@ -80,17 +83,32 @@ private actor NativeExtensionsDisk {
         try locked { directory in
             var kept: String?, isUnreadable = false
             do {
-                if let saved = try readSkills(directory) { return saved }
+                if let saved = try readSkills(directory, allowingMovedProfile: true) {
+                    if saved.owner == owner { return saved }
+                    let name = try keepSkillsFile(directory, prefix: Self.movedPrefix)
+                    return try offerMovedSkills(saved, from: name, in: directory)
+                }
                 kept = try newestKeptFile(directory)
             } catch is NativeSkillsUnreadable { isUnreadable = true }
-            // Read first: if this fails too, nothing has moved.
-            let old = try read(directory).skills
-            if isUnreadable {
-                let name = "\(Self.keptPrefix)\(UUID().uuidString).json"
-                guard renameatx_np(directory, Self.skillsFile, directory, name, UInt32(RENAME_EXCL)) == 0 else { throw IO.fail() }
-                try IO.sync(directory)
-                kept = name
+            if let kept, kept.hasPrefix(Self.movedPrefix),
+               let moved = try readSkillsSnapshot(directory, name: kept, allowingMovedProfile: true) {
+                if moved.catalog.owner == owner {
+                    // The exclusive move completed, but Fusion stopped before publishing the
+                    // canonical file. Keep the original and restore its validated bytes exactly.
+                    try restoreSkills(moved.data, in: directory)
+                    return moved.catalog
+                }
+                return try offerMovedSkills(moved.catalog, from: kept, in: directory)
             }
+            // Read first: if this fails too, nothing has moved.
+            let old: [NativeExtensionSkill]
+            do { old = try read(directory).skills }
+            catch NativeExtensionsError.differentProfile {
+                // A foreign combined catalog still belongs to its owner. New Skills are
+                // independent of the legacy MCP and runbook catalog.
+                old = []
+            }
+            if isUnreadable { kept = try keepSkillsFile(directory, prefix: Self.keptPrefix) }
             let catalog = kept.map { NativeSkillCatalog(owner: owner, recovering: old, from: $0) }
                 ?? NativeSkillCatalog(owner: owner, copying: old)
             try writeSkills(catalog, in: directory)
@@ -98,12 +116,29 @@ private actor NativeExtensionsDisk {
         }
     }
 
+    private func keepSkillsFile(_ directory: Int32, prefix: String) throws -> String {
+        let name = "\(prefix)\(UUID().uuidString).json"
+        guard renameatx_np(directory, Self.skillsFile, directory, name, UInt32(RENAME_EXCL)) == 0 else {
+            throw IO.fail()
+        }
+        try IO.sync(directory)
+        return name
+    }
+
+    private func offerMovedSkills(_ original: NativeSkillCatalog, from name: String,
+                                  in directory: Int32) throws -> NativeSkillCatalog {
+        guard original.owner != owner else { throw NativeExtensionsError.invalid }
+        let catalog = NativeSkillCatalog(owner: owner, offeringMovedSkills: original.skills, from: name)
+        try writeSkills(catalog, in: directory)
+        return catalog
+    }
+
     private func newestKeptFile(_ directory: Int32) throws -> String? {
         let copy = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard copy >= 0 else { throw IO.fail() }
         guard let stream = fdopendir(copy) else { close(copy); throw IO.fail() }
         defer { closedir(stream) }
-        var newest: (name: String, changed: Int)?
+        var newest: (name: String, changed: timespec)?
         while true {
             errno = 0
             guard let entry = readdir(stream) else {
@@ -114,8 +149,16 @@ private actor NativeExtensionsDisk {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
             }
             var status = stat()
-            guard name.hasPrefix(Self.keptPrefix), fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-            if status.st_ctimespec.tv_sec >= newest?.changed ?? 0 { newest = (name, status.st_ctimespec.tv_sec) }
+            guard name.hasPrefix(Self.keptPrefix) || name.hasPrefix(Self.movedPrefix),
+                  fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) == 0,
+                  status.st_mode & S_IFMT == S_IFREG else { continue }
+            let changed = status.st_ctimespec
+            if let previous = newest?.changed,
+               changed.tv_sec < previous.tv_sec ||
+                (changed.tv_sec == previous.tv_sec && changed.tv_nsec < previous.tv_nsec) {
+                continue
+            }
+            newest = (name, changed)
         }
     }
 
@@ -128,13 +171,17 @@ private actor NativeExtensionsDisk {
             guard try readSkills(directory) == prior else { throw NativeExtensionsError.skillsChanged }
             var changed: NativeExtensionsCatalog?
             if let deleted {
-                var old = try read(directory)
-                if old.skills.contains(where: { $0.id == deleted }) {
-                    guard old.revision < UInt64.max else { throw NativeExtensionsError.capacity }
-                    old.skills.removeAll { $0.id == deleted }
-                    old.revision += 1
-                    try IO.atomic(directory, name: "extensions.json", data: JSONEncoder().encode(old))
-                    changed = old
+                do {
+                    var old = try read(directory)
+                    if old.skills.contains(where: { $0.id == deleted }) {
+                        guard old.revision < UInt64.max else { throw NativeExtensionsError.capacity }
+                        old.skills.removeAll { $0.id == deleted }
+                        old.revision += 1
+                        try IO.atomic(directory, name: "extensions.json", data: JSONEncoder().encode(old))
+                        changed = old
+                    }
+                } catch NativeExtensionsError.differentProfile {
+                    // Deleting an offered skill never edits the prior profile.
                 }
             }
             try writeSkills(next, in: directory)
@@ -148,25 +195,59 @@ private actor NativeExtensionsDisk {
         try IO.atomic(directory, name: Self.skillsFile, data: data)
     }
 
-    private func readSkills(_ directory: Int32) throws -> NativeSkillCatalog? {
+    private func restoreSkills(_ data: Data, in directory: Int32) throws {
+        let temp = ".skills-restore-\(UUID().uuidString).tmp"
+        let fd = openat(directory, temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw IO.fail() }
+        var published = false
+        defer {
+            if !published, (try? IO.matches(fd, directory, temp)) != nil { _ = unlinkat(directory, temp, 0) }
+            close(fd)
+        }
+        guard fchmod(fd, 0o600) == 0 else { throw IO.fail() }
+        _ = try IO.info(fd)
+        try IO.write(fd, data, offset: 0)
+        try IO.durableFile(fd)
+        try IO.matches(fd, directory, temp)
+        guard renameatx_np(directory, temp, directory, Self.skillsFile, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw NativeExtensionsError.skillsChanged }
+            throw IO.fail()
+        }
+        published = true
+        try IO.sync(directory)
+    }
+
+    private func readSkills(_ directory: Int32, name: String = NativeExtensionsDisk.skillsFile,
+                            allowingMovedProfile: Bool = false) throws -> NativeSkillCatalog? {
+        try readSkillsSnapshot(directory, name: name, allowingMovedProfile: allowingMovedProfile)?.catalog
+    }
+
+    private func readSkillsSnapshot(_ directory: Int32, name: String = NativeExtensionsDisk.skillsFile,
+                                    allowingMovedProfile: Bool = false) throws -> (catalog: NativeSkillCatalog, data: Data)? {
         var status = stat()
-        if fstatat(directory, Self.skillsFile, &status, AT_SYMLINK_NOFOLLOW) != 0 {
+        if fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) != 0 {
             guard errno == ENOENT else { throw IO.fail() }
             return nil
         }
-        let file = try IO.file(directory, Self.skillsFile)
+        let file = try IO.file(directory, name)
         defer { close(file) }
         let size = try IO.info(file).st_size
         guard size > 0, size <= 8_388_608 else { throw NativeSkillsUnreadable() }
         let data = try IO.read(file, offset: 0, count: Int(size))
+        try IO.matches(file, directory, name)
         // A file from a newer Fusion is left alone.
-        if let header = try? JSONDecoder().decode(NativeSkillsHeader.self, from: data),
-           header.version > NativeSkillCatalog.currentVersion || header.owner != owner { throw NativeExtensionsError.unavailable }
+        if let header = try? JSONDecoder().decode(NativeSkillsHeader.self, from: data) {
+            if header.version > NativeSkillCatalog.currentVersion { throw NativeExtensionsError.newerSkills }
+            if header.owner != owner, !allowingMovedProfile || header.version != NativeSkillCatalog.currentVersion {
+                throw NativeExtensionsError.differentProfile
+            }
+        }
         do {
             try StrictLocalJSONDocument.validate(data)
             let result = try JSONDecoder().decode(NativeSkillCatalog.self, from: data)
+            guard result.version == NativeSkillCatalog.currentVersion else { throw NativeSkillsUnreadable() }
             try result.validate()
-            return result
+            return (result, data)
         } catch { throw NativeSkillsUnreadable() }
     }
 
@@ -202,7 +283,7 @@ private actor NativeExtensionsDisk {
         let data = try IO.read(file, offset: 0, count: Int(size))
         try StrictLocalJSONDocument.validate(data)
         let result = try JSONDecoder().decode(NativeExtensionsCatalog.self, from: data)
-        guard result.owner == owner else { throw NativeExtensionsError.invalid }
+        guard result.owner == owner else { throw NativeExtensionsError.differentProfile }
         try result.validate()
         return result
     }
@@ -237,12 +318,21 @@ private actor NativeExtensionsDisk {
         catch { isReady = false; errorMessage = NativeExtensionsError.unavailable.localizedDescription }
         do {
             skillCatalog = try await disk.loadSkills(); skillsAreReady = true
-            skillsMessage = skillCatalog.recoveredFrom.map {
-                "Your skills file could not be read. It was kept as \($0) in Fusion's Extensions folder. "
+            skillsMessage = skillCatalog.recoveredFrom.map { file in
+                if file.hasPrefix(NativeExtensionsDisk.movedPrefix) {
+                    return "Your skills file from another profile was kept as \(file) in Fusion’s Extensions folder. "
+                        + (skillCatalog.skills.isEmpty ? "There were no skills in that file."
+                           : "Those skills are available, turned off. Review each one before turning it on.")
+                        + " \(NativeSkill.creatorName) is turned off too."
+                }
+                return "Your skills file could not be read. It was kept as \(file) in Fusion's Extensions folder. "
                     + (skillCatalog.skills.isEmpty ? "There were no older skills to bring back."
                         : "Older copies of your skills are back, turned off. Check each one before you turn it on.")
                     + " \(NativeSkill.creatorName) is turned off too."
             }
+        } catch NativeExtensionsError.newerSkills {
+            skillsAreReady = false
+            skillsMessage = NativeExtensionsError.newerSkills.localizedDescription
         } catch {
             skillsAreReady = false
             skillsMessage = "Your skills could not be opened. Nothing was changed. Restart Fusion to try again."

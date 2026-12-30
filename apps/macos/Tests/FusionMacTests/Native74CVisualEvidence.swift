@@ -30,7 +30,7 @@ enum Native74CVisualEvidence {
             _ = window.accessibilityChildren()
             try await Task.sleep(for: .milliseconds(150))
             for label in labels {
-                XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: label), label)
+                XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: label), label)
             }
             if let captures {
                 let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,

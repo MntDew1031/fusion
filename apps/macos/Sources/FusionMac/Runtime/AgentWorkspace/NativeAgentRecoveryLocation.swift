@@ -122,7 +122,7 @@ extension AgentWorkspaceRoot {
     /// Prefer Application Support. For another local APFS volume, provision only
     /// an exact app-owned private suffix at that authenticated volume's root.
     /// A whole-volume project or unwritable volume fails before touching the project.
-    private func recoverySupportURL(preferred: URL) throws -> URL {
+    func recoverySupportURL(preferred: URL) throws -> URL {
         guard preferred.path != url.path, !preferred.path.hasPrefix(url.path + "/") else {
             throw NativeAgentMutationFailure.unavailable
         }

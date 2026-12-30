@@ -94,9 +94,13 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
     let id: UUID
     private let legacyMessages: [NativeChatMessageRecord]
     private let wideMessages: [NativeChatMessageRecord]?
+    private let localTaskHandoffs: [UUID: NativeChatLocalTaskHandoff]?
     var messages: [NativeChatMessageRecord] {
-        guard let wideMessages else { return legacyMessages }
-        return legacyMessages.map { legacy in wideMessages.first { $0.id == legacy.id } ?? legacy }
+        let messages = wideMessages.map { wide in
+            legacyMessages.map { legacy in wide.first { $0.id == legacy.id } ?? legacy }
+        } ?? legacyMessages
+        guard let localTaskHandoffs else { return messages }
+        return messages.map { $0.attachingLocalTaskHandoff(localTaskHandoffs[$0.id]) }
     }
 
     var hasValidWideProjection: Bool {
@@ -120,7 +124,7 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, legacyMessages = "messages", wideMessages, executions, responseStates, toolRecords
         case updatedAtMilliseconds, automaticTitle, runReceipt, runRequestDigest, toolHistoryVersion
-        case syncAttachmentsByMessageID, linkedPhoneOrigin
+        case syncAttachmentsByMessageID, linkedPhoneOrigin, localTaskHandoffs
     }
 
     init(id: UUID = UUID(), messages: [NativeChatMessageRecord] = [],
@@ -134,6 +138,8 @@ struct NativeChatFolderTransaction: Codable, Equatable, Sendable, Identifiable {
         let wide = messages.filter(\.isHostedWide)
         wideMessages = wide.isEmpty ? nil : wide
         legacyMessages = wide.isEmpty ? messages : messages.map(\.legacyHostedProjection)
+        let notes = messages.compactMap { message in message.localTaskHandoff.map { (message.id, $0) } }
+        localTaskHandoffs = notes.isEmpty ? nil : Dictionary(notes, uniquingKeysWith: { first, _ in first })
         self.executions = executions
         self.responseStates = responseStates; self.toolRecords = toolRecords
         self.updatedAtMilliseconds = updatedAtMilliseconds; self.automaticTitle = automaticTitle
@@ -225,6 +231,7 @@ actor NativeChatFolderStore {
 
     enum Phase: Equatable, Sendable {
         case logSynced, metadataPublished, stagingSynced, chatPublished, deletionRenamed, contextPublished, contextQuarantined
+        case branchRepairSwapped
     }
     private let rootURL: URL
     private let ownerID: LocalProfileID
@@ -233,6 +240,14 @@ actor NativeChatFolderStore {
     private var prepared = false
     private var indexes: [UUID: Index] = [:]
     private var indexUseOrder: [UUID] = []
+    private struct UnacknowledgedBranchRepair {
+        let before: NativeChatFolderMetadata
+        let after: NativeChatFolderMetadata
+        let stagedName: String
+        let originalNames: [String]
+        let originalFingerprint: String
+    }
+    private var unacknowledgedRepairs: [UUID: UnacknowledgedBranchRepair] = [:]
     private var sessionDescriptor: Int32?
     private typealias IO = NativeChatFolderIO
 
@@ -352,7 +367,7 @@ actor NativeChatFolderStore {
                             throw NativeChatLibraryError.corrupt
                         }
                     }
-                    return try state(chat, id).metadata
+                    return try readHead(chat, id)
                 } catch where keepUnreadable && Self.isUnreadableChat(error) {
                     unreadable.insert(id)
                     return nil
@@ -366,15 +381,15 @@ actor NativeChatFolderStore {
     }
 
     func metadata(threadID: UUID) throws -> NativeChatFolderMetadata {
-        try withRoot { root in try withChat(root, threadID) { try state($0, threadID).metadata } }
+        try withRoot { root in try withChat(root, threadID) { try readHead($0, threadID) } }
     }
 
     func page(threadID: UUID, before: Int64? = nil, limit: Int = recentRecordLimit) throws -> NativeChatFolderPage {
         try withRoot { root in
             try withChat(root, threadID) { chat in
-                let current = try state(chat, threadID)
+                let current = try readHead(chat, threadID)
                 let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
-                return try readPage(log, metadata: current.metadata, before: before, limit: limit)
+                return try readPage(log, metadata: current, before: before, limit: limit)
             }
         }
     }
@@ -394,7 +409,7 @@ actor NativeChatFolderStore {
     func snapshot(threadID: UUID) throws -> NativeChatFolderSnapshot {
         try withRoot { root in
             try withChat(root, threadID) { chat in
-                let metadata = try state(chat, threadID).metadata
+                let metadata = try readHead(chat, threadID)
                 let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
                 return try snapshot(log, metadata)
             }
@@ -416,7 +431,7 @@ actor NativeChatFolderStore {
     func transaction(threadID: UUID, id: UUID) throws -> NativeChatFolderTransaction? {
         try withRoot { root in
             try withChat(root, threadID) { chat in
-                let metadata = try state(chat, threadID).metadata
+                let metadata = try readHead(chat, threadID)
                 let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
                 let index = try loadIndex(log, metadata)
                 cacheIndex(index, for: threadID)
@@ -469,7 +484,8 @@ actor NativeChatFolderStore {
                 var cursor: Int64 = 0
                 var pending: [NativeChatMessageRecord] = []
                 var found = false
-                return try publish(root, metadata: bound, maximumCount: Self.maximumMessagesPerChat - 1) {
+                return try publish(root, metadata: bound, maximumCount: Self.maximumMessagesPerChat - 1,
+                    validatingBranch: true) {
                     if found { return nil }
                     while pending.isEmpty, cursor < current.committedBytes {
                         let (data, next) = try self.forwardLine(log, at: cursor, end: current.committedBytes)
@@ -520,7 +536,8 @@ actor NativeChatFolderStore {
                 var appended = additions.makeIterator()
                 if preservingSourceHistory {
                     var lastMessage: NativeChatMessageRecord?
-                    return try publish(root, metadata: bound, rolling: rolling, cancelBeforePublication: true) {
+                    return try publish(root, metadata: bound, rolling: rolling, cancelBeforePublication: true,
+                        validatingBranch: true) {
                         try Task.checkCancellation()
                         guard cursor < current.committedBytes else {
                             guard let lastMessage, try self.encode(lastMessage) == self.encode(target) else {
@@ -532,18 +549,63 @@ actor NativeChatFolderStore {
                         cursor = next
                         let record = try self.decode(data, id: sourceThreadID).transaction
                         lastMessage = record.messages.last ?? lastMessage
-                        // Tool observations and response state are historical. Mutation
-                        // receipts from the source cannot authorize or replay child writes.
-                        return NativeChatFolderTransaction(id: record.id, messages: record.messages,
-                            executions: record.executions, responseStates: record.responseStates,
-                            toolRecords: record.toolRecords, updatedAtMilliseconds: record.updatedAtMilliseconds,
-                            toolHistoryVersion: record.toolHistoryVersion)
+                        // Tool outcomes are historical. A review is bound to the
+                        // original chat and its file access, and cannot move to the child.
+                        let tools = try record.toolRecords.map { tool in
+                            guard tool.review != nil else { return tool }
+                            return try NativeChatToolRecord(executionID: tool.executionID, callID: tool.callID,
+                                sequence: tool.sequence, toolName: tool.toolName, relativePath: tool.relativePath,
+                                requestedAtMilliseconds: tool.requestedAtMilliseconds,
+                                outcome: tool.outcome, delivery: tool.delivery)
+                        }
+                        // Terminal response text was visible in the source, but
+                        // its mutation receipt and any unfinished reasoning are
+                        // source-owned. Preserve that public text as an ordinary
+                        // assistant row at its original position in the journal.
+                        let partials = try record.responseStates.compactMap { state -> NativeChatMessageRecord? in
+                            guard state.sequence > 0, let receipt = state.lastMutationReceipt,
+                                  receipt.kind == .terminalExecution || receipt.kind == .interruptExecution else {
+                                return nil
+                            }
+                            guard receipt.threadID == sourceThreadID,
+                                  let execution = record.executions.first(where: { $0.executionID == state.executionID }),
+                                  [.cancelled, .error, .interrupted].contains(execution.status),
+                                  let completedAt = execution.completedAtMilliseconds else {
+                                throw NativeChatLibraryError.invalidExecution
+                            }
+                            let publicText = NativeChatReasoningContent(state.content,
+                                reasoning: execution.unfinishedReasoning, isStreaming: true,
+                                canContainUntaggedReasoning: execution.providerKind == NativeLocalProviderKind.litellm.rawValue &&
+                                    NativeLiteLLMQwenFamily.matching(execution.modelID) == .qwen38).answer
+                            guard !publicText.isEmpty else { return nil }
+                            return try NativeChatMessageRecord(
+                                id: Self.partialSyncMessageID(chatID: metadata.id, executionID: state.executionID),
+                                role: .assistant, content: publicText, createdAtMilliseconds: completedAt)
+                        }
+                        let executions = try record.executions.map { execution in
+                            guard execution.unfinishedReasoning != nil else { return execution }
+                            return try NativeChatExecutionRecord(executionID: execution.executionID,
+                                userMessageID: execution.userMessageID,
+                                assistantMessageID: execution.assistantMessageID,
+                                startedAtMilliseconds: execution.startedAtMilliseconds,
+                                completedAtMilliseconds: execution.completedAtMilliseconds,
+                                providerKind: execution.providerKind, providerID: execution.providerID,
+                                modelID: execution.modelID, status: execution.status,
+                                finishReason: execution.finishReason, failureCode: execution.failureCode,
+                                tokenUsage: execution.tokenUsage, failureDiagnostic: execution.failureDiagnostic)
+                        }
+                        return NativeChatFolderTransaction(id: record.id,
+                            messages: record.messages.map { $0.attachingLocalTaskHandoff(nil) } + partials,
+                            executions: executions, responseStates: [],
+                            toolRecords: tools, updatedAtMilliseconds: record.updatedAtMilliseconds,
+                            toolHistoryVersion: record.toolHistoryVersion,
+                            syncAttachmentsByMessageID: record.syncAttachmentsByMessageID)
                     }
                 }
                 var pending: [NativeChatMessageRecord] = []
                 var found = false
                 return try publish(root, metadata: bound, rolling: rolling,
-                    cancelBeforePublication: true) {
+                    cancelBeforePublication: true, validatingBranch: true) {
                     try Task.checkCancellation()
                     if found { return appended.next() }
                     while pending.isEmpty, cursor < current.committedBytes {
@@ -561,7 +623,8 @@ actor NativeChatFolderStore {
                     }
                     // Inert branches omit executions and receipts. A retry link may
                     // rely on that omitted evidence to validate its predecessor.
-                    return NativeChatFolderTransaction(messages: [try message.withoutRetryPredecessor()],
+                    let copied = try message.withoutRetryPredecessor().attachingLocalTaskHandoff(nil)
+                    return NativeChatFolderTransaction(messages: [copied],
                         updatedAtMilliseconds: metadata.updatedAtMilliseconds)
                 }
             }
@@ -627,6 +690,7 @@ actor NativeChatFolderStore {
                          authorizePublication: (@Sendable () throws -> Void)? = nil,
                          syncPublication: NativeMemoryVault.ImportPublication? = nil,
                          cancelBeforePublication: Bool = false,
+                         validatingBranch: Bool = false,
                          nextRecord: () throws -> NativeChatFolderTransaction?) throws -> NativeChatFolderSnapshot {
         try validate(metadata)
         guard metadata.messageCount == 0, metadata.committedBytes == 0 else { throw NativeChatLibraryError.corrupt }
@@ -639,6 +703,12 @@ actor NativeChatFolderStore {
         let name = UUID().uuidString
         guard mkdirat(staging, name, 0o700) == 0 else { throw IO.fail() }
         let chat = try IO.directory(staging, name); defer { Darwin.close(chat) }
+        // A branch refusal removes its exact unpublished directory.
+        defer {
+            if validatingBranch, (try? IO.matches(chat, staging, name)) != nil {
+                try? IO.removeChat(staging, name: name)
+            }
+        }
         let log = try IO.file(chat, "messages.jsonl", create: true); defer { Darwin.close(log) }
         var result = metadata
         var index = Index()
@@ -651,6 +721,7 @@ actor NativeChatFolderStore {
             index.records[record.id] = (try digest(record), result.committedBytes - Int64(bytes.count))
             index.messages.formUnion(record.messages.map(\.id))
         }
+        let validatedBranch = try validatingBranch ? validateCompleteBranch(log, metadata: result) : nil
         if let syncSnapshot, let summary = syncSnapshot.chat.summary {
             _ = try writeImportedSyncRolling(summary, messages: syncSnapshot.messages,
                 chat: chat, log: log, metadata: result)
@@ -671,7 +742,38 @@ actor NativeChatFolderStore {
         try checkpoint(.chatPublished)
         index.bytes = result.committedBytes; index.inode = UInt64(try IO.info(log).st_ino)
         cacheIndex(index, for: result.id)
+        if let validatedBranch { return validatedBranch }
         return try snapshot(log, result)
+    }
+
+    /// Check every page and its chronological boundary before publication, using
+    /// the same projection that opens a saved folder for the user.
+    private func validateCompleteBranch(_ log: Int32, metadata: NativeChatFolderMetadata) throws
+        -> NativeChatFolderSnapshot {
+        let result = try snapshot(log, metadata)
+        var page = result.page
+        var newerStart = metadata.updatedAtMilliseconds
+        var messages = Set<UUID>()
+        while true {
+            try Task.checkCancellation()
+            let projected = try NativeChatFolderThreadStorage.project(metadata, page.records)
+            for record in page.records {
+                guard record.toolRecords.allSatisfy({ ($0.review?.binding.threadID ?? metadata.id) == metadata.id }) else {
+                    throw NativeChatLibraryError.invalidExecution
+                }
+                for message in record.messages {
+                    guard messages.insert(message.id).inserted else { throw NativeChatLibraryError.duplicateMessageID }
+                }
+            }
+            if let oldest = projected.messages.first, let newest = projected.messages.last {
+                guard newest.createdAtMilliseconds <= newerStart else { throw NativeChatLibraryError.invalidTimestamp }
+                newerStart = oldest.createdAtMilliseconds
+            }
+            guard let before = page.nextBefore else { break }
+            page = try readPage(log, metadata: metadata, before: before, limit: Self.recentRecordLimit)
+        }
+        guard messages.count == metadata.messageCount else { throw NativeChatLibraryError.corrupt }
+        return result
     }
 
     private func writeClonedRolling(_ source: NativeChatFolderRollingCheckpoint,
@@ -938,7 +1040,7 @@ actor NativeChatFolderStore {
                         }
                     } else if let id = UUID(uuidString: entry), id.uuidString == entry {
                         let chat = try IO.directory(root, entry); defer { Darwin.close(chat) }
-                        _ = try state(chat, id)
+                        _ = try readHead(chat, id)
                         try copySyncChat(entry, from: root, into: backup)
                     } else if ![".owner.json", ".lock", ".session.lock", ".trash", ".staging"].contains(entry) &&
                               !(entry.hasPrefix(".meta-") && entry.hasSuffix(".tmp")) {
@@ -983,7 +1085,7 @@ actor NativeChatFolderStore {
         try withRoot { root in
             try withChat(root, threadID) { chat in
                 guard try !hasFile(chat, "tombstone.json") else { throw NativeChatLibraryError.threadNotFound }
-                let head = try state(chat, threadID).metadata
+                let head = try readHead(chat, threadID)
                 return try syncSnapshot(chat: chat, metadata: head)
             }
         }
@@ -2069,6 +2171,12 @@ actor NativeChatFolderStore {
         return metadata
     }
 
+    private func readHead(_ chat: Int32, _ id: UUID) throws -> NativeChatFolderMetadata {
+        let saved = try readMetadata(chat, id)
+        // Keep the physical suffix until first open can preserve the complete original.
+        return try state(chat, id, inspectOnly: possibleLegacySideChat(saved) != nil, savedMetadata: saved).metadata
+    }
+
     private func state(_ chat: Int32, _ id: UUID, repair: Bool = true, inspectOnly: Bool = false,
                        savedMetadata: NativeChatFolderMetadata? = nil) throws
         -> (metadata: NativeChatFolderMetadata, end: Int64) {
@@ -2352,5 +2460,280 @@ actor NativeChatFolderStore {
 
     private func forwardLine(_ log: Int32, at offset: Int64, end: Int64) throws -> (Data, Int64) {
         try NativeChatMultipartJournal.forward(log, at: offset, end: end, maximumRecordBytes: Self.maximumRecordBytes)
+    }
+}
+
+extension NativeChatFolderStore {
+    /// Check older kept Side Chats on first open, before handing any changed
+    /// journal offsets to the presentation cache.
+    func presentationSnapshot(threadID: UUID, expected: NativeChatFolderMetadata) throws -> NativeChatFolderSnapshot {
+        try withRoot { root in
+            try withChat(root, threadID) { chat in
+                let saved = try readMetadata(chat, threadID)
+                let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
+                if let repair = unacknowledgedRepairs[threadID], repair.after == saved,
+                   expected == repair.before || expected == repair.after {
+                    let current = try state(chat, threadID, inspectOnly: true, savedMetadata: saved).metadata
+                    guard current == repair.after else { throw NativeChatLibraryError.staleThread }
+                    let staging = try IO.directory(root, ".staging"); defer { Darwin.close(staging) }
+                    try IO.sync(root); try IO.sync(staging)
+                    let snapshot = try snapshot(log, current)
+                    try retireAcknowledgedBranchStage(root: root, staging: staging,
+                        id: threadID, repair: repair)
+                    unacknowledgedRepairs.removeValue(forKey: threadID)
+                    return snapshot
+                }
+                let lineage = possibleLegacySideChat(saved)
+                let current = try state(chat, threadID, inspectOnly: lineage != nil, savedMetadata: saved).metadata
+                guard current == expected else { throw NativeChatLibraryError.staleThread }
+                if let lineage, let reviews = try legacySideChatReviews(log, metadata: current, lineage: lineage) {
+                    return try repairLegacySideChat(root: root, chat: chat, original: log,
+                        metadata: current, reviews: reviews)
+                }
+                return try snapshot(log, current)
+            }
+        }
+    }
+
+    private func possibleLegacySideChat(_ head: NativeChatFolderMetadata) -> NativeChatThreadLineage? {
+        guard let lineage = head.lineage, lineage.kind == .edit, lineage.parentThreadID != head.id,
+              head.operationID == head.id else { return nil }
+        return lineage
+    }
+
+    /// 526 and 528 copied the full original history but dropped its mutation
+    /// receipts. A review from this exact parent never authorizes a child.
+    private func legacySideChatReviews(_ log: Int32, metadata: NativeChatFolderMetadata,
+                                       lineage: NativeChatThreadLineage) throws -> [String: UUID]? {
+        var foreign = [String: UUID]()
+        var local = Set<String>()
+        var foundBoundary = false
+        var pastCopiedHistory = false
+        var offset: Int64 = 0
+        while offset < metadata.committedBytes {
+            try Task.checkCancellation()
+            let (payload, next) = try forwardLine(log, at: offset, end: metadata.committedBytes)
+            let record = try decode(payload, id: metadata.id).transaction
+            if !record.messages.isEmpty {
+                if foundBoundary { pastCopiedHistory = true }
+                if record.messages.contains(where: { $0.id == lineage.parentMessageID }) {
+                    guard !foundBoundary, record.messages.last?.id == lineage.parentMessageID else { return nil }
+                    foundBoundary = true
+                }
+            }
+            for tool in record.toolRecords {
+                guard let review = tool.review else { continue }
+                if review.binding.threadID == metadata.id {
+                    local.insert(tool.id)
+                    continue
+                }
+                guard !pastCopiedHistory, review.binding.threadID == lineage.parentThreadID,
+                      review.binding.profileID == ownerID, record.runReceipt == nil,
+                      record.linkedPhoneOrigin == nil,
+                      foreign[tool.id].map({ $0 == review.id }) ?? true else { return nil }
+                foreign[tool.id] = review.id
+            }
+            offset = next
+        }
+        guard foundBoundary, !foreign.isEmpty, local.isDisjoint(with: foreign.keys) else { return nil }
+        return foreign
+    }
+
+    private func repairLegacySideChat(root: Int32, chat: Int32, original: Int32,
+                                      metadata: NativeChatFolderMetadata, reviews: [String: UUID]) throws
+        -> NativeChatFolderSnapshot {
+        let names = try IO.names(chat).sorted()
+        guard Set(names).isSubset(of: ["meta.json", "messages.jsonl", "context.json", "sync.json"]),
+              names.contains("meta.json"), names.contains("messages.jsonl") else {
+            throw NativeChatLibraryError.invalidExecution
+        }
+        let originalFingerprint = try branchBackupFingerprint(chat, names: names)
+        let staging = try IO.directory(root, ".staging", create: true); defer { Darwin.close(staging) }
+        let name = UUID().uuidString
+        guard mkdirat(staging, name, 0o700) == 0 else { throw IO.fail() }
+        let replacement = try IO.directory(staging, name); defer { Darwin.close(replacement) }
+        var swapped = false
+        var swapIsDurable = false
+        defer {
+            if (!swapped || swapIsDurable), (try? IO.matches(swapped ? chat : replacement, staging, name)) != nil {
+                try? IO.removeChat(staging, name: name)
+            }
+        }
+        let log = try IO.file(replacement, "messages.jsonl", create: true); defer { Darwin.close(log) }
+        var repaired = metadata
+        repaired.committedBytes = 0
+        var offset: Int64 = 0
+        var revision: UInt64 = 1
+        var transactions = Set<UUID>()
+        while offset < metadata.committedBytes {
+            try Task.checkCancellation()
+            let (payload, next) = try forwardLine(original, at: offset, end: metadata.committedBytes)
+            let envelope = try decode(payload, id: metadata.id)
+            let record = envelope.transaction
+            guard envelope.revision > revision, envelope.revision <= metadata.revision,
+                  record.updatedAtMilliseconds <= metadata.updatedAtMilliseconds,
+                  transactions.insert(record.id).inserted else { throw NativeChatLibraryError.corrupt }
+            revision = envelope.revision
+            let bytes: Data
+            if record.toolRecords.contains(where: {
+                guard let review = $0.review else { return false }
+                return reviews[$0.id] == review.id
+            }) {
+                bytes = try removingLegacyReviewFields(payload, record: record, reviews: reviews)
+            } else {
+                bytes = try IO.read(original, offset: offset, count: Int(next - offset))
+            }
+            try IO.write(log, bytes, offset: repaired.committedBytes)
+            repaired.committedBytes += Int64(bytes.count)
+            offset = next
+        }
+        let validated = try validateCompleteBranch(log, metadata: repaired)
+        if names.contains("context.json") {
+            if let prior = try contextFile(chat, log: original, metadata: metadata, repair: false),
+               let rolling = prior.rolling {
+                try writeClonedRolling(rolling, chat: replacement, log: log, metadata: repaired,
+                    checkpointData: prior.data)
+            } else {
+                try copySyncNamedFile("context.json", from: chat, into: replacement)
+            }
+        }
+        if names.contains("sync.json") {
+            try copySyncNamedFile("sync.json", from: chat, into: replacement)
+        }
+        try IO.durableFile(log)
+        try writeMetadata(replacement, repaired)
+        try IO.sync(replacement); try IO.sync(staging)
+        try backUpLegacySideChat(root: root, chat: chat, staging: staging, id: metadata.id,
+            names: names, fingerprint: originalFingerprint)
+        try checkpoint(.stagingSynced)
+        try Task.checkCancellation()
+        try IO.matches(chat, root, metadata.id.uuidString)
+        try IO.matches(original, chat, "messages.jsonl")
+        guard try IO.names(chat).sorted() == names,
+              try branchBackupFingerprint(chat, names: names) == originalFingerprint else {
+            throw NativeChatLibraryError.staleThread
+        }
+        try IO.matches(replacement, staging, name)
+        guard renameatx_np(staging, name, root, metadata.id.uuidString, UInt32(RENAME_SWAP)) == 0 else {
+            throw IO.fail()
+        }
+        swapped = true
+        _ = takeIndex(metadata.id)
+        do {
+            try checkpoint(.branchRepairSwapped)
+            try IO.sync(root); try IO.sync(staging)
+            swapIsDurable = true
+            try checkpoint(.chatPublished)
+        } catch {
+            unacknowledgedRepairs[metadata.id] = UnacknowledgedBranchRepair(
+                before: metadata, after: repaired, stagedName: name,
+                originalNames: names, originalFingerprint: originalFingerprint)
+            throw error
+        }
+        return validated
+    }
+
+    private func retireAcknowledgedBranchStage(root: Int32, staging: Int32, id: UUID,
+                                               repair: UnacknowledgedBranchRepair) throws {
+        let profile = try IO.parent(rootURL, create: false); defer { Darwin.close(profile) }
+        try IO.matches(root, profile, "chats-v2")
+        let backups = try IO.directory(profile, "chat-branch-recovery"); defer { Darwin.close(backups) }
+        let key = id.uuidString + "-" + repair.originalFingerprint
+        let backup = try IO.directory(backups, key); defer { Darwin.close(backup) }
+        guard try IO.names(backup).sorted() == repair.originalNames,
+              try branchBackupFingerprint(backup, names: repair.originalNames) == repair.originalFingerprint else {
+            throw NativeChatLibraryError.unsafeStorage
+        }
+        try IO.sync(backups); try IO.sync(profile)
+
+        var info = stat()
+        if fstatat(staging, repair.stagedName, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw IO.fail() }
+            return // A post-fsync checkpoint may have already retired it.
+        }
+        let original = try IO.directory(staging, repair.stagedName); defer { Darwin.close(original) }
+        try IO.matches(original, staging, repair.stagedName)
+        let remaining = try IO.names(original).sorted()
+        guard Set(remaining).isSubset(of: repair.originalNames),
+              try branchBackupFingerprint(original, names: remaining) == branchBackupFingerprint(backup, names: remaining) else {
+            throw NativeChatLibraryError.unsafeStorage
+        }
+        try IO.removeChat(staging, name: repair.stagedName)
+    }
+
+    /// Leave old envelope keys and payload fields in place, including fields
+    /// this version does not project. Unaffected envelopes are copied verbatim.
+    private func removingLegacyReviewFields(_ payload: Data, record: NativeChatFolderTransaction,
+                                            reviews: [String: UUID]) throws -> Data {
+        guard var envelope = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              var transaction = envelope["transaction"] as? [String: Any],
+              var tools = transaction["toolRecords"] as? [[String: Any]],
+              tools.count == record.toolRecords.count else { throw NativeChatLibraryError.corrupt }
+        for (index, tool) in record.toolRecords.enumerated() {
+            if let review = tool.review, reviews[tool.id] == review.id {
+                guard tools[index].removeValue(forKey: "review") != nil else { throw NativeChatLibraryError.corrupt }
+            }
+        }
+        transaction["toolRecords"] = tools
+        envelope["transaction"] = transaction
+        let repaired = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes])
+        return try NativeChatMultipartJournal.encode(repaired, id: record.id, maximumRecordBytes: Self.maximumRecordBytes)
+    }
+
+    /// The backup is outside chats-v2 so old readers and Chat Sync still see
+    /// their original namespace. A restart may reuse an identical durable copy.
+    private func backUpLegacySideChat(root: Int32, chat: Int32, staging: Int32, id: UUID,
+                                     names: [String], fingerprint: String) throws {
+        let profile = try IO.parent(rootURL, create: false); defer { Darwin.close(profile) }
+        try IO.matches(root, profile, "chats-v2")
+        let backups = try IO.directory(profile, "chat-branch-recovery", create: true); defer { Darwin.close(backups) }
+        let key = id.uuidString + "-" + fingerprint
+        var info = stat()
+        if fstatat(backups, key, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            let backup = try IO.directory(backups, key); defer { Darwin.close(backup) }
+            guard try IO.names(backup).sorted() == names,
+                  try branchBackupFingerprint(backup, names: names) == fingerprint else {
+                throw NativeChatLibraryError.unsafeStorage
+            }
+            try IO.sync(backups); try IO.sync(profile)
+            return
+        }
+        guard errno == ENOENT else { throw IO.fail() }
+        let temporary = UUID().uuidString
+        guard mkdirat(staging, temporary, 0o700) == 0 else { throw IO.fail() }
+        let copy = try IO.directory(staging, temporary); defer { Darwin.close(copy) }
+        defer {
+            if (try? IO.matches(copy, staging, temporary)) != nil {
+                try? IO.removeChat(staging, name: temporary)
+            }
+        }
+        for name in names { try copySyncNamedFile(name, from: chat, into: copy) }
+        guard try branchBackupFingerprint(copy, names: names) == fingerprint else {
+            throw NativeChatLibraryError.staleThread
+        }
+        try IO.sync(copy); try IO.sync(staging)
+        try IO.matches(copy, staging, temporary)
+        try IO.matches(backups, profile, "chat-branch-recovery")
+        guard renameatx_np(staging, temporary, backups, key, UInt32(RENAME_EXCL)) == 0 else { throw IO.fail() }
+        try IO.sync(backups); try IO.sync(profile); try IO.sync(staging)
+    }
+
+    private func branchBackupFingerprint(_ directory: Int32, names: [String]) throws -> String {
+        var combined = SHA256()
+        for name in names {
+            let file = try IO.file(directory, name); defer { Darwin.close(file) }
+            let length = try IO.info(file).st_size
+            var digest = SHA256()
+            var offset: Int64 = 0
+            while offset < length {
+                try Task.checkCancellation()
+                let count = Int(min(length - offset, 1_048_576))
+                digest.update(data: try IO.read(file, offset: offset, count: count))
+                offset += Int64(count)
+            }
+            combined.update(data: Data(name.utf8))
+            combined.update(data: Data(digest.finalize()))
+        }
+        return combined.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

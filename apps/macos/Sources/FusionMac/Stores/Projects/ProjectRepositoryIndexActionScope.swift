@@ -14,6 +14,20 @@ struct NativeGitCommitRequest: Equatable, Sendable {
     }
 }
 
+/// A batch Stage action must start from the exact index produced by its
+/// predecessor. The absent index is distinct from an empty index file.
+enum NativeGitExpectedIndex: Equatable, Sendable {
+    case absent
+    case sha256(Data)
+
+    func matches(_ actual: Data?) -> Bool {
+        switch self {
+        case .absent: return actual == nil
+        case .sha256(let digest): return digest.count == 32 && actual == digest
+        }
+    }
+}
+
 /// Inert action identity. It cannot open a project, mint a lease or publish an
 /// index. Paths remain exact bytes; display spelling is never authority.
 struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertible {
@@ -29,15 +43,18 @@ struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertibl
     let commit: NativeGitCommitRequest?
     let branch: NativeGitBranchMutationRequest?
     let worktree: NativeGitWorktreeRequest?
+    let expectedIndex: NativeGitExpectedIndex?
 
     init(action: Action, rawPath: Data, statusOperationID: UUID,
          statusGeneration: UUID, sessionID: UUID,
          hunk: NativeGitHunkSelection? = nil,
          discardPreview: NativeGitReadOperation.PreviewReceipt? = nil,
-         resolutionPreview: NativeGitReadOperation.PreviewReceipt? = nil) throws {
+         resolutionPreview: NativeGitReadOperation.PreviewReceipt? = nil,
+         expectedIndex: NativeGitExpectedIndex? = nil) throws {
         guard [.stage, .unstage, .resolve, .discard].contains(action), (action == .discard) == (discardPreview != nil),
               (action == .resolve) == (resolutionPreview != nil),
               hunk == nil || action == .stage || action == .unstage,
+              expectedIndex == nil || action == .stage && hunk == nil,
               !rawPath.isEmpty, rawPath.count <= 4096,
               Data(String(decoding: rawPath, as: UTF8.self).utf8) == rawPath else {
             throw ProjectAccessError.staleSelection
@@ -52,7 +69,7 @@ struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertibl
         self.statusOperationID = statusOperationID; self.statusGeneration = statusGeneration
         self.sessionID = sessionID
         self.hunk = hunk; self.discardPreview = discardPreview; self.resolutionPreview = resolutionPreview
-        commit = nil; branch = nil; worktree = nil
+        commit = nil; branch = nil; worktree = nil; self.expectedIndex = expectedIndex
     }
 
     init(commit: NativeGitCommitRequest, statusOperationID: UUID, statusGeneration: UUID, sessionID: UUID) {
@@ -60,7 +77,7 @@ struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertibl
         rawPath = Data()
         self.statusOperationID = statusOperationID; self.statusGeneration = statusGeneration
         self.sessionID = sessionID
-        self.commit = commit; hunk = nil; discardPreview = nil; resolutionPreview = nil; branch = nil; worktree = nil
+        self.commit = commit; hunk = nil; discardPreview = nil; resolutionPreview = nil; branch = nil; worktree = nil; expectedIndex = nil
     }
 
     init(branch: NativeGitBranchMutationRequest, statusOperationID: UUID,
@@ -68,7 +85,7 @@ struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertibl
         action = branch.action == .create ? .createBranch : .switchBranch
         rawPath = Data(); self.statusOperationID = statusOperationID
         self.statusGeneration = statusGeneration; self.sessionID = sessionID
-        self.branch = branch; commit = nil; worktree = nil; hunk = nil; discardPreview = nil; resolutionPreview = nil
+        self.branch = branch; commit = nil; worktree = nil; hunk = nil; discardPreview = nil; resolutionPreview = nil; expectedIndex = nil
     }
 
     init(worktree: NativeGitWorktreeRequest, statusOperationID: UUID,
@@ -76,7 +93,7 @@ struct NativeGitIndexMutationIntent: Equatable, Sendable, CustomStringConvertibl
         action = worktree.action == .create ? .createWorktree : .removeWorktree
         rawPath = Data(); self.statusOperationID = statusOperationID
         self.statusGeneration = statusGeneration; self.sessionID = sessionID
-        self.worktree = worktree; commit = nil; branch = nil; hunk = nil; discardPreview = nil; resolutionPreview = nil
+        self.worktree = worktree; commit = nil; branch = nil; hunk = nil; discardPreview = nil; resolutionPreview = nil; expectedIndex = nil
     }
 
     var description: String { "NativeGitIndexMutationIntent([redacted])" }

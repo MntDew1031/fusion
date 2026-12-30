@@ -27,7 +27,7 @@ struct NativeAgentApprovalPicker: View {
                 }
             }
 
-            Text("Folder grants, macOS protections and tool limits apply in every mode.")
+            Text("Fusion still respects your folder permissions, macOS protections and tool limits.")
                 .font(.caption)
                 .foregroundStyle(Spectrum.secondary)
                 .fixedSize(horizontal: false, vertical: true)

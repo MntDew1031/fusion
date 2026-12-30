@@ -1326,6 +1326,8 @@ final class NativeRavenController {
                 finishRun(error: "Raven doesn't allow this approval mode.")
             case .projectUnavailable, .chatUnavailable:
                 finishRun(error: "This project is no longer available on Raven.")
+            case .deliveryUnconfirmed:
+                finishRun(error: "Delivery could not be confirmed. Check this chat before sending again.")
             case .runBusy:
                 finishRun(error: "Raven is already running a task. Try again when it finishes.")
             case .deviceOff:

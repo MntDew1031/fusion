@@ -9,6 +9,7 @@ enum NativeAgentCommandWorker {
     static func run(_ prepared: NativeAgentPreparedCommand, grantID: String,
                     authorization: NativeWorkspacePublicationFence,
                     cancellation: NativeAgentCommandCancellation,
+                    readOnlyProbe: Bool = false, reportProjectChanges: Bool = false,
                     onOutput: @escaping @Sendable (String) -> Void) -> NativeAgentCommandReceipt {
         // One monotonic budget covers admission, inspection and execution.
         // Group cleanup retains its five-second grace. Direct Node adds a separate
@@ -28,11 +29,19 @@ enum NativeAgentCommandWorker {
             try prepared.validate()
             try prepared.validateRestrictedBoundary()
             if prepared.review.networkRequest != nil {
+                guard !readOnlyProbe else { throw NativeAgentCommandFailure.invalidRequest }
                 return try NativeAgentCommandHTTPWorker.run(prepared, grantID: grantID, authorization: authorization,
                     cancellation: cancellation, deadline: deadline, onOutput: onOutput)
             }
             let isFullAccess = prepared.nodeAdmission == nil && prepared.verificationProtectedRoots == nil && prepared.isFullAccess
             let hasShellNetwork = prepared.review.shellNetwork != nil
+            if readOnlyProbe {
+                guard !isFullAccess, !hasShellNetwork, prepared.protectGitControls,
+                      prepared.verificationProtectedRoots == nil,
+                      !prepared.review.initializesGitRepository, prepared.review.gitCommitMessage == nil else {
+                    throw NativeAgentCommandFailure.invalidRequest
+                }
+            }
             guard !hasShellNetwork || (prepared.protectGitControls && prepared.restrictedWriteRoots != nil &&
                 prepared.nodeAdmission == nil && prepared.verificationProtectedRoots == nil && !isFullAccess) else {
                 throw NativeAgentCommandFailure.networkNotAvailable
@@ -46,6 +55,7 @@ enum NativeAgentCommandWorker {
             guard let made = mkdtemp(&template) else { throw NativeAgentCommandFailure.unavailable }
             let temporary = URL(fileURLWithPath: String(cString: made), isDirectory: true)
             scratch = temporary
+            let writeMonitor = try readOnlyProbe ? NativeAgentCommandWriteMonitor(scratch: temporary) : nil
             if prepared.review.initializesGitRepository {
                 try NativeAgentGitInitStaging.requireAbsent(root: prepared.root)
                 gitStage = try NativeAgentGitInitStaging(root: prepared.root, authorization: authorization, grantID: grantID)
@@ -53,6 +63,7 @@ enum NativeAgentCommandWorker {
                     withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             }
             let profile: URL?
+            var readOnlyPolicy: String?
             if !isFullAccess {
                 if prepared.nodeAdmission == nil && gitStage == nil {
                     try NativeAgentCommandSandbox.prepareTools(scratch: temporary)
@@ -67,8 +78,15 @@ enum NativeAgentCommandWorker {
                     + NativeAgentCommandSandbox.restrictedWriteDenials(count: prepared.restrictedWriteRoots?.count ?? 0)
                     + NativeAgentCommandSandbox.recoveryDenials(rootCount: prepared.recoveryDeniedPaths.count,
                         ancestorCount: prepared.recoveryAncestorPaths.count) : policy
-                try Data(protectedPolicy.utf8).write(to: profileURL, options: .withoutOverwriting)
-                profile = profileURL
+                if let writeMonitor {
+                    // Pass the read-only security boundary directly to
+                    // Seatbelt. The model's writable scratch holds no copy.
+                    readOnlyPolicy = protectedPolicy + "\n" + writeMonitor.denialRule
+                    profile = nil
+                } else {
+                    try Data(protectedPolicy.utf8).write(to: profileURL, options: .withoutOverwriting)
+                    profile = profileURL
+                }
             } else {
                 profile = nil
             }
@@ -97,7 +115,15 @@ enum NativeAgentCommandWorker {
             }
             try prepared.validate()
             try prepared.validateRestrictedBoundary()
-            let process = try spawn(prepared: prepared, profile: profile, scratch: temporary, gitStage: gitStage,
+            if let writeMonitor, !writeMonitor.confirmReports(beforeLaunch: true, deadline: deadline,
+                cancelled: { cancellation.isCancelled || !authorization.authorize(grantID: grantID) }) {
+                return .notLaunched("Fusion could not verify the read-only command check.")
+            }
+            let previousFiles = (reportProjectChanges && !readOnlyProbe && gitStage == nil)
+                ? try? NativeAgentCommandChangeSummary.observe(prepared, deadline: deadline,
+                    cancelled: { cancellation.isCancelled }) : nil
+            let process = try spawn(prepared: prepared, profile: profile, readOnlyPolicy: readOnlyPolicy,
+                                    scratch: temporary, gitStage: gitStage,
                                     output: writeDescriptor, authorization: authorization,
                                     grantID: grantID, deadline: deadline, cancellation: cancellation)
             close(writeDescriptor)
@@ -118,6 +144,11 @@ enum NativeAgentCommandWorker {
 
             while true {
                 let now = DispatchTime.now().uptimeNanoseconds
+                if let writeMonitor {
+                    writeMonitor.poll()
+                    if writeMonitor.deniedProjectWrite { reason = reason ?? "cancelled" }
+                    if !writeMonitor.canObserve { reason = reason ?? "supervisionFailed" }
+                }
                 var buffer = [UInt8](repeating: 0, count: 4096)
                 // A producer cannot monopolize this loop or postpone timeout.
                 for _ in 0..<32 {
@@ -197,6 +228,27 @@ enum NativeAgentCommandWorker {
                 cancellation.markSettled(true)
             }
             do { try prepared.validate() } catch { changed = true; reason = reason ?? "workspaceChanged" }
+            var verifiedProbeDenial = false
+            if let writeMonitor, !cleanupIncomplete, !cancelled, !timedOut, !changed,
+               authorization.authorize(grantID: grantID) {
+                if !writeMonitor.deniedProjectWrite {
+                    let reportDeadline = DispatchTime.now().uptimeNanoseconds + 1_300_000_000
+                    if !writeMonitor.confirmReports(beforeLaunch: false, deadline: reportDeadline,
+                        cancelled: { cancellation.isCancelled || !authorization.authorize(grantID: grantID) }) {
+                        reason = "supervisionFailed"
+                    }
+                }
+                verifiedProbeDenial = writeMonitor.deniedProjectWrite && !cancellation.isCancelled
+                    && authorization.authorize(grantID: grantID)
+            }
+            let changes: NativeAgentCommandChangeSummary?
+            if readOnlyProbe, !cleanupIncomplete, !changed {
+                changes = NativeAgentCommandChangeSummary.none
+            } else if let previousFiles, !cleanupIncomplete, !changed,
+                      let currentFiles = try? NativeAgentCommandChangeSummary.observe(prepared,
+                        deadline: DispatchTime.now().uptimeNanoseconds + 300_000_000, cancelled: { false }) {
+                changes = currentFiles.changes(since: previousFiles)
+            } else { changes = nil }
             // At most 64 KiB has been retained, even if a child emitted more.
             if gitStage == nil, captured != lastOutput { onOutput(String(decoding: captured, as: UTF8.self)) }
             let exitCode = leader.flatMap { $0.si_code == CLD_EXITED ? Int($0.si_status) : nil }
@@ -221,24 +273,32 @@ enum NativeAgentCommandWorker {
                 }
                 cancellation.markSettled(true)
             }
-            let status = cleanupIncomplete ? "cleanupIncomplete" : (runtimeUnverified ? "supervisionFailed" : (reason ?? "completed"))
+            let status = cleanupIncomplete ? "cleanupIncomplete" :
+                (runtimeUnverified ? "supervisionFailed" : (verifiedProbeDenial ? "cancelled" : (reason ?? "completed")))
             let runtimeDetail = prepared.nodeAdmission.map { " " + $0.summary + " "
                 + (runtimeUnverified || cleanupIncomplete ? "Runtime identity verification is incomplete or changed; the result is unverified. Effects may have occurred." : "Runtime identity checks matched; this is not immutable execution attestation.") } ?? ""
-            let finishedMessage = isFullAccess
+            let finishedMessage = readOnlyProbe
+                ? "Offline command checked with project writes blocked."
+                : isFullAccess
                 ? "Full access command finished as your Mac account; Fusion recovery data and Docker broker paths remained protected." + runtimeDetail
                 : hasShellNetwork
                     ? "The sandboxed command finished with outbound networking for this run. Workspace files may have changed."
                     : "Strict offline command finished; workspace files may have changed. Some tools requiring posix_spawn, new process groups, network access, or personal configuration are unsupported." + runtimeDetail
+            let dispositionMessage = gitMessage ?? (cleanupIncomplete
+                ? "Process cleanup could not be confirmed. Keep this workspace closed to editing and inspect the native command status. Files may have changed." + runtimeDetail
+                : finishedMessage)
+            let commandLabel = String(decoding: prepared.review.command.utf8.prefix(1_000), as: UTF8.self)
             return .init(status: status, output: gitStage == nil ? String(decoding: captured, as: UTF8.self) :
                             (gitMessage == "Git repository initialized after exact command review." ? "Git repository initialized.\n" : ""),
                          exitCode: exitCode, terminationSignal: signal, truncated: truncated,
-                         timedOut: timedOut, cancelled: cancelled, launched: true,
+                         timedOut: timedOut, cancelled: cancelled || verifiedProbeDenial, launched: true,
                          cleanupIncomplete: cleanupIncomplete, workspaceChanged: changed,
-                         message: gitMessage ?? (cleanupIncomplete
-                            ? "Process cleanup could not be confirmed. Keep this workspace closed to editing and inspect the native command status. Files may have changed." + runtimeDetail
-                            : finishedMessage),
+                         message: reportProjectChanges
+                            ? "\(commandLabel) — \(changes?.label ?? "Project file changes could not be verified"). " + dispositionMessage
+                            : dispositionMessage,
                          capabilityLimits: isFullAccess ? nil : hasShellNetwork
-                             ? NativeAgentCommandReceipt.networkSandboxLimits : NativeAgentCommandReceipt.strictSandboxLimits)
+                             ? NativeAgentCommandReceipt.networkSandboxLimits : NativeAgentCommandReceipt.strictSandboxLimits,
+                         readOnlyWriteDenied: verifiedProbeDenial, verifiedChangeSummary: changes?.label)
         } catch {
             let stageNote = gitStage.map { _ in " Private Git staging was not published; inspect it before retrying." } ?? ""
             return .notLaunched(((error as? LocalizedError)?.errorDescription ??
@@ -342,7 +402,7 @@ enum NativeAgentCommandWorker {
             + prepared.recoveryAncestorPaths.enumerated().flatMap { ["-D", "RECOVERY_ANCESTOR_\($0.offset)=\($0.element)"] }
     }
 
-    private static func spawn(prepared: NativeAgentPreparedCommand, profile: URL?, scratch: URL,
+    private static func spawn(prepared: NativeAgentPreparedCommand, profile: URL?, readOnlyPolicy: String?, scratch: URL,
                               gitStage: NativeAgentGitInitStaging?,
                               output: Int32, authorization: NativeWorkspacePublicationFence,
                               grantID: String, deadline: UInt64, cancellation: NativeAgentCommandCancellation) throws -> pid_t {
@@ -388,10 +448,11 @@ enum NativeAgentCommandWorker {
             arguments += recoveryParameters(prepared)
             arguments += ["/bin/sh", "-c", prepared.review.command]
         } else {
-            guard let profile else { throw NativeAgentCommandFailure.unavailable }
             executable = "/usr/bin/sandbox-exec"
-            arguments = ["/usr/bin/sandbox-exec", "-f", profile.path, "-D", "WORKSPACE=\(prepared.root.url.path)",
-                         "-D", "SCRATCH=\(scratch.path)"]
+            if let readOnlyPolicy { arguments = [executable, "-p", readOnlyPolicy] }
+            else if let profile { arguments = [executable, "-f", profile.path] }
+            else { throw NativeAgentCommandFailure.unavailable }
+            arguments += ["-D", "WORKSPACE=\(prepared.root.url.path)", "-D", "SCRATCH=\(scratch.path)"]
             if let protectedRoots = prepared.verificationProtectedRoots {
                 arguments += protectedRoots.enumerated().flatMap { index, root in
                     ["-D", "VERIFICATION_DENY_\(index)=\(root.standardizedFileURL.resolvingSymlinksInPath().path)"]

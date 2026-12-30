@@ -32,7 +32,7 @@ final class NativeClaudeReadOnlyPresentationTests: XCTestCase {
         XCTAssertEqual(editing.accessLabel(allowsEditing: true, allowsCommands: true, approvalMode: .fullAccess), "Full Access · edits")
         XCTAssertEqual(editing.accessLabel(allowsEditing: true, allowsCommands: true), "Ask · edits")
         XCTAssertTrue(editing.summary(approvalMode: .fullAccess, allowsEditing: true, allowsCommands: true).contains("without per-action prompts"))
-        XCTAssertTrue(editing.summary(approvalMode: .askForApproval, allowsEditing: true, allowsCommands: true).contains("asks before each file change"))
+        XCTAssertTrue(editing.summary(approvalMode: .askForApproval, allowsEditing: true, allowsCommands: true).contains("review before each file change"))
         XCTAssertTrue(editing.summary(approvalMode: .fullAccess, allowsEditing: true, allowsCommands: true).contains("Commands and browser tools are not available"))
         XCTAssertEqual(NativeChatProjectToolPresentation(provider: .claude,
             codexWorkspaceReadsAvailable: true, claudeWorkspaceMutationsAvailable: true), .textOnly)
@@ -55,8 +55,9 @@ final class NativeClaudeReadOnlyPresentationTests: XCTestCase {
                 XCTAssertEqual(presentation.accessLabel(allowsEditing: true, allowsCommands: true), "Ask · edits and commands")
                 XCTAssertTrue(presentation.summary(approvalMode: .fullAccess, allowsEditing: true, allowsCommands: true).contains("without per-action prompts"))
                 let commandSummary = presentation.summary(approvalMode: .askForApproval, allowsEditing: true, allowsCommands: true)
-                XCTAssertTrue(commandSummary.contains("Ordinary offline commands can run without a prompt"))
-                XCTAssertTrue(commandSummary.contains("asks before file changes and other commands"))
+                XCTAssertTrue(commandSummary.contains("project read-only"))
+                XCTAssertTrue(commandSummary.contains("Reading commands need no question"))
+                XCTAssertTrue(commandSummary.contains("asks before that exact command runs with write access"))
                 XCTAssertTrue(presentation.summary(approvalMode: .fullAccess, allowsEditing: true, allowsCommands: false).contains("commands are supported but are not granted"))
                 XCTAssertFalse(presentation.summary.contains("Codex"))
             }

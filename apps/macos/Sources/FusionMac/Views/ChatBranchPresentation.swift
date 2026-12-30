@@ -11,7 +11,7 @@ enum ChatBranchAccessibility {
     static let preservationNotice =
         "The original chat and message will be preserved. Fusion will create a new branch with this edited prompt. Earlier tool effects are not undone; sending may repeat file changes or commands. Review the original saved results before sending."
     static let provenanceNotice =
-        "Copied conversation only. Earlier tool results and usage are not copied to this branch."
+        "This is a copy. The original chat stays as it is."
     static let createBranchAndSend = "Create Branch & Send"
     static let missingParent = "Original chat no longer available"
 }

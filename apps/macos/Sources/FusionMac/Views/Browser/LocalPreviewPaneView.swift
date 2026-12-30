@@ -39,63 +39,81 @@ struct LocalPreviewActiveSessionView: View {
     @State private var previewIssue: String?
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            if session.isFindPresented {
-                findBar
-                Divider()
-            }
-            if session.browserAuthority.run != nil && session.browserAuthority.hasStartedUsingBrowser {
-                BrowserAgentAccessBar(
-                    isWorking: !session.browserAuthority.isUserInControl,
-                    isUserInControl: session.browserAuthority.isUserInControl,
-                    onStop: onStopAgent,
-                    onTakeOver: { session.takeOverBrowser() },
-                    onHandBack: { session.handBackBrowser() })
-            }
-            if session.currentURL?.scheme?.lowercased() == "http" {
-                Label("Not encrypted", systemImage: "lock.slash")
-                    .font(.caption2)
-                    .foregroundStyle(Spectrum.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.horizontal, 10)
-                    .help("This page uses HTTP. Information sent to the site is not encrypted.")
-            }
-            if let issue = session.navigationIssue {
-                issueBanner(issue) { session.navigationIssue = nil }
-                Divider()
-            }
-            if let notice = session.downloadNotice {
-                issueBanner(notice) { session.downloadNotice = nil }
-                Divider()
-            }
-            if let notice = session.browserNeedsUserNotice {
-                issueBanner(notice) { session.browserNeedsUserNotice = nil }
-                Divider()
-            }
-            if let previewIssue {
-                issueBanner(previewIssue) { self.previewIssue = nil }
-                Divider()
-            }
-            if session.isLoading && session.estimatedProgress < 1.0 {
-                ProgressView(value: session.estimatedProgress, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .frame(height: 2)
-            }
-            ZStack {
-                LocalPreviewWebViewHost(webView: session.webView,
-                                        admitsFocus: {
-                                            workspace.admitsBrowserFocus(paneID: paneID, session: session)
-                                        },
-                                        onFocus: {
-                                            workspace.recordKeyboardFocus(paneID)
-                                        })
-                if session.currentURL == nil && !session.isLoading {
-                    emptyStateView
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                if workspace.canReturnToChat(fromAgentBrowser: paneID) {
+                    HStack {
+                        Button("Back to Chat", systemImage: "arrow.left") {
+                            workspace.returnToChat(fromAgentBrowser: paneID)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("browser.backToChat")
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    Divider()
                 }
+                toolbar(width: geometry.size.width)
+                Divider()
+                if session.isFindPresented {
+                    findBar(width: geometry.size.width)
+                    Divider()
+                }
+                if session.browserAuthority.run != nil && session.browserAuthority.hasStartedUsingBrowser {
+                    BrowserAgentAccessBar(
+                        isWorking: !session.browserAuthority.isUserInControl,
+                        isUserInControl: session.browserAuthority.isUserInControl,
+                        onStop: onStopAgent,
+                        onTakeOver: { session.takeOverBrowser() },
+                        onHandBack: { session.handBackBrowser() })
+                }
+                if session.currentURL?.scheme?.lowercased() == "http" {
+                    Label("Not encrypted", systemImage: "lock.slash")
+                        .font(.caption2)
+                        .foregroundStyle(Spectrum.secondary)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, 10)
+                        .help("This page uses HTTP. Information sent to the site is not encrypted.")
+                }
+                if let issue = session.navigationIssue {
+                    issueBanner(issue) { session.navigationIssue = nil }
+                    Divider()
+                }
+                if let notice = session.downloadNotice {
+                    issueBanner(notice) { session.downloadNotice = nil }
+                    Divider()
+                }
+                if let notice = session.browserNeedsUserNotice {
+                    issueBanner(notice) { session.browserNeedsUserNotice = nil }
+                    Divider()
+                }
+                if let previewIssue {
+                    issueBanner(previewIssue) { self.previewIssue = nil }
+                    Divider()
+                }
+                if session.isLoading && session.estimatedProgress < 1.0 {
+                    ProgressView(value: session.estimatedProgress, total: 1.0)
+                        .progressViewStyle(.linear)
+                        .frame(height: 2)
+                }
+                ZStack {
+                    LocalPreviewWebViewHost(webView: session.webView,
+                                            admitsFocus: {
+                                                workspace.admitsBrowserFocus(paneID: paneID, session: session)
+                                            },
+                                            onFocus: {
+                                                workspace.recordKeyboardFocus(paneID)
+                                            })
+                        .frame(width: geometry.size.width)
+                    if session.currentURL == nil && !session.isLoading {
+                        emptyStateView
+                    }
+                }
+                .frame(width: geometry.size.width)
+                .frame(maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .background(paneRole.background)
         .foregroundStyle(Spectrum.text)
@@ -109,7 +127,7 @@ struct LocalPreviewActiveSessionView: View {
         }
     }
 
-    private var findBar: some View {
+    private func findBar(width: CGFloat) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(Spectrum.secondary)
@@ -151,9 +169,9 @@ struct LocalPreviewActiveSessionView: View {
                     workspace.retireBrowserFindFocusRequest(requestID)
                 }
             )
-            .frame(minWidth: 120)
+            .frame(minWidth: width < 360 ? 60 : 120)
 
-            if let matchFound = session.findMatchFound {
+            if width >= 360, let matchFound = session.findMatchFound {
                 Text(matchFound ? "Match found" : "No matches")
                     .font(.caption)
                     .foregroundStyle(matchFound ? Spectrum.secondary : Spectrum.warning)
@@ -229,8 +247,9 @@ struct LocalPreviewActiveSessionView: View {
         session.navigate(to: session.addressInput)
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 6) {
+    private func toolbar(width: CGFloat) -> some View {
+        let compact = width < 390
+        return HStack(spacing: 6) {
             Button {
                 session.goBack()
             } label: {
@@ -253,20 +272,19 @@ struct LocalPreviewActiveSessionView: View {
             .accessibilityLabel("Go forward")
             .help("Go Forward (⌘])")
 
-            let isLoading = session.isLoading
-            Button {
-                if session.isLoading {
-                    session.stopLoading()
-                } else {
-                    session.reload()
+            if !compact {
+                let isLoading = session.isLoading
+                Button {
+                    if session.isLoading { session.stopLoading() }
+                    else { session.reload() }
+                } label: {
+                    Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
                 }
-            } label: {
-                Image(systemName: isLoading ? "xmark" : "arrow.clockwise")
+                .buttonStyle(.borderless)
+                .frame(width: 32, height: 32).background(Spectrum.interactive, in: Circle())
+                .accessibilityLabel(isLoading ? "Stop loading" : "Reload")
+                .help(isLoading ? "Stop Loading" : "Reload")
             }
-            .buttonStyle(.borderless)
-            .frame(width: 32, height: 32).background(Spectrum.interactive, in: Circle())
-            .accessibilityLabel(isLoading ? "Stop loading" : "Reload")
-            .help(isLoading ? "Stop Loading" : "Reload")
 
             NativeBrowserAddressBarField(
                 workspace: workspace,
@@ -294,23 +312,25 @@ struct LocalPreviewActiveSessionView: View {
                     workspace.retireBrowserAddressFocusRequest(requestID)
                 }
             )
-            .frame(minWidth: 120, maxWidth: .infinity, minHeight: 32)
+            .frame(minWidth: compact ? 64 : 120, maxWidth: .infinity, minHeight: 32)
             .layoutPriority(1)
             .padding(.horizontal, 10)
             .background(Spectrum.interactive, in: Capsule())
 
-            Button {
-                workspace.browsers.onCreateNewTab?(paneID)
-            } label: {
-                Image(systemName: "plus")
+            if !compact {
+                Button {
+                    workspace.browsers.onCreateNewTab?(paneID)
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .frame(width: 32, height: 32)
+                .disabled(workspace.browsers.onCreateNewTab == nil)
+                .accessibilityLabel("New browser tab")
+                .help("New Browser Tab")
             }
-            .buttonStyle(.borderless)
-            .frame(width: 32, height: 32)
-            .disabled(workspace.browsers.onCreateNewTab == nil)
-            .accessibilityLabel("New browser tab")
-            .help("New Browser Tab")
 
-            moreActionsMenu
+            moreActionsMenu(compact: compact)
         }
         .padding(.horizontal, 8)
         .frame(height: Spectrum.Metric.toolbar)
@@ -328,8 +348,17 @@ struct LocalPreviewActiveSessionView: View {
         }
     }
 
-    private var moreActionsMenu: some View {
+    private func moreActionsMenu(compact: Bool) -> some View {
         Menu {
+            if compact {
+                Button(session.isLoading ? "Stop loading" : "Reload") {
+                    if session.isLoading { session.stopLoading() }
+                    else { session.reload() }
+                }
+                Button("New browser tab") { workspace.browsers.onCreateNewTab?(paneID) }
+                    .disabled(workspace.browsers.onCreateNewTab == nil)
+                Divider()
+            }
             Menu("Browser history") {
                 if session.historyItems.count < 2 {
                     Text("No browser history")

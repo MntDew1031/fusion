@@ -108,8 +108,10 @@ struct WorkspaceChatActions<ExtraActions: View, Title: View>: View {
                     .disabled(workspace.isInputFrozen || !chats.canMutate || !chat.canRetryLastResponse)
                 Divider()
             }
-            Button("Rename…") { workspace.requestChatRename(threadID: threadID) }
-                .disabled(workspace.isInputFrozen || !chats.canMutate)
+            if !workspace.isSelectingChats {
+                Button("Rename…") { workspace.requestChatRename(threadID: threadID) }
+                    .disabled(workspace.isInputFrozen || !chats.canMutate)
+            }
             Button("Delete…", role: .destructive) {
                 workspace.requestChatDelete(threadID: threadID)
             }
@@ -234,7 +236,10 @@ struct WorkspaceChatModelPicker: View {
             ? workspace.chatModelChooserRequest : nil
         return ChatModelPicker(disabled: workspace.isInputFrozen || chat.state == .closed,
             isResponding: chat.isRunning, hasProjectReadAccess: workspace.hasChatProjectReadAccess(paneID: paneID),
-            chatKey: chat.selectedThreadID.map { .init(ownerID: chats.ownerID, threadID: $0) }, keyboardOpenRequest: request,
+            chatKey: chat.selectedThreadID.map { .init(ownerID: chats.ownerID, threadID: $0) },
+            settingsRouter: workspace.modelSettingsRouter, settingsWorkspace: workspace,
+            chooserPaneID: paneID, chooserChat: chat,
+            keyboardOpenRequest: request,
             keyboardOpenAdmitted: request.map {
                 workspace.admitsChatModelChooserRequest($0, paneID: paneID, chat: chat)
             } ?? false,

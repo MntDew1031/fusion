@@ -5,7 +5,7 @@ import Foundation
 enum NativeClaudeWorkspaceToolSpecifications {
     private static let fixedReadNames = ["listDirectory", "readFile", "readFileRange", "searchFiles"]
 
-    private static let fixedMutationNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"]
+    private static let fixedMutationNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"]
 
     private static let fixedCommandNames = ["runCommand"]
 
@@ -31,9 +31,9 @@ enum NativeClaudeWorkspaceToolSpecifications {
                 "path": [
                     "type": "string",
                     "maxLength": 1024,
-                    "description": catalog.allowsOutsidePaths && name != "runCommand"
+                    "description": catalog.allowsOutsidePaths && name != "runCommand" && name != "trashPath"
                         ? "Path relative to the selected project (use '.' for its root directory), or an accessible absolute path under Full access."
-                        : (catalog.allowsOutsideEdits && NativeSubscriptionToolCatalog.mutationNames.contains(name)
+                        : (catalog.allowsOutsideEdits && name != "trashPath" && NativeSubscriptionToolCatalog.mutationNames.contains(name)
                         ? "Path relative to the selected project, or an exact absolute edit target proposed for native single-use authorization."
                         : "Path relative to the selected project. Use '.' for its root directory.")
                 ]
@@ -76,6 +76,8 @@ enum NativeClaudeWorkspaceToolSpecifications {
                 description = "Propose moving or renaming one regular UTF-8 file, at most 256 KiB, under Fusion's native approval policy. The destination must be unused with an existing parent. Directory moves and case-only renames are unavailable."
                 properties["destination"] = properties["path"]
                 required += ["destination"]
+            case "trashPath":
+                description = "Propose moving one project file or folder to Trash. Fusion shows every file name and its complete contents, including all files in a folder, before an explicit Apply or Decline. Nothing moves before Apply; changed contents require a new review. This tool never permanently deletes files."
             case "runCommand":
                 description = (catalog.allowsOutsidePaths
                     ? "Run one command starting in the selected relative project directory under Full access. Runs directly as your Mac account without review, with internet access and user-account reach except Fusion recovery and checkpoint data. Command is at most 8192 UTF-8 bytes; timeout includes inspection and execution, defaults to 30 seconds, and is at most 120 seconds. Combined output is bounded and files may change even on failure."

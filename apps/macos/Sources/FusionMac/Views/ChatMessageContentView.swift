@@ -78,6 +78,7 @@ struct ChatMessageContentView: View {
     var prepareRun: (@MainActor (ShellSnippet) async -> PreparedShellSnippet?)? = nil
     var run: ((PreparedShellSnippet) -> Void)? = nil
     var reviewCode: (([ChatReviewedCodeBlock]) -> Void)? = nil
+    var canReviewUntargetedCode = false
     @State private var document: ChatMarkdownDocument?
     @State private var parsedSource: String?
     @State private var parsedAllowsProjectFiles = false
@@ -165,9 +166,7 @@ struct ChatMessageContentView: View {
                         if tail.contains("](") {
                             streamingTailView(ChatMarkdownParser.provisionalStreamingTail(tail))
                         } else {
-                            Text(tail)
-                                .lineSpacing(ChatMessageContentView.proseLineSpacing)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            streamingProse(tail)
                         }
                     }
                     sourcesView(document?.sources ?? [])
@@ -273,7 +272,8 @@ struct ChatMessageContentView: View {
         }
         return VStack(alignment: .leading, spacing: 12) {
             ChatMarkdownDocumentView(document: document,
-                prepareRun: allowedPrepare, run: allowedRun, reviewCode: allowedReview)
+                prepareRun: allowedPrepare, run: allowedRun, reviewCode: allowedReview,
+                canReviewUntargetedCode: canReviewUntargetedCode)
             sourcesView(document.sources)
         }
     }
@@ -402,6 +402,7 @@ private struct ChatMarkdownDocumentView: View {
     var prepareRun: (@MainActor (ShellSnippet) async -> PreparedShellSnippet?)? = nil
     var run: ((PreparedShellSnippet) -> Void)? = nil
     var reviewCode: (([ChatReviewedCodeBlock]) -> Void)? = nil
+    var canReviewUntargetedCode = false
 
     private var fileBlocks: [ChatReviewedCodeBlock] {
         document.codePaths.keys.sorted().compactMap { index in
@@ -462,10 +463,13 @@ private struct ChatMarkdownDocumentView: View {
         case .table(let table):
             ChatMarkdownTableView(table: table)
         case .code(let language, let content):
+            let path = document.codePaths[index]
+            let eligible = ChatReviewedCodeBlock.isEligible(language: language, path: path,
+                hasEditorSelection: canReviewUntargetedCode)
             ChatCodeBlockView(language: language, content: content, prepareRun: prepareRun, run: run,
-                apply: reviewCode.map { review in
-                    { review([.init(text: content, pathHint: document.codePaths[index],
-                        deletesFile: language == "delete" && content.isEmpty && document.codePaths[index] != nil)]) }
+                apply: (eligible ? reviewCode : nil).map { review in
+                    { review([.init(text: content, pathHint: path,
+                        deletesFile: language == "delete" && content.isEmpty && path != nil)]) }
                 })
         case .inertToolCall(let content):
             ChatInertToolCallView(source: content)

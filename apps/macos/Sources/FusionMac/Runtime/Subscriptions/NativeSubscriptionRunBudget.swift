@@ -30,7 +30,7 @@ final class NativeSubscriptionRunBudget: @unchecked Sendable {
     }
     private enum Phase { case generation, approval, execution, ended(End) }
     private static let reads: Set<String> = ["listDirectory", "readFile", "readFileRange", "searchFiles"]
-    private static let mutations: Set<String> = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"]
+    private static let mutations: Set<String> = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"]
     private let lock = NSLock()
     private let clock: Clock
     private let onExpiry: @Sendable () -> Void

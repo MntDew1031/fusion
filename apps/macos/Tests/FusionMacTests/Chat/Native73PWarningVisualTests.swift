@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import ImageIO
-import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
@@ -46,41 +45,26 @@ final class Native73PWarningVisualTests: XCTestCase {
 
             guard let path else { continue }
             let scale = max(window.backingScaleFactor, 2.0)
-            let cgImage: CGImage
-            if CGPreflightScreenCaptureAccess() {
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-                let fixtureWindow = try XCTUnwrap(content.windows.first {
-                    Int($0.windowID) == window.windowNumber &&
-                        $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
-                })
-                let config = SCStreamConfiguration()
-                config.width = max(Int((fixtureWindow.frame.width * window.backingScaleFactor * 0.1).rounded()), 1)
-                config.height = max(Int((fixtureWindow.frame.height * window.backingScaleFactor * 0.1).rounded()), 1)
-                config.showsCursor = false
-                cgImage = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(desktopIndependentWindow: fixtureWindow), configuration: config)
-                XCTAssertEqual(cgImage.width, config.width)
-                XCTAssertEqual(cgImage.height, config.height)
-            } else {
-                // Runner without macOS Screen Recording TCC: render the live synthetic NSWindow view hierarchy at 0.1x.
-                let view = window.contentView?.superview ?? hosting
-                let targetWidth = max(Int((view.bounds.width * scale * 0.1).rounded()), 1)
-                let targetHeight = max(Int((view.bounds.height * scale * 0.1).rounded()), 1)
-                view.layoutSubtreeIfNeeded()
-                view.displayIfNeeded()
-                let fullBitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-                view.cacheDisplay(in: view.bounds, to: fullBitmap)
-                let fullImage = try XCTUnwrap(fullBitmap.cgImage)
-                let ctx = try XCTUnwrap(CGContext(
-                    data: nil, width: targetWidth, height: targetHeight,
-                    bitsPerComponent: 8, bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ))
-                ctx.interpolationQuality = .high
-                ctx.draw(fullImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-                cgImage = try XCTUnwrap(ctx.makeImage())
-            }
+            // Render only the owned view hierarchy; never query or capture the window server.
+            let view = window.contentView?.superview ?? hosting
+            let targetWidth = max(Int((view.bounds.width * scale * 0.1).rounded()), 1)
+            let targetHeight = max(Int((view.bounds.height * scale * 0.1).rounded()), 1)
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            let fullBitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: fullBitmap)
+            let fullImage = try XCTUnwrap(fullBitmap.cgImage)
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: targetWidth, height: targetHeight,
+                bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.interpolationQuality = .high
+            ctx.draw(fullImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            let cgImage = try XCTUnwrap(ctx.makeImage())
+            XCTAssertEqual(cgImage.width, targetWidth)
+            XCTAssertEqual(cgImage.height, targetHeight)
             let url = URL(fileURLWithPath: path).appendingPathComponent("warning-\(label)-0.1.png")
             let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
             CGImageDestinationAddImage(destination, cgImage, nil)

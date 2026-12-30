@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class ChatMessageStreamingTests: XCTestCase {
+    func testStreamingProseRendersOpenBoldAndInlineCodeWithoutShowingDelimiters() {
+        for source in ["**Sample heading", "**Sample heading** with `inline code"] {
+            let expected = source.contains("with") ? "Sample heading with inline code" : "Sample heading"
+            let render = ChatMarkdownParser.completedStreamingLinks(in: source)
+            XCTAssertEqual(String(render.characters), expected)
+            XCTAssertTrue(render.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+            if source.contains("with") {
+                XCTAssertTrue(render.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+            }
+        }
+        let literal = "Use \\* literally"
+        let render = ChatMarkdownParser.completedStreamingLinks(in: literal)
+        XCTAssertEqual(String(render.characters), literal)
+    }
+
     func testCompleteSourceDefinitionsAppearBeforeStreamFinishes() {
         let first = "Read [one][1] and [two][2].\n\n[1]: https://example.test/one\n"
         let incomplete = first + "[2]: https://example.test/tw"

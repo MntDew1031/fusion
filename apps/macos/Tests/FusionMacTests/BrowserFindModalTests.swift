@@ -383,7 +383,7 @@ final class BrowserFindModalTests: XCTestCase {
         while !condition(), ContinuousClock.now < deadline {
             if dispatchEvents {
                 for _ in 0..<64 {
-                    guard let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) else { break }
+                    guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(), inMode: .default, dequeue: true) else { break }
                     NSApp.sendEvent(event)
                 }
             }

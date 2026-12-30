@@ -8,7 +8,7 @@ import FusionNativeFileSupport
 /// retains it and its workers through actual drain. This writes app-private
 /// recovery data only; decoded records never grant repository access.
 final class NativeGitIndexJournal {
-    enum Failure: Error, Equatable { case invalidState, unsafeStorage, io, busy, quota, recoveryRequired, changed }
+    enum Failure: Error, Equatable { case invalidState, unsafeStorage, differentRepositoryVolume, io, busy, quota, recoveryRequired, changed }
     enum Phase: Equatable { case new, allocating, allocated, prepared, committed, aborted, failed, closed }
     enum Boundary: Equatable { case directoryCreated, fileCreated(String), fileWritten(String), fileSynced(String), directorySynced(String), fullSynced(String) }
     struct PreparedHandle: Sendable {
@@ -34,6 +34,7 @@ final class NativeGitIndexJournal {
     private var directoryIdentity: ProjectDescriptorIdentity?
     private var prepared: PreparedHandle?
     private(set) var phase: Phase = .new
+    private(set) var createdAttempt = false
     private var directoryName: String { intent.operationID.uuidString.lowercased() }
 
     /// rootURL is application-selected nonsynchronized private storage, never a
@@ -60,9 +61,11 @@ final class NativeGitIndexJournal {
             let url = try ProjectFileWriteRecoveryBootstrap(appRoot: rootURL, budget: budget).prepare()
             root = try opener.open(url, budget: budget)
             let fd = try rootDescriptor()
-            // Initial acceptance is same-device APFS. Separate-volume journal
-            // durability remains a later acceptance class, never an assumption.
-            guard root!.identity.fileIdentity.bytes.dropFirst().prefix(4) == intent.gitIdentity.dropFirst().prefix(4) else { throw Failure.unsafeStorage }
+            // The location resolver places external recovery on the project volume.
+            // Keep the descriptor-level device check at allocation.
+            guard root!.identity.fileIdentity.bytes.dropFirst().prefix(4) == intent.gitIdentity.dropFirst().prefix(4) else {
+                throw Failure.differentRepositoryVolume
+            }
             gate = try Descriptor(parent: fd, name: Self.gateName, flags: O_RDWR | O_CREAT | O_NONBLOCK, budget: budget)
             try validateFile(gate!.fd, parent: fd, name: Self.gateName, maximum: 0)
             guard fusion_git_journal_try_lock(gate!.fd) == 0 else {
@@ -72,6 +75,7 @@ final class NativeGitIndexJournal {
             guard mkdirat(fd, directoryName, 0o700) == 0 else {
                 if errno == EEXIST { throw Failure.recoveryRequired }; throw Failure.io
             }
+            createdAttempt = true
             try checkpoint(.directoryCreated)
             directory = try Descriptor(parent: fd, name: directoryName, flags: O_RDONLY | O_DIRECTORY, budget: budget)
             directoryIdentity = try privateDirectory(directory!.fd)
@@ -144,6 +148,16 @@ final class NativeGitIndexJournal {
                 preparedSHA256: handle.recordSHA256, cleanupCompleted: true)), check: check)
             phase = .aborted
         } catch { phase = .failed; throw error }
+    }
+
+    /// Revalidate the named durable copy before admitting the repository rename.
+    func verifyPreparedCopy(_ handle: PreparedHandle, check: () throws -> Void) throws {
+        try require(handle)
+        try verifyPayloads(check: check)
+        let parent = try attemptDescriptor()
+        let bytes = try read(name: "prepared.bin", parent: parent,
+                             maximum: NativeGitIndexJournalCodec.maximumRecordBytes, check: check)
+        guard NativeGitIndexJournalCodec.digest(bytes) == handle.recordSHA256 else { throw Failure.changed }
     }
 
     /// Releases only handles, never persisted evidence. Call after all workers

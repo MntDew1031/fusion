@@ -1120,6 +1120,9 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             registerCommandSettlement: { [commands = run.commands] value in
                 commands?.register(value, token: commandToken)
             },
+            registerCommandProbeSettlement: { [commands = run.commands] value in
+                commands?.register(value, token: commandToken, readOnlyProbe: true)
+            },
             reviewBridge: run.binding?.chatHistoryBridge?.review
         )
         let previousHistoryDelivery = run.historyDelivery

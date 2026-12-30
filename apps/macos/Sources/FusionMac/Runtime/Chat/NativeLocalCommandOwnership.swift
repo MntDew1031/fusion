@@ -10,6 +10,7 @@ final class NativeLocalCommandOwnership: @unchecked Sendable {
         var joined = false
         var executed = false
         var handles = Set<ObjectIdentifier>()
+        var probe: ObjectIdentifier?
     }
 
     private struct Handle {
@@ -61,7 +62,8 @@ final class NativeLocalCommandOwnership: @unchecked Sendable {
                 throw NativeRuntimeError.unsafeCapabilities
             }
             guard !call.joined, !call.executed, !registrationClosed,
-                  !invalidRegistration, !missingSettlement else {
+                  !invalidRegistration, !missingSettlement,
+                  call.probe.map({ handles[$0]?.state == .confirmed }) ?? true else {
                 invalidRegistration = true
                 retained = self
                 throw NativeRuntimeError.unsafeCapabilities
@@ -82,7 +84,7 @@ final class NativeLocalCommandOwnership: @unchecked Sendable {
     /// Always retains a newly observed native handle. Invalid or foreign
     /// registrations cannot prove this run settled, but dropping their opaque
     /// ownership would be less safe. Only exact original authority is cancelled.
-    func register(_ value: NativeAgentCommandAccessSettlement, token: UUID) {
+    func register(_ value: NativeAgentCommandAccessSettlement, token: UUID, readOnlyProbe: Bool = false) {
         let arguments = try? Self.canonicalArguments(value.call)
         let id = ObjectIdentifier(value)
         let observed = value.state
@@ -96,13 +98,13 @@ final class NativeLocalCommandOwnership: @unchecked Sendable {
                 value.publicationFence === publicationFence
             } ?? false
 
-            if registrationClosed || call?.joined != false ||
-                call?.executed != true || !matches || handles[id] != nil {
+            let validPhase = readOnlyProbe ? (call?.executed == false && call?.probe == nil) : call?.executed == true
+            if registrationClosed || call?.joined != false || !validPhase || !matches || handles[id] != nil {
                 invalidRegistration = true
             }
             if !calls.isEmpty { retained = self }
             if var call {
-                call.handles.insert(id)
+                if readOnlyProbe { call.probe = id } else { call.handles.insert(id) }
                 calls[token] = call
             }
             guard handles[id] == nil else {

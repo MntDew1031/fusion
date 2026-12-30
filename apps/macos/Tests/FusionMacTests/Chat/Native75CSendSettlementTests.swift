@@ -20,6 +20,7 @@ final class Native75CSendSettlementTests: XCTestCase {
         // Between the independently resolved conversation and summary budgets:
         // this requires one summary, without manufacturing a summary-limit failure.
         let partial = String(repeating: "Synthetic inspection evidence. ", count: 900)
+        let visiblePartial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         let server = try await SettlementServer { _, index in
             index == 1 ? partial : "Loopback compacted answer"
         }
@@ -42,7 +43,7 @@ final class Native75CSendSettlementTests: XCTestCase {
         }
         let failed = try XCTUnwrap(library.thread(id: thread.id))
         XCTAssertEqual(failed.executions.last?.failureCode, .toolArgumentsInvalid)
-        XCTAssertEqual(failed.responseStates.last?.content, partial)
+        XCTAssertEqual(failed.responseStates.last?.content, visiblePartial)
         XCTAssertEqual(server.prompts, ["Inspect synthetic source"])
 
         let draft = "  Continue the exact loopback review.\n"
@@ -80,7 +81,7 @@ final class Native75CSendSettlementTests: XCTestCase {
         XCTAssertEqual(library.threads.map(\.id), [thread.id])
         let saved = try XCTUnwrap(library.thread(id: thread.id))
         XCTAssertEqual(saved.executions.first, failed.executions.first)
-        XCTAssertEqual(saved.responseStates.first?.content, partial)
+        XCTAssertEqual(saved.responseStates.first?.content, visiblePartial)
         XCTAssertEqual(saved.messages.filter { $0.content == continued.prompt }.count, 1)
         XCTAssertEqual(saved.messages.last?.content, "Loopback compacted answer")
         XCTAssertNotNil(library.folderRollingCheckpoints[thread.id])
@@ -104,6 +105,67 @@ final class Native75CSendSettlementTests: XCTestCase {
         try await eventually { !pane.isRunning && library.canStartRun(threadID: threadID) }
         XCTAssertEqual(server.prompts, ["Retry this exact question", "Retry this exact question"])
         XCTAssertEqual(library.threads.map(\.id), [threadID])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testNormalRetryUsesTheExactAttachmentBytesFromTheFinishedTurn() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(
+            previous: .normal, holdingFirstRequests: 1)
+        defer { server.stop(); runtime.releaseHeldResponses() }
+        runtime.releaseCleanup()
+        let bytes = Data("Synthetic original attachment\r\nSecond line\n".utf8)
+        let admitted = try NativeComposerAttachment.admittingProjectText(
+            name: "sample-notes.txt", bytes: bytes, existing: [])
+        pane.restoreComposerAttachments(admitted)
+        pane.draft = "Read the sample attachment"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually("the first reply is active") { runtime.heldResponseCount == 1 && pane.isRunning }
+        XCTAssertEqual(runtime.requests.first?.attachments.map(\.bytes), [bytes])
+        XCTAssertTrue(pane.composerAttachments.isEmpty, "The admitted file belongs to the message while generating")
+        runtime.releaseHeldResponses()
+        try await eventually("the answer and its turn have settled") {
+            !pane.isRunning && library.canStartRun(threadID: threadID)
+        }
+        XCTAssertTrue(pane.canRetryLastResponse, "The completed attachment turn needs the normal Retry")
+        guard pane.canRetryLastResponse else { return }
+        workspace.retryFocusedChat()
+        try await eventually("the native Retry sends the original attachment") { runtime.requests.count == 2 }
+        try await eventually("retry settles") { !pane.isRunning && library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(runtime.requests.last?.attachments.map(\.bytes), [bytes])
+        XCTAssertEqual(server.prompts, ["Read the sample attachment", "Read the sample attachment"])
+        XCTAssertTrue(pane.composerAttachments.isEmpty, "Retry should leave the current composer alone")
+        XCTAssertEqual(library.threads.map(\.id), [threadID])
+        let sent = try XCTUnwrap(library.thread(id: threadID)).messages.filter {
+            $0.role == .user && $0.content == "Read the sample attachment"
+        }
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertTrue(sent.allSatisfy(\.composerAttachmentsIncluded))
+        XCTAssertNil(sent.last?.previousAttemptMessageID, "The saved attachment turn remains readable by earlier builds")
+        pane.select(threadID: nil)
+        pane.select(threadID: threadID)
+        XCTAssertTrue(pane.isRetryLastResponseAvailable, "Reopening still offers Retry with a way to recover")
+        pane.requestRetry()
+        XCTAssertTrue(pane.errorMessage?.contains("attach the original files or notes again") == true)
+        XCTAssertEqual(runtime.requests.count, 2, "Retry without the original files must never contact the model")
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testAttachmentStaysInComposerWhenRuntimeRefusesBeforeAcceptance() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(
+            previous: .normal, failsBeforeFirstAcceptance: true)
+        defer { server.stop() }
+        runtime.releaseCleanup()
+        let attachment = try NativeComposerAttachment.admittingProjectText(
+            name: "sample-notes.txt", bytes: Data("Synthetic attachment".utf8), existing: [])
+        pane.restoreComposerAttachments(attachment)
+        pane.draft = "Read the sample attachment"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually("the prepared run fails before acceptance") {
+            runtime.requests.count == 1 && !pane.isRunning && library.canStartRun(threadID: threadID)
+        }
+        XCTAssertNotNil(pane.errorMessage)
+        XCTAssertTrue(server.prompts.isEmpty)
+        XCTAssertEqual(pane.composerAttachments, attachment, "A rejected send must keep its visible file")
         _ = await workspace.finishNativeClose()?.value
     }
 
@@ -259,6 +321,52 @@ final class Native75CSendSettlementTests: XCTestCase {
         XCTAssertEqual(library.thread(id: a.id)?.executions.last?.status, .complete)
         XCTAssertEqual(library.thread(id: b.id)?.executions.last?.status, .complete)
         XCTAssertEqual(server.prompts, ["Read only Project X", "Read only Project Y"])
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testSendDuringAReplyQueuesAndSendsOnceAfterItFinishes() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(
+            previous: .normal, holdingFirstRequests: 1)
+        defer { server.stop(); runtime.releaseHeldResponses(); runtime.releaseCleanup() }
+        runtime.releaseCleanup()
+        pane.draft = "First turn"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually { runtime.heldResponseCount == 1 && pane.isRunning }
+
+        pane.draft = "Queued follow-up"
+        XCTAssertTrue(workspace.canSubmitChat(from: pane.paneID))
+        workspace.sendChat(from: pane.paneID)
+        workspace.sendChat(from: pane.paneID)
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Queued") == true)
+        XCTAssertEqual(server.prompts, ["First turn"])
+        guard pane.queuedSendMessage != nil else { return }
+
+        runtime.releaseHeldResponses()
+        try await eventually { server.prompts.count == 2 && library.canStartRun(threadID: threadID) }
+        XCTAssertEqual(server.prompts, ["First turn", "Queued follow-up"])
+        XCTAssertTrue(pane.draft.isEmpty)
+        XCTAssertNil(pane.queuedSendMessage)
+        _ = await workspace.finishNativeClose()?.value
+    }
+
+    func testStopKeepsTheQueuedFollowupAsAnUnsentDraft() async throws {
+        let (workspace, pane, library, runtime, server, threadID) = try await makeFixture(previous: .stopped)
+        defer { server.stop(); runtime.releaseCleanup() }
+        pane.draft = "First turn"
+        workspace.sendChat(from: pane.paneID)
+        try await eventually { server.prompts.count == 1 && pane.isRunning }
+
+        let followup = "  Keep these exact words\n"
+        pane.draft = followup
+        workspace.sendChat(from: pane.paneID)
+        XCTAssertTrue(pane.queuedSendMessage?.contains("Queued") == true)
+        workspace.stopFocusedChat()
+        runtime.releaseCleanup()
+        try await eventually { library.canStartRun(threadID: threadID) }
+
+        XCTAssertEqual(pane.draft, followup)
+        XCTAssertEqual(server.prompts, ["First turn"])
+        XCTAssertFalse(pane.queuedSendMessage?.contains("sending") == true)
         _ = await workspace.finishNativeClose()?.value
     }
 
@@ -497,6 +605,7 @@ final class Native75CSendSettlementTests: XCTestCase {
     }
 
     private func makeFixture(previous: SettlementRuntime.Previous, holdingFirstRequests: Int = 0,
+        failsBeforeFirstAcceptance: Bool = false,
         configuration: (@MainActor () throws -> NativeModelConfiguration)? = nil) async throws
         -> (WorkspaceStore, NativeChatPaneStore, NativeChatLibraryService, SettlementRuntime, SettlementServer, UUID) {
         let profile = SettlementProfile()
@@ -505,7 +614,8 @@ final class Native75CSendSettlementTests: XCTestCase {
         await library.load()
         let thread = try await library.createThread()
         let server = try await SettlementServer()
-        let runtime = SettlementRuntime(url: server.url, previous: previous, holdingFirstRequests: holdingFirstRequests)
+        let runtime = SettlementRuntime(url: server.url, previous: previous, holdingFirstRequests: holdingFirstRequests,
+            failsBeforeFirstAcceptance: failsBeforeFirstAcceptance)
         let workspace = WorkspaceStore(makeChatRuntime: { runtime }, chatConfiguration: configuration)
         workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
         workspace.bindChatLibrary(library); workspace.selectChat(threadID: thread.id)
@@ -547,6 +657,7 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
     private let holdingFirstRequests: Int
     private let failFirstToolRequest: Bool
     private let holdingSummaries: Bool
+    private let failsBeforeFirstAcceptance: Bool
     private var capturedRequests: [NativeRuntimeGenerateRequest] = []
     var requests: [NativeRuntimeGenerateRequest] { lock.withLock { capturedRequests } }
     private var heldResponses: [String: (AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation, String)] = [:]
@@ -556,9 +667,11 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
     private var cleanupState: NativeRuntimeCleanupState = .pending
     private var streams: [String: AsyncThrowingStream<NativeRuntimeEvent, Error>.Continuation] = [:]
     init(url: URL, previous: Previous, holdingFirstRequests: Int = 0,
-         failFirstToolRequest: Bool = false, holdingSummaries: Bool = false) {
+         failFirstToolRequest: Bool = false, holdingSummaries: Bool = false,
+         failsBeforeFirstAcceptance: Bool = false) {
         self.url = url; self.previous = previous; self.holdingFirstRequests = holdingFirstRequests
         self.failFirstToolRequest = failFirstToolRequest; self.holdingSummaries = holdingSummaries
+        self.failsBeforeFirstAcceptance = failsBeforeFirstAcceptance
     }
     func releaseHeldResponses() {
         let responses = lock.withLock { let values = Array(heldResponses.values); heldResponses.removeAll(); return values }
@@ -598,6 +711,10 @@ private final class SettlementRuntime: NativeChatRuntime, @unchecked Sendable {
             lock.withLock { streams[request.requestID] = continuation }
             Task {
                 do {
+                    if first && failsBeforeFirstAcceptance {
+                        throw NativeRuntimeError.runtimeFailure(code: "fixture-refused",
+                            message: "Synthetic refusal before acceptance")
+                    }
                     continuation.yield(.accepted)
                     var post = URLRequest(url: url)
                     post.httpMethod = "POST"

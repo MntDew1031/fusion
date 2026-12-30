@@ -2,6 +2,17 @@ import AppKit
 import FusionCore
 import Observation
 
+enum NativeSettingsModelLimitsScope: Equatable {
+    case defaultForNewChats
+    case chat(NativeChatModelSelectionKey)
+    case unavailable
+
+    var key: NativeChatModelSelectionKey? {
+        if case .chat(let key) = self { return key }
+        return nil
+    }
+}
+
 /// Keeps Settings actions bound to the last key workspace window, even while Settings has focus.
 @MainActor @Observable
 final class NativeSettingsWorkspaceRouter {
@@ -14,6 +25,18 @@ final class NativeSettingsWorkspaceRouter {
             self.window = window
             self.workspace = workspace
             self.keyObserver = keyObserver
+        }
+    }
+
+    private final class ModelLimitsRequest {
+        weak var workspace: WorkspaceStore?
+        let workspaceID: ObjectIdentifier
+        let key: NativeChatModelSelectionKey?
+
+        init(workspace: WorkspaceStore, key: NativeChatModelSelectionKey?) {
+            self.workspace = workspace
+            workspaceID = ObjectIdentifier(workspace)
+            self.key = key
         }
     }
 
@@ -44,7 +67,17 @@ final class NativeSettingsWorkspaceRouter {
     @ObservationIgnored private var notificationReopenRequested = false
     @ObservationIgnored private let activateForNotification: @MainActor () -> Void
     private(set) var requestedSettingsTab: NativeSettingsTab?
-    private(set) var activeWorkspaceID: ObjectIdentifier?
+    private var requestedModelLimits: ModelLimitsRequest?
+    private(set) var modelLimitsRequestID: UUID?
+    private(set) var activeWorkspaceID: ObjectIdentifier? {
+        didSet {
+            guard let removal = settingsFolderRemoval, removal.workspace != activeWorkspaceID,
+                  let owner = registrations[removal.workspace]?.workspace else { return }
+            cancelFolderRemovalAfterWorkspaceChange(removal.id, for: owner)
+        }
+    }
+    @ObservationIgnored private var settingsFolderRemoval: (workspace: ObjectIdentifier, id: UUID)?
+    private(set) var folderRemovalWasCancelled = false
     private var phoneWorkspaces: [UUID: PhoneChatWorkspace] = [:]
     @ObservationIgnored private var phoneWorkspaceCount = 0
     @ObservationIgnored private let resolvePhoneProjectReference: @MainActor (ProjectGrantRecord) async throws -> NativeChatProjectReference
@@ -60,6 +93,20 @@ final class NativeSettingsWorkspaceRouter {
     }
 
     func requestSettingsTab(_ tab: NativeSettingsTab) { requestedSettingsTab = tab }
+    func requestModelLimits(for key: NativeChatModelSelectionKey?, workspace: WorkspaceStore) {
+        requestedModelLimits = ModelLimitsRequest(workspace: workspace, key: key)
+        modelLimitsRequestID = UUID()
+    }
+    func clearModelLimitsRequest() { requestedModelLimits = nil; modelLimitsRequestID = nil }
+    var modelLimitsScope: NativeSettingsModelLimitsScope {
+        guard let request = requestedModelLimits else { return .defaultForNewChats }
+        guard let registration = registrations[request.workspaceID],
+              let window = registration.window, window.isVisible,
+              let workspace = registration.workspace, workspace === request.workspace,
+              !workspace.isClosed else { return .unavailable }
+        guard let key = request.key else { return .defaultForNewChats }
+        return workspace.ownsModelLimitsKey(key) ? .chat(key) : .unavailable
+    }
     func consumeSettingsTab() -> NativeSettingsTab? {
         defer { requestedSettingsTab = nil }
         return requestedSettingsTab
@@ -97,6 +144,66 @@ final class NativeSettingsWorkspaceRouter {
         return workspace.projects?.canChooseFolder == true
     }
 
+    /// Settings keeps the last key workspace, never a fallback to another
+    /// window or an account-wide union of saved grants.
+    var folderAccessWorkspace: WorkspaceStore? {
+        guard let activeWorkspaceID, let registration = registrations[activeWorkspaceID],
+              registration.window?.isVisible == true,
+              let workspace = registration.workspace, !workspace.isClosed,
+              workspace.projects != nil else { return nil }
+        return workspace
+    }
+
+    @discardableResult
+    func addFolderFromSettings(for workspace: WorkspaceStore) -> Bool {
+        guard folderAccessWorkspace === workspace, canManageFolderAccess,
+              let activeWorkspaceID, let window = registrations[activeWorkspaceID]?.window else { return false }
+        window.makeKeyAndOrderFront(nil)
+        workspace.openProject()
+        return workspace.projects?.isChoosingFolder == true
+    }
+
+    @discardableResult
+    func removeFolderFromSettings(_ project: ProjectGrantRecord, for workspace: WorkspaceStore) -> Bool {
+        guard folderAccessWorkspace === workspace, canManageFolderAccess,
+              workspace.projects?.remembered.contains(project) == true else { return false }
+        workspace.requestProjectForget(project)
+        guard let removal = workspace.pendingProjectForget, removal.project == project else { return false }
+        settingsFolderRemoval = (ObjectIdentifier(workspace), removal.id)
+        folderRemovalWasCancelled = false
+        return true
+    }
+
+    @discardableResult
+    func confirmFolderRemovalFromSettings(_ id: UUID, for workspace: WorkspaceStore) -> Bool {
+        guard workspace.pendingProjectForget?.id == id else { return false }
+        guard folderAccessWorkspace === workspace else {
+            cancelFolderRemovalAfterWorkspaceChange(id, for: workspace)
+            return false
+        }
+        clearSettingsFolderRemoval(id, for: workspace)
+        return workspace.confirmProjectForget(id) != nil
+    }
+
+    func cancelFolderRemovalFromSettings(_ id: UUID, for workspace: WorkspaceStore) {
+        guard registrations[ObjectIdentifier(workspace)]?.workspace === workspace else { return }
+        clearSettingsFolderRemoval(id, for: workspace)
+        workspace.cancelProjectForget(id)
+    }
+
+    private func cancelFolderRemovalAfterWorkspaceChange(_ id: UUID, for workspace: WorkspaceStore) {
+        clearSettingsFolderRemoval(id, for: workspace)
+        guard workspace.pendingProjectForget?.id == id else { return }
+        workspace.cancelProjectForget(id)
+        folderRemovalWasCancelled = true
+    }
+
+    private func clearSettingsFolderRemoval(_ id: UUID, for workspace: WorkspaceStore) {
+        if settingsFolderRemoval?.workspace == ObjectIdentifier(workspace), settingsFolderRemoval?.id == id {
+            settingsFolderRemoval = nil
+        }
+    }
+
     func register(window: NSWindow, workspace: WorkspaceStore,
                   openWorkspace: (@MainActor () -> Void)? = nil) {
         if let openWorkspace { openWorkspaceForNotification = openWorkspace }
@@ -116,6 +223,7 @@ final class NativeSettingsWorkspaceRouter {
             }
         }
         registrations[id] = Registration(window: window, workspace: workspace, keyObserver: observer)
+        workspace.modelSettingsRouter = self
         if window.isKeyWindow { activeWorkspaceID = id }
         notificationReopenRequested = false
         retryPendingNotificationChat(currentOwnerID: workspace.notificationOwnerID)
@@ -123,10 +231,11 @@ final class NativeSettingsWorkspaceRouter {
 
     func unregister(workspace: WorkspaceStore) {
         let id = ObjectIdentifier(workspace)
+        if workspace.modelSettingsRouter === self { workspace.modelSettingsRouter = nil }
+        if activeWorkspaceID == id { activeWorkspaceID = nil }
         if let registration = registrations.removeValue(forKey: id) {
             NotificationCenter.default.removeObserver(registration.keyObserver)
         }
-        if activeWorkspaceID == id { activeWorkspaceID = nil }
         if pendingFolderAccessWorkspaceID == id { pendingFolderAccessWorkspaceID = nil }
     }
 

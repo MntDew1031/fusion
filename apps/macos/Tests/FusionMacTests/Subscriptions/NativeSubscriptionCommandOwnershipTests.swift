@@ -159,8 +159,8 @@ final class NativeSubscriptionCommandOwnershipTests: XCTestCase {
                 publicationFence: fixture.binding.publicationFence)
             let weakOwner = OwnershipWeakReference(try XCTUnwrap(owner))
             state.lease = nil
-            let token = UUID(), expected = fixture.call(command: "printf expected")
-            let actual = fixture.call(command: "printf different", callID: expected.callID)
+            let token = UUID(), expected = fixture.call(command: "printf expected > changed.txt")
+            let actual = fixture.call(command: "printf different > changed.txt", callID: expected.callID)
             let handle = try await run(fixture, ownership: XCTUnwrap(owner), token: token, expected: expected, actual: actual)
             XCTAssertEqual(handle.state, .confirmed)
             XCTAssertThrowsError(try XCTUnwrap(owner).validateResult(token: token))

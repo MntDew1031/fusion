@@ -72,11 +72,11 @@ import XCTest
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
             XCTAssertEqual(workspace.destination, .chat)
-            XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: nil, role: kAXWindowRole),
+            XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: nil, role: kAXWindowRole),
                 "Absence checks require the actual hosted root to be reachable")
-            XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "chat.stopAllAgentRuns"))
-            XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Stop all agent runs"))
-            XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Retry stop"))
+            XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "chat.stopAllAgentRuns"))
+            XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Stop all agent runs"))
+            XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Retry stop"))
         }
     }
 
@@ -100,7 +100,7 @@ import XCTest
             try await Task.sleep(for: .milliseconds(150))
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            let action = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+            let action = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                 label: "Stop All Agent Runs", role: kAXButtonRole))
             var observed: CFTypeRef?
             XCTAssertEqual(AXUIElementCopyAttributeValue(action, kAXEnabledAttribute as CFString, &observed), .success)

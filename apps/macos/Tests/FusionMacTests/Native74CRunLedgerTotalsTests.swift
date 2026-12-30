@@ -65,7 +65,7 @@ import XCTest
             repeat {
                 host.layoutSubtreeIfNeeded()
                 _ = window.accessibilityChildren()
-                text = try sidebarCleanupMatchingAX(windowTitle: window.title, label: nil).flatMap { element in
+                text = try sidebarCleanupMatchingAX(window: window, label: nil).flatMap { element in
                     [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].compactMap { attribute -> String? in
                         var value: CFTypeRef?
                         _ = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)

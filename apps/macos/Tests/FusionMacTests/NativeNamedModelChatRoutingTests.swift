@@ -4,6 +4,46 @@ import XCTest
 @testable import FusionMac
 
 @MainActor final class NativeNamedModelChatRoutingTests: XCTestCase {
+    func testCompletedKeyedReplyCountsOnlyForTheCredentialAndRouteUsed() async throws {
+        let files = try ProjectDirectoryFixture()
+        defer { try? files.remove() }
+        let completed = Date(timeIntervalSince1970: 1_700_000_000)
+        let usage = NativeModelUsageStore(rootURL: files.root, ownerID: LocalProfileID(),
+            now: { completed }, namedConnections: true)
+        await usage.load()
+        let endpoint = "http://127.0.0.1:1234/v1"
+        let option = NativeNamedModelOption(id: "synthetic-model", name: "Synthetic model")
+        let revision = UUID()
+        let record = NativeNamedModelConnection(id: UUID(), name: "Sample API", type: .openAICompatible,
+            baseURL: endpoint, models: [option], selectedModelID: option.id, credentialRevision: revision)
+        let persisted = RoutingNamedFile(.init(records: [record], defaultConnectionID: record.id, defaultModelID: option.id))
+        let credentials = RoutingNamedKeys()
+        await credentials.save("synthetic-first", for: .init(connectionID: record.id, endpoint: endpoint, revision: revision))
+        let named = NativeNamedModelConnectionStore(persistence: persisted, vault: credentials)
+        let models = NativeModelConnectionStore(named: named)
+        await models.load()
+
+        let dispatched = try models.namedConfiguration(connectionID: record.id, modelID: option.id, refreshNetwork: false)
+        XCTAssertEqual(dispatched.apiKey, "synthetic-first")
+        XCTAssertNil(usage.lastSuccessfulReply(for: record))
+        usage.noteSuccessfulReply(provider: dispatched.provider)
+        XCTAssertEqual(usage.lastSuccessfulReply(for: record), completed)
+
+        try await named.edit(id: record.id, name: record.name, type: record.type, baseURL: endpoint,
+            models: record.models, keyUpdate: .replace("synthetic-second"))
+        let changed = try XCTUnwrap(named.connection(record.id))
+        XCTAssertNil(usage.lastSuccessfulReply(for: changed))
+        usage.noteSuccessfulReply(provider: dispatched.provider)
+        XCTAssertNil(usage.lastSuccessfulReply(for: changed), "A late reply must not attest the new key")
+        let dispatchWithNewKey = try models.namedConfiguration(connectionID: record.id, modelID: option.id, refreshNetwork: false)
+        usage.noteSuccessfulReply(provider: dispatchWithNewKey.provider)
+        usage.noteSuccessfulReply(provider: dispatched.provider)
+        XCTAssertEqual(usage.lastSuccessfulReply(for: changed), completed)
+        let encoded = try JSONEncoder().encode(dispatchWithNewKey.provider)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("synthetic-second"))
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains(try XCTUnwrap(changed.credentialRevision).uuidString))
+    }
+
     func testThreadPinsAreIndependentAndLegacyPreferencesStayIntact() async throws {
         let suite = "FusionNamedChatProof-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

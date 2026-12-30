@@ -103,7 +103,7 @@ import XCTest
         var tree: (nodes: Int, text: [String]) = (0, [])
         let deadline = ContinuousClock.now + .seconds(5)
         repeat {
-            tree = Self.accessibilityText(windowTitle: window.title)
+            tree = Self.accessibilityText(in: window)
             if providerControls.allSatisfy(tree.text.contains) { break }
             try await Task.sleep(for: .milliseconds(100))
         } while ContinuousClock.now < deadline
@@ -118,20 +118,20 @@ import XCTest
         }
     }
 
-    private static func accessibilityText(windowTitle: String) -> (nodes: Int, text: [String]) {
+    private static func accessibilityText(in window: NSWindow) -> (nodes: Int, text: [String]) {
         func read(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
             AXUIElementSetMessagingTimeout(element, 0.25)
             var value: CFTypeRef?
             return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
         }
-        let application = AXUIElementCreateApplication(getpid())
-        guard let windows = read(application, kAXWindowsAttribute) as? [AXUIElement],
-              let target = windows.first(where: { read($0, kAXTitleAttribute) as? String == windowTitle }) else { return (0, []) }
+        guard let target = fixtureAXWindow(window) else { return (0, []) }
         var queue = [target], nodes = 0, text: [String] = []
         while let element = queue.popLast(), nodes < 2_000 {
             nodes += 1
+            let role = read(element, kAXRoleAttribute) as? String
             for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXValueAttribute,
                               kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXRoleDescriptionAttribute] {
+                if role == kAXWindowRole && attribute == kAXTitleAttribute { continue }
                 if let value = read(element, attribute) { text.append(String(describing: value)) }
             }
             queue.append(contentsOf: read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [])

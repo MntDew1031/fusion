@@ -38,6 +38,7 @@ final class NativeSubscriptionCommandOwnership: @unchecked Sendable {
         var joined = false
         var executed = false
         var handles = Set<ObjectIdentifier>()
+        var probe: ObjectIdentifier?
     }
     private struct Handle {
         let value: NativeAgentCommandAccessSettlement
@@ -102,14 +103,17 @@ final class NativeSubscriptionCommandOwnership: @unchecked Sendable {
     func beganExecution(token: UUID) throws {
         try lock.withLock {
             guard var call = calls[token], !call.joined, !call.executed,
-                  !cancelled, !registrationClosed, !invalidRegistration else { throw NativeSubscriptionToolError.invalidPhase }
+                  !cancelled, !registrationClosed, !invalidRegistration,
+                  call.probe.map({ handles[$0]?.state == .confirmed }) ?? true else {
+                throw NativeSubscriptionToolError.invalidPhase
+            }
             call.executed = true; calls[token] = call
         }
     }
 
     /// Registration never throws or drops an owned native handle on cancellation.
     /// It retains a mismatched handle too, but never cancels unrelated authority.
-    func register(_ value: NativeAgentCommandAccessSettlement, token: UUID) {
+    func register(_ value: NativeAgentCommandAccessSettlement, token: UUID, readOnlyProbe: Bool = false) {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let arguments = try? encoder.encode(value.call.arguments)
         let id = ObjectIdentifier(value), observed = value.state
@@ -120,10 +124,14 @@ final class NativeSubscriptionCommandOwnership: @unchecked Sendable {
                 $0.value.toolName == value.call.toolName && $0.argumentBytes == arguments &&
                 value.publicationFence === publicationFence
             } ?? false
-            if registrationClosed || call?.joined != false || call?.executed != true || !matches || handles[id] != nil {
+            let validPhase = readOnlyProbe ? (call?.executed == false && call?.probe == nil) : call?.executed == true
+            if registrationClosed || call?.joined != false || !validPhase || !matches || handles[id] != nil {
                 invalidRegistration = true
             }
-            if var call { call.handles.insert(id); calls[token] = call }
+            if var call {
+                if readOnlyProbe { call.probe = id } else { call.handles.insert(id) }
+                calls[token] = call
+            }
             guard handles[id] == nil else { return (false, cancelled && matches) }
             handles[id] = Handle(value: value, matchesCall: matches, state: observed)
             return (observed == .pending, cancelled && matches)
@@ -156,7 +164,8 @@ final class NativeSubscriptionCommandOwnership: @unchecked Sendable {
         refreshNativeObservations()
         return try lock.withLock {
             guard let call = calls[token], call.joined, !invalidRegistration, !missingSettlement,
-                  call.handles.allSatisfy({ handles[$0]?.state == .confirmed }) else {
+                  call.handles.allSatisfy({ handles[$0]?.state == .confirmed }),
+                  call.probe.map({ handles[$0]?.state == .confirmed }) ?? true else {
                 throw NativeSubscriptionToolError.invalidResult
             }
             return call.executed

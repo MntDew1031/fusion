@@ -42,17 +42,18 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
         }
     }
 
-    enum FinishReason: String, Sendable {
+    enum FinishReason: String, Codable, Sendable {
         case complete, stopped, failed
     }
 
-    enum ErrorCode: String, Sendable {
+    enum ErrorCode: String, Codable, Sendable {
         case deviceOff = "device_off"
         case projectUnavailable = "project_unavailable"
         case approvalModeForbidden = "approval_mode_forbidden"
         case runBusy = "run_busy"
         case modelUnavailable = "model_unavailable"
         case startExpired = "start_expired"
+        case deliveryUnconfirmed = "delivery_unconfirmed"
         /// Only for a start that names a chat. Older devices do not know it.
         case chatUnavailable = "chat_unavailable"
     }

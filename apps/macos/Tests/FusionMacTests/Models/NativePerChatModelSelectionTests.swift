@@ -476,12 +476,12 @@ import XCTest
     private init(local: NativeModelConnectionStore, selection: NativeChatModelSelectionStore, defaults: UserDefaults, library: NativeChatLibraryService, a: UUID, b: UUID, disk: ProjectDirectoryFixture?) {
         self.local = local; self.selection = selection; self.defaults = defaults; self.library = library; self.a = a; self.b = b; self.disk = disk
     }
-    static func make(recovery: Bool = false) async throws -> PerChatSelectionFixture {
+    static func make(recovery: Bool = false, synchronize: (() -> Bool)? = nil) async throws -> PerChatSelectionFixture {
         let defaults = UserDefaults(suiteName: "FusionPerChat-" + UUID().uuidString)!
         let local = NativeModelConnectionStore(preferences: PerChatMemoryPreferences(), vault: PerChatEmptyVault())
         await local.load()
         try await local.save(kind: .litellm, baseURL: "http://127.0.0.1:31031/v1", modelID: "model-a", customContextLimit: 131_072, apiKeyUpdate: .unchanged)
-        let selection = NativeChatModelSelectionStore(defaults: defaults); selection.load(local: local)
+        let selection = NativeChatModelSelectionStore(defaults: defaults, synchronize: synchronize); selection.load(local: local)
         let owner = LocalProfileID()
         let disk = recovery ? try ProjectDirectoryFixture() : nil
         let storage: any NativeChatThreadStoring

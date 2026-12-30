@@ -23,13 +23,13 @@ final class WorkspaceSideChatEntryTests: XCTestCase {
         XCTAssertFalse(try source("Views/WorkspacePaneView.swift").contains("NativeSideChatView("))
     }
 
-    func testSideChatHeaderExplainsTemporaryAndDiscardActions() throws {
+    func testSideChatHeaderExplainsContextAndRecoverableClose() throws {
         let header = try source("Views/NativeSideChatView.swift")
-        XCTAssertTrue(header.contains("Text(\"Temporary · closes without saving\")"))
+        XCTAssertTrue(header.contains("Text(\"Knows this chat. Nothing here is added to it.\")"))
         XCTAssertTrue(header.contains("Button(\"Keep as Chat\") { workspace.keepSideChat() }"))
-        XCTAssertTrue(header.contains("Label(\"Close and discard\", systemImage: \"xmark\")"))
-        XCTAssertTrue(header.contains(".help(\"Close and discard\")"))
-        XCTAssertTrue(header.contains("workspace.closeSideChat()"))
+        XCTAssertTrue(header.contains("Label(\"Close Side Chat\", systemImage: \"xmark\")"))
+        XCTAssertTrue(header.contains(".help(\"Close Side Chat. Reopen it until Fusion quits.\")"))
+        XCTAssertTrue(header.contains("workspace.requestCloseSideChat()"))
         let root = try source("Views/WorkspaceRootView.swift")
         let titlebar = try XCTUnwrap(root.components(separatedBy: "private func toggleTools()").last)
         let toggle = try XCTUnwrap(titlebar.components(separatedBy: "@ViewBuilder").first)

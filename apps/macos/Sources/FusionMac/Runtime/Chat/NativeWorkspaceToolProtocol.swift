@@ -1,7 +1,7 @@
 import Foundation
 
 enum NativeWorkspaceToolLimits {
-    static let approvalToolNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "runCommand"]
+    static let approvalToolNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"]
     static let maximumTextBytes = 262_144
     static let maximumFragmentBytes = 16_384
     static let maximumResultBytes = 2_097_152
@@ -205,7 +205,7 @@ struct NativeWorkspaceToolArguments: Codable, Equatable, Sendable {
     }
 
     func validate(tool: String, allowAbsolutePaths: Bool = false) throws {
-        let allowAbsolute = allowAbsolutePaths && tool != "runCommand"
+        let allowAbsolute = allowAbsolutePaths && tool != "runCommand" && tool != "trashPath"
         guard NativeWorkspaceToolLimits.validPath(path, allowRoot: tool == "listDirectory" || tool == "searchFiles" || tool == "runCommand", allowAbsolute: allowAbsolute) else { throw NativeRuntimeError.malformedResponse }
         if let requestsNetwork, !requestsNetwork || tool != "runCommand" { throw NativeRuntimeError.malformedResponse }
         let fields = Set([(text == nil ? nil : "text"), (query == nil ? nil : "query"),
@@ -278,6 +278,14 @@ struct NativeWorkspaceToolCall: Equatable, Sendable {
     }
 }
 
+/// Display provenance only. It never authorizes tool use or result publication.
+struct NativeChatCommandOutputOwner: Equatable, Sendable {
+    let paneID: UUID
+    let threadID: UUID?
+    let selectionGeneration: UInt64
+    let requestID: String
+}
+
 /// Native-only publication authority for one workspace run. Revocation and
 /// authorization are synchronous so the supervisor can linearize the final
 /// result handoff without awaiting the main actor or holding a lock while the
@@ -286,6 +294,23 @@ final class NativeWorkspacePublicationFence: @unchecked Sendable {
     let grantID: String
     private let lock = NSLock()
     private var isActive = true
+    private var outputOwner: NativeChatCommandOutputOwner?
+    private var outputOwnerWasBound = false
+
+    var chatOutputOwner: NativeChatCommandOutputOwner? { lock.withLock { outputOwner } }
+
+    /// A reused fence must never relabel an earlier command as a later reply.
+    func bindChatOutputOwner(_ owner: NativeChatCommandOutputOwner) {
+        lock.withLock {
+            if outputOwnerWasBound {
+                if outputOwner != owner { outputOwner = nil }
+                return
+            }
+            guard isActive else { return }
+            outputOwnerWasBound = true
+            outputOwner = owner
+        }
+    }
     private let projectLiveness: ProjectFileWriteLivenessLeaf?
 
     private init(validatedGrantID: String, projectLiveness: ProjectFileWriteLivenessLeaf? = nil) {
@@ -471,6 +496,7 @@ struct NativeWorkspaceToolExecutionContext: Sendable {
     let endExecution: @Sendable () async throws -> Void
     let publicationFence: NativeWorkspacePublicationFence?
     let registerCommandSettlement: @Sendable (NativeAgentCommandAccessSettlement) -> Void
+    let registerCommandProbeSettlement: @Sendable (NativeAgentCommandAccessSettlement) -> Void
     let reviewBridge: NativeChatToolReviewBridge?
 
     init(beginApproval: @escaping @Sendable () async throws -> Void,
@@ -479,6 +505,7 @@ struct NativeWorkspaceToolExecutionContext: Sendable {
          endExecution: @escaping @Sendable () async throws -> Void = {},
          publicationFence: NativeWorkspacePublicationFence? = nil,
          registerCommandSettlement: @escaping @Sendable (NativeAgentCommandAccessSettlement) -> Void = { _ in },
+         registerCommandProbeSettlement: @escaping @Sendable (NativeAgentCommandAccessSettlement) -> Void = { _ in },
          reviewBridge: NativeChatToolReviewBridge? = nil) {
         self.beginApproval = beginApproval
         self.endApproval = endApproval
@@ -486,6 +513,7 @@ struct NativeWorkspaceToolExecutionContext: Sendable {
         self.endExecution = endExecution
         self.publicationFence = publicationFence
         self.registerCommandSettlement = registerCommandSettlement
+        self.registerCommandProbeSettlement = registerCommandProbeSettlement
         self.reviewBridge = reviewBridge
     }
 
@@ -493,7 +521,8 @@ struct NativeWorkspaceToolExecutionContext: Sendable {
 
     func withPublicationFence(_ fence: NativeWorkspacePublicationFence) -> Self {
         Self(beginApproval: beginApproval, endApproval: endApproval, beginExecution: beginExecution, endExecution: endExecution,
-             publicationFence: fence, registerCommandSettlement: registerCommandSettlement, reviewBridge: reviewBridge)
+             publicationFence: fence, registerCommandSettlement: registerCommandSettlement,
+             registerCommandProbeSettlement: registerCommandProbeSettlement, reviewBridge: reviewBridge)
     }
 }
 

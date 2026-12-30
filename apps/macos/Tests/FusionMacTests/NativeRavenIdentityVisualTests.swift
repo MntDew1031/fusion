@@ -53,7 +53,7 @@ final class NativeRavenIdentityVisualTests: XCTestCase {
             window.contentView?.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
             for candidate in [label] + aliases {
-                if let item = try sidebarCleanupFindAX(windowTitle: window.title, label: candidate, role: role) { return item }
+                if let item = try sidebarCleanupFindAX(window: window, label: candidate, role: role) { return item }
             }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline

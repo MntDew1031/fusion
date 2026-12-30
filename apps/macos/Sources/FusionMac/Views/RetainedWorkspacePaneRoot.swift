@@ -84,7 +84,7 @@ struct RetainedWorkspacePaneRoot: View {
 }
 
 /// Waits for the exact retained root to be visible. Never flushes parent layout.
-private struct RetainedPaneFocusAnchor: NSViewRepresentable {
+struct RetainedPaneFocusAnchor: NSViewRepresentable {
     let requestID: UUID?
     let onReady: () -> Void
     func makeNSView(context: Context) -> Anchor { Anchor() }

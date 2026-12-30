@@ -42,20 +42,16 @@ struct ChatModelChooserPanel: View {
     @State private var highlighted: Data?
     @State private var hoveredModel: Data?
     @State private var hoveredConnection: String?
-    @State var showsDetails = false
     @State private var showsConnections = false
     @FocusState private var searchFocused: Bool
 
     private var filtered: [NativeChatModelOption] { ChatModelChooserPresentation.filtered(models, query: query) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+        VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             HStack {
-                Text("Model & connection").font(.system(size: Spectrum.TypeSize.control, weight: .medium))
+                Text("Choose a model").font(.system(size: Spectrum.TypeSize.control, weight: .medium))
                 Spacer()
-                Button(action: settings) { Image(systemName: "slider.horizontal.3") }
-                    .buttonStyle(.borderless).help("Models settings")
-                    .accessibilityLabel("Models settings")
             }
             #if FUSION_CUSTOM_CATALOG_QA_PROFILE
             Label(connectionTitle, systemImage: "server.rack")
@@ -120,9 +116,6 @@ struct ChatModelChooserPanel: View {
                 .accessibilityIdentifier("chat.connectionChoices")
             }
             #endif
-            Text(presentation.destination).font(.caption).foregroundStyle(Spectrum.secondary)
-                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                .help(presentation.destination)
             if let records = namedRecords, !provider.isSubscription || showsConnections, let chooseNamed {
                 NativeNamedModelPickerGroups(records: records, selectionID: selectedNamedID,
                     selectedModel: chosen, disabled: !canChooseNamed, choose: chooseNamed)
@@ -190,8 +183,10 @@ struct ChatModelChooserPanel: View {
                 }
             }
             }
-            Text(presentation.detail).font(.caption).foregroundStyle(Spectrum.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if presentation.needsAttention {
+                Text(presentation.detail).font(.caption).foregroundStyle(Spectrum.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if provider.isSubscription, let chooseReasoning {
                 VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
                     Menu {
@@ -213,67 +208,25 @@ struct ChatModelChooserPanel: View {
                     .accessibilityValue(reasoningEffort ?? "Provider default")
                     .accessibilityIdentifier("chat.modelReasoning")
                     if let reportedDefaultReasoningEffort {
-                        Text("Catalog reports provider default: \(reportedDefaultReasoningEffort)")
+                        Text("Default: \(reportedDefaultReasoningEffort)")
                             .foregroundStyle(Spectrum.secondary)
                     }
                     if let reasoningEffort,
                        reasoningOptions?.contains(where: { $0.effort.utf8.elementsEqual(reasoningEffort.utf8) }) != true {
                         Text("Saved level unavailable for this model. Choose a listed level or Provider default before sending.")
                             .foregroundStyle(Spectrum.warning)
-                    } else if reasoningOptions == nil {
-                        Text("Reasoning levels are not reported by this catalog.")
-                            .foregroundStyle(Spectrum.secondary)
-                    } else if reasoningOptions?.isEmpty == true {
-                        Text("No selectable reasoning levels reported for this model.")
-                            .foregroundStyle(Spectrum.secondary)
                     }
                 }
                 .font(.caption)
             }
             Divider()
-            if !provider.isSubscription {
-                Text(presentation.planning)
-                    .font(.caption).foregroundStyle(Spectrum.secondary)
-                    .accessibilityIdentifier("chat.contextPlanningBudget")
-                if presentation.canVerifyContextCapacity {
-                    Button("Verify Context Capacity…", action: settings)
-                        .font(.caption)
-                        .help("Open Models settings to verify chat context capacity. Verification sends only synthetic text and can occupy the node for several minutes.")
-                }
-            }
-            DisclosureGroup("Context & request limits", isExpanded: $showsDetails) {
-                VStack(alignment: .leading, spacing: Spectrum.Metric.menuGutter) {
-                    Text("Context window: \(presentation.context)")
-                    Text("Per-request output cap: \(presentation.output)")
-                    if let contextLimit, let applyContext {
-                        HStack {
-                            TextField("Automatic context", text: contextLimit)
-                                .textFieldStyle(.roundedBorder).accessibilityLabel("Context limit in tokens for this chat or new-chat default")
-                            Button("Apply", action: applyContext)
-                        }
-                        Text("Blank uses automatic planning. This is not the output limit.").foregroundStyle(Spectrum.secondary)
-                    }
-                    if !provider.isSubscription, let effectiveOutputAllowance,
-                       let outputAllowance, let applyOutputAllowance {
-                        Text("Reply context reserve ceiling: \(effectiveOutputAllowance)")
-                        HStack {
-                            TextField("32,768 default", text: outputAllowance)
-                                .textFieldStyle(.roundedBorder)
-                                .accessibilityLabel("Reply context reserve ceiling in tokens for this chat or new-chat default")
-                            Button("Apply", action: applyOutputAllowance)
-                                .accessibilityLabel("Apply reply context reserve ceiling")
-                        }
-                        Text("Blank uses 32,768. Enter 64–65,536 tokens to set how much context Fusion can reserve for a reply.")
-                            .foregroundStyle(Spectrum.secondary)
-                        Text("The model server chooses how much to generate per response.")
-                            .foregroundStyle(Spectrum.secondary)
-                    }
-                }.font(.caption).textSelection(.enabled).padding(.top, 6)
-            }.font(.caption).accessibilityIdentifier("chat.modelContextDetails")
+            Button("Manage connections", action: settings)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("chat.manageConnections")
             Text(scopeLabel)
                 .font(.caption2).foregroundStyle(Spectrum.secondary)
         }
-        .padding(Spectrum.Space.lg).frame(width: 360)
+        .padding(Spectrum.Space.md).frame(width: 312)
         .onAppear {
             searchFocused = provider.isSubscription || namedRecords == nil
             highlighted = filtered.first(where: { $0.id.utf8.elementsEqual(chosen.utf8) })?.wireID ?? filtered.first?.wireID

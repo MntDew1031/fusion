@@ -1592,8 +1592,8 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
             try await Task.sleep(for: .milliseconds(250))
             host.layoutSubtreeIfNeeded()
             do {
-                let connected = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title, label: "Account connected."))
-                let obsolete = try sidebarCleanupFindAX(windowTitle: window.title,
+                let connected = try XCTUnwrap(sidebarCleanupFindAX(window: window, label: "Account connected."))
+                let obsolete = try sidebarCleanupFindAX(window: window,
                                                         label: "Account access only · execution unavailable")
                 XCTAssertNil(obsolete)
                 let position = try sidebarCleanupAXPosition(connected)
@@ -1697,7 +1697,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
                     host.layoutSubtreeIfNeeded()
                     _ = window.accessibilityChildren()
                     do {
-                        return try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role)
+                        return try sidebarCleanupFindAX(window: window, label: label, role: role)
                     } catch SidebarCleanupAXError.unavailable(let status) {
                         try hostedAppKitSkipIfAXUnavailable(status, test: self, operation: "Read removed chats in Settings")
                         throw SidebarCleanupAXError.unavailable(status)
@@ -1717,7 +1717,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
                 _ = try XCTUnwrap(find(nil, role: kAXDisclosureTriangleRole))
                 if expanded {
                     try await waitFor("Undo delete")
-                    let undo = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "Undo delete", role: kAXButtonRole)
+                    let undo = try sidebarCleanupMatchingAX(window: window, label: "Undo delete", role: kAXButtonRole)
                     XCTAssertEqual(undo.count, 2)
                 } else {
                     XCTAssertNil(try find("Undo delete", role: kAXButtonRole), "Removed chats start collapsed")
@@ -1949,8 +1949,8 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         repeat {
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            notice = try sidebarCleanupFindAX(windowTitle: title, label: expected)
-            let controls = try sidebarCleanupMatchingAX(windowTitle: title, label: nil).filter { element in
+            notice = try sidebarCleanupFindAX(window: window, label: expected)
+            let controls = try sidebarCleanupMatchingAX(window: window, label: nil).filter { element in
                 var role: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
                       let name = role as? String else { return false }
@@ -1970,7 +1970,7 @@ private actor ConnectionMetadata: NativeAccountMetadataStorage {
         XCTAssertEqual(AXUIElementCopyAttributeValue(toggleElement, kAXValueAttribute as CFString, &value), .success)
         let axValue = (value as? String) ?? (value as? NSNumber)?.stringValue
         XCTAssertTrue(axValue == "off" || axValue == "0", "Expected an off switch, got \(String(describing: axValue)).")
-        let action = try sidebarCleanupFindAX(windowTitle: title, label: "Sign in again", role: kAXButtonRole)
+        let action = try sidebarCleanupFindAX(window: window, label: "Sign in again", role: kAXButtonRole)
         XCTAssertEqual(action != nil, signInAgain)
 
         let environment = ProcessInfo.processInfo.environment

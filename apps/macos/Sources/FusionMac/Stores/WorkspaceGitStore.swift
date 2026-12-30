@@ -62,8 +62,12 @@ final class WorkspaceGitStore {
     /// during an observable state change. Only app-owned storage is inspected.
     @discardableResult
     func recover(request: NativeGitRecoveryOperation.Request,
+                 onFolderLocated: ((URL) -> Void)? = nil,
                  makeOperation: () -> any NativeGitRecoveryOperating) -> Bool {
         guard canRecover else { return false }
+        if case .locateFolder(let snapshot) = request {
+            guard recoverySnapshot == snapshot else { return false }
+        }
         if case .remove(let snapshot, let entry) = request {
             guard recoverySnapshot == snapshot, snapshot.entries.contains(entry), entry.canRemove else { return false }
         }
@@ -91,8 +95,10 @@ final class WorkspaceGitStore {
                 changed()
                 return
             }
+            var verifiedFolder: URL?
             switch outcome {
             case .inventory(let snapshot): recoverySnapshot = snapshot; recoveryMessage = nil
+            case .folder(let folder): verifiedFolder = folder; recoveryMessage = nil
             case .removed:
                 recoverySnapshot = nil
                 recoveryMessage = "Backup removed. Refresh to inspect the remaining backups."
@@ -107,6 +113,7 @@ final class WorkspaceGitStore {
             recoveryWorker = nil
             recoveryTask = nil
             changed()
+            if let verifiedFolder, canRecover { onFolderLocated?(verifiedFolder) }
         }
         changed()
         return admitted
@@ -190,6 +197,34 @@ final class WorkspaceGitStore {
         admitting = true
         defer { admitting = false }
         return session.mutate(selection: selection)
+    }
+
+    func canStageAll(paneID: UUID) -> Bool {
+        _ = notification
+        return !retired && holdID == nil && !draining && !admitting && !isRecovering &&
+            !owners.values.contains { !$0.isSettled } && owners[paneID]?.canStageAll() == true
+    }
+
+    @discardableResult
+    func stageAll(paneID: UUID) -> Bool {
+        guard canStageAll(paneID: paneID), let session = owners[paneID] else { return false }
+        admitting = true
+        defer { admitting = false }
+        return session.stageAll()
+    }
+
+    func canCommitAll(paneID: UUID, message: String) -> Bool {
+        _ = notification
+        return !retired && holdID == nil && !draining && !admitting && !isRecovering &&
+            !owners.values.contains { !$0.isSettled } && owners[paneID]?.canCommitAll(message: message) == true
+    }
+
+    @discardableResult
+    func commitAll(paneID: UUID, message: String) -> Bool {
+        guard canCommitAll(paneID: paneID, message: message), let session = owners[paneID] else { return false }
+        admitting = true
+        defer { admitting = false }
+        return session.commitAll(message: message)
     }
 
     func cancel(paneID: UUID) { owners[paneID]?.cancel() }

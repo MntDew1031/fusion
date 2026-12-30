@@ -176,6 +176,174 @@ final class NativeSkillsStoreTests: XCTestCase {
         XCTAssertEqual(copy.instructions, later.creator.instructions)
     }
 
+    func testAnEmptySkillsFileFromAnotherProfileIsKeptAndSkillsOpen() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        let previous = LocalProfileID(), current = LocalProfileID()
+        let folder = try oldFile(fixture.root, owner: current, skills: []).deletingLastPathComponent()
+        let skillsFile = folder.appendingPathComponent("skills.json")
+        let bytes = try JSONEncoder().encode(NativeSkillCatalog(owner: previous))
+        try bytes.write(to: skillsFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: skillsFile.path)
+
+        let reopened = await store(fixture.root, current)
+        XCTAssertTrue(reopened.skillsAreReady)
+        XCTAssertTrue(reopened.skills.isEmpty)
+        XCTAssertTrue(reopened.skillsMessage?.localizedCaseInsensitiveContains("another profile") == true)
+        XCTAssertEqual(reopened.skillCatalog.owner, current)
+        let kept = try XCTUnwrap(reopened.skillCatalog.recoveredFrom)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(kept)), bytes)
+        _ = try await reopened.save(NativeSkill(name: "guide", description: "d", instructions: "i"), replacing: nil)
+
+        let afterRestart = await store(fixture.root, current)
+        XCTAssertEqual(afterRestart.skills.map(\.name), ["guide"])
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(kept)), bytes)
+    }
+
+    func testSkillsFromAMovedProfileComeBackTurnedOffWithoutOldProjectSelection() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        let previous = LocalProfileID(), current = LocalProfileID()
+        let legacy = try oldFile(fixture.root, owner: previous, skills: [])
+        let legacyBytes = try Data(contentsOf: legacy)
+        let folder = legacy.deletingLastPathComponent()
+        let skillsFile = folder.appendingPathComponent("skills.json")
+        var prior = NativeSkillCatalog(owner: previous)
+        let sample = try prior.save(.init(name: "sample-guide", description: "A short guide.", instructions: "Use facts.",
+            use: .always, projectKeys: [String(repeating: "a", count: 64)]))
+        let bytes = try JSONEncoder().encode(prior)
+        try bytes.write(to: skillsFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: skillsFile.path)
+
+        let reopened = await store(fixture.root, current)
+        XCTAssertTrue(reopened.skillsAreReady)
+        XCTAssertFalse(reopened.isReady, "The unrelated foreign Extensions library remains refused")
+        let skill = try XCTUnwrap(reopened.skills.first)
+        XCTAssertEqual(skill.instructions, sample.instructions)
+        XCTAssertEqual(skill.name, sample.name)
+        XCTAssertFalse(skill.isOn)
+        XCTAssertTrue(skill.projectKeys.isEmpty)
+        let kept = try XCTUnwrap(reopened.skillCatalog.recoveredFrom)
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(kept)), bytes)
+        XCTAssertEqual(try Data(contentsOf: legacy), legacyBytes)
+    }
+
+    func testForeignCombinedCatalogAloneNeverBlocksNewProfilesSkills() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        defer { try? fixture.remove() }
+        let previous = LocalProfileID(), current = LocalProfileID()
+        let project = String(repeating: "a", count: 64)
+        let legacy = try oldFile(fixture.root, owner: previous, skills: [
+            .init(name: "private-guide", description: "Private", instructions: "Private instructions",
+                  enabledProjectKeys: [project])
+        ])
+        var original = try JSONDecoder().decode(NativeExtensionsCatalog.self, from: Data(contentsOf: legacy))
+        original.servers = [.init(name: "private-server", url: "http://127.0.0.1:9/mcp",
+                                  enabledWorkspaceKeys: [project])]
+        original.runbooks = [.init(name: "private-runbook", description: "Private",
+                                   steps: [.init(title: "Only", instructions: "Private step")],
+                                   enabledProjectKeys: [project])]
+        try original.validate()
+        try JSONEncoder().encode(original).write(to: legacy)
+        let originalBytes = try Data(contentsOf: legacy)
+        let folder = legacy.deletingLastPathComponent()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("skills.json").path))
+
+        for _ in 0..<2 {
+            let reopened = await store(fixture.root, current)
+            XCTAssertTrue(reopened.skillsAreReady, "A foreign combined file must not disable new Skills")
+            XCTAssertTrue(reopened.skills.isEmpty, "Do not import another profile's legacy skill")
+            XCTAssertEqual(reopened.skillCatalog.owner, current)
+            XCTAssertFalse(reopened.isReady, "Foreign MCP and runbook catalog remains private")
+            XCTAssertTrue(reopened.catalog.servers.isEmpty)
+            XCTAssertTrue(reopened.catalog.runbooks.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: legacy), originalBytes)
+        }
+
+        let currentStore = await store(fixture.root, current)
+        let created = try await currentStore.save(NativeSkill(name: "my-guide", description: "Mine",
+            instructions: "My instructions"), replacing: nil)
+        XCTAssertEqual(created.name, "my-guide")
+        let again = await store(fixture.root, current)
+        XCTAssertEqual(again.skills.map(\.name), ["my-guide"])
+        XCTAssertTrue(again.catalog.servers.isEmpty)
+        XCTAssertTrue(again.catalog.runbooks.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: legacy), originalBytes)
+    }
+
+    func testOriginalProfileRecoversItsExactSkillsAfterInterruptedExclusiveRename() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        defer { try? fixture.remove() }
+        let owner = LocalProfileID()
+        let folder = try oldFile(fixture.root, owner: owner, skills: []).deletingLastPathComponent()
+        let skillsFile = folder.appendingPathComponent("skills.json")
+        let kept = folder.appendingPathComponent("skills-from-another-profile-\(UUID().uuidString).json")
+        var original = NativeSkillCatalog(owner: owner)
+        let projectA = String(repeating: "a", count: 64)
+        let projectB = String(repeating: "b", count: 64)
+        try original.save(.init(name: "on-project", description: "Scoped", instructions: "Use on A",
+            isOn: true, use: .always, projectKeys: [projectA]))
+        try original.save(.init(name: "off-project", description: "Off", instructions: "Use on B",
+            isOn: false, use: .helpful, projectKeys: [projectB]))
+        original.creatorIsOff = true
+        let bytes = try JSONEncoder().encode(original)
+        try bytes.write(to: skillsFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: skillsFile.path)
+        try FileManager.default.moveItem(at: skillsFile, to: kept)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: skillsFile.path), "Simulate the stop after the exclusive rename")
+
+        for _ in 0..<2 {
+            let reopened = await store(fixture.root, owner)
+            XCTAssertTrue(reopened.isReady)
+            XCTAssertTrue(reopened.skillsAreReady, "The original owner must not be locked out")
+            XCTAssertEqual(reopened.skillCatalog.owner, owner)
+            XCTAssertEqual(reopened.skills, original.skills, "Enabled choices and exact project scopes must survive")
+            XCTAssertEqual(reopened.skillCatalog.creatorIsOff, true)
+            XCTAssertEqual(try Data(contentsOf: skillsFile), bytes, "Restore the exact original file bytes")
+            XCTAssertEqual(try Data(contentsOf: kept), bytes, "The retained copy must stay byte-identical")
+        }
+    }
+
+    func testReopeningAfterTheForeignSkillsFileWasKeptDoesNotLoseTheDisabledOffer() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        let previous = LocalProfileID(), current = LocalProfileID()
+        let folder = try oldFile(fixture.root, owner: previous, skills: []).deletingLastPathComponent()
+        let kept = "skills-from-another-profile-\(UUID().uuidString).json"
+        let keptURL = folder.appendingPathComponent(kept)
+        var prior = NativeSkillCatalog(owner: previous)
+        try prior.save(NativeSkill(name: "sample-guide", description: "d", instructions: "i"))
+        let bytes = try JSONEncoder().encode(prior)
+        try bytes.write(to: keptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keptURL.path)
+        // The first launch stopped after the exclusive rename.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("skills.json").path))
+
+        let reopened = await store(fixture.root, current)
+        XCTAssertTrue(reopened.skillsAreReady)
+        XCTAssertEqual(reopened.skillCatalog.recoveredFrom, kept)
+        XCTAssertEqual(reopened.skills.map(\.name), ["sample-guide"])
+        XCTAssertTrue(reopened.skills.allSatisfy { !$0.isOn })
+        XCTAssertEqual(try Data(contentsOf: keptURL), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasPrefix("skills-from-another-profile-") }, [kept])
+    }
+
+    func testNewerSkillsFromAnotherProfileAreNotArchivedAndSayWhy() async throws {
+        let fixture = try ProjectDirectoryFixture()
+        let previous = LocalProfileID(), current = LocalProfileID()
+        let folder = try oldFile(fixture.root, owner: current, skills: []).deletingLastPathComponent()
+        let skillsFile = folder.appendingPathComponent("skills.json")
+        let owner = try JSONSerialization.jsonObject(with: JSONEncoder().encode(previous), options: .fragmentsAllowed)
+        let bytes = try JSONSerialization.data(withJSONObject: ["version": 2, "owner": owner])
+        try bytes.write(to: skillsFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: skillsFile.path)
+
+        let reopened = await store(fixture.root, current)
+        XCTAssertFalse(reopened.skillsAreReady)
+        XCTAssertTrue(reopened.skillsMessage?.localizedCaseInsensitiveContains("newer") == true)
+        XCTAssertEqual(try Data(contentsOf: skillsFile), bytes)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .contains(where: { $0.hasPrefix("skills-") }))
+    }
+
     func testAFileFromANewerFusionIsLeftAlone() async throws {
         let fixture = try ProjectDirectoryFixture(), owner = LocalProfileID()
         let folder = try oldFile(fixture.root, owner: owner, skills: []).deletingLastPathComponent()
@@ -217,6 +385,27 @@ final class NativeSkillListTests: XCTestCase {
         XCTAssertEqual(NativeSkillSlashList.query(in: "/No"), "no")
         for draft in ["", "no", " /no", "/usr/bin", "/no more", "/no\n", "/é"] { XCTAssertNil(NativeSkillSlashList.query(in: draft), draft) }
         XCTAssertEqual(NativeSkillSlashList.matches("notes", in: skills).map(\.name), ["notes", "release-notes"])
+    }
+
+    func testBareSlashOpensAnEmptyListForANewProfile() {
+        let list = NativeSkillSlashList()
+        list.update(draft: "/", skills: [], canPick: true)
+        XCTAssertTrue(list.isOpen, "The empty list must offer a way to add a skill")
+        XCTAssertTrue(list.matches.isEmpty)
+        XCTAssertEqual(list.press(.return, draft: "/"), .ignored, "Return still belongs to Send")
+        XCTAssertEqual(list.press(.escape, draft: "/"), .handled)
+        list.update(draft: "/", skills: [], canPick: true)
+        XCTAssertFalse(list.isOpen, "Refreshing the same draft must respect Escape")
+    }
+
+    func testUnmatchedSlashSearchStillShowsAnEmptyList() {
+        let list = NativeSkillSlashList()
+        list.update(draft: "/unmatched", skills: skills, canPick: true)
+        XCTAssertTrue(list.isOpen)
+        XCTAssertTrue(list.matches.isEmpty)
+        XCTAssertNil(list.highlighted)
+        list.update(draft: "/notes", skills: skills, canPick: true)
+        XCTAssertEqual(list.matches.map(\.name), ["notes", "release-notes"])
     }
 
     func testReturnSendsUntilARowIsHighlighted() {
@@ -789,7 +978,7 @@ final class NativeSkillVisualTests: XCTestCase {
                 repeat {
                     host.layoutSubtreeIfNeeded()
                     _ = window.accessibilityChildren()
-                    if let found = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) { return found }
+                    if let found = try sidebarCleanupFindAX(window: window, label: label, role: role) { return found }
                     try await Task.sleep(for: .milliseconds(25))
                 } while ContinuousClock.now < deadline
                 return nil
@@ -799,7 +988,7 @@ final class NativeSkillVisualTests: XCTestCase {
                 XCTFail("Review is missing for \(name)")
                 continue
             }
-            XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Run", role: kAXButtonRole))
+            XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Run", role: kAXButtonRole))
             XCTAssertEqual(AXUIElementPerformAction(review, kAXPressAction as CFString), .success)
             try await Task.sleep(for: .milliseconds(50))
             XCTAssertEqual(reviewer.draft?.skill.instructions, instructions.trimmingCharacters(in: .whitespacesAndNewlines))

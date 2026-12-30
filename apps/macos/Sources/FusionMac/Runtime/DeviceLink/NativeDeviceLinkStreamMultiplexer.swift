@@ -191,6 +191,7 @@ actor NativeDeviceLinkStreamMultiplexer {
         let upstream: any NativeDeviceLinkRelaying
 
         var binding: NativeDeviceLinkBinding { multiplexer.binding }
+        var supportsMacPeers: Bool { upstream.supportsMacPeers }
 
         func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws {
             try await multiplexer.receive(event)
@@ -198,6 +199,10 @@ actor NativeDeviceLinkStreamMultiplexer {
 
         func offer() async throws -> NativeDeviceLinkOffer { try await upstream.offer() }
         func offers() async throws -> [NativeDeviceLinkOffer] { try await upstream.offers() }
+#if DEBUG && !FUSION_RELEASE_BUILD
+        func offerMacPeer() async throws -> NativeDeviceLinkOffer { try await upstream.offerMacPeer() }
+        func macPeerOffers() async throws -> [NativeDeviceLinkOffer] { try await upstream.macPeerOffers() }
+#endif
         func claim(linkID: String) async throws -> NativeDeviceLinkOffer { try await upstream.claim(linkID: linkID) }
         func links() async throws -> [NativeDeviceLinkRelayLink] { try await upstream.links() }
         func accountLinks() async throws -> [NativeDeviceLinkRelayLink] { try await upstream.accountLinks() }

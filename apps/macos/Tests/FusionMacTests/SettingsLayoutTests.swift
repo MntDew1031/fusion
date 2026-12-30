@@ -2,11 +2,105 @@ import AppKit
 import FusionCore
 import ApplicationServices
 import SwiftUI
+import UserNotifications
 import XCTest
 @testable import FusionMac
 
 @MainActor
 final class SettingsLayoutTests: XCTestCase {
+    func testNotificationSwitchesRequestPermissionOnlyFromAnExplicitOnAction() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let replies = "settings.notifications.completedReplies"
+        let approvals = "settings.notifications.pendingApprovals"
+        let choices = [(replies, true), (approvals, false)]
+
+        for (selected, grant) in choices {
+            let suite = "FusionNotificationSettings-\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(NativeSettingsTab.notifications.rawValue, forKey: NativeSettingsTab.storageKey)
+            var status: UNAuthorizationStatus? = .notDetermined
+            var requests = 0
+            let root = FusionSettingsView(notificationStatus: { status }, requestNotificationAuthorization: {
+                requests += 1
+                status = grant ? .authorized : .denied
+            }).defaultAppStorage(defaults)
+            let window = host(root, title: "Notification permission", height: 560,
+                              width: FusionSettingsView.defaultWidth, styleMask: [.titled])
+            defer { window.close() }
+
+            _ = try await element("Permission has not been requested.", in: window)
+            let repliesOn = try await notificationSwitchIsOn(replies, in: window)
+            XCTAssertFalse(repliesOn, "Replies must not claim permission")
+            let approvalsOn = try await notificationSwitchIsOn(approvals, in: window)
+            XCTAssertFalse(approvalsOn, "Approvals must not claim permission")
+            XCTAssertEqual(requests, 0, "Opening Settings must never request macOS authorization")
+
+            // On the unfixed view the switch starts On. Normalize it to Off so
+            // the same red test also proves that a later explicit On never asks.
+            if try await notificationSwitchIsOn(selected, in: window) {
+                try await pressNotificationSwitch(selected, in: window)
+                try await waitForNotificationSwitch(selected, on: false, in: window)
+            }
+            try await pressNotificationSwitch(selected, in: window)
+            let deadline = ContinuousClock.now + .seconds(2)
+            while requests == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(requests, 1, "One explicit On action must make one authorization request")
+            guard requests == 1 else { continue }
+            _ = try await element(grant ? "Allowed" : "Denied", in: window)
+            try await waitForNotificationSwitch(selected, on: grant, in: window)
+            let other = selected == replies ? approvals : replies
+            let otherOn = try await notificationSwitchIsOn(other, in: window)
+            XCTAssertFalse(otherOn, "Granting one choice must not silently enable the other")
+            XCTAssertEqual(defaults.bool(forKey: selected == replies
+                ? NativeChatNotificationPreferences.repliesKey : NativeChatNotificationPreferences.approvalsKey), grant)
+        }
+    }
+
+    func testNotificationPermissionReadReactsToApplicationActivation() throws {
+        let macos = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: macos.appendingPathComponent(
+            "Sources/FusionMac/Views/FusionSettingsView.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private struct NativeNotificationsSettingsView:"))
+        let end = try XCTUnwrap(source.range(of: "private struct SettingsNavigation:",
+            range: start.upperBound..<source.endIndex))
+        let notifications = source[start.lowerBound..<end.lowerBound]
+        XCTAssertTrue(notifications.contains("NSApplication.didBecomeActiveNotification"),
+            "An open Notifications page must refresh when Fusion becomes active")
+        XCTAssertTrue(notifications.contains(".task(id: permissionRefreshID)"),
+            "Activation must restart the status read without requesting authorization")
+    }
+
+    func testNotificationSettingsPreserveAlreadyAuthorizedPreferencesWithoutPrompt() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let suite = "FusionNotificationAuthorized-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(NativeSettingsTab.notifications.rawValue, forKey: NativeSettingsTab.storageKey)
+        defaults.set(false, forKey: NativeChatNotificationPreferences.repliesKey)
+        defaults.set(true, forKey: NativeChatNotificationPreferences.approvalsKey)
+        var requests = 0
+        let root = FusionSettingsView(notificationStatus: { .authorized }, requestNotificationAuthorization: {
+            requests += 1
+        }).defaultAppStorage(defaults)
+        let window = host(root, title: "Authorized notifications", height: 560,
+                          width: FusionSettingsView.defaultWidth, styleMask: [.titled])
+        defer { window.close() }
+        _ = try await element("Allowed", in: window)
+        let repliesOn = try await notificationSwitchIsOn("settings.notifications.completedReplies", in: window)
+        let approvalsOn = try await notificationSwitchIsOn("settings.notifications.pendingApprovals", in: window)
+        XCTAssertFalse(repliesOn)
+        XCTAssertTrue(approvalsOn)
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual(defaults.object(forKey: NativeChatNotificationPreferences.repliesKey) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: NativeChatNotificationPreferences.approvalsKey) as? Bool, true)
+    }
+
     func testEverySettingsCategoryStartsBelowTitleBarBesideNavigation() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
         XCTAssertTrue(sidebarCleanupActivateHostedApp())
@@ -59,7 +153,7 @@ final class SettingsLayoutTests: XCTestCase {
                     _ = try await frame(label, role: kAXButtonRole, in: window)
                 }
                 XCTAssertNil(try checkedAX("Open Remote Terminal") {
-                    try sidebarCleanupFindAX(windowTitle: window.title, label: "Open Remote Terminal")
+                    try sidebarCleanupFindAX(window: window, label: "Open Remote Terminal")
                 })
             }
             XCTAssertGreaterThan(firstContent.minX, navigation.maxX, "\(tab.title) content is to the right of navigation")
@@ -83,11 +177,20 @@ final class SettingsLayoutTests: XCTestCase {
                           width: FusionSettingsView.defaultWidth, styleMask: [.titled])
         defer { window.close() }
 
+        let general = try await frame(categoryIdentifier(.general), role: kAXButtonRole, in: window)
+        let models = try await frame(categoryIdentifier(.models), role: kAXButtonRole, in: window)
+        XCTAssertLessThan(general.minY, models.minY, "General belongs above Models")
+        let search = try await element("settings.navigation.filter", role: kAXTextFieldRole, in: window)
+        var searchFocused: CFTypeRef?
+        XCTAssertEqual(AXUIElementCopyAttributeValue(search, kAXFocusedAttribute as CFString, &searchFocused), .success)
+        XCTAssertEqual(searchFocused as? Bool, false, "Opening Settings does not start editing the search")
+
         let groups: [(String, [NativeSettingsTab])] = [
+            ("App preferences", [.general]),
             ("Model connections and usage", [.models, .usage]),
             ("Workspace and tools", [.agentAccess, .skills, .extensions, .folderAccess, .terminal, .connectedServers]),
             ("Account and sync", [.account]),
-            ("App preferences", [.general, .notifications, .diagnostics]),
+            ("Notifications and diagnostics", [.notifications, .diagnostics]),
         ]
         let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
         let widths: [CGFloat] = [720, 840, 1024]
@@ -125,7 +228,7 @@ final class SettingsLayoutTests: XCTestCase {
             let match = try await element(categoryIdentifier(tab), role: kAXButtonRole, in: window)
             let unrelated = categoryIdentifier(.terminal)
             XCTAssertNil(try checkedAX(unrelated) {
-                try sidebarCleanupFindAX(windowTitle: window.title, label: unrelated, role: kAXButtonRole)
+                try sidebarCleanupFindAX(window: window, label: unrelated, role: kAXButtonRole)
             }, "The \(query) filter hides unrelated categories")
             XCTAssertEqual(AXUIElementPerformAction(match, kAXPressAction as CFString), .success)
             _ = try await frame(heading, in: window)
@@ -256,8 +359,12 @@ final class SettingsLayoutTests: XCTestCase {
         let usage = NativeModelUsageStore(rootURL: directory, ownerID: LocalProfileID())
         await usage.load()
         let reveal = NativeSettingsReveal()
+        // Reveal checks cover Daily Brief after the person has enabled Raven.
+        let raven = NativeRavenController(storage: SettingsEmptyRavenStorage(), defaults: nil)
+        raven.ravenVisibilityEnabled = true
         let root = settingsView(router: NativeSettingsWorkspaceRouter(), defaults: defaults, directory: directory,
                                 usage: usage, sshStore: NativeSSHStore(directory: directory), reveal: reveal, search: search)
+            .environment(raven)
         return (host(root, title: "Settings reveal", height: 560, width: FusionSettingsView.defaultWidth, styleMask: [.titled]),
                 defaults, reveal)
     }
@@ -282,7 +389,7 @@ final class SettingsLayoutTests: XCTestCase {
         var filterValue: CFTypeRef?
         XCTAssertEqual(AXUIElementCopyAttributeValue(filter, kAXValueAttribute as CFString, &filterValue), .success)
         XCTAssertEqual(filterValue as? String, "")
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "settings.navigation.clearFilter"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "settings.navigation.clearFilter"))
 
         let otherField = NSTextField(string: "Synthetic text")
         otherField.frame = NSRect(x: 280, y: 10, width: 160, height: 24)
@@ -362,7 +469,8 @@ final class SettingsLayoutTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let deadline = ContinuousClock.now + .seconds(5)
         while !window.isKeyWindow && ContinuousClock.now < deadline {
-            if let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) {
+            if let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined],
+                                           until: Date(), inMode: .default, dequeue: true) {
                 NSApp.sendEvent(event)
             }
             try await Task.sleep(for: .milliseconds(10))
@@ -403,7 +511,7 @@ final class SettingsLayoutTests: XCTestCase {
         ] {
             let action = try await frame(buttonID, role: kAXButtonRole, in: window)
             let actionElement = try XCTUnwrap(checkedAX(buttonID) {
-                try sidebarCleanupFindAX(windowTitle: window.title, label: buttonID, role: kAXButtonRole)
+                try sidebarCleanupFindAX(window: window, label: buttonID, role: kAXButtonRole)
             })
             let labels = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap { attribute -> String? in
                 var value: CFTypeRef?
@@ -458,10 +566,57 @@ final class SettingsLayoutTests: XCTestCase {
             account: { _, _, _ in throw NativeChatGPTConnectionError.unavailable },
             signOut: { _, _ in XCTFail("Sign-in label must never sign out") }
         ), openBrowser: { _ in XCTFail("Sign-in label must never open consent"); return false })
-        let window = host(NativeChatGPTSettingsSection(connections: connections),
+        let programs = NativeVendorProgramSettings(statusLookup: { _ in
+            .init(installedVersion: "0.174.0", state: .supported, reason: nil)
+        })
+        await programs.refresh()
+        let window = host(NativeChatGPTSettingsSection(connections: connections, programs: programs),
                           title: "Disconnected ChatGPT settings", height: 380)
         defer { window.close() }
         _ = try await frame("Continue with ChatGPT", role: kAXButtonRole, in: window)
+    }
+
+    func testMissingCodexOffersOneMatchingAction() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let connections = NativeChatGPTConnectionStore(backend: .init(
+            snapshot: { nil }, create: { throw NativeChatGPTConnectionError.unavailable },
+            account: { _, _, _ in throw NativeChatGPTConnectionError.unavailable },
+            signOut: { _, _ in XCTFail("Missing installation must not sign out") }
+        ), openBrowser: { _ in XCTFail("Missing installation must not open consent"); return false })
+        let programs = NativeVendorProgramSettings(statusLookup: { _ in
+            .init(installedVersion: nil, state: .unavailable, reason: "No supported installation was found.")
+        })
+        await programs.refresh()
+        let window = host(NativeChatGPTSettingsSection(connections: connections, programs: programs),
+                          title: "Unavailable ChatGPT settings", height: 380)
+        defer { window.close() }
+        _ = try await frame("Codex installation not found", in: window)
+        _ = try await frame("Check for Codex", role: kAXButtonRole, in: window)
+        XCTAssertTrue(try checkedAX("contradictory sign-in") {
+            try sidebarCleanupMatchingAX(window: window, label: "Continue with ChatGPT", role: kAXButtonRole)
+        }.isEmpty)
+    }
+
+    func testModelPickerOffersCompactManagementAction() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let model = NativeChatModelOption(id: "synthetic-model", displayName: "Synthetic model")
+        let presentation = ChatModelChooserPresentation(provider: .openrouter,
+            connection: .init(kind: .openrouter, baseURL: "https://example.invalid/v1", modelID: model.id),
+            chosen: model.id, catalog: [model], loading: false, error: nil,
+            connected: true, credentialPending: false, credentialFailed: false)
+        let picker = ChatModelChooserPanel(provider: .constant(.openrouter),
+            destinations: [.openrouter: presentation.destination], chosen: model.id, models: [model],
+            catalogIDs: [model.wireID], presentation: presentation,
+            canChoose: true, canRefresh: true, choose: { _ in }, refresh: {}, settings: {})
+        let window = host(picker, title: "Compact model picker", height: 440)
+        defer { window.close() }
+        _ = try await frame("Manage connections", role: kAXButtonRole, in: window)
+        _ = try await frame("Synthetic model", role: kAXButtonRole, in: window)
+        XCTAssertTrue(try checkedAX("advanced model limits in picker") {
+            try sidebarCleanupMatchingAX(window: window, label: "Context & request limits")
+        }.isEmpty)
     }
 
     func testTerminalSettingsShowsOneShellSetupHeading() async throws {
@@ -472,10 +627,10 @@ final class SettingsLayoutTests: XCTestCase {
 
         _ = try await frame("Shell setup", in: window)
         XCTAssertEqual(try checkedAX("Shell setup") {
-            try sidebarCleanupMatchingAX(windowTitle: window.title, label: "Shell setup")
+            try sidebarCleanupMatchingAX(window: window, label: "Shell setup")
         }.count, 1)
         XCTAssertFalse(try checkedAX("terminal radio buttons") {
-            try sidebarCleanupMatchingAX(windowTitle: window.title, label: nil, role: kAXRadioButtonRole)
+            try sidebarCleanupMatchingAX(window: window, label: nil, role: kAXRadioButtonRole)
         }.isEmpty)
     }
 
@@ -496,6 +651,35 @@ final class SettingsLayoutTests: XCTestCase {
                 XCTFail("Settings layout must never open consent"); return false
             }))
             .defaultAppStorage(defaults)
+    }
+
+    private func notificationSwitchIsOn(_ identifier: String, in window: NSWindow) async throws -> Bool {
+        let toggle = try await element(identifier, in: window)
+        var value: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(toggle, kAXValueAttribute as CFString, &value)
+        try hostedAppKitSkipIfAXUnavailable(result, test: self, operation: "read \(identifier)")
+        XCTAssertEqual(result, .success)
+        let raw = ((value as? String) ?? (value as? NSNumber)?.stringValue)?.lowercased()
+        return try XCTUnwrap(["on": true, "1": true, "true": true,
+                              "off": false, "0": false, "false": false][raw ?? ""],
+                             "Unknown notification switch value: \(String(describing: value))")
+    }
+
+    private func pressNotificationSwitch(_ identifier: String, in window: NSWindow) async throws {
+        let toggle = try await element(identifier, in: window)
+        let result = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
+        try hostedAppKitSkipIfAXUnavailable(result, test: self, operation: "press \(identifier)")
+        XCTAssertEqual(result, .success)
+    }
+
+    private func waitForNotificationSwitch(_ identifier: String, on expected: Bool,
+                                           in window: NSWindow) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            if try await notificationSwitchIsOn(identifier, in: window) == expected { return }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        XCTFail("Notification switch \(identifier) did not become \(expected ? "On" : "Off")")
     }
 
     private func categoryIdentifier(_ tab: NativeSettingsTab) -> String { "settings.navigation.\(tab.rawValue)" }
@@ -548,7 +732,7 @@ final class SettingsLayoutTests: XCTestCase {
             window.contentView?.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
             match = try checkedAX(label) {
-                try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role)
+                try sidebarCleanupFindAX(window: window, label: label, role: role)
             }
             if match != nil { break }
             try await Task.sleep(for: .milliseconds(25))
@@ -583,4 +767,11 @@ private struct ClaudeSettingsLayoutClient: NativeClaudeAccountConnecting {
 
     func disconnect() async -> Bool { true }
     func disconnectState() async -> NativeRuntimeCleanupState { .settled }
+}
+
+
+private struct SettingsEmptyRavenStorage: NativeDeviceLinkSecretStorage {
+    func load() -> Data? { nil }
+    func save(_ data: Data) {}
+    func delete() {}
 }

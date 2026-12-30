@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import FusionCore
 import FusionLanguageServiceProtocol
@@ -914,6 +915,236 @@ final class ProjectWindowStoreTests: XCTestCase {
         await f.store.close()
     }
 
+    func testOwnerFolderChooserAndCancelPreserveCurrentProjectAndLiveGitScope() async throws {
+        let fixture = WindowHarness(), workspace = WorkspaceStore()
+        let store = fixture.store
+        workspace.projects = store
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        let chat = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat })
+        let code = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .code })
+        await store.syncPanes([code.id])
+        try await open(store, remember: true)
+        workspace.focus(chat.id)
+        let original = try XCTUnwrap(store.selection)
+        let originalProject = try XCTUnwrap(workspace.selectedChatProject)
+        let layout = workspace.layout
+        let destination = workspace.destination
+        let scope = try XCTUnwrap(ProjectRepositoryReadScope.request(in: store, paneID: code.id))
+        let authorization = try scope.authorizeOperation()
+        var revoked = 0
+        scope.onRevocation { revoked += 1 }
+
+        workspace.openProject()
+        let request = try XCTUnwrap(store.requestID)
+        XCTAssertTrue(store.isChoosingFolder)
+        XCTAssertEqual(store.selection, original)
+        XCTAssertEqual(store.phase, .idle, "The existing project must remain available behind the chooser")
+        XCTAssertEqual(workspace.selectedChatProject, originalProject)
+        XCTAssertEqual(workspace.layout, layout)
+        XCTAssertEqual(workspace.destination, destination)
+        XCTAssertTrue(scope.isCurrent)
+        XCTAssertEqual(revoked, 0)
+
+        // AppKit clears the presentation binding before the cancel callback.
+        store.isChoosingFolder = false
+        store.pickerCancelled(request: request)
+        XCTAssertNil(store.requestID)
+        XCTAssertEqual(store.selection, original)
+        XCTAssertEqual(workspace.selectedChatProject, originalProject)
+        XCTAssertEqual(workspace.layout, layout)
+        XCTAssertEqual(workspace.destination, destination)
+        XCTAssertEqual(revoked, 0)
+        XCTAssertTrue(scope.isCurrent, "Cancel must keep the same Git scope, not mint a replacement")
+        do { try await authorization.validateOwner() }
+        catch { XCTFail("The already-admitted Git read could not continue: \(error)") }
+        let preparations = await fixture.access.prepareCalls()
+        XCTAssertEqual(preparations.count, 1)
+        await store.close()
+    }
+
+    func testSyntheticResultFromOwnerChooserStillNeedsConsentWithoutReplacingTheProject() async throws {
+        let fixture = WindowHarness(), workspace = WorkspaceStore()
+        let store = fixture.store
+        workspace.projects = store
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        let pane = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .code })
+        await store.syncPanes([pane.id])
+        try await open(store, remember: true)
+        let original = try XCTUnwrap(store.selection)
+        let scope = try XCTUnwrap(ProjectRepositoryReadScope.request(in: store, paneID: pane.id))
+        workspace.openProject()
+        let request = try XCTUnwrap(store.requestID)
+        store.isChoosingFolder = false
+        store.pickerCompleted(.success([pickerURL]), request: request)
+        XCTAssertTrue(store.isShowingConsent)
+        XCTAssertEqual(store.selection, original)
+        XCTAssertTrue(scope.isCurrent)
+        store.pickerCancelled(request: request)
+        XCTAssertTrue(store.isShowingConsent, "A late importer Cancel does not dismiss a separate confirmation")
+        store.cancelConsent()
+        store.pickerCompleted(.success([pickerURL]), request: request)
+        XCTAssertFalse(store.isShowingConsent)
+        XCTAssertEqual(store.selection, original)
+        XCTAssertTrue(scope.isCurrent)
+        let preparations = await fixture.access.prepareCalls()
+        XCTAssertEqual(preparations.count, 1)
+        await store.close()
+    }
+
+    func testOwnerChoiceChangesTheProjectOnceAndReturnsToTheInitiatingCodePane() async throws {
+        let fixture = WindowHarness(), workspace = WorkspaceStore()
+        let store = fixture.store
+        workspace.projects = store
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        workspace.add(.code)
+        let code = workspace.layout.panes.filter { $0.kind == .code }
+        XCTAssertEqual(code.count, 2)
+        let originalPane = try XCTUnwrap(code.first)
+        let initiatingPane = try XCTUnwrap(code.last)
+        await store.syncPanes(code.map(\.id))
+        try await open(store, remember: true)
+        let original = try XCTUnwrap(store.selection)
+        let scope = try XCTUnwrap(ProjectRepositoryReadScope.request(in: store, paneID: originalPane.id))
+        var revoked = 0
+        scope.onRevocation { revoked += 1 }
+
+        workspace.focus(initiatingPane.id)
+        workspace.openProject()
+        let request = try XCTUnwrap(store.requestID)
+        XCTAssertEqual(revoked, 0)
+        workspace.focus(originalPane.id)
+        let newFolder = URL(fileURLWithPath: "/synthetic/replacement-folder", isDirectory: true)
+        store.userPickerCompleted(.success([newFolder]), request: request)
+        store.userPickerCompleted(.success([newFolder]), request: request)
+        await store.waitForOpening()
+
+        XCTAssertEqual(store.selection?.requestID, request)
+        XCTAssertNotEqual(store.selection, original)
+        XCTAssertEqual(workspace.layout.focusedPaneID, initiatingPane.id)
+        XCTAssertEqual(revoked, 1)
+        XCTAssertFalse(scope.isCurrent)
+        let preparations = await fixture.access.prepareCalls()
+        XCTAssertEqual(preparations.count, 2)
+        await store.close()
+    }
+
+    func testRavenStaysOnCancelAndRevealsTheExactCodePaneAfterChoosing() async throws {
+        let fixture = WindowHarness(), workspace = WorkspaceStore()
+        let store = fixture.store
+        workspace.projects = store
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        workspace.add(.code)
+        let panes = workspace.layout.panes.filter { $0.kind == .code }
+        XCTAssertEqual(panes.count, 2)
+        let second = try XCTUnwrap(panes.last)
+        await store.syncPanes(panes.map(\.id))
+        try await open(store, remember: true)
+        let original = try XCTUnwrap(store.selection)
+        workspace.focus(second.id)
+        workspace.selectRaven()
+        XCTAssertTrue(workspace.isRavenSelected)
+
+        workspace.openProject()
+        var request = try XCTUnwrap(store.requestID)
+        XCTAssertTrue(workspace.isRavenSelected, "Opening the picker leaves Raven alone")
+        store.pickerCancelled(request: request)
+        XCTAssertTrue(workspace.isRavenSelected, "Cancel keeps the destination the owner started from")
+        XCTAssertEqual(store.selection, original)
+
+        workspace.openProject()
+        request = try XCTUnwrap(store.requestID)
+        store.userPickerCompleted(.success([URL(fileURLWithPath: "/synthetic/project-2", isDirectory: true)]),
+            request: request)
+        await store.waitForOpening()
+        XCTAssertEqual(store.selection?.requestID, request)
+        XCTAssertNotEqual(store.selection, original)
+        XCTAssertFalse(workspace.isRavenSelected, "The completed Open Project reveals the workspace")
+        XCTAssertEqual(workspace.destination, .code)
+        XCTAssertEqual(workspace.layout.focusedPaneID, second.id)
+        await store.close()
+    }
+
+    func testStaleFolderRemovalConfirmationCancelsOnlyItsOriginalWorkspace() async throws {
+        let first = WindowHarness(), second = WindowHarness()
+        let workspaceA = WorkspaceStore(), workspaceB = WorkspaceStore()
+        workspaceA.projects = first.store
+        workspaceB.projects = second.store
+        try await open(first.store, remember: true)
+        try await open(second.store, remember: true)
+        let savedA = first.store.remembered
+        let savedB = second.store.remembered
+        workspaceA.requestProjectForget(try XCTUnwrap(savedA.first))
+        workspaceB.requestProjectForget(try XCTUnwrap(savedB.first))
+        let oldIntent = try XCTUnwrap(workspaceA.pendingProjectForget)
+        let otherIntent = try XCTUnwrap(workspaceB.pendingProjectForget)
+        let router = NativeSettingsWorkspaceRouter()
+
+        XCTAssertNil(router.folderAccessWorkspace, "The originating workspace is no longer eligible")
+        XCTAssertFalse(router.confirmFolderRemovalFromSettings(oldIntent.id, for: workspaceA))
+        XCTAssertNil(workspaceA.pendingProjectForget, "A stale Settings callback must cancel the old confirmation")
+        XCTAssertFalse(workspaceA.isConfirmingProjectForget)
+        XCTAssertEqual(workspaceB.pendingProjectForget?.id, otherIntent.id)
+        XCTAssertTrue(workspaceB.isConfirmingProjectForget)
+        XCTAssertEqual(first.store.remembered, savedA, "No folder permission was removed")
+        XCTAssertEqual(second.store.remembered, savedB)
+        await first.store.close()
+        await second.store.close()
+    }
+
+    func testSettingsCancelsItsFolderRemovalWhenAnotherWorkspaceBecomesKey() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let first = WindowHarness(), second = WindowHarness()
+        let workspaceA = WorkspaceStore(), workspaceB = WorkspaceStore()
+        workspaceA.projects = first.store
+        workspaceB.projects = second.store
+        try await open(first.store, remember: true)
+        try await open(second.store, remember: true)
+        let grantsA = first.store.remembered
+        let grantsB = second.store.remembered
+        let router = NativeSettingsWorkspaceRouter()
+        let bounds = NSRect(x: 0, y: 0, width: 240, height: 160)
+        let firstWindow = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        let secondWindow = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        let settingsWindow = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        let windows = [firstWindow, secondWindow, settingsWindow]
+        for window in windows { window.isReleasedWhenClosed = false }
+        defer {
+            router.unregister(workspace: workspaceA)
+            router.unregister(workspace: workspaceB)
+            for window in windows { window.close() }
+        }
+        router.register(window: firstWindow, workspace: workspaceA)
+        router.register(window: secondWindow, workspace: workspaceB)
+        firstWindow.makeKeyAndOrderFront(nil)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: firstWindow)
+        settingsWindow.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(router.folderAccessWorkspace === workspaceA)
+        XCTAssertTrue(router.removeFolderFromSettings(try XCTUnwrap(grantsA.first), for: workspaceA))
+        let oldIntent = try XCTUnwrap(workspaceA.pendingProjectForget)
+
+        secondWindow.makeKeyAndOrderFront(nil)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: secondWindow)
+        settingsWindow.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(router.folderAccessWorkspace === workspaceB)
+        XCTAssertNil(workspaceA.pendingProjectForget)
+        XCTAssertFalse(workspaceA.isConfirmingProjectForget)
+        XCTAssertTrue(router.folderRemovalWasCancelled)
+        XCTAssertFalse(router.confirmFolderRemovalFromSettings(oldIntent.id, for: workspaceA))
+        XCTAssertEqual(first.store.remembered, grantsA)
+        XCTAssertEqual(second.store.remembered, grantsB)
+        await first.store.close()
+        await second.store.close()
+    }
+
     func testRepositoryScopeCannotReviveAfterCancelledProjectPicker() async throws {
         let f = WindowHarness(), pane = UUID()
         await f.store.syncPanes([pane]); try await open(f.store)
@@ -1149,6 +1380,28 @@ final class ProjectWindowStoreTests: XCTestCase {
         await workspace.waitForTerminalAction(paneID: pane)
         XCTAssertEqual(attempts, 1, "A queued start must recheck project admission")
         XCTAssertFalse(workspace.canStartTerminal(paneID: pane))
+        await f.store.close()
+    }
+
+    func testExplicitlyOpeningTerminalStartsOnceUnderTheExistingGrant() async throws {
+        let f = WindowHarness()
+        var attempts = 0
+        let workspace = WorkspaceStore(terminals: WorkspaceTerminalStore(resolveHelper: {
+            attempts += 1
+            throw BundledTerminalHelperLocator.Failure.invalidSignature
+        }))
+        workspace.projects = f.store
+        workspace.nativeCloseIsProtected = { true }
+        try consent(f.store); f.store.confirmConsent()
+        await f.store.waitForOpening()
+        workspace.setTerminalQuitRegistration(UUID(), windowID: f.store.windowID)
+        workspace.add(.terminal)
+        let pane = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .terminal }).id
+        await workspace.waitForTerminalAction(paneID: pane)
+        XCTAssertEqual(attempts, 1)
+        workspace.focus(pane)
+        await workspace.waitForTerminalAction(paneID: pane)
+        XCTAssertEqual(attempts, 1, "Focusing a saved or stopped terminal does not start it")
         await f.store.close()
     }
 
@@ -1639,6 +1892,60 @@ final class ProjectWindowStoreTests: XCTestCase {
         let calls = await fixture.access.prepareCalls()
         XCTAssertEqual(calls.map(\.persistence), [.rememberedWithAgentReading])
         XCTAssertEqual(store.selection?.requestID, request); XCTAssertEqual(store.phase, .idle)
+        await store.close()
+    }
+
+    func testOwnerOpenProjectSystemPickerOpensOnceWithRememberedAgentReading() async throws {
+        let fixture = WindowHarness(), store = fixture.store
+        let request = try XCTUnwrap(store.chooseFolder(ownerOpenProject: true))
+        store.userPickerCompleted(.success([pickerURL]), request: request)
+        XCTAssertFalse(store.isShowingConsent)
+        XCTAssertEqual(store.phase, .opening)
+        await store.waitForOpening()
+        let calls = await fixture.access.prepareCalls()
+        XCTAssertEqual(calls.map(\.persistence), [.rememberedWithAgentReading])
+        XCTAssertEqual(store.selection?.requestID, request)
+        await store.close()
+    }
+
+    func testOwnerOpenProjectCannotSkipConsentWithProgrammaticPickerCompletion() async throws {
+        let fixture = WindowHarness(), store = fixture.store
+        let request = try XCTUnwrap(store.chooseFolder(ownerOpenProject: true))
+        store.pickerCompleted(.success([pickerURL]), request: request)
+        XCTAssertTrue(store.isShowingConsent)
+        XCTAssertEqual(store.phase, .awaitingConsent)
+        let calls = await fixture.access.prepareCalls()
+        XCTAssertTrue(calls.isEmpty)
+        store.cancelConsent()
+        await store.close()
+    }
+
+    func testAgentAndRegrantSystemPickerStillRequireConsent() async throws {
+        for required in [false, true] {
+            let fixture = WindowHarness(), store = fixture.store
+            let reference = required ? NativeChatProjectReference.forFolder(pickerURL, displayName: "fixture") : nil
+            let request = try XCTUnwrap(store.chooseFolder(forAgentChat: true, requiringProject: reference))
+            store.userPickerCompleted(.success([pickerURL]), request: request)
+            XCTAssertTrue(store.isShowingConsent)
+            XCTAssertEqual(store.phase, .awaitingConsent)
+            let calls = await fixture.access.prepareCalls()
+            XCTAssertTrue(calls.isEmpty)
+            store.cancelConsent()
+            await store.close()
+        }
+    }
+
+    func testStaleOwnerSystemPickerResultCannotOpenAnotherRequest() async throws {
+        let fixture = WindowHarness(), store = fixture.store
+        let old = try XCTUnwrap(store.chooseFolder(ownerOpenProject: true))
+        store.pickerCancelled(request: old)
+        let current = try XCTUnwrap(store.chooseFolder(ownerOpenProject: true))
+        store.userPickerCompleted(.success([pickerURL]), request: old)
+        XCTAssertEqual(store.requestID, current)
+        XCTAssertEqual(store.phase, .picking)
+        let calls = await fixture.access.prepareCalls()
+        XCTAssertTrue(calls.isEmpty)
+        store.pickerCancelled(request: current)
         await store.close()
     }
 

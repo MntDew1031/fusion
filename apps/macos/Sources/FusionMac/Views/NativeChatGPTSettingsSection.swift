@@ -21,7 +21,11 @@ struct NativeChatGPTSettingsSection: View {
     @State private var planNotice = NativeChatGPTPlanNotice()
     @State private var showsPlanNotice = false
     @AppStorage("chatGPT.planNoticeAcknowledged") private var planNoticeAcknowledged = false
-    private let programs = NativeVendorProgramSettings.shared
+    var programs: NativeVendorProgramSettings = .shared
+
+    private var codexUnavailable: Bool {
+        programs.prepared && programs.codexStatus?.state == .unavailable && connections.activeMergedRegistrationID == nil
+    }
 
     var body: some View {
         NativeSubscriptionSettingsCard(title: "ChatGPT", subtitle: "Used for chats and for Codex agent work.",
@@ -45,6 +49,13 @@ struct NativeChatGPTSettingsSection: View {
                     .accessibilityIdentifier("chatGPT.disconnect")
             } else if connections.subscription?.isConnecting == true {
                 Button("Cancel Sign-in") { Task { await connections.cancelSignIn() } }
+            } else if codexUnavailable {
+                Button(programs.isChecking ? "Checking Codex…" : "Check for Codex") {
+                    Task { await programs.refresh() }
+                }
+                .buttonStyle(.fusionProminent)
+                .disabled(programs.isChecking)
+                .accessibilityIdentifier("chatGPT.checkInstallation")
             } else {
                 Button("Continue with ChatGPT") { connections.connectMerged() }
                     .buttonStyle(.fusionProminent)
@@ -52,7 +63,10 @@ struct NativeChatGPTSettingsSection: View {
                     .accessibilityIdentifier("chatGPT.connect")
             }
         } details: {
-            if programs.prepared || programs.isChecking {
+            if codexUnavailable {
+                Text(programs.codexStatus?.reason ?? "No supported Codex installation was found.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if programs.prepared || programs.isChecking {
                 NativeVendorProgramStatusView(vendor: .codex, status: programs.codexStatus,
                                               isChecking: programs.isChecking) {
                     Task { await programs.refresh() }
@@ -109,7 +123,10 @@ struct NativeChatGPTSettingsSection: View {
     }
 
     private var status: String {
-        switch connections.mergedState {
+        if codexUnavailable {
+            return programs.isChecking ? "Checking Codex installation…" : "Codex installation not found"
+        }
+        return switch connections.mergedState {
         case .checking: "Checking saved connection…"
         case .disconnected: "Not connected"
         case .signInAgain: "Sign in again"

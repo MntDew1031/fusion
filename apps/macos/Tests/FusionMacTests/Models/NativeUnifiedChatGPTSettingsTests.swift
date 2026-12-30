@@ -37,35 +37,35 @@ final class NativeUnifiedChatGPTSettingsTests: XCTestCase {
         repeat {
             view.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            connect = try sidebarCleanupFindAX(windowTitle: window.title, label: "Continue with ChatGPT", role: kAXButtonRole)
+            connect = try sidebarCleanupFindAX(window: window, label: "Continue with ChatGPT", role: kAXButtonRole)
             if connect != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
         XCTAssertNotNil(connect)
-        XCTAssertEqual(try sidebarCleanupMatchingAX(windowTitle: window.title,
+        XCTAssertEqual(try sidebarCleanupMatchingAX(window: window,
                                                     label: "Continue with ChatGPT", role: kAXButtonRole).count, 1)
-        XCTAssertEqual(try sidebarCleanupMatchingAX(windowTitle: window.title,
+        XCTAssertEqual(try sidebarCleanupMatchingAX(window: window,
                                                     label: "chatGPT.connect", role: kAXButtonRole).count, 1)
-        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "ChatGPT"))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Connect Codex", role: kAXButtonRole))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "ChatGPT in Fusion"))
-        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Not connected"))
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: "ChatGPT"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Connect Codex", role: kAXButtonRole))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "ChatGPT in Fusion"))
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: "Not connected"))
         connections.restoreOnce()
         let connectedDeadline = ContinuousClock.now + .seconds(5)
         var disconnect: AXUIElement?
         repeat {
             view.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            disconnect = try sidebarCleanupFindAX(windowTitle: window.title, label: "Disconnect", role: kAXButtonRole)
+            disconnect = try sidebarCleanupFindAX(window: window, label: "Disconnect", role: kAXButtonRole)
             if disconnect != nil { break }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < connectedDeadline
         XCTAssertNotNil(disconnect)
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title,
+        XCTAssertNil(try sidebarCleanupFindAX(window: window,
                                                label: "Continue with ChatGPT", role: kAXButtonRole))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title,
+        XCTAssertNil(try sidebarCleanupFindAX(window: window,
                                                label: "chatGPT.connect", role: kAXButtonRole))
-        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Available ChatGPT models"))
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: "Available ChatGPT models"))
         await connections.cancelSignIn()
     }
 }

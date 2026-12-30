@@ -2073,11 +2073,13 @@ final class NativeChatLibraryService {
         fileAssistance: NativeChatFileAssistanceMarker? = nil,
         memoryCitation: NativeMemoryCitationReceipt? = nil,
         reasoning: String? = nil,
+        localTaskHandoff: String? = nil,
         publicationFence: NativeWorkspacePublicationFence? = nil
     ) async throws -> NativeChatThreadRecord {
         let fence = publicationFence ?? runPublicationFences[owner]
         let task = try admitCompletion(text: text, finishReason: finishReason, usage: usage, owner: owner,
-                                      fileAssistance: fileAssistance, memoryCitation: memoryCitation, reasoning: reasoning, publicationFence: publicationFence)
+                                      fileAssistance: fileAssistance, memoryCitation: memoryCitation, reasoning: reasoning,
+                                      localTaskHandoff: localTaskHandoff, publicationFence: publicationFence)
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: { fence?.revoke() }
@@ -2578,6 +2580,7 @@ final class NativeChatLibraryService {
         fileAssistance: NativeChatFileAssistanceMarker? = nil,
         memoryCitation: NativeMemoryCitationReceipt? = nil,
         reasoning: String? = nil,
+        localTaskHandoff: String? = nil,
         publicationFence: NativeWorkspacePublicationFence? = nil
     ) throws -> Task<NativeChatThreadRecord, Error> {
         if let publicationFence, !publicationFence.authorize(grantID: publicationFence.grantID) {
@@ -2606,7 +2609,9 @@ final class NativeChatLibraryService {
             createdAt: nextMessageDate(for: thread),
             fileAssistance: fileAssistance, memoryCitation: localCitationStore == nil ? memoryCitation : nil,
             reasoning: reasoning
-        )
+        ).attachingLocalTaskHandoff(localTaskHandoff.flatMap {
+            NativeChatLocalTaskHandoff(threadID: owner.threadID, text: $0)
+        })
         let pendingCitation: PendingLocalCitation?
         if let memoryCitation, localCitationStore != nil {
             pendingCitation = PendingLocalCitation(key: .init(threadID: owner.threadID, messageID: assistant.id),

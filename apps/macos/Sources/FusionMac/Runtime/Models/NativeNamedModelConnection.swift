@@ -112,6 +112,40 @@ struct NativeNamedModelConnection: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// Native-only configuration evidence carried from admission to completion.
+/// Credential revisions identify a saved choice without carrying credentials.
+struct NativeNamedModelReplyRoute: Hashable, Sendable {
+    let connectionID: UUID
+    private let type: NativeNamedModelConnectionType
+    private let endpoint: Data
+    private let legacyKind: NativeLocalProviderKind?
+    private let credentialRevision: UUID?
+    private let alternateCredential: NativeNamedModelAlternateCredential?
+    private let awaySettings: NativeAwaySettings?
+
+    init(_ record: NativeNamedModelConnection) {
+        connectionID = record.id
+        type = record.type
+        endpoint = Data(record.baseURL.utf8)
+        legacyKind = record.exactLegacyKind
+        credentialRevision = record.credentialRevision
+        alternateCredential = record.alternateCredential
+        awaySettings = record.awaySettings
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(connectionID)
+        hasher.combine(type.rawValue)
+        hasher.combine(endpoint)
+        hasher.combine(legacyKind?.rawValue)
+        hasher.combine(credentialRevision)
+        hasher.combine(alternateCredential?.endpoint)
+        hasher.combine(alternateCredential?.revision)
+        hasher.combine(awaySettings?.tailscaleAddress)
+        hasher.combine(awaySettings?.mode.rawValue)
+    }
+}
+
 struct NativeNamedModelLegacySnapshot: Codable, Equatable, Sendable {
     var connections: Data? = nil
     var selection: Data? = nil

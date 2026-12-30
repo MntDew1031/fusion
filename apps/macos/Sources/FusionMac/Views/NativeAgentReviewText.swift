@@ -81,6 +81,12 @@ struct NativeAgentReviewDiff {
             if remaining > 3 { appendText("⋯\n") }
         }
         if plan.hunks.isEmpty { appendText("No text changes\n") }
+        let oldEnding = Self.finalLineBreak(original)
+        let newEnding = Self.finalLineBreak(proposed)
+        if oldEnding.body.utf8.elementsEqual(newEnding.body.utf8), oldEnding.hasBreak != newEnding.hasBreak {
+            appendText(newEnding.hasBreak ? "Only the final line break is added.\n"
+                : "Only the final line break is removed.\n")
+        }
         text = output
         self.highlights = highlights
         firstChangeUTF16 = highlights.first?.range.location ?? 0
@@ -101,6 +107,13 @@ struct NativeAgentReviewDiff {
         }
         if start < bytes.count { lines.append(String(decoding: bytes[start...], as: UTF8.self)) }
         return lines
+    }
+
+    private static func finalLineBreak(_ text: String) -> (body: String, hasBreak: Bool) {
+        if let last = text.last, last == "\r\n" || last == "\n" || last == "\r" {
+            return (String(text.dropLast()), true)
+        }
+        return (text, false)
     }
 }
 

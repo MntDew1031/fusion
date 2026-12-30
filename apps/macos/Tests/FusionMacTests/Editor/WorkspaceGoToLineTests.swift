@@ -358,7 +358,7 @@ private final class Fixture {
         while !condition(), ContinuousClock.now < deadline {
             // AppKit window events drive activation; keyboard and menu input are not fixture actions.
             for _ in 0..<64 {
-                guard let event = NSApp.nextEvent(matching: .any, until: Date(),
+                guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(),
                                                  inMode: .default, dequeue: true) else { break }
                 switch event.type {
                 case .appKitDefined, .applicationDefined, .systemDefined: NSApp.sendEvent(event)

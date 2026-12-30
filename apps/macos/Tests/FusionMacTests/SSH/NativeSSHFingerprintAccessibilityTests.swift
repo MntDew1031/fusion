@@ -29,7 +29,7 @@ import XCTest
             let deadline = ContinuousClock.now + .seconds(5)
             var element: AXUIElement?
             repeat {
-                element = try sidebarCleanupFindAX(windowTitle: window.title, label: label)
+                element = try sidebarCleanupFindAX(window: window, label: label)
                 if element == nil { try await Task.sleep(for: .milliseconds(50)) }
             } while element == nil && ContinuousClock.now < deadline
             let row = try XCTUnwrap(element, "Missing fingerprint row \(label)")

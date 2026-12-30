@@ -187,7 +187,7 @@ import XCTest
         workspace.requestPreset(.chatCode)
         let code = try XCTUnwrap(workspace.layout.workPanel.selectedTabID)
         let container = NativePaneScrollView.PaneScrollContainer(workspace: workspace)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 650),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = container

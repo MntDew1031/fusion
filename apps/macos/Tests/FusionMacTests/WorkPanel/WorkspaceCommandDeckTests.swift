@@ -146,7 +146,7 @@ import XCTest
             try await Task.sleep(for: .milliseconds(250))
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            let actionButton = try sidebarCleanupFindAX(windowTitle: window.title,
+            let actionButton = try sidebarCleanupFindAX(window: window,
                 label: "Open Run Ledger", role: kAXButtonRole)
             XCTAssertNotNil(actionButton, "The captured palette must expose the action to accessibility")
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,

@@ -22,19 +22,23 @@ struct NativeExtensionsSettingsView: View {
     var body: some View {
         Form {
             Section("Tools & workflows") {
-                Text("Local and API chats use these MCP tools. Codex and Claude manage their own MCP servers.")
+                Text("Connect tools and save steps you can reuse in your chats.")
                     .foregroundStyle(.secondary)
                 if let project { Text("Current project: \(project.displayName)") }
                 else { Text("Open a project to enable extensions for it.").foregroundStyle(.secondary) }
                 if let message = message ?? store?.errorMessage { Text(message).foregroundStyle(.secondary) }
             }
             NativeSettingSection("MCP servers", .mcpServers) {
+                Text("Connect tools from other apps and services. Codex and Claude manage their own connections.")
+                    .foregroundStyle(.secondary)
                 if let store {
                     ForEach(store.catalog.servers) { server in serverRow(server, store: store) }
                 }
                 Button("Add MCP server…") { editor = .server(nil) }.disabled(store?.isReady != true)
             }
             NativeSettingSection("Runbooks", .runbooks) {
+                Text("Save a set of steps you can add to a chat later.")
+                    .foregroundStyle(.secondary)
                 if let store {
                     ForEach(store.catalog.runbooks) { runbook in
                         VStack(alignment: .leading) {

@@ -14,6 +14,11 @@ struct NativeAgentCommandReview: Identifiable, Equatable, Sendable {
     var tabBlockers: [NativeAgentCommandTabBlocker] = []
     var gitCommitMessage: String? = nil
     var initializesGitRepository = false
+    var projectWriteDeniedBeforeApproval = false
+
+    var isOfflineProjectCommand: Bool {
+        networkRequest == nil && shellNetwork == nil && gitCommitMessage == nil && !initializesGitRepository
+    }
 
     func requiresApproval(mode: NativeAgentApprovalMode, sandboxVerified: Bool = false) -> Bool {
         if !tabBlockers.isEmpty || initializesGitRepository || gitCommitMessage != nil { return true }
@@ -308,25 +313,50 @@ actor NativeAgentCommandHost {
     }
 
     func executeWithSettlement(reviewID: UUID, authorization: NativeWorkspacePublicationFence,
+                               approvedProjectWrite: Bool = false,
                                onOutput: @escaping @Sendable (String) -> Void = { _ in }) async -> NativeAgentCommandExecutionOutcome {
-        guard root != nil, running == nil, let prepared = pending, prepared.review.id == reviewID else {
-            let refused = NativeAgentCommandCancellation()
-            refused.markSettled(true)
-            return .init(result: NativeAgentCommandReceipt.notLaunched("The reviewed command is no longer active.").result,
-                         settlement: .init(operation: refused))
+        guard root != nil, running == nil, let prepared = pending, prepared.review.id == reviewID,
+              !prepared.probeUsed || (prepared.verifiedProbeDenial && approvedProjectWrite) else {
+            return .notStarted("The reviewed command is no longer active.")
         }
         pending = nil // A review is consumed before launch, including launch failure.
+        return await runPrepared(prepared, authorization: authorization, readOnlyProbe: false, onOutput: onOutput)
+    }
+
+    /// Run only a read-only observation. The exact prepared action remains
+    /// reserved until native approval consumes it or cancellation clears it.
+    func probeProjectWrites(reviewID: UUID, authorization: NativeWorkspacePublicationFence) async
+        -> NativeAgentCommandExecutionOutcome {
+        guard root != nil, running == nil, var prepared = pending, prepared.review.id == reviewID,
+              !prepared.probeUsed, !prepared.isFullAccess, prepared.protectGitControls,
+              prepared.review.isOfflineProjectCommand else {
+            return .notStarted("The read-only command check is unavailable.")
+        }
+        prepared.probeUsed = true
+        pending = prepared
+        let outcome = await runPrepared(prepared, authorization: authorization, readOnlyProbe: true, onOutput: { _ in })
+        if pending?.review.id == reviewID, outcome.readOnlyWriteDenied, outcome.settlement.state == .confirmed {
+            pending?.verifiedProbeDenial = true
+        }
+        return outcome
+    }
+
+    private func runPrepared(_ prepared: NativeAgentPreparedCommand, authorization: NativeWorkspacePublicationFence,
+                             readOnlyProbe: Bool, onOutput: @escaping @Sendable (String) -> Void) async
+        -> NativeAgentCommandExecutionOutcome {
         let cancellation = NativeAgentCommandCancellation()
 #if DEBUG && !FUSION_RELEASE_BUILD
-        cancellation.settlementTestControl = settlementTestControl
+        if !readOnlyProbe { cancellation.settlementTestControl = settlementTestControl }
 #endif
         running = cancellation
         let grant = grantID
+        let reportProjectChanges = timeoutPolicy == .reviewedProjectCommand
         let receipt: NativeAgentCommandReceipt = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let result = NativeAgentCommandWorker.run(prepared, grantID: grant, authorization: authorization,
-                                                            cancellation: cancellation, onOutput: onOutput)
+                        cancellation: cancellation, readOnlyProbe: readOnlyProbe,
+                        reportProjectChanges: reportProjectChanges, onOutput: onOutput)
                     continuation.resume(returning: result)
                 }
             }
@@ -342,7 +372,9 @@ actor NativeAgentCommandHost {
                 if await cancellation.waitForSettlement(), running === cancellation { running = nil }
             }
         }
-        return .init(result: receipt.result, settlement: .init(operation: cancellation))
+        return .init(result: receipt.result, settlement: .init(operation: cancellation),
+            readOnlyWriteDenied: receipt.readOnlyWriteDenied, verifiedChangeSummary: receipt.verifiedChangeSummary,
+            launched: receipt.launched)
     }
 }
 
@@ -363,6 +395,16 @@ protocol NativeAgentCommandSettlementOperation: AnyObject, Sendable {
 struct NativeAgentCommandExecutionOutcome: Sendable {
     let result: NativeWorkspaceToolResult
     let settlement: NativeAgentCommandProcessSettlement
+    var readOnlyWriteDenied = false
+    var verifiedChangeSummary: String?
+    var launched = true
+
+    static func notStarted(_ message: String) -> Self {
+        let operation = NativeAgentCommandCancellation()
+        operation.markSettled(true)
+        return .init(result: NativeAgentCommandReceipt.notLaunched(message).result,
+            settlement: .init(operation: operation), launched: false)
+    }
 }
 
 /// An exact, native-minted process ownership receipt. Adapters may observe or
@@ -390,6 +432,8 @@ struct NativeAgentPreparedCommand: @unchecked Sendable {
     var recoveryDeniedPaths: [String] = []
     var recoveryAncestorPaths: [String] = []
     var gitInitTool: NativeGitToolLocator.FixedInitTool? = nil
+    var probeUsed = false
+    var verifiedProbeDenial = false
 
     func validateRestrictedBoundary() throws {
         if let protectedPathPolicy, let restrictedWriteRoots {
@@ -515,6 +559,12 @@ struct NativeAgentCommandReceipt: Encodable, Sendable {
     let cleanupIncomplete: Bool
     let workspaceChanged: Bool
     let message: String
+    let readOnlyWriteDenied: Bool
+    let verifiedChangeSummary: String?
+    private enum CodingKeys: String, CodingKey {
+        case status, output, exitCode, terminationSignal, truncated, timedOut, cancelled, launched
+        case cleanupIncomplete, workspaceChanged, message, capabilityLimits
+    }
     /// Stable host policy surfaced in every receipt so a model does not waste a
     /// turn probing Docker or other unsupported runtime capabilities.
     static let strictSandboxLimits = [
@@ -534,7 +584,8 @@ struct NativeAgentCommandReceipt: Encodable, Sendable {
     init(status: String, output: String, exitCode: Int?, terminationSignal: Int?,
          truncated: Bool, timedOut: Bool, cancelled: Bool, launched: Bool,
          cleanupIncomplete: Bool, workspaceChanged: Bool, message: String,
-         capabilityLimits: [String]? = NativeAgentCommandReceipt.strictSandboxLimits) {
+         capabilityLimits: [String]? = NativeAgentCommandReceipt.strictSandboxLimits,
+         readOnlyWriteDenied: Bool = false, verifiedChangeSummary: String? = nil) {
         self.status = status
         self.output = output
         self.exitCode = exitCode
@@ -547,12 +598,17 @@ struct NativeAgentCommandReceipt: Encodable, Sendable {
         self.workspaceChanged = workspaceChanged
         self.message = message
         self.capabilityLimits = capabilityLimits
+        self.readOnlyWriteDenied = readOnlyWriteDenied
+        self.verifiedChangeSummary = verifiedChangeSummary
     }
 
-    static func notLaunched(_ message: String) -> Self {
-        .init(status: "notLaunched", output: "", exitCode: nil, terminationSignal: nil,
+    static func notLaunched(_ message: String, afterReadOnlyCheck: Bool = false) -> Self {
+        let ending = afterReadOnlyCheck
+            ? " The read-only check changed no project files. No writable command was launched."
+            : " No command was launched."
+        return .init(status: "notLaunched", output: "", exitCode: nil, terminationSignal: nil,
               truncated: false, timedOut: false, cancelled: false, launched: false,
-              cleanupIncomplete: false, workspaceChanged: false, message: message + " No command was launched.")
+              cleanupIncomplete: false, workspaceChanged: false, message: message + ending)
     }
     var result: NativeWorkspaceToolResult {
         let success = status == "completed" && exitCode == 0 && !cleanupIncomplete && !workspaceChanged

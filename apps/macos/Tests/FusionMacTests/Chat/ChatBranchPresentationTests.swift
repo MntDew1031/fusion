@@ -176,6 +176,8 @@ final class ChatBranchPresentationTests: XCTestCase {
         let banner = pane[bannerStart.lowerBound..<bannerEnd.lowerBound]
 
         XCTAssertTrue(banner.contains("ChatBranchAccessibility.provenanceNotice"))
+        XCTAssertEqual(ChatBranchAccessibility.provenanceNotice,
+            "This is a copy. The original chat stays as it is.")
         XCTAssertTrue(banner.contains("Button(\"Dismiss\", systemImage: \"xmark\")"),
             "The top branch banner needs a visible close control")
         XCTAssertTrue(actions.contains("ChatLineagePresentation("),
@@ -223,6 +225,32 @@ final class ChatBranchPresentationTests: XCTestCase {
         XCTAssertEqual(ChatBranchAccessibility.createBranchAndSend, "Create Branch & Send")
         XCTAssertEqual(ChatBranchAccessibility.missingParent, "Original chat no longer available")
         XCTAssertTrue(ChatBranchAccessibility.preservationNotice.contains("original chat and message will be preserved"))
+    }
+
+    func testLiveCommandOutputRequiresTheExactReplyPublication() throws {
+        let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/FusionMac/Views")
+        let pane = try String(contentsOf: views.appendingPathComponent("ChatPaneView.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(pane.range(of: ".hasCommandOutput(for:"))
+        let card = try XCTUnwrap(pane.range(of: "ChatCommandOutputCard(",
+            range: start.upperBound..<pane.endIndex))
+        XCTAssertTrue(pane[start.lowerBound..<card.lowerBound].contains("publication: chat.displayedWorkspacePublication"),
+            "A command output card must require the reply that executed it, not just the open folder")
+    }
+
+    func testCompletedCommandOutputCardIsInsideItsExactMessageRowAndLiveCardRequiresRunning() throws {
+        let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/FusionMac/Views")
+        let pane = try String(contentsOf: views.appendingPathComponent("ChatPaneView.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(pane.range(of: "private func transcriptItemView("))
+        let next = try XCTUnwrap(pane.range(of: "case .toolHistory", range: start.upperBound..<pane.endIndex))
+        let row = pane[start.lowerBound..<next.lowerBound]
+        XCTAssertTrue(row.contains("access.hasCommandOutput(for: workspace.projects?.selection)"))
+        XCTAssertTrue(row.contains("commandOutputMessageID == message.id"))
+        XCTAssertTrue(row.contains("ChatCommandOutputCard(output: output"))
+        XCTAssertTrue(pane.contains("if chat.isRunning, completedCommandOutputMessageID == nil,"))
     }
 
     @MainActor

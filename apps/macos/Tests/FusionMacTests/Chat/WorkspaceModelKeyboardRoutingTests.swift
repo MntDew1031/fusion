@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import FusionCore
+import SwiftUI
 import XCTest
 @testable import FusionMac
 
@@ -17,6 +19,84 @@ final class WorkspaceModelKeyboardRoutingTests: XCTestCase {
         workspace.bindChatModels(fixture.selection, local: fixture.local, codex: codex, claude: claude)
         workspace.bindChatLibrary(fixture.library)
         return (workspace, fixture)
+    }
+
+    func testAnchoredChooserKeepsSendClosedAfterKeyboardRequestRetires() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let (workspace, fixture) = try await makeWorkspace()
+        defer { _ = workspace.finishNativeClose() }
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        chat.select(threadID: fixture.a)
+        workspace.focus(paneID)
+        chat.draft = "Synthetic message stays in the composer."
+        XCTAssertTrue(workspace.canSubmitChat(from: paneID))
+        let codex = NativeCodexSubscriptionStore(
+            factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let claude = NativeClaudeSubscriptionStore(
+            factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let hosted = NSHostingView(rootView: WorkspaceChatModelPicker(workspace: workspace, paneID: paneID, chat: chat)
+            .environment(fixture.library).environment(fixture.local).environment(fixture.selection)
+            .environment(codex).environment(claude))
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 420, height: 240),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "Synthetic model chooser send fence"
+        window.contentView = hosted
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+        let beforeWindows = NSApp.windows.count
+        workspace.requestFocusedChatModelChooser()
+        let request = try XCTUnwrap(workspace.chatModelChooserRequest)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while window.attachedSheet == nil && NSApp.windows.count == beforeWindows && ContinuousClock.now < deadline {
+            hosted.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(window.attachedSheet != nil || NSApp.windows.count > beforeWindows,
+            "A chooser must be presented before the request retires")
+        XCTAssertNil(window.attachedSheet, "The compact chooser belongs to an anchored popover")
+        workspace.retireChatModelChooserRequest(request.requestID)
+        XCTAssertNil(workspace.chatModelChooserRequest)
+        XCTAssertFalse(workspace.canSubmitChat(from: paneID),
+            "The visible chooser still owns Return and Send after the keyboard request retires")
+        XCTAssertEqual(chat.draft, "Synthetic message stays in the composer.")
+    }
+
+    func testPopoverOwnerIsUniqueScopedAndOnlyItsDismissalReopensSend() async throws {
+        let (workspace, fixture) = try await makeWorkspace()
+        defer { _ = workspace.finishNativeClose() }
+        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        chat.select(threadID: fixture.a)
+        workspace.focus(paneID)
+        chat.draft = "Keep this message unsent."
+        let key = fixture.key(fixture.a)
+        let selectedRevision = fixture.selection.choices(for: key)?.revision
+        XCTAssertTrue(workspace.canSubmitChat(from: paneID), "Ordinary Send remains direct")
+
+        let first = UUID(), other = UUID()
+        XCTAssertTrue(workspace.beginChatModelChooserPresentation(first, paneID: paneID, chat: chat, modelKey: key))
+        XCTAssertTrue(workspace.isChatModelChooserPresentationCurrent(first, paneID: paneID, chat: chat, modelKey: key))
+        XCTAssertFalse(workspace.canSubmitChat(from: paneID))
+        workspace.requestFocusedChatModelChooser()
+        if let request = workspace.chatModelChooserRequest { workspace.retireChatModelChooserRequest(request.requestID) }
+        XCTAssertFalse(workspace.canSubmitChat(from: paneID), "Retiring a keyboard request cannot retire the popover")
+        XCTAssertFalse(workspace.beginChatModelChooserPresentation(other, paneID: paneID, chat: chat, modelKey: key))
+        workspace.retireChatModelChooserPresentation(other)
+        XCTAssertFalse(workspace.canSubmitChat(from: paneID), "A different presentation cannot clear the owner")
+        XCTAssertFalse(workspace.isChatModelChooserPresentationCurrent(first, paneID: paneID, chat: chat,
+            modelKey: fixture.key(fixture.b)))
+        XCTAssertEqual(fixture.selection.choices(for: key)?.revision, selectedRevision)
+        workspace.retireChatModelChooserPresentation(first)
+        XCTAssertTrue(workspace.canSubmitChat(from: paneID), "Cancel or dismissal restores ordinary Send")
+
+        let next = UUID()
+        XCTAssertTrue(workspace.beginChatModelChooserPresentation(next, paneID: paneID, chat: chat, modelKey: key))
+        chat.select(threadID: fixture.b)
+        XCTAssertNil(workspace.chatModelChooserPresentation, "Selection loss retires only its owner")
+        XCTAssertFalse(workspace.isChatModelChooserPresentationCurrent(next, paneID: paneID, chat: chat, modelKey: key))
     }
 
     func testRequestTargetsOnlyFocusedVisibleChatAndDoesNotChangeModelChoice() async throws {
@@ -107,13 +187,13 @@ final class WorkspaceModelKeyboardRoutingTests: XCTestCase {
 
         workspace.requestFocusedChatModelChooser()
         XCTAssertNotNil(workspace.chatModelChooserRequest)
-        workspace.requestChatRename(threadID: fixture.a)
+        workspace.requestChatDelete(threadID: fixture.a)
         XCTAssertTrue(workspace.hasPendingConfirmation)
         XCTAssertNil(workspace.chatModelChooserRequest)
         XCTAssertFalse(workspace.canChooseFocusedChatModel)
         workspace.requestFocusedChatModelChooser()
         XCTAssertNil(workspace.chatModelChooserRequest)
-        workspace.cancelChatRename()
+        workspace.cancelChatDelete()
 
         workspace.quickOpen.isPresented = true
         XCTAssertFalse(workspace.canChooseFocusedChatModel)

@@ -3,6 +3,16 @@ import XCTest
 @testable import FusionMac
 
 final class NativeSubscriptionRunBudgetTests: XCTestCase {
+    func testTrashPathEntersTheNativeMutationReviewPhase() throws {
+        let budget = try NativeSubscriptionRunBudget(remaining: .seconds(30))
+        defer { budget.cancel() }
+        let token = UUID()
+        try budget.beginCall(callID: "delete", token: token, toolName: "trashPath")
+        try budget.beginApproval(callID: "delete", token: token)
+        try budget.endApproval(callID: "delete", token: token)
+        try budget.endCall(callID: "delete", token: token)
+    }
+
     func testBrowserTransferReviewPreservesOnlyRemainingGenerationAfterNinetySeconds() throws {
         let clock = BudgetTestClock(), budget = try make(clock)
         defer { budget.cancel(); clock.close() }

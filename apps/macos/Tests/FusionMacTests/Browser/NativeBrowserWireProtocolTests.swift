@@ -386,7 +386,7 @@ final class NativeBrowserWireProtocolTests: XCTestCase {
             "fileProposals": ["version": 1, "modes": ["create", "replace"], "maximumTextUTF8Bytes": 16_384, "maximumProposalsPerTurn": 1],
             "workspaceTools": ["version": 6, "maximumFileUTF8Bytes": 262_144, "maximumFragmentUTF8Bytes": 16_384,
                 "maximumReadContextUTF8BytesPerTurn": 1_048_576, "maximumResultUTF8BytesPerTurn": 8_388_608, "maximumFrameBytes": 4_194_304,
-                "approvalToolNames": ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "runCommand"],
+                "approvalToolNames": ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"],
                 "toolNames": ["listDirectory", "readFile", "readFileRange", "searchFiles", "createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"],
                 "maximumResultUTF8Bytes": 2_097_152, "maximumCallsPerTurn": 96, "maximumApprovalWaitMs": 600_000, "maximumExecutionWaitMs": 605_000],
         ]

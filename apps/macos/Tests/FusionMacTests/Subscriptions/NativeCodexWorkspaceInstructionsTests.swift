@@ -67,11 +67,13 @@ final class NativeCodexWorkspaceInstructionsTests: XCTestCase {
         XCTAssertTrue(instructions.developerPrefix.contains("Use the advertised Fusion command tool"))
     }
 
-    func testEmptyIntersectionIsRejectedBeforeInstructionsExist() throws {
+    func testDeleteOnlyCatalogRequiresTheOriginalGrantAndProviderCapability() throws {
         let legalConfiguration = try NativeWorkspaceConfiguration(
             grantID: UUID().uuidString.lowercased(), tools: ["trashPath"])
         XCTAssertThrowsError(try NativeSubscriptionToolCatalog(
-            configuration: legalConfiguration, capability: .reviewedCommands))
+            configuration: legalConfiguration, capability: .reads))
+        XCTAssertEqual(try NativeSubscriptionToolCatalog(
+            configuration: legalConfiguration, capability: .reviewedMutations).names, ["trashPath"])
     }
 
     private func catalog(tools: [String], capability: NativeSubscriptionWorkspaceCapability) throws

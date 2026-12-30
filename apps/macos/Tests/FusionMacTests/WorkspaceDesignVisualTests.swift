@@ -82,7 +82,7 @@ import XCTest
         let deadline = ContinuousClock.now + .seconds(5)
         var publishedButton: AXUIElement?
         repeat {
-            publishedButton = try sidebarCleanupFindAX(windowTitle: window.title,
+            publishedButton = try sidebarCleanupFindAX(window: window,
                 label: "Select chats", role: kAXButtonRole)
             if publishedButton == nil { try await Task.sleep(for: .milliseconds(20)) }
         } while publishedButton == nil && ContinuousClock.now < deadline
@@ -98,7 +98,7 @@ import XCTest
         let (window, _, _, frames) = try await hostedSidebar()
         defer { window.orderOut(nil); window.close() }
         for name in ["Home", "New chat"] {
-            XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: name, role: kAXButtonRole))
+            XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: name, role: kAXButtonRole))
         }
         let card = try XCTUnwrap(frames.values["card"])
         let railButton = try XCTUnwrap(frames.values["railFirst"])
@@ -137,11 +137,11 @@ import XCTest
         }
         defer { window.orderOut(nil); window.close() }
         XCTAssertEqual(workspace.selectedChatProject, projects[0])
-        XCTAssertEqual(try sidebarCleanupMatchingAX(windowTitle: window.title,
+        XCTAssertEqual(try sidebarCleanupMatchingAX(window: window,
             label: "Search chats", role: kAXButtonRole).count, 1)
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Search", role: kAXButtonRole))
-        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "sidebar.chatLibraryActions"))
-        let buttons = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "New chat", role: kAXButtonRole)
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Search", role: kAXButtonRole))
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: "sidebar.chatLibraryActions"))
+        let buttons = try sidebarCleanupMatchingAX(window: window, label: "New chat", role: kAXButtonRole)
             .map { (button: $0, top: try sidebarCleanupAXPosition($0).y) }
             .sorted { $0.top < $1.top }
         XCTAssertEqual(buttons.count, 2)
@@ -169,11 +169,11 @@ import XCTest
             throw NativeRuntimeError.timedOut
         }
         func projectButton(_ project: NativeChatProjectReference) throws -> AXUIElement {
-            try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+            try XCTUnwrap(sidebarCleanupFindAX(window: window,
                 label: "sidebar.projectCompose.\(project.key)", role: kAXButtonRole))
         }
         func projectValue(_ project: NativeChatProjectReference) throws -> String? {
-            let element = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+            let element = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                 label: "sidebar.project.\(project.key)", role: kAXButtonRole))
             var value: CFTypeRef?
             let result = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value)
@@ -181,13 +181,13 @@ import XCTest
         }
         func positionRelativeToChats(of thread: NativeChatThreadRecord) async throws -> CGFloat {
             for _ in 0..<100 {
-                let rows = try sidebarCleanupMatchingAX(windowTitle: window.title,
+                let rows = try sidebarCleanupMatchingAX(window: window,
                     label: "Chat: \(thread.title)", role: kAXButtonRole)
                 for row in rows {
                     var value: CFTypeRef?
                     if AXUIElementCopyAttributeValue(row, kAXValueAttribute as CFString, &value) == .success,
                        value as? String == "Current chat" {
-                        let headings = try sidebarCleanupMatchingAX(windowTitle: window.title, label: "Chats")
+                        let headings = try sidebarCleanupMatchingAX(window: window, label: "Chats")
                             .map { try sidebarCleanupAXPosition($0) }
                         // The similarly named rail button lies to the left of the list heading.
                         let heading = try XCTUnwrap(headings.max { $0.x < $1.x })

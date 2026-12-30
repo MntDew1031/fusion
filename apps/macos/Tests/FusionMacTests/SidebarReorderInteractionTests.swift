@@ -84,6 +84,79 @@ import XCTest
         XCTAssertEqual(sidebar.library.sidebarOrder.order, before, "Search results are not a list to put in order")
     }
 
+    func testOneClickOpensTheChatWithoutWaitingForAnotherClick() async throws {
+        let sidebar = try await SidebarFixture()
+        defer { sidebar.close() }
+        let chat = sidebar.loose[1]
+        try sidebar.clickImmediately("chatTitle:" + chat.uuidString)
+        XCTAssertEqual(sidebar.workspace.focusedChatThreadID, chat)
+    }
+
+    func testRightClickStillOpensTheChatMenu() async throws {
+        let sidebar = try await SidebarFixture()
+        defer { sidebar.close() }
+        let opened = expectation(description: "Chat row context menu opened")
+        let actions = try await sidebar.contextMenuActions("chatTitle:" + sidebar.loose[1].uuidString) {
+            opened.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 1)
+        XCTAssertTrue(actions.contains("Rename…"))
+        XCTAssertTrue(actions.contains("Delete…"))
+    }
+
+    func testModifierClicksKeepSeveralChatsSelectedWithoutOpeningThem() async throws {
+        let sidebar = try await SidebarFixture(includesProjects: false)
+        defer { sidebar.close() }
+        let current = sidebar.workspace.focusedChatThreadID
+        let chats = sidebar.loose
+        sidebar.workspace.beginChatSelection()
+        try await sidebar.settle()
+        try await sidebar.click("chatTitle:" + chats[0].uuidString, modifiers: .command)
+        XCTAssertEqual(sidebar.workspace.selectedChatIDs, [chats[0]], "Command-click selects the first visible chat")
+        try await sidebar.click("chatTitle:" + chats[1].uuidString, modifiers: .shift)
+        XCTAssertEqual(sidebar.workspace.selectedChatIDs, [chats[0], chats[1]])
+        XCTAssertEqual(sidebar.workspace.focusedChatThreadID, current)
+        XCTAssertNil(sidebar.workspace.pendingChatRename)
+    }
+
+    func testOpeningOrCreatingAChatUnfoldsItsProject() async throws {
+        let sidebar = try await SidebarFixture()
+        defer { sidebar.close() }
+        let key = try XCTUnwrap(sidebar.projects.first)
+        let thread = try XCTUnwrap(sidebar.library.threads.first { $0.project?.key == key })
+        let project = try XCTUnwrap(thread.project)
+        let projectRow = "project:" + key
+        let chatRow = "chatTitle:" + thread.id.uuidString
+
+        try await sidebar.click(projectRow)
+        XCTAssertFalse(sidebar.hasFrame(chatRow))
+        sidebar.workspace.selectChat(threadID: thread.id)
+        try await sidebar.settle()
+        XCTAssertEqual(sidebar.workspace.focusedChatThreadID, thread.id)
+        XCTAssertTrue(sidebar.hasFrame(chatRow))
+
+        try await sidebar.click(projectRow)
+        XCTAssertFalse(sidebar.hasFrame(chatRow))
+        sidebar.workspace.createChat(in: project)
+        try await sidebar.settle()
+        let created = try XCTUnwrap(sidebar.workspace.focusedChatThreadID)
+        XCTAssertNotEqual(created, thread.id)
+        XCTAssertEqual(sidebar.library.thread(id: created)?.project?.key, key)
+        XCTAssertTrue(sidebar.hasFrame("chatTitle:" + created.uuidString))
+    }
+
+    func testDoubleClickStartsInlineRenameWithoutMovingChat() async throws {
+        let sidebar = try await SidebarFixture()
+        defer { sidebar.close() }
+        let originalOrder = sidebar.looseOrder
+        let chat = sidebar.loose[1]
+
+        try await sidebar.doubleClick("chatTitle:" + chat.uuidString)
+
+        XCTAssertEqual(sidebar.workspace.pendingChatRename?.threadID, chat)
+        XCTAssertEqual(sidebar.looseOrder, originalOrder)
+    }
+
     /// Draws the sidebar at rest, during a drag and with the removal question, in light and dark.
     func testCaptureTheSidebar() async throws {
         guard let path = ProcessInfo.processInfo.environment["FUSION_SIDEBAR_CAPTURES"], path.hasPrefix("/Volumes/") else {
@@ -210,6 +283,8 @@ import XCTest
         }
     }
 
+    func hasFrame(_ key: String) -> Bool { frames.values[key] != nil }
+
     private func frame(_ key: String) throws -> CGRect { try XCTUnwrap(frames.values[key], "No row for \(key)") }
 
     func bitmap() throws -> NSBitmapImageRep {
@@ -218,17 +293,54 @@ import XCTest
         return bitmap
     }
 
-    private func send(_ type: NSEvent.EventType, _ point: CGPoint) throws {
+    private func send(_ type: NSEvent.EventType, _ point: CGPoint, clickCount: Int = 1,
+                      modifiers: NSEvent.ModifierFlags = []) throws {
         let location = NSPoint(x: point.x, y: host.bounds.height - point.y)
-        window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+        window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)))
+            eventNumber: 0, clickCount: clickCount, pressure: type == .leftMouseUp || type == .rightMouseUp ? 0 : 1)))
     }
 
-    func click(_ key: String) async throws {
+    func clickImmediately(_ key: String, modifiers: NSEvent.ModifierFlags = []) throws {
         let frame = try frame(key), point = CGPoint(x: frame.minX + 12, y: frame.midY)
+        try send(.leftMouseDown, point, modifiers: modifiers)
+        try send(.leftMouseUp, point, modifiers: modifiers)
+    }
+
+    func click(_ key: String, modifiers: NSEvent.ModifierFlags = []) async throws {
+        try clickImmediately(key, modifiers: modifiers)
+        try await settle()
+    }
+
+    func contextMenuActions(_ key: String, didOpen: @escaping () -> Void) async throws -> [String] {
+        let row = try frame(key), point = CGPoint(x: row.minX + 12, y: row.midY)
+        let evidence = SidebarContextMenuEvidence()
+        let listener = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification,
+            object: nil, queue: .main) { note in
+                MainActor.assumeIsolated {
+                    guard let menu = note.object as? NSMenu,
+                          menu.items.contains(where: { $0.title == "Rename…" }) else { return }
+                    evidence.actions = menu.items.map(\.title)
+                    didOpen()
+                    let close = Timer(timeInterval: 0, repeats: false) { [weak menu] _ in
+                        MainActor.assumeIsolated { menu?.cancelTrackingWithoutAnimation() }
+                    }
+                    RunLoop.main.add(close, forMode: .common)
+                }
+            }
+        defer { NotificationCenter.default.removeObserver(listener) }
+        try send(.rightMouseDown, point)
+        try send(.rightMouseUp, point)
+        try await settle()
+        return evidence.actions
+    }
+
+    func doubleClick(_ key: String) async throws {
+        let row = try frame(key), point = CGPoint(x: row.minX + 12, y: row.midY)
         try send(.leftMouseDown, point)
         try send(.leftMouseUp, point)
+        try send(.leftMouseDown, point, clickCount: 2)
+        try send(.leftMouseUp, point, clickCount: 2)
         try await settle()
     }
 
@@ -246,4 +358,9 @@ import XCTest
         if release { try self.release() }
         try await settle()
     }
+}
+
+
+@MainActor private final class SidebarContextMenuEvidence {
+    var actions: [String] = []
 }

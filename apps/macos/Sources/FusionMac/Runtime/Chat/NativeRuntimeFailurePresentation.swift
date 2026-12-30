@@ -33,7 +33,7 @@ enum NativeRuntimeFailurePresentation {
     static let genericFailure = "Fusion stopped this turn because the model request failed."
     static let timedOut = "Fusion stopped this turn because the model server took too long to respond."
     static let responseStorageLimit = "Fusion stopped this turn because it could not store a larger response."
-    static let userStopped = "You stopped this turn."
+    static let userStopped = "You stopped this reply."
 
     static let invalidToolArguments = "Fusion refused a tool call because its arguments were invalid. The tool did not run."
 

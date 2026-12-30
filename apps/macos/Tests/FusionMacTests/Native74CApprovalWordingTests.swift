@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class Native74CApprovalWordingTests: XCTestCase {
-    private let expectedAsk = "Ask before external edits and shell internet access"
+    private let expectedAsk = "Review file changes and project-writing commands; read-only commands run without a question"
     private let expectedApprove = "Only ask for actions detected as potentially unsafe"
     private let expectedFull = "Full computer access (elevated risk)"
 
@@ -54,7 +54,7 @@ final class Native74CApprovalWordingTests: XCTestCase {
             _ = window.accessibilityChildren()
             try await Task.sleep(for: .milliseconds(150))
 
-            let elements = try sidebarCleanupMatchingAX(windowTitle: window.title, label: nil)
+            let elements = try sidebarCleanupMatchingAX(window: window, label: nil)
             let text = elements.flatMap { element in
                 [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].compactMap { attribute -> String? in
                     var value: CFTypeRef?

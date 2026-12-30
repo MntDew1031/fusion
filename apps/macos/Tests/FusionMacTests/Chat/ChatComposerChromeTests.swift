@@ -192,10 +192,11 @@ final class ChatComposerChromeTests: XCTestCase {
     func testComposerShowsDraftContextUsingTheInspectorProjection() throws {
         let pane = try viewSource("ChatPaneView")
         let preview = try XCTUnwrap(pane.range(of: "NativeComposerContextPreviewRow("))
-        let next = try XCTUnwrap(pane.range(of: "NativeModelLimitNotice(", range: preview.upperBound..<pane.endIndex))
+        let next = try XCTUnwrap(pane.range(of: "unassignedChatScope(chat)", range: preview.upperBound..<pane.endIndex))
         let row = pane[preview.lowerBound..<next.lowerBound]
         XCTAssertTrue(row.contains("preview: composerContextPreview"))
         XCTAssertTrue(row.contains("compactionControls(chat, canCompact: canCompact)"))
+        XCTAssertTrue(pane.contains("NativeComposerContextInspector(chat: chat, preview: composerContextPreview)"))
 
         let controlsStart = try XCTUnwrap(pane.range(of: "private func compactionControls("))
         let controlsEnd = try XCTUnwrap(pane.range(of: "private func send(", range: controlsStart.upperBound..<pane.endIndex))
@@ -221,7 +222,9 @@ final class ChatComposerChromeTests: XCTestCase {
         let begin = try XCTUnwrap(source.range(of: "HStack(spacing:", range: try XCTUnwrap(
             source.range(of: "awayRoutePrompt(chat)")).upperBound..<source.endIndex))
         let action = try XCTUnwrap(source.range(of: "primaryAction(chat)", range: begin.upperBound..<source.endIndex))
-        let end = try XCTUnwrap(source.range(of: "\n                }\n", range: action.upperBound..<source.endIndex))
+        let startOfLine = try XCTUnwrap(source[..<begin.lowerBound].lastIndex(of: "\n"))
+        let indentation = source[source.index(after: startOfLine)..<begin.lowerBound]
+        let end = try XCTUnwrap(source.range(of: "\n\(indentation)}\n", range: action.upperBound..<source.endIndex))
         return String(source[begin.lowerBound..<end.lowerBound])
     }
 

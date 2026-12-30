@@ -54,7 +54,7 @@ import XCTest
                 try await eventually("Tab close did not present its sheet") { first.window.attachedSheet?.isVisible == true }
             } else { try await showConfirmation(first) }
             for title in ["Save", "Don't Save", "Cancel"] {
-                XCTAssertNotNil(try ownSheetButton(title, windowTitle: first.window.title), "Missing \(title) for \(tabClose ? "tab" : "window") close")
+                XCTAssertNotNil(try ownSheetButton(title, in: first.window), "Missing \(title) for \(tabClose ? "tab" : "window") close")
             }
             try await pressSheetButton("Cancel", in: first.window)
             try await eventually("Cancel did not dismiss") { first.workspace.pendingChange == nil && first.window.attachedSheet == nil }
@@ -529,7 +529,7 @@ import XCTest
     private func pressSheetButton(_ name: String, in window: NSWindow) async throws {
         var button: AXUIElement?
         try await eventually("Actual sheet button unavailable through own-process AX: \(name)") {
-            button = try self.ownSheetButton(name, windowTitle: window.title)
+            button = try self.ownSheetButton(name, in: window)
             return button != nil
         }
         let target = try XCTUnwrap(button)
@@ -540,9 +540,7 @@ import XCTest
 
     /// MainActor self-AX follows the existing hosted controls fixture. No trust
     /// prompt, external process, private accessibility method or coordinate tap.
-    private func ownSheetButton(_ name: String, windowTitle: String) throws -> AXUIElement? {
-        let application = AXUIElementCreateApplication(getpid())
-        try configureAXTimeout(application)
+    private func ownSheetButton(_ name: String, in window: NSWindow) throws -> AXUIElement? {
         let deadline = ContinuousClock.now + .seconds(1)
         func read(_ element: AXUIElement, _ attribute: String) throws -> CFTypeRef? {
             guard ContinuousClock.now < deadline else { throw SheetCloseFailure.axTraversalLimit }
@@ -552,14 +550,7 @@ import XCTest
             guard status != .apiDisabled, status != .cannotComplete else { throw SheetCloseFailure.ax(status.rawValue) }
             return status == .success ? value : nil
         }
-        guard let windows = try read(application, kAXWindowsAttribute) as? [AXUIElement] else {
-            throw SheetCloseFailure.missingAXWindows
-        }
-        var target: AXUIElement?
-        for window in windows {
-            if try read(window, kAXTitleAttribute) as? String == windowTitle { target = window }
-        }
-        guard let target else { return nil }
+        guard let target = fixtureAXWindow(window) else { return nil }
         // Search only this window's native sheet, never a sibling's button.
         let children = try read(target, kAXChildrenAttribute) as? [AXUIElement] ?? []
         let sheets = try children.filter { try read($0, kAXRoleAttribute) as? String == kAXSheetRole }

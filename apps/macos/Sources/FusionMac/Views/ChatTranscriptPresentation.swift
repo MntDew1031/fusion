@@ -12,9 +12,14 @@ struct ChatTranscriptScrollSignal: Equatable {
 @Observable
 final class ChatTranscriptScrollState {
     private(set) var isFollowing = true
+    private(set) var localSendRequest: ChatTranscriptFollowController.ScrollRequest?
     @ObservationIgnored var viewportHeight: CGFloat?
     @ObservationIgnored var bottomPosition: CGFloat?
     @ObservationIgnored private var controller = ChatTranscriptFollowController()
+
+    func followLocalSend() {
+        localSendRequest = update { $0.returnToLatest() }
+    }
 
     func update<T>(_ action: (inout ChatTranscriptFollowController) -> T) -> T {
         let result = action(&controller)

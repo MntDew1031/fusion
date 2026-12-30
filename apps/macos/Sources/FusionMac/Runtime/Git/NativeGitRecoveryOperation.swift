@@ -15,13 +15,16 @@ protocol NativeGitRecoveryOperating: Sendable {
 final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked Sendable {
     enum Request: Sendable {
         case inspect
+        case locateFolder(NativeGitIndexRecoverySnapshot)
         case remove(NativeGitIndexRecoverySnapshot, NativeGitIndexRecoverySnapshot.Entry)
         case resume(operationID: UUID, manifestSHA256: Data)
         case removePreparation(NativeGitIndexRecoverySnapshot, NativeGitIndexRecoverySnapshot.Preparation)
 
         var changesStorage: Bool {
-            if case .inspect = self { return false }
-            return true
+            switch self {
+            case .inspect, .locateFolder: return false
+            case .remove, .resume, .removePreparation: return true
+            }
         }
     }
     enum Failure: Error, Equatable, Sendable {
@@ -29,6 +32,7 @@ final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked S
     }
     enum Outcome: Equatable, Sendable {
         case inventory(NativeGitIndexRecoverySnapshot)
+        case folder(URL)
         case removed
         case preparationRemoved
         // Cancellation is not proof of rollback. Once maintenance starts, an
@@ -42,6 +46,7 @@ final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked S
     let operationID: UUID
     private let request: Request
     private let rootURL: URL
+    private let repository: NativeGitIndexRecoveryLocation.Repository?
     private let budget: ProjectResourceBudget
     private let deadline: ContinuousClock.Instant
     private let hooks: TestHooks
@@ -52,9 +57,11 @@ final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked S
     private var drainDeadline: ContinuousClock.Instant?
 
     init(rootURL: URL, request: Request, budget: ProjectResourceBudget,
+         repository: NativeGitIndexRecoveryLocation.Repository? = nil,
          operationID: UUID = UUID(), deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(30)),
          hooksForTesting: TestHooks = .init()) {
         self.rootURL = rootURL; self.request = request; self.budget = budget
+        self.repository = repository
         self.operationID = operationID; self.deadline = deadline; hooks = hooksForTesting
     }
 
@@ -119,7 +126,15 @@ final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked S
         var started = false
         do {
             try check()
-            let store = NativeGitIndexRecoveryStore(rootURL: rootURL, budget: budget) { [hooks] boundary in
+            let resolvedRoot: URL
+            if let repository {
+                resolvedRoot = try NativeGitIndexRecoveryLocation.resolve(preferredRoot: rootURL,
+                    repository: repository, budget: budget, check: check)
+            } else {
+                resolvedRoot = rootURL
+            }
+            try check()
+            let store = NativeGitIndexRecoveryStore(rootURL: resolvedRoot, budget: budget) { [hooks] boundary in
                 try hooks.storageCheckpoint?(boundary)
             }
             // This is the only thread that touches the store, including closure.
@@ -129,6 +144,9 @@ final class NativeGitRecoveryOperation: NativeGitRecoveryOperating, @unchecked S
             switch request {
             case .inspect:
                 return .inventory(try store.inspect(check: check))
+            case .locateFolder(let snapshot):
+                try store.verifyFolder(identity: snapshot.rootIdentity, check: check)
+                return .folder(resolvedRoot)
             case .remove(let snapshot, let entry):
                 guard snapshot.entries.contains(entry) else { throw Failure.changed }
                 try store.removeTerminal(entry, rootIdentity: snapshot.rootIdentity, check: check)

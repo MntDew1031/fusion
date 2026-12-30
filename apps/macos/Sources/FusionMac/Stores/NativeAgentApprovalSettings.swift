@@ -39,7 +39,7 @@ enum NativeAgentApprovalMode: String, CaseIterable, Codable, Identifiable, Senda
     var summary: String {
         switch self {
         case .askForApproval:
-            "Ask before external edits and shell internet access"
+            "Review file changes and project-writing commands; read-only commands run without a question"
         case .approveForMe:
             "Only ask for actions detected as potentially unsafe"
         case .fullAccess:

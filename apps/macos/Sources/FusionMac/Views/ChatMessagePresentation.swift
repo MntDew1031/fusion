@@ -338,9 +338,11 @@ enum ChatMarkdownParser {
     }
 
     static func completedStreamingLinks(in source: String) -> AttributedString {
-        guard source.contains("](") else { return AttributedString(source) }
-        let parsed = inline(source, links: .web, onlyExplicitLinks: true)
-        return parsed.runs.contains(where: { $0.link != nil }) ? parsed : AttributedString(source)
+        let hasInlineStyle = source.contains("**") || source.contains("`")
+        guard hasInlineStyle || source.contains("](") else { return AttributedString(source) }
+        let display = hasInlineStyle ? closingInline(source, settlesLinks: false) : source
+        let parsed = inline(display, links: .web, onlyExplicitLinks: true)
+        return hasInlineStyle || parsed.runs.contains(where: { $0.link != nil }) ? parsed : AttributedString(source)
     }
 
     private static func prepareReferences(_ source: String, links: Links) -> (body: String, sources: [ChatMarkdownDocument.Source]) {
@@ -755,7 +757,7 @@ enum ChatMarkdownParser {
         return (lines[..<start] + [tail]).joined(separator: "\n")
     }
 
-    private static func closingInline(_ text: String) -> String {
+    private static func closingInline(_ text: String, settlesLinks: Bool = true) -> String {
         var characters = Array(text)
         var open: [(marker: String, at: Int)] = []
         var bracket: Int?
@@ -802,9 +804,9 @@ enum ChatMarkdownParser {
                 }
                 index += length
                 continue
-            case "[":
+            case "[" where settlesLinks:
                 if bracket == nil { bracket = index }
-            case "]":
+            case "]" where settlesLinks:
                 if let from = bracket {
                     let next = index + 1 < characters.count ? characters[index + 1] : nil
                     if next == "(" {

@@ -135,7 +135,7 @@ enum NativeChatToolHistoryCapture {
             return try .init(status: .denied, observedAtMilliseconds: observedAtMilliseconds,
                              output: .init(observedUTF8: result.output))
         }
-        if result.success && ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"].contains(call.toolName) {
+        if result.success && ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"].contains(call.toolName) {
             try NativeSubscriptionMutationReceipt.validate(Data(result.output.utf8), call: call)
         }
         return try .init(status: result.success ? .completed : .failed,

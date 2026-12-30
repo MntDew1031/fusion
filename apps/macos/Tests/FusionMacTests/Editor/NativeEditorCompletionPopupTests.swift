@@ -304,7 +304,7 @@ private final class PopupFixture {
         let deadline = Date().addingTimeInterval(1)
         while (!NSApp.isActive || !window.isKeyWindow || !window.isMainWindow), Date() < deadline {
             for _ in 0..<64 {
-                guard let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) else { break }
+                guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(), inMode: .default, dequeue: true) else { break }
                 NSApp.sendEvent(event)
             }
             RunLoop.current.run(until: min(deadline, Date().addingTimeInterval(0.01)))

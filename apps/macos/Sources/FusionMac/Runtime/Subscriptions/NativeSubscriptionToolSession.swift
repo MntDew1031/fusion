@@ -523,6 +523,7 @@ actor NativeSubscriptionToolSession {
             let context = NativeWorkspaceToolExecutionContext(beginApproval: begin, endApproval: end,
                 beginExecution: beginExecution, endExecution: endExecution, publicationFence: binding.workspace.publicationFence,
                 registerCommandSettlement: { value in commands?.register(value, token: token) },
+                registerCommandProbeSettlement: { value in commands?.register(value, token: token, readOnlyProbe: true) },
                 reviewBridge: historyReviewBridge(history?.review))
             let result = await binding.workspace.handler(call, context)
             if isCommand { commands?.handlerJoined(token: token) }

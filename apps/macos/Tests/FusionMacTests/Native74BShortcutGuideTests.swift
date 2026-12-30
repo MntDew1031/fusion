@@ -54,7 +54,7 @@ final class Native74BShortcutGuideTests: XCTestCase {
         repeat {
             window.contentView?.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            if let found = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) {
+            if let found = try sidebarCleanupFindAX(window: window, label: label, role: role) {
                 return found
             }
             try await Task.sleep(for: .milliseconds(25))

@@ -130,7 +130,8 @@ struct NativeGitRepositoryDetailsView: View {
             if let diff = session.commitDiff {
                 switch diff.payload {
                 case .text(let text):
-                    NativeGitPreviewText(text: text, receiptID: diff.operationID, selectedHunk: nil, onFocus: {})
+                    NativeGitPreviewText(text: text, receiptID: diff.operationID, isPatch: true,
+                        selectedHunk: nil, onFocus: {})
                         .frame(minHeight: 120)
                 case .binary: Text("Binary file. Git provides no text diff.")
                 case .metadataOnly: Text("No textual changes.")

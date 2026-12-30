@@ -70,8 +70,12 @@ final class NativeSubscriptionOutsideEditTransportTests: XCTestCase {
                 let properties = try XCTUnwrap(schema["properties"] as? [String: Any])
                 let path = try XCTUnwrap(properties["path"] as? [String: Any])
                 let description = try XCTUnwrap(path["description"] as? String)
-                XCTAssertTrue(description.contains("absolute"), name)
-                XCTAssertTrue(description.contains("native"), name)
+                if name == "trashPath" {
+                    XCTAssertFalse(description.contains("absolute"), name)
+                } else {
+                    XCTAssertTrue(description.contains("absolute"), name)
+                    XCTAssertTrue(description.contains("native"), name)
+                }
                 XCTAssertFalse(description.contains("Full access"), name)
             }
             let read = try XCTUnwrap(specs.first { ($0["name"] as? String) == "readFile" || ($0["name"] as? String) == "fusion_readFile" })

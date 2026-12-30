@@ -192,8 +192,14 @@ final class NativeHostedSession {
         let key = credentialKey
         let token = grant.accessToken
         let supportsPresence = handshake?.capabilities.contains("device-link-presence-v1") == true
+#if DEBUG && !FUSION_RELEASE_BUILD
+        let supportsMacPeers = handshake?.capabilities.contains("device-link-mac-v1") == true
+#else
+        let supportsMacPeers = false
+#endif
         return NativeDeviceLinkRelay(grant: grant, authorize: { try publication.active {} }, now: now,
                                      supportsPresence: supportsPresence,
+                                     supportsMacPeers: supportsMacPeers,
                                      sessionRejected: { await verify(key, token) })
 #endif
     }

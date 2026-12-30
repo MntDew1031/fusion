@@ -275,7 +275,7 @@ import XCTest
                 view.convert(view.bounds, to: host).midX < 300
             })
             if testOffscreenAX {
-                let navigation = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                let navigation = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                     label: "Workspace navigation", role: kAXScrollAreaRole))
                 var rawChildren: CFTypeRef?
                 XCTAssertEqual(AXUIElementCopyAttributeValue(navigation, kAXChildrenAttribute as CFString,
@@ -298,18 +298,18 @@ import XCTest
                 return
             }
             if forceReduceMotion {
-                let button = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                let button = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                     label: "Hide Sidebar", role: kAXButtonRole))
                 XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
                 await nextMainQueueTurn()
                 host.layoutSubtreeIfNeeded()
-                let show = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+                let show = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                     label: "Show Sidebar", role: kAXButtonRole))
-                XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Workspace navigation"))
+                XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Workspace navigation"))
                 XCTAssertEqual(AXUIElementPerformAction(show, kAXPressAction as CFString), .success)
                 await nextMainQueueTurn()
                 host.layoutSubtreeIfNeeded()
-                XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Workspace navigation"))
+                XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: "Workspace navigation"))
                 return
             }
             let document = try XCTUnwrap(scroll.documentView)
@@ -336,21 +336,21 @@ import XCTest
                 let initialLabel = "Chat: \(thread.title)"
                 let renamedTitle = "Renamed during the sidebar AX walk"
                 _ = window.accessibilityChildren()
-                XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title, label: initialLabel, role: kAXButtonRole))
+                XCTAssertNotNil(try sidebarCleanupFindAX(window: window, label: initialLabel, role: kAXButtonRole))
 
                 async let renamed = library.rename(threadID: thread.id, expectedRevision: thread.revision,
                                                    title: renamedTitle)
                 let deadline = ContinuousClock.now + .seconds(3)
                 var updatedRow: AXUIElement?
                 repeat {
-                    updatedRow = try sidebarCleanupFindAX(windowTitle: window.title,
+                    updatedRow = try sidebarCleanupFindAX(window: window,
                         label: "Chat: \(renamedTitle)", role: kAXButtonRole)
                     if updatedRow != nil { break }
                     try await Task.sleep(for: .milliseconds(25))
                 } while ContinuousClock.now < deadline
                 _ = try await renamed
                 XCTAssertNotNil(updatedRow)
-                XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: initialLabel, role: kAXButtonRole))
+                XCTAssertNil(try sidebarCleanupFindAX(window: window, label: initialLabel, role: kAXButtonRole))
             }
 
         }

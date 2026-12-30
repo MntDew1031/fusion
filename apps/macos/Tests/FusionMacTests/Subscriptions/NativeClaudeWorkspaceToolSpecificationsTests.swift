@@ -118,7 +118,7 @@ final class NativeClaudeWorkspaceToolSpecificationsTests: XCTestCase {
         for (tool, json) in invalid {
             XCTAssertThrowsError(try key(json, tool: tool), "\(tool): \(json)")
         }
-        for tool in ["createFile", "replaceFile", "editFile", "movePath", "trashPath", "runCommand", "unknown"] {
+        for tool in ["createFile", "replaceFile", "editFile", "movePath", "runCommand", "unknown"] {
             XCTAssertThrowsError(try key(#"{"path":"a"}"#, tool: tool), tool)
         }
         for malformed in [#"[]"#, #"null"#, #"{"path":"a"} trailing"#, #"{"path":"\uD800"}"#] {
@@ -186,18 +186,18 @@ final class NativeClaudeWorkspaceToolSpecificationsTests: XCTestCase {
         XCTAssertNoThrow(try key(#"{"path":"file.txt","startLine":262145,"maxLines":200}"#, tool: "readFileRange"))
     }
 
-    func testExplicitMutationCatalogExposesFiveExactNativeSchemasAndNeverCommands() throws {
-        let all = NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand", "trashPath"]
+    func testExplicitMutationCatalogExposesExactNativeSchemasAndNeverCommands() throws {
+        let all = NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand"]
         let readOnly = try NativeClaudeWorkspaceToolSpecifications.specifications(catalog: catalog(all))
         XCTAssertEqual(readOnly.compactMap { $0["name"] as? String }, NativeSubscriptionToolCatalog.readNames)
         let specifications = try NativeClaudeWorkspaceToolSpecifications.specifications(
             catalog: catalog(Array(all.reversed()), capability: .reviewedMutations))
         XCTAssertEqual(specifications.compactMap { $0["name"] as? String },
-                       NativeSubscriptionToolCatalog.readNames + ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"])
+                       NativeSubscriptionToolCatalog.readNames + ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"])
         let expected: [String: [String]] = [
             "createFile": ["path", "text"], "replaceFile": ["path", "text", "expectedHash"],
             "editFile": ["path", "expectedHash", "oldText", "newText"], "createDirectory": ["path"],
-            "movePath": ["path", "destination"]
+            "movePath": ["path", "destination"], "trashPath": ["path"]
         ]
         for specification in specifications {
             let name = try XCTUnwrap(specification["name"] as? String)
@@ -253,7 +253,7 @@ final class NativeClaudeWorkspaceToolSpecificationsTests: XCTestCase {
             XCTAssertThrowsError(try key(json, tool: "createFile"))
         }
         XCTAssertThrowsError(try key(#"{"path":"a","command":"pwd","text":"unexpected"}"#, tool: "runCommand"))
-        XCTAssertThrowsError(try key(#"{"path":"a"}"#, tool: "trashPath"))
+        XCTAssertNoThrow(try key(#"{"path":"a"}"#, tool: "trashPath"))
         let oversized = Data(repeating: 32, count: NativeSubscriptionToolArgumentLimits.perCallUTF8Bytes) + Data(#"{"path":"a","text":""}"#.utf8)
         XCTAssertThrowsError(try NativeClaudeWorkspaceToolSpecifications.argumentKey(oversized, tool: "createFile"))
     }
@@ -306,11 +306,12 @@ final class NativeClaudeWorkspaceToolSpecificationsTests: XCTestCase {
     }
 
     func testExplicitCommandSchemaRequiresProviderCapabilityAndOriginalGrant() throws {
-        let all = NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand", "trashPath"]
+        let all = NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand"]
         for capability in [NativeSubscriptionWorkspaceCapability.reads, .reviewedMutations] {
             let names = try NativeClaudeWorkspaceToolSpecifications.specifications(catalog: catalog(all, capability: capability))
                 .compactMap { $0["name"] as? String }
-            XCTAssertFalse(names.contains("runCommand")); XCTAssertFalse(names.contains("trashPath"))
+            XCTAssertFalse(names.contains("runCommand"))
+            XCTAssertEqual(names.contains("trashPath"), capability == .reviewedMutations)
         }
         let granted = try NativeClaudeWorkspaceToolSpecifications.specifications(catalog: catalog(all, capability: .reviewedCommands))
         XCTAssertEqual(granted.compactMap { $0["name"] as? String },
@@ -381,7 +382,8 @@ final class NativeClaudeWorkspaceToolSpecificationsTests: XCTestCase {
         return [("createFile", ["path": "a.txt", "text": "created"]),
                 ("replaceFile", ["path": "a.txt", "text": "replaced", "expectedHash": hash]),
                 ("editFile", ["path": "a.txt", "expectedHash": hash, "oldText": "before", "newText": "after"]),
-                ("createDirectory", ["path": "folder"]), ("movePath", ["path": "a.txt", "destination": "b.txt"])]
+                ("createDirectory", ["path": "folder"]), ("movePath", ["path": "a.txt", "destination": "b.txt"]),
+                ("trashPath", ["path": "a.txt"])]
     }
 
     private func catalog(

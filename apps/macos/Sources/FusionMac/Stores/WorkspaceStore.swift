@@ -42,6 +42,11 @@ final class WorkspaceStore {
         didSet { if layout != oldValue {
             projectToolsFocusRevision = UUID()
             chatModelChooserRequest = nil
+            if let owner = chatModelChooserPresentation {
+                let stillPresented = owner.modelKey?.isVolatile == true
+                    ? isPanelSideChatPresented : layout.focusedPaneID == owner.paneID && isPaneVisible(owner.paneID)
+                if !stillPresented { retireChatModelChooserPresentation(owner.id) }
+            }
             pendingFullAccessConfirmation = nil
             fullAccessFolderHandoff = nil
             revokeHiddenBrowserAccess()
@@ -279,6 +284,7 @@ final class WorkspaceStore {
         if presented { sideChatHiddenWithWorkPanel = false }
         guard isPanelSideChatPresented != presented else { return }
         isPanelSideChatPresented = presented
+        sideChatFocusRequestID = presented && sideChat != nil ? UUID() : nil
         revokeHiddenBrowserAccess()
     }
     func setSummaryPanelCollapsed(_ collapsed: Bool) { isSummaryPanelCollapsed = collapsed }
@@ -327,6 +333,16 @@ final class WorkspaceStore {
 
     var notificationSelectedChatIDs: Set<UUID> {
         Set(chatStoreStorage.values.compactMap(\.selectedThreadID))
+    }
+
+    @ObservationIgnored weak var modelSettingsRouter: NativeSettingsWorkspaceRouter?
+
+    func ownsModelLimitsKey(_ key: NativeChatModelSelectionKey) -> Bool {
+        guard !isClosed, notificationOwnerID == key.ownerID else { return false }
+        if key.isVolatile { return sideChat?.modelKey == key && sideChat?.pane.state != .closed }
+        return chatStoreStorage.contains { paneID, chat in
+            isPaneVisible(paneID) && chat.state != .closed && chat.selectedThreadID == key.threadID
+        }
     }
 
     private(set) var pendingFullAccessConfirmation: FullAccessConfirmationRequest?
@@ -592,6 +608,7 @@ final class WorkspaceStore {
         willSet { if newValue !== projects { clearBrowserInputFocusRequests() } }
         didSet {
             if oldValue !== projects {
+                closeSideChat()
                 projectToolsOwnerRevision = UUID()
                 for chat in chatStoreStorage.values { chat.clearProjectChatContext() }
                 let retired = takeConcurrentChatProjects()
@@ -613,6 +630,8 @@ final class WorkspaceStore {
             oldValue?.inputBlockWillBegin = {}
             oldValue?.agentReadAccessRequested = { _, _, _ in }
             oldValue?.projectOpened = { _, _ in }
+            oldValue?.ownerProjectOpened = { _ in }
+            ownerOpenProjectTarget = nil
             oldValue?.projectSelectionInvalidated = {}
             oldValue?.projectSelectionRolledBack = { _ in }
             oldValue?.keepAndCloseAgentCommandTabs = nil
@@ -643,6 +662,7 @@ final class WorkspaceStore {
             }
             projects?.projectSelectionInvalidated = { [weak self] in
                 guard let self else { return }
+                self.closeSideChat()
                 self.clearSelectedChatProject()
                 self.quickOpen.reset()
                 for chat in self.chatStoreStorage.values { chat.clearProjectChatContext() }
@@ -664,6 +684,19 @@ final class WorkspaceStore {
                       selectedOwner.phase == .idle, selectedOwner.selection == selection,
                       !self.isClosed, !self.isInputFrozen else { return }
                 self.setSelectedChatProject(url: url, selection: selection)
+            }
+            projects?.ownerProjectOpened = { [weak self, weak selectedOwner = projects] selection in
+                guard let self, let selectedOwner, self.projects === selectedOwner,
+                      selectedOwner.selection == selection, !self.isClosed, !self.isInputFrozen,
+                      let target = self.ownerOpenProjectTarget, target.request == selection.requestID else { return }
+                self.ownerOpenProjectTarget = nil
+                self.isRavenSelected = false
+                if let code = target.codePaneID,
+                   self.layout.panes.contains(where: { $0.id == code && $0.kind == .code }) {
+                    self.focus(code)
+                } else {
+                    self.select(.code)
+                }
             }
             projects?.agentReadAccessRequested = { [weak self, weak selectedOwner = projects] url, selection, current in
                 guard let self, let selectedOwner, self.projects === selectedOwner else { return }
@@ -834,8 +867,12 @@ final class WorkspaceStore {
         let id = UUID()
         let invalidation = NativeWorkspaceRunCancellationIntent()
         weak var chat: NativeChatPaneStore?
+        let precedingExecutionID: String?
         var task: Task<Void, Never>?
-        init(chat: NativeChatPaneStore) { self.chat = chat }
+        init(chat: NativeChatPaneStore, precedingExecutionID: String? = nil) {
+            self.chat = chat
+            self.precedingExecutionID = precedingExecutionID
+        }
     }
     private var queuedChatSends: [ObjectIdentifier: QueuedChatSend] = [:]
 
@@ -891,7 +928,16 @@ final class WorkspaceStore {
         isStoppingAgentRuns = false
     }
 
+    private struct SideChatOwnerScope {
+        let library: ObjectIdentifier
+        let projectOwnerRevision: UUID
+        let projectSelection: ProjectSelectionContext?
+    }
     private(set) var sideChat: SideChat?
+    private var sideChatOwnerScope: SideChatOwnerScope?
+    private var lastClosedSideChat: (side: SideChat, scope: SideChatOwnerScope)?
+    private var failedSideChatKeepPaneID: UUID?
+    private(set) var sideChatFocusRequestID: UUID?
     private var sideChatOpenID: UUID?
     private(set) var sideChatKeeping = false
     @ObservationIgnored private var sideChatOpening: Task<Void, Never>?
@@ -1412,11 +1458,19 @@ final class WorkspaceStore {
         layout.panes.contains { $0.id == paneID && $0.kind == .code }
     }
     func canReadGitChanges(paneID: UUID) -> Bool { admitsGitAction(paneID: paneID) && git.canRead }
-    func canUseGitRecovery(paneID: UUID) -> Bool { admitsGitAction(paneID: paneID) && git.canRecover }
+    func canUseGitRecovery(paneID: UUID) -> Bool {
+        admitsGitAction(paneID: paneID) && projects?.canLocateGitRecovery == true && git.canRecover
+    }
     @discardableResult
-    func recoverGit(paneID: UUID, request: NativeGitRecoveryOperation.Request) -> Bool {
+    func recoverGit(paneID: UUID, request: NativeGitRecoveryOperation.Request,
+                    onFolderLocated: ((URL) -> Void)? = nil) -> Bool {
         guard canUseGitRecovery(paneID: paneID), let projects else { return false }
-        return git.recover(request: request) { projects.makeGitRecoveryOperation(request: request) }
+        let selection = projects.selection
+        return git.recover(request: request, onFolderLocated: { [weak self] folder in
+            guard let self, self.projects?.selection == selection,
+                  self.canUseGitRecovery(paneID: paneID) else { return }
+            onFolderLocated?(folder)
+        }) { projects.makeGitRecoveryOperation(request: request) }
     }
     func canRefreshGitChanges(paneID: UUID) -> Bool {
         admitsGitAction(paneID: paneID) && git.canRefresh(paneID: paneID)
@@ -1468,6 +1522,24 @@ final class WorkspaceStore {
         guard canMutateGitIndex(paneID: paneID, selection: selection) else { return false }
         return git.mutate(paneID: paneID, selection: selection)
     }
+    func canStageAllGitChanges(paneID: UUID) -> Bool {
+        admitsGitAction(paneID: paneID) && git.canStageAll(paneID: paneID)
+    }
+
+    @discardableResult
+    func stageAllGitChanges(paneID: UUID) -> Bool {
+        guard canStageAllGitChanges(paneID: paneID) else { return false }
+        return git.stageAll(paneID: paneID)
+    }
+
+    func canCommitAllGitChanges(paneID: UUID, message: String) -> Bool {
+        admitsGitAction(paneID: paneID) && git.canCommitAll(paneID: paneID, message: message)
+    }
+    @discardableResult
+    func commitAllGitChanges(paneID: UUID, message: String) -> Bool {
+        guard canCommitAllGitChanges(paneID: paneID, message: message) else { return false }
+        return git.commitAll(paneID: paneID, message: message)
+    }
     func canSelectGitPreview(paneID: UUID) -> Bool {
         admitsGitAction(paneID: paneID) && git.canSelectPreview(paneID: paneID)
     }
@@ -1478,7 +1550,7 @@ final class WorkspaceStore {
         quickOpen.dismissIfStale(workspace: self, presentationID: presentationID)
     }
     func canChangeCodeCanvas(paneID: UUID) -> Bool {
-        !isClosed && !isInputFrozen && !isCommittingLoss && !hasPendingConfirmation &&
+        !isClosed && !isInputFrozen && !isCommittingLoss && !hasConfirmationBlockingProjectRead &&
         sourceSaveLossDrainTask == nil && canChangeWorkPanelPresentation && compositionIsClear() && isPaneVisible(paneID) &&
         layout.panes.contains { $0.id == paneID && $0.kind == .code }
     }
@@ -1543,6 +1615,36 @@ final class WorkspaceStore {
         let presentationID = quickOpen.presentationID
         git.refresh(paneID: paneID)
         quickOpen.dismissIfStale(workspace: self, presentationID: presentationID)
+    }
+
+    func refreshVisibleGitChanges(paneID: UUID) {
+        guard gitChangesVisiblePaneIDs.contains(paneID), isPaneVisible(paneID),
+              let selection = projects?.selection else { return }
+        if let session = git.sessions[paneID], session.selection == selection, session.isCurrent {
+            refreshGitChanges(paneID: paneID)
+        } else if canReadGitChanges(paneID: paneID) {
+            readGitChanges(paneID: paneID)
+        }
+    }
+
+    /// Chat selection alone does not grant Git access. Reuse only the current
+    /// project owner's already-authorized read for visible Git panes.
+    private func refreshGitAfterSameProjectChatSelection(paneID: UUID) {
+        guard let selection = projects?.selection,
+              settledChatProject?.selection == selection,
+              associatedProject(for: paneID)?.key == selectedChatProject?.key,
+              selectedChatProject != nil else { return }
+        for gitPaneID in gitChangesVisiblePaneIDs where isPaneVisible(gitPaneID) {
+            refreshVisibleGitChanges(paneID: gitPaneID)
+        }
+    }
+
+    /// A key-window notification carries no authority. Only the exact attached
+    /// project window may trigger this pane's existing authorized Git read.
+    func refreshGitChangesForForegroundWindow(paneID: UUID, window: NSWindow) {
+        guard let attachment = nativeWindowCloseAttachment, attachment.isCurrent(),
+              attachment.currentWindow() === window else { return }
+        refreshVisibleGitChanges(paneID: paneID)
     }
 
     func associatedProject(for paneID: UUID) -> NativeChatProjectReference? {
@@ -1640,7 +1742,45 @@ final class WorkspaceStore {
             replaceDraftStorage(accepted)
         }
     }
-    var errorMessage: String?
+    private struct ChatActionScope: Equatable {
+        let library: ObjectIdentifier
+        let paneID: UUID
+        let threadID: UUID?
+        let selectionGeneration: UInt64
+    }
+
+    private var chatActionNotice: (scope: ChatActionScope, message: String)?
+    private var workspaceErrorMessage: String?
+
+    var errorMessage: String? {
+        get {
+            if let notice = chatActionNotice, notice.scope == chatActionScope { return notice.message }
+            return workspaceErrorMessage
+        }
+        set {
+            workspaceErrorMessage = newValue
+            chatActionNotice = nil
+        }
+    }
+
+    private var chatActionScope: ChatActionScope? {
+        guard let library = chatLibrary,
+              let chat = chatStoreStorage[layout.focusedPaneID] ?? chatStoreStorage[layout.workPanel.primaryPaneID]
+        else { return nil }
+        return .init(library: ObjectIdentifier(library), paneID: chat.paneID, threadID: chat.selectedThreadID,
+                     selectionGeneration: chat.selectionGeneration)
+    }
+
+    private func reportChatActionError(_ message: String, scope: ChatActionScope?) {
+        guard let scope, scope == chatActionScope, !isClosed else { return }
+        workspaceErrorMessage = nil
+        chatActionNotice = (scope, message)
+    }
+
+    private func clearChatActionError(scope: ChatActionScope?) {
+        if chatActionNotice?.scope == scope { chatActionNotice = nil }
+    }
+
     struct ChatDeletionProgress: Equatable {
         let id: UUID
         let title: String
@@ -1694,6 +1834,7 @@ final class WorkspaceStore {
     private(set) var browserAddressFocusRequest: PaneFocusRequest?
     private(set) var browserFindFocusRequest: PaneFocusRequest?
     private(set) var chatModelChooserRequest: ChatModelChooserRequest?
+    private(set) var chatModelChooserPresentation: ChatModelChooserPresentationOwner?
     private(set) var isInputFrozen = false {
         willSet { if newValue { clearBrowserInputFocusRequests() } }
         didSet {
@@ -1705,6 +1846,7 @@ final class WorkspaceStore {
     private(set) var isClosed = false {
         didSet {
             if isClosed {
+                chatModelChooserPresentation = nil
                 nativeWindowSheetConfirmation = nil
                 nativeWindowSheetObservation = nil
                 nativeWindowSheetWindow = nil
@@ -1884,6 +2026,54 @@ final class WorkspaceStore {
         let retained = chatLibrary?.activeRunPresentations.filter { chatStoreStorage[$0.paneID] != nil } ?? []
         var seen = Set<ObjectIdentifier>()
         return (Array(chatStoreStorage.values) + retained).filter { seen.insert(ObjectIdentifier($0)).inserted }
+    }
+
+    @ObservationIgnored private var pinnedInlineMutationReview: (id: UUID, paneID: UUID,
+        threadID: UUID, generation: UInt64)?
+
+    func pinInlineAgentMutationReview(id: UUID, paneID: UUID) {
+        guard let owner = inlineAgentMutationReviewOwner(for: paneID),
+              owner.pendingReview?.id == id, let chat = chatStoreStorage[paneID],
+              let threadID = chat.selectedThreadID else { return }
+        pinnedInlineMutationReview = (id, paneID, threadID, chat.selectionGeneration)
+    }
+
+    private func hasPinnedInlineMutationReview(for owner: NativeAgentWorkspaceAccessStore) -> Bool {
+        guard let pin = pinnedInlineMutationReview else { return false }
+        guard owner.pendingReview?.id == pin.id,
+              let chat = chatStoreStorage[pin.paneID],
+              chat.selectedThreadID == pin.threadID,
+              chat.selectionGeneration == pin.generation,
+              layout.panes.contains(where: { $0.id == pin.paneID && $0.kind == .chat }),
+              agentAccess(for: pin.paneID) === owner else {
+            pinnedInlineMutationReview = nil
+            return false
+        }
+        return !isRavenSelected || layout.poppedPanes[pin.paneID] != nil
+    }
+
+    func inlineAgentMutationReviewOwner(for paneID: UUID) -> NativeAgentWorkspaceAccessStore? {
+        guard !isRavenSelected || layout.poppedPanes[paneID] != nil,
+              isPaneVisible(paneID), let chat = chatStoreStorage[paneID],
+              chat.selectedThreadID != nil, let owner = chatAccess.reviewOwner,
+              owner.pendingReview != nil, agentAccess(for: paneID) === owner else { return nil }
+        return owner
+    }
+
+    func hasVisibleInlineMutationReview(for owner: NativeAgentWorkspaceAccessStore) -> Bool {
+        owner.pendingReview != nil && chatStoreStorage.keys.contains {
+            inlineAgentMutationReviewOwner(for: $0) === owner
+        }
+    }
+
+    func hasReachableInlineMutationReview(for owner: NativeAgentWorkspaceAccessStore,
+                                          mainCanvasCovered: Bool = false) -> Bool {
+        if mainCanvasCovered {
+            return owner.pendingReview != nil && layout.poppedPanes.keys.contains {
+                inlineAgentMutationReviewOwner(for: $0) === owner
+            }
+        }
+        return hasVisibleInlineMutationReview(for: owner) || hasPinnedInlineMutationReview(for: owner)
     }
 
     func stopAgentReview(id: UUID) {
@@ -2147,6 +2337,15 @@ final class WorkspaceStore {
         let requestID = UUID()
     }
 
+    struct ChatModelChooserPresentationOwner: Equatable {
+        let id: UUID
+        let paneID: UUID
+        let chatIdentity: ObjectIdentifier
+        let threadID: UUID?
+        let selectionGeneration: UInt64
+        let modelKey: NativeChatModelSelectionKey?
+    }
+
     /// Presentation-only handoff from Chat to a fresh Local Worker tab. It
     /// carries no project authority, task record, credentials, or execution
     /// permission; the Local Worker still requires explicit preparation.
@@ -2213,17 +2412,33 @@ final class WorkspaceStore {
         let threadID: UUID
         let threadRevision: UInt64
         let title: String
+        let libraryIdentity: ObjectIdentifier
     }
 
     var projectName: String { projects?.selection?.displayName ?? "No project selected" }
     var canAddPane: Bool { canInteractWithWorkPanel && layout.panes.count < WorkspaceLayout.maximumPaneCount }
     var hasPendingConfirmation: Bool { hasPendingConfirmation(excludingBranchConfirmationID: nil) }
+    var hasConfirmationBlockingProjectRead: Bool {
+        hasPendingConfirmation(excludingBranchConfirmationID: nil, allowingInlineMutationReview: true)
+    }
 
-    private func hasPendingConfirmation(excludingBranchConfirmationID: UUID?) -> Bool {
+    private var hasOnlyInlineMutationReview: Bool {
+        guard let owner = chatAccess.reviewOwner, owner.pendingReview != nil,
+              hasReachableInlineMutationReview(for: owner) else { return false }
+        return chatAccess.all.allSatisfy { access in
+            !access.isApplying && access.pendingCommandReview == nil &&
+                access.pendingExternalActionReview == nil &&
+                (access === owner || access.pendingReview == nil)
+        }
+    }
+
+    private func hasPendingConfirmation(excludingBranchConfirmationID: UUID?,
+                                        allowingInlineMutationReview: Bool = false) -> Bool {
         browserTransferReviews.pending != nil ||
         chatStoreStorage.values.contains { $0.hasPendingBranchConfirmation(excluding: excludingBranchConfirmationID) } ||
-        chatAccess.isBusy || isSavingUnsavedEditors || pendingChange != nil || pendingProjectForget != nil || pendingProjectRemoval != nil || pendingChatRename != nil ||
-        pendingChatDelete != nil || pendingBulkChatDelete != nil ||
+        (chatAccess.isBusy && !(allowingInlineMutationReview && hasOnlyInlineMutationReview)) ||
+        isSavingUnsavedEditors || pendingChange != nil || pendingProjectForget != nil || pendingProjectRemoval != nil ||
+        pendingChatDelete != nil || pendingBulkChatDelete != nil || pendingSideChatDiscard != nil ||
         pendingFullAccessConfirmation != nil || fullAccessFolderHandoff != nil ||
         concurrentChatProjects.values.contains { $0.owner.isChoosingFolder || $0.owner.isShowingConsent } ||
         projects?.isConfirmingFileRead == true ||
@@ -2413,6 +2628,48 @@ final class WorkspaceStore {
         chatModelChooserRequest = nil
     }
 
+    func beginChatModelChooserPresentation(_ id: UUID, paneID: UUID,
+                                           chat: NativeChatPaneStore,
+                                           modelKey: NativeChatModelSelectionKey?) -> Bool {
+        guard chatModelChooserPresentation == nil,
+              admitsChatModelChooserPresentation(paneID: paneID, chat: chat, modelKey: modelKey) else { return false }
+        chatModelChooserPresentation = .init(id: id, paneID: paneID, chatIdentity: ObjectIdentifier(chat),
+            threadID: chat.selectedThreadID, selectionGeneration: chat.selectionGeneration, modelKey: modelKey)
+        return true
+    }
+
+    func isChatModelChooserPresentationCurrent(_ id: UUID, paneID: UUID,
+                                                chat: NativeChatPaneStore,
+                                                modelKey: NativeChatModelSelectionKey?) -> Bool {
+        guard let owner = chatModelChooserPresentation, owner.id == id,
+              owner.paneID == paneID, owner.chatIdentity == ObjectIdentifier(chat),
+              owner.threadID == chat.selectedThreadID,
+              owner.selectionGeneration == chat.selectionGeneration,
+              owner.modelKey == modelKey else { return false }
+        return admitsChatModelChooserPresentation(paneID: paneID, chat: chat, modelKey: modelKey)
+    }
+
+    func retireChatModelChooserPresentation(_ id: UUID) {
+        guard chatModelChooserPresentation?.id == id else { return }
+        chatModelChooserPresentation = nil
+    }
+
+    private func admitsChatModelChooserPresentation(paneID: UUID, chat: NativeChatPaneStore,
+                                                    modelKey: NativeChatModelSelectionKey?) -> Bool {
+        guard !isClosed, !isInputFrozen, !isStoppingAgentRuns, !hasPendingConfirmation,
+              !quickOpen.isPresented, compositionIsClear(), chat.state != .closed,
+              paneID == chat.paneID else { return false }
+        if modelKey?.isVolatile == true {
+            return sideChat?.pane === chat && sideChat?.modelKey == modelKey && isPanelSideChatPresented &&
+                modelKey?.ownerID == notificationOwnerID
+        }
+        return canChooseFocusedChatModel && layout.focusedPaneID == paneID &&
+            chatStore(for: paneID) === chat &&
+            modelKey == chat.selectedThreadID.flatMap { threadID in
+                chatLibrary.map { .init(ownerID: $0.ownerID, threadID: threadID) }
+            }
+    }
+
     func subscriptionAttachmentNotice(paneID: UUID, chat: NativeChatPaneStore) -> String? {
         let key = chatAccessKey(for: paneID)
         let provider = chatModelChoices?.provider(for: key) ?? chatProvider.kind
@@ -2423,16 +2680,38 @@ final class WorkspaceStore {
     /// separate "New Chat" click before it can create the durable conversation
     /// that owns the prompt. Existing chats retain their exact send contract.
     func canSubmitChat(from paneID: UUID) -> Bool {
+        canSubmitChat(from: paneID, requiringFocus: true)
+    }
+
+    /// A visible Send button may claim focus on activation. The actual send
+    /// still passes through canSubmitChat after recordKeyboardFocus.
+    func canActivateChatSend(from paneID: UUID) -> Bool {
+        canSubmitChat(from: paneID, requiringFocus: false) &&
+            (layout.focusedPaneID == paneID ||
+             (!isInputFrozen && quitReviewID == nil && canInteractWithWorkPanel))
+    }
+
+    func activateChatSend(from paneID: UUID, expectedChat: NativeChatPaneStore) {
+        guard isPaneVisible(paneID), chatStore(for: paneID) === expectedChat else { return }
+        recordKeyboardFocus(paneID)
+        guard layout.focusedPaneID == paneID, canSubmitChat(from: paneID) else { return }
+        sendChat(from: paneID)
+    }
+
+    private func canSubmitChat(from paneID: UUID, requiringFocus: Bool) -> Bool {
         _ = nativeWindowSheetRevision
         guard let chat = chatStoreStorage[paneID], chat.linkedPhoneRunIsCurrent == nil,
               chatDraftStarts[paneID]?.generation != chat.selectionGeneration else { return false }
         let waitingForSubscription = chatSubscriptionReadiness?(chat.selectedThreadID)?.isPending == true
         guard !isStoppingAgentRuns, !quickOpen.isPresented, canUseChatLibrary, !hasPendingConfirmation,
-              chatModelChooserRequest == nil, nativeWindowCloseAttachment?.currentWindow()?.attachedSheet == nil,
-              compositionIsClear(), isPaneVisible(paneID), layout.focusedPaneID == paneID,
+              chatModelChooserRequest == nil, chatModelChooserPresentation == nil,
+              nativeWindowCloseAttachment?.currentWindow()?.attachedSheet == nil,
+              compositionIsClear(), isPaneVisible(paneID),
+              (!requiringFocus || layout.focusedPaneID == paneID),
               !isPreparingChatProjectAccess(paneID: paneID),
               (waitingForSubscription || codexProjectModelProblem(paneID: paneID) == nil),
-              (!chat.isRunning || chat.canQueueSendAfterCleanup), !chat.modelUsageLimitReached,
+              (!chat.isRunning || chat.canQueueSendAfterCleanup || chat.executionForQueuedFollowup != nil),
+              !chat.modelUsageLimitReached,
               subscriptionAttachmentNotice(paneID: paneID, chat: chat) == nil, chat.localImageAttachmentNotice == nil,
               presentationSession == nil || presentationSession?.ownerID == chatLibrary?.ownerID,
               composerTargets[paneID]?.ownerID == chatLibrary?.ownerID,
@@ -2441,7 +2720,8 @@ final class WorkspaceStore {
               chat.hasComposerInput else { return false }
         if queuedChatSends[ObjectIdentifier(chat)] != nil || lostChatProjectAccess(for: chat) != nil { return false }
         if chat.canSend { return true }
-        if chat.canQueueSendAfterCleanup && browsers.agentSession == nil { return true }
+        if (chat.canQueueSendAfterCleanup || chat.executionForQueuedFollowup != nil),
+           browsers.agentSession == nil { return true }
         return chat.selectedThreadID == nil && canCreateChat && chatDraftStarts[paneID] == nil
     }
 
@@ -2450,7 +2730,7 @@ final class WorkspaceStore {
         if let lost = lostChatProjectAccess(for: chat) { return lost.message }
         guard chat.hasComposerInput else { return nil }
         if let message = chat.queuedSendMessage { return message }
-        guard !canSubmitChat(from: paneID) else { return nil }
+        guard !canActivateChatSend(from: paneID) else { return nil }
         if let cleanup = chat.runtimeCleanupMessage { return cleanup }
         if isStoppingAgentRuns { return "Fusion is still stopping agent runs." }
         if chat.isRunning { return "Wait for this turn to finish or press Stop." }
@@ -2463,7 +2743,12 @@ final class WorkspaceStore {
         if !canUseChatLibrary { return "The chat library is unavailable. Your draft is kept." }
         if quickOpen.isPresented { return "Close Quick Open to send." }
         if !isPaneVisible(paneID) { return "Show this Chat pane to send." }
-        if layout.focusedPaneID != paneID { return "Select this Chat pane to send." }
+        if layout.focusedPaneID != paneID {
+            if !canInteractWithWorkPanel || isInputFrozen || quitReviewID != nil {
+                return workPanelInteractionMessage
+            }
+            return "Select this Chat pane to send."
+        }
         if !compositionIsClear() { return "Finish composing text before sending." }
         if chat.state == .closed { return "This Chat pane is closed. Your draft is kept." }
         if chatDraftStartTasks[paneID] != nil { return "Fusion is creating this chat. Your prompt is kept." }
@@ -2475,7 +2760,7 @@ final class WorkspaceStore {
             return "Fusion is reconnecting this chat composer. Your draft is kept."
         }
         if isPreparingChatProjectAccess(paneID: paneID) { return "Fusion is opening this chat’s project access." }
-        if hasPendingConfirmation || chatModelChooserRequest != nil ||
+        if hasPendingConfirmation || chatModelChooserRequest != nil || chatModelChooserPresentation != nil ||
             nativeWindowCloseAttachment?.currentWindow()?.attachedSheet != nil {
             return "Close or complete the open dialog to send."
         }
@@ -2528,7 +2813,8 @@ final class WorkspaceStore {
 
     var canManageFocusedChat: Bool {
         canUseChatLibrary && chatLibrary?.canMutate == true && !hasPendingConfirmation &&
-            chatDeletionProgress == nil && focusedChatThreadID != nil
+            chatDeletionProgress == nil && focusedChatThreadID != nil &&
+            pendingChatRename?.threadID != focusedChatThreadID
     }
 
     var canSelectChats: Bool {
@@ -2557,6 +2843,9 @@ final class WorkspaceStore {
             return
         }
         if chatLibrary !== library {
+            chatArchiveActionID = UUID()
+            recentChatArchive = nil
+            cancelChatRename()
             closeSideChat()
             dismissRunLedger()
             dismissDeckChatExport()
@@ -2884,8 +3173,9 @@ final class WorkspaceStore {
     /// conversation for this prompt. This keeps the ordinary Chat path direct:
     /// local models, including Qwen, use their granted project tools here.
     func sendChat(from paneID: UUID, expectedConfiguration: NativeModelConfiguration? = nil,
-                  readinessIsCurrent: (@MainActor () -> Bool)? = nil) {
+                  readinessIsCurrent: (@MainActor () -> Bool)? = nil, resuming: Bool = false) {
         guard canSubmitChat(from: paneID), let chat = chatStoreStorage[paneID] else { return }
+        let errorScope = chatActionScope
         chat.queuedSendMessage = nil
         guard readinessIsCurrent?() != false else {
             chat.queuedSendMessage = "The chat or access changed. Your draft is kept; send again to review it."
@@ -2896,16 +3186,26 @@ final class WorkspaceStore {
             chat.queuedSendMessage = "The model connection changed. Your draft is kept; send again to review it."
             return
         }
-        if chatSubscriptionReadiness?(chat.selectedThreadID)?.isPending == true {
-            queueSubscriptionReadySend(chat, paneID: paneID)
-            return
-        }
-        if !chat.canSend, chat.canQueueSendAfterCleanup {
-            queueChatSend(chat, paneID: paneID)
+        let waitsForConnection = chatSubscriptionReadiness?(chat.selectedThreadID)?.isPending == true
+        let precedingExecutionID = chat.executionForQueuedFollowup
+        if waitsForConnection || (!chat.canSend && (chat.canQueueSendAfterCleanup || precedingExecutionID != nil)) {
+            let key = ObjectIdentifier(chat)
+            let previous = queuedChatSends[key]?.id
+            if waitsForConnection {
+                queueSubscriptionReadySend(chat, paneID: paneID)
+            } else {
+                queueChatSend(chat, paneID: paneID, precedingExecutionID: precedingExecutionID)
+            }
+            if !resuming, let current = queuedChatSends[key]?.id, current != previous {
+                chat.localSendAccepted?()
+            }
             return
         }
         if chat.canSend {
-            _ = chat.send()
+            if chat.send() {
+                clearChatActionError(scope: errorScope)
+                if !resuming { chat.localSendAccepted?() }
+            }
             return
         }
         guard chat.selectedThreadID == nil,
@@ -2974,14 +3274,15 @@ final class WorkspaceStore {
                 // operation has released this selection on the main actor.
                 self.chatDraftStartTasks[paneID] = nil
                 self.chatDraftStarts[paneID] = nil
-                self.sendChat(from: paneID, expectedConfiguration: configuration)
+                self.sendChat(from: paneID, expectedConfiguration: configuration, resuming: true)
             } catch {
                 guard !Task.isCancelled,
                       let self, self.chatDraftStarts[paneID]?.id == operationID else { return }
-                self.errorMessage = Self.chatMessage(error)
+                self.reportChatActionError(Self.chatMessage(error), scope: errorScope)
             }
         }
         chatDraftStartTasks[paneID] = operation
+        if !resuming { chat.localSendAccepted?() }
     }
 
     /// A first Send can arrive while the selected subscription is restoring its
@@ -3094,7 +3395,7 @@ final class WorkspaceStore {
                     }
                     chat.queuedSendMessage = nil
                     self.sendChat(from: paneID, expectedConfiguration: configuration,
-                                  readinessIsCurrent: sourceIsCurrent)
+                                  readinessIsCurrent: sourceIsCurrent, resuming: true)
                     return
                 }
                 guard ContinuousClock.now < deadline else {
@@ -3111,7 +3412,8 @@ final class WorkspaceStore {
     /// input changes and authority changes cancel either intent.
     /// No durable prompt or provider request exists until all captured inputs
     /// still match and ordinary Send admission succeeds on the main actor.
-    private func queueChatSend(_ chat: NativeChatPaneStore, paneID: UUID, retry: Bool = false, replyID: UUID? = nil) {
+    private func queueChatSend(_ chat: NativeChatPaneStore, paneID: UUID, retry: Bool = false,
+                               replyID: UUID? = nil, precedingExecutionID: String? = nil) {
         let sendKey = ObjectIdentifier(chat)
         guard queuedChatSends[sendKey] == nil, let library = chatLibrary,
               let threadID = chat.selectedThreadID, let key = chatAccessKey(for: paneID) else { return }
@@ -3123,7 +3425,7 @@ final class WorkspaceStore {
         }
         let retryPromptID = retry ? chat.retryPromptID(replyID: replyID) : nil
         guard !retry || retryPromptID != nil else { return }
-        let intent = QueuedChatSend(chat: chat)
+        let intent = QueuedChatSend(chat: chat, precedingExecutionID: precedingExecutionID)
         let generation = chat.selectionGeneration, revision = chat.draftRevision, rawText = chat.draft
         let attachments = chat.composerAttachments, skillPicks = chat.skillPicks
         let context = chat.projectChatContext
@@ -3167,9 +3469,14 @@ final class WorkspaceStore {
             _ = access.approvalMode; _ = self.browsers.agentSession
         } onChange: { invalidation.cancel() }
         queuedChatSends[sendKey] = intent
-        let queuedMessage = retry
-            ? "Retry queued — retrying in this chat once cleanup finishes."
-            : "Queued — sending once this turn finishes cleanup. Edit the draft to cancel."
+        let queuedMessage: String
+        if retry {
+            queuedMessage = "Retry queued — retrying in this chat once cleanup finishes."
+        } else if precedingExecutionID != nil {
+            queuedMessage = "Queued — sends after this reply finishes."
+        } else {
+            queuedMessage = "Queued — sending once this turn finishes cleanup. Edit the draft to cancel."
+        }
         let draftSession = retry ? nil : presentationSession
         if draftSession != nil { recordPresentation() }
         chat.queuedSendMessage = draftSession == nil ? queuedMessage : "Saving this message before sending…"
@@ -3190,7 +3497,16 @@ final class WorkspaceStore {
                     return
                 }
                 if chat.queuedSendMessage != queuedMessage { chat.queuedSendMessage = queuedMessage }
-                if retry ? (!chat.isRunning && library.canStartRun(threadID: threadID)) : chat.canSend {
+                let precedingStatus = precedingExecutionID.flatMap { executionID in
+                    library.thread(id: threadID)?.executions.last(where: { $0.executionID == executionID })?.status
+                }
+                if precedingExecutionID != nil, precedingStatus != .complete, precedingStatus != .running {
+                    chat.queuedSendMessage = "The reply did not finish. Your follow-up is kept as a draft."
+                    return
+                }
+                let precedingReplyFinished = precedingExecutionID == nil || precedingStatus == .complete
+                let canDispatch = retry ? (!chat.isRunning && library.canStartRun(threadID: threadID)) : chat.canSend
+                if precedingReplyFinished && canDispatch {
                     // Remove the reservation before synchronous admission. A
                     // second click cannot consume it or publish another prompt.
                     self.queuedChatSends[sendKey] = nil
@@ -3223,9 +3539,28 @@ final class WorkspaceStore {
         }
     }
 
+    func hasQueuedFollowup(_ chat: NativeChatPaneStore) -> Bool {
+        queuedChatSends[ObjectIdentifier(chat)]?.precedingExecutionID != nil
+    }
+
+    func cancelQueuedFollowup(_ chat: NativeChatPaneStore) {
+        let key = ObjectIdentifier(chat)
+        guard let intent = queuedChatSends[key], intent.precedingExecutionID != nil else { return }
+        queuedChatSends[key] = nil
+        intent.invalidation.cancel()
+        intent.task?.cancel()
+        chat.queuedSendMessage = nil
+    }
+
+    func stopChat(_ chat: NativeChatPaneStore) {
+        guard chatStoreStorage[chat.paneID] === chat, isPaneVisible(chat.paneID) else { return }
+        cancelQueuedFollowup(chat)
+        chat.cancel()
+    }
+
     func stopFocusedChat() {
         guard canStopFocusedChat, let chat = chatStoreStorage[layout.focusedPaneID] else { return }
-        chat.cancel()
+        stopChat(chat)
     }
 
     func retryFocusedChat() {
@@ -3248,6 +3583,7 @@ final class WorkspaceStore {
             guard let focused = chatTarget() else { return }
             target = focused
         }
+        let errorScope = chatActionScope
         let paneID = target.paneID
         let project = requestedPaneID == nil ? nil : selectedChatProject
         let previousThreadID = target.selectedThreadID
@@ -3284,7 +3620,7 @@ final class WorkspaceStore {
                 self.selectChatPresentation(target, threadID: thread.id)
                 if let skill { target.pick(skill) }
                 self.focus(paneID)
-            } catch { self.errorMessage = Self.chatMessage(error) }
+            } catch { self.reportChatActionError(Self.chatMessage(error), scope: errorScope) }
         }
     }
 
@@ -3292,6 +3628,7 @@ final class WorkspaceStore {
     /// chat. Text not sent yet stays with the old chat and returns with it.
     func leaveChats(of project: NativeChatProjectReference) async {
         guard !isClosed, let library = chatLibrary else { return }
+        let errorScope = chatActionScope
         for (paneID, target) in chatStoreStorage {
             guard let previousThreadID = target.selectedThreadID,
                   library.thread(id: previousThreadID)?.project?.key == project.key,
@@ -3307,7 +3644,7 @@ final class WorkspaceStore {
                 }
                 ownedNewEmptyChatIDs.insert(thread.id)
                 selectChatPresentation(target, threadID: thread.id)
-            } catch { errorMessage = Self.chatMessage(error) }
+            } catch { reportChatActionError(Self.chatMessage(error), scope: errorScope) }
         }
     }
 
@@ -3316,6 +3653,7 @@ final class WorkspaceStore {
     func createChat(in project: NativeChatProjectReference) {
         isRavenSelected = false
         guard canCreateChat, let library = chatLibrary, let target = chatTarget() else { return }
+        let errorScope = chatActionScope
         let paneID = target.paneID
         let previousThreadID = target.selectedThreadID
         if let current = previousThreadID, ownedNewEmptyChatIDs.contains(current),
@@ -3337,7 +3675,7 @@ final class WorkspaceStore {
                 }
                 self.ownedNewEmptyChatIDs.insert(thread.id)
                 self.selectChat(threadID: thread.id)
-            } catch { self.errorMessage = Self.chatMessage(error) }
+            } catch { self.reportChatActionError(Self.chatMessage(error), scope: errorScope) }
         }
     }
 
@@ -3372,6 +3710,7 @@ final class WorkspaceStore {
 
     func selectChat(threadID: UUID, preservingFocus expectedFocus: UUID? = nil) {
         isRavenSelected = false
+        if let rename = pendingChatRename { cancelChatRename(rename.id) }
         guard canUseChatLibrary, !hasPendingConfirmation,
               let library = chatLibrary, !library.isDeletingThread(threadID),
               let thread = library.thread(id: threadID) else { return }
@@ -3567,6 +3906,31 @@ final class WorkspaceStore {
         canUseChatLibrary && chatLibrary?.usesFolderStorage == true && !hasPendingConfirmation
     }
 
+    struct RecentChatArchive: Identifiable {
+        let id = UUID()
+        let threadID: UUID
+        let revision: UInt64
+        let libraryIdentity: ObjectIdentifier
+    }
+
+    private(set) var recentChatArchive: RecentChatArchive?
+    @ObservationIgnored private var chatArchiveActionID = UUID()
+
+    var canUndoRecentlyArchivedChat: Bool {
+        guard let archive = recentChatArchive, let library = chatLibrary,
+              ObjectIdentifier(library) == archive.libraryIdentity,
+              canUseChatLibrary, !hasPendingConfirmation,
+              library.archivedChatIDs.contains(archive.threadID),
+              library.thread(id: archive.threadID)?.revision == archive.revision else { return false }
+        return library.canChangeListFlags(threadID: archive.threadID)
+    }
+
+    func undoRecentlyArchivedChat(_ archiveID: UUID) {
+        guard let archive = recentChatArchive, archive.id == archiveID,
+              canUndoRecentlyArchivedChat else { return }
+        setChatListFlag(.archived, value: false, threadID: archive.threadID, undoArchive: archive)
+    }
+
     func toggleFocusedChatListFlag(_ flag: NativeChatListFlag) {
         guard canChangeFocusedChatListFlags, let threadID = focusedChatThreadID else { return }
         switch flag {
@@ -3584,13 +3948,59 @@ final class WorkspaceStore {
     }
 
     func setChatListFlag(_ flag: NativeChatListFlag, value: Bool, threadID: UUID) {
+        setChatListFlag(flag, value: value, threadID: threadID, undoArchive: nil)
+    }
+
+    private func setChatListFlag(_ flag: NativeChatListFlag, value: Bool, threadID: UUID,
+                                 undoArchive: RecentChatArchive?) {
         guard canUseChatLibrary, !hasPendingConfirmation, let library = chatLibrary,
+              library.canChangeListFlags(threadID: threadID),
               let thread = library.thread(id: threadID) else { return }
+        if let undoArchive {
+            guard ObjectIdentifier(library) == undoArchive.libraryIdentity,
+                  thread.id == undoArchive.threadID, thread.revision == undoArchive.revision else { return }
+        }
+        let errorScope = chatActionScope
+        let wasShowingArchived = showsArchivedChats
+        let focusedAtStart = focusedChatThreadID
+        let changingArchive: Bool
+        switch flag {
+        case .archived: changingArchive = true
+        case .pinned: changingArchive = false
+        }
+        if changingArchive {
+            recentChatArchive = nil
+            chatArchiveActionID = UUID()
+        }
+        let archiveActionID = chatArchiveActionID
         Task { [weak self] in
             do {
                 try await library.setListFlag(threadID: threadID, revision: thread.revision, flag: flag, value: value)
-                self?.reconcileChatSelection()
-            } catch { self?.errorMessage = Self.chatMessage(error) }
+                guard let self, self.chatLibrary === library, self.canUseChatLibrary else { return }
+                self.clearChatActionError(scope: errorScope)
+                self.reconcileChatSelection()
+                if changingArchive {
+                    if value, self.chatArchiveActionID == archiveActionID,
+                       let saved = library.thread(id: threadID), library.archivedChatIDs.contains(threadID) {
+                        self.recentChatArchive = RecentChatArchive(threadID: threadID,
+                            revision: saved.revision, libraryIdentity: ObjectIdentifier(library))
+                    } else if !value, wasShowingArchived && self.showsArchivedChats &&
+                                self.focusedChatThreadID == focusedAtStart {
+                        self.showsArchivedChats = false
+                        self.chatSearchQuery = ""
+                        self.selectChat(threadID: threadID)
+                    }
+                }
+            } catch {
+                if let self, self.chatLibrary === library {
+                    if let undoArchive, self.chatArchiveActionID == archiveActionID,
+                       library.archivedChatIDs.contains(undoArchive.threadID),
+                       library.thread(id: undoArchive.threadID)?.revision == undoArchive.revision {
+                        self.recentChatArchive = undoArchive
+                    }
+                    self.reportChatActionError(Self.chatMessage(error), scope: errorScope)
+                }
+            }
         }
     }
 
@@ -3607,6 +4017,7 @@ final class WorkspaceStore {
         guard canBranchFromMessage(paneID: paneID), let library = chatLibrary,
               let source = library.thread(id: threadID), let chat = chatStore(for: paneID),
               chat.selectedThreadID == threadID, chat.selectionGeneration == selectionGeneration else { return }
+        let errorScope = chatActionScope
         let owner = NativeChatBranchOperationOwner(operationID: UUID(), paneID: paneID, sourceThreadID: threadID,
             selectionGeneration: selectionGeneration, confirmationID: UUID())
         let focusedAtStart = layout.focusedPaneID
@@ -3639,10 +4050,10 @@ final class WorkspaceStore {
                 } catch is CancellationError {
                     return
                 } catch {
-                    if !self.isClosed { self.errorMessage = Self.chatMessage(error) }
+                    self.reportChatActionError(Self.chatMessage(error), scope: errorScope)
                 }
             }
-        } catch { errorMessage = Self.chatMessage(error) }
+        } catch { reportChatActionError(Self.chatMessage(error), scope: errorScope) }
     }
 
     /// Capture the parent before branch storage suspends. Publish only into the
@@ -3683,6 +4094,15 @@ final class WorkspaceStore {
         }
     }
 
+    var displayedSideChatSource: UUID? {
+        let focused = layout.focusedPaneID
+        if chatStore(for: focused) != nil && (isPaneVisible(focused) || isNewTabPagePresented) {
+            return focused
+        }
+        let primary = layout.workPanel.primaryPaneID
+        return chatStore(for: primary) != nil && isPaneVisible(primary) ? primary : nil
+    }
+
     func canOpenSideChat(from paneID: UUID) -> Bool {
         guard !isStoppingAgentRuns, sideChat == nil, sideChatOpenID == nil, retiredSideChatRun == nil,
               canUseChatLibrary, canInteractWithWorkPanel, !hasPendingConfirmation,
@@ -3703,6 +4123,7 @@ final class WorkspaceStore {
     @discardableResult
     func openSideChat(from paneID: UUID) -> Task<Void, Never>? {
         guard canOpenSideChat(from: paneID), let library = chatLibrary, let parent = chatStore(for: paneID) else { return nil }
+        let errorScope = chatActionScope
         let threadID = parent.selectedThreadID
         let source = threadID.flatMap { library.thread(id: $0) }
         guard threadID == nil || source != nil else { return nil }
@@ -3779,11 +4200,17 @@ final class WorkspaceStore {
                 sidePane.sideExtensionProject = source?.project
                 self.sideChat = SideChat(parentPaneID: paneID, parentThreadID: threadID, selectionGeneration: generation,
                     revision: source?.revision, boundary: boundary, modelKey: key, pane: sidePane)
+                self.sideChatOwnerScope = SideChatOwnerScope(library: ObjectIdentifier(library),
+                    projectOwnerRevision: self.projectToolsOwnerRevision,
+                    projectSelection: self.chatAgentProject(for: paneID)?.selection)
+                self.clearChatActionError(scope: errorScope)
+                self.failedSideChatKeepPaneID = nil
+                self.sideChatFocusRequestID = UUID()
             } catch where Task.isCancelled {
                 return
             } catch {
                 if self.sideChatOpenID == identity, !self.isClosed {
-                    self.errorMessage = Self.chatMessage(error)
+                    self.reportChatActionError(Self.chatMessage(error), scope: errorScope)
                 }
             }
         }
@@ -3791,31 +4218,164 @@ final class WorkspaceStore {
         return opening
     }
 
+    struct SideChatDiscardConfirmation: Identifiable {
+        let id = UUID()
+        let paneID: UUID
+        let revision: UInt64?
+    }
+    private(set) var pendingSideChatDiscard: SideChatDiscardConfirmation?
+    var isConfirmingSideChatDiscard = false
+
+    private func ownsSideChat(_ side: SideChat, scope: SideChatOwnerScope, checkingRevision: Bool = true,
+                              allowingSelectionReturn: Bool = false) -> Bool {
+        guard !isClosed, let library = chatLibrary, ObjectIdentifier(library) == scope.library,
+              library.ownerID == side.modelKey.ownerID, projectToolsOwnerRevision == scope.projectOwnerRevision,
+              chatAgentProject(for: side.parentPaneID)?.selection == scope.projectSelection,
+              let parent = chatStore(for: side.parentPaneID), parent.selectedThreadID == side.parentThreadID,
+              parent.selectionGeneration == side.selectionGeneration ||
+                (allowingSelectionReturn && side.parentThreadID != nil) else { return false }
+        guard let threadID = side.parentThreadID else { return true }
+        guard let source = library.thread(id: threadID), source.project == side.pane.sideExtensionProject else { return false }
+        return !checkingRevision || source.revision == side.revision
+    }
+
+    var canReopenLastSideChat: Bool {
+        guard sideChat == nil, sideChatOpenID == nil, sideChatDrain == nil, retiredSideChatRun == nil,
+              !sideChatKeeping, !isStoppingAgentRuns, canUseChatLibrary, canInteractWithWorkPanel,
+              !hasPendingConfirmation, let kept = lastClosedSideChat,
+              kept.side.pane.sideChatRuntimeOwner == nil,
+              isPaneVisible(kept.side.parentPaneID) ||
+                (isNewTabPagePresented && displayedSideChatSource == kept.side.parentPaneID) else { return false }
+        return ownsSideChat(kept.side, scope: kept.scope, checkingRevision: false, allowingSelectionReturn: true)
+    }
+
+    func markSideChatKeepFailed(_ pane: NativeChatPaneStore) {
+        guard sideChat?.pane === pane else { return }
+        failedSideChatKeepPaneID = pane.paneID
+    }
+
+    @discardableResult func closeSideChatAfterKeeping() -> Task<Void, Never>? { closeSideChat() }
+
+    /// User Close retains one in-memory pane. It never serializes Side Chat.
+    @discardableResult func requestCloseSideChat() -> Task<Void, Never>? {
+        guard !sideChatKeeping, !isInputFrozen, !isStoppingAgentRuns, let side = sideChat else { return nil }
+        if let pending = pendingSideChatDiscard, pending.paneID == side.pane.paneID {
+            isConfirmingSideChatDiscard = true
+            return nil
+        }
+        guard !hasPendingConfirmation, nativeCompositionIsClear() else { return nil }
+        if failedSideChatKeepPaneID == side.pane.paneID {
+            pendingSideChatDiscard = .init(paneID: side.pane.paneID,
+                revision: side.parentThreadID.flatMap { chatLibrary?.thread(id: $0)?.revision })
+            isConfirmingSideChatDiscard = true
+            return nil
+        }
+        // Retaining this in-memory conversation does not renew its captured Keep
+        // revision. Metadata changes must not turn Close into a silent discard.
+        guard let scope = sideChatOwnerScope,
+              ownsSideChat(side, scope: scope, checkingRevision: false) else { return closeSideChat() }
+        let previousKept = discardLastClosedSideChat()
+        if let owner = chatModelChooserPresentation, owner.chatIdentity == ObjectIdentifier(side.pane) {
+            retireChatModelChooserPresentation(owner.id)
+        }
+        sideChatHiddenWithWorkPanel = false
+        setPanelSideChatPresented(false)
+        lastClosedSideChat = (side, scope)
+        sideChat = nil
+        sideChatOwnerScope = nil
+        sideChatFocusRequestID = nil
+        side.pane.cancelSideChatRetainingPartialResponse()
+        let child = side.pane.drain()
+        trackClosedSideChatRun(side.pane.sideChatRuntimeOwner)
+        let previous = sideChatDrain?.task, id = UUID()
+        let task = Task { [weak self] in
+            await previous?.value
+            await previousKept?.value
+            await child.value
+            if self?.sideChatDrain?.id == id { self?.sideChatDrain = nil }
+        }
+        sideChatDrain = (id, task)
+        return task
+    }
+
+    @discardableResult func reopenLastSideChat() -> Task<Void, Never>? {
+        guard canReopenLastSideChat, let kept = lastClosedSideChat,
+              let parent = chatStore(for: kept.side.parentPaneID) else { return nil }
+        lastClosedSideChat = nil
+        // Returning to the same source refreshes navigation ownership only.
+        // The retained pane, draft, model choice and captured source remain the same.
+        sideChat = SideChat(parentPaneID: kept.side.parentPaneID, parentThreadID: kept.side.parentThreadID,
+            selectionGeneration: parent.selectionGeneration, revision: kept.side.revision,
+            boundary: kept.side.boundary, modelKey: kept.side.modelKey, pane: kept.side.pane)
+        sideChatOwnerScope = kept.scope
+        failedSideChatKeepPaneID = nil
+        setPanelSideChatPresented(true)
+        sideChatFocusRequestID = UUID()
+        return Task {}
+    }
+
+    func cancelSideChatDiscard(_ id: UUID) {
+        guard pendingSideChatDiscard?.id == id else { return }
+        pendingSideChatDiscard = nil
+        isConfirmingSideChatDiscard = false
+        sideChatFocusRequestID = sideChat != nil ? UUID() : nil
+    }
+
+    @discardableResult func confirmSideChatDiscard(_ id: UUID) -> Task<Void, Never>? {
+        guard let pending = pendingSideChatDiscard, pending.id == id else { return nil }
+        cancelSideChatDiscard(id)
+        guard let side = sideChat, side.pane.paneID == pending.paneID,
+              let scope = sideChatOwnerScope, ownsSideChat(side, scope: scope, checkingRevision: false),
+              side.parentThreadID.flatMap({ chatLibrary?.thread(id: $0)?.revision }) == pending.revision else { return nil }
+        return closeSideChat()
+    }
+
+    @discardableResult private func discardLastClosedSideChat() -> Task<Void, Never>? {
+        guard let kept = lastClosedSideChat else { return nil }
+        lastClosedSideChat = nil
+        chatModelChoices?.endVolatileSelection(kept.side.modelKey)
+        return kept.side.pane.retire()
+    }
+
+    private func trackClosedSideChatRun(_ run: NativeStandaloneRuntimeRun?) {
+        guard let run else { return }
+        retiredSideChatRun = run
+        Task { [weak self, run] in
+            guard await run.waitForRelease(), let self, self.retiredSideChatRun === run else { return }
+            self.retiredSideChatRun = nil
+        }
+    }
+
     @discardableResult
     func closeSideChat() -> Task<Void, Never>? {
+        if let sideChat, let owner = chatModelChooserPresentation,
+           owner.chatIdentity == ObjectIdentifier(sideChat.pane) {
+            retireChatModelChooserPresentation(owner.id)
+        }
         guard !sideChatKeeping else { return nil }
+        let retainedChild = discardLastClosedSideChat()
+        pendingSideChatDiscard = nil
+        isConfirmingSideChatDiscard = false
+        failedSideChatKeepPaneID = nil
+        sideChatOwnerScope = nil
+        sideChatFocusRequestID = nil
         sideChatHiddenWithWorkPanel = false
         setPanelSideChatPresented(false)
         sideChatOpenID = nil
         let opening = sideChatOpening
         opening?.cancel()
         sideChatOpening = nil
-        if let run = sideChat?.pane.sideChatRuntimeOwner {
-            retiredSideChatRun = run
-            Task { [weak self, run] in
-                guard await run.waitForRelease(), let self, self.retiredSideChatRun === run else { return }
-                self.retiredSideChatRun = nil
-            }
-        }
+        trackClosedSideChatRun(sideChat?.pane.sideChatRuntimeOwner)
         let child = sideChat?.pane.retire()
         if let sideChat { chatModelChoices?.endVolatileSelection(sideChat.modelKey) }
         sideChat = nil
-        guard opening != nil || child != nil else { return sideChatDrain?.task }
+        guard opening != nil || child != nil || retainedChild != nil else { return sideChatDrain?.task }
         let previous = sideChatDrain?.task, id = UUID()
         let drain = Task { [weak self] in
             await previous?.value
             await opening?.value
             await child?.value
+            await retainedChild?.value
             if self?.sideChatDrain?.id == id { self?.sideChatDrain = nil }
         }
         sideChatDrain = (id, drain)
@@ -3824,7 +4384,7 @@ final class WorkspaceStore {
 
     private var sideChatNeedsDrain: Bool {
         sideChatOpening != nil || sideChatDrain != nil ||
-            sideChat?.pane.sideChatRuntimeOwner != nil || retiredSideChatRun != nil
+            sideChat?.pane.sideChatRuntimeOwner != nil || lastClosedSideChat?.side.pane.sideChatRuntimeOwner != nil || retiredSideChatRun != nil
     }
 
     /// An app-owned runtime can outlive its transient pane. Quit and native
@@ -3894,7 +4454,7 @@ final class WorkspaceStore {
                     }
                     guard self.sideChat?.pane === side.pane else { return }
                     self.sideChatKeeping = false
-                    self.closeSideChat()
+                    self.closeSideChatAfterKeeping()
                     if !self.isClosed, !self.isInputFrozen, self.chatLibrary === library,
                        let parent = self.chatStore(for: side.parentPaneID), parent.selectedThreadID == side.parentThreadID,
                        parent.selectionGeneration == side.selectionGeneration {
@@ -3902,24 +4462,44 @@ final class WorkspaceStore {
                         await inheritAccess?(kept.id)
                     }
                 } catch {
-                    if !self.isClosed { self.errorMessage = Self.chatMessage(error) }
+                    self.reportSideChatKeepFailure(error, pane: side.pane)
                 }
             }
             if let owner { return try library.startBranchOperation(owner: owner, operation: keep) }
             return Task { await keep() }
         } catch {
             sideChatKeeping = false
-            errorMessage = Self.chatMessage(error)
+            reportSideChatKeepFailure(error, pane: side.pane)
             return nil
         }
     }
 
+    private func reportSideChatKeepFailure(_ error: any Error, pane: NativeChatPaneStore) {
+        guard !isClosed, sideChat?.pane === pane else { return }
+        markSideChatKeepFailed(pane)
+        let message: String
+        if error is NativeChatFolderPublicationUncertain {
+            message = "Fusion couldn’t confirm the Side Chat was saved. Check Chats before trying Keep as Chat again."
+        } else if let reason = (error as? LocalizedError)?.errorDescription {
+            message = "\(reason) Your Side Chat is still open. Try Keep as Chat again or copy its text."
+        } else {
+            message = "Fusion couldn’t save this Side Chat. Try Keep as Chat again or copy its text."
+        }
+        reportChatActionError(message, scope: chatActionScope)
+    }
+
     func requestChatRename(threadID: UUID) {
-        guard canUseChatLibrary, chatLibrary?.canMutate == true, !hasPendingConfirmation,
-              let thread = chatLibrary?.thread(id: threadID) else { return }
+        guard canUseChatLibrary, let library = chatLibrary, library.canMutate,
+              !isSelectingChats, pendingChatRename == nil, !hasPendingConfirmation,
+              let thread = library.thread(id: threadID) else { return }
         clearBrowserInputFocusRequests()
+        let isArchived = library.archivedChatIDs.contains(threadID)
+        let isVisibleResult = showsArchivedChats == isArchived && recentChats.contains { $0.id == threadID }
+        if !isVisibleResult { chatSearchQuery = "" }
+        showsArchivedChats = isArchived
         pendingChatRename = PendingChatRename(
-            threadID: thread.id, threadRevision: thread.revision, title: thread.title
+            threadID: thread.id, threadRevision: thread.revision, title: thread.title,
+            libraryIdentity: ObjectIdentifier(library)
         )
         chatRenameDraft = thread.title
         isRenamingChat = true
@@ -3932,7 +4512,9 @@ final class WorkspaceStore {
 
     func confirmChatRename(_ confirmationID: UUID) {
         guard let intent = pendingChatRename, intent.id == confirmationID,
-              let library = chatLibrary else { return }
+              let library = chatLibrary, canUseChatLibrary,
+              ObjectIdentifier(library) == intent.libraryIdentity else { return }
+        let errorScope = chatActionScope
         pendingChatRename = nil; isRenamingChat = false
         let title = chatRenameDraft; chatRenameDraft = ""
         Task { [weak self, library] in
@@ -3940,7 +4522,10 @@ final class WorkspaceStore {
                 _ = try await library.rename(
                     threadID: intent.threadID, expectedRevision: intent.threadRevision, title: title
                 )
-            } catch { self?.errorMessage = Self.chatMessage(error) }
+                self?.clearChatActionError(scope: errorScope)
+            } catch {
+                self?.reportChatActionError(Self.chatMessage(error), scope: errorScope)
+            }
         }
     }
 
@@ -3951,6 +4536,7 @@ final class WorkspaceStore {
 
     func beginChatSelection() {
         guard canSelectChats else { return }
+        if let rename = pendingChatRename { cancelChatRename(rename.id) }
         isSelectingChats = true
         reconcileChatSelection()
     }
@@ -4350,18 +4936,13 @@ final class WorkspaceStore {
         agentFolderRequest = (request, key, chat.paneID, generation, loss)
     }
 
+    @ObservationIgnored private var ownerOpenProjectTarget: (request: UUID, codePaneID: UUID?)?
+
     func openProject() {
         guard !hasPendingConfirmation else { return }
-        guard projects?.chooseFolder() != nil else { return }
-        chatAccess.disconnectAll()
-        // Keep the initiating duplicate Code pane instead of jumping to Code 1.
-        if layout.panes.first(where: { $0.id == layout.focusedPaneID })?.kind != .code {
-            select(.code)
-        } else {
-            // Memory/Extensions can cover the workbench without changing its
-            // remembered focus. Return to that exact Code pane, not Code 1.
-            destination = .code
-        }
+        guard let request = projects?.chooseFolder(ownerOpenProject: true) else { return }
+        let code = layout.panes.first { $0.id == layout.focusedPaneID && $0.kind == .code }
+        ownerOpenProjectTarget = (request, code?.id)
     }
 
     func requestProjectForget(_ project: ProjectGrantRecord) {
@@ -4474,12 +5055,54 @@ final class WorkspaceStore {
 
     func add(_ kind: PaneKind) {
         let owner = kind == .browser ? browserOwner(for: layout.focusedPaneID) : nil
-        if addPane(kind, browserOwner: owner) != nil, kind == .browser {
-            focusActiveBrowserAddress()
+        guard let paneID = addPane(kind, browserOwner: owner) else { return }
+        switch kind {
+        case .browser: focusActiveBrowserAddress()
+        case .terminal: startTerminal(paneID: paneID)
+        default: break
         }
     }
 
     private var openingBrowserFor: WorkspaceBrowserStore.ChatOwner?
+    private struct AgentBrowserReturn {
+        let owner: WorkspaceBrowserStore.ChatOwner
+        let priorWorkTab: UUID?
+        let panelWasCollapsed: Bool
+        let sideChatID: UUID?
+    }
+    private var agentBrowserReturns: [UUID: AgentBrowserReturn] = [:]
+
+    func canReturnToChat(fromAgentBrowser paneID: UUID) -> Bool {
+        guard let route = agentBrowserReturns[paneID], layout.focusedPaneID != route.owner.paneID ||
+                !isPaneVisible(route.owner.paneID) || route.sideChatID != nil,
+              !isInputFrozen, !quickOpen.isPresented, isPaneVisible(paneID), canInteractWithWorkPanel,
+              browserOwner(for: route.owner.paneID, requiresVisibleChat: false) == route.owner
+        else { return false }
+        return route.sideChatID == nil || sideChat?.pane.paneID == route.sideChatID
+    }
+
+    func returnToChat(fromAgentBrowser paneID: UUID) {
+        guard canReturnToChat(fromAgentBrowser: paneID),
+              let route = agentBrowserReturns[paneID], admitWorkPanelChange(reportingFailure: true) else { return }
+        do {
+            var restoredLayout = layout
+            if restoredLayout.workPanel.selectedTabID == paneID {
+                if let prior = route.priorWorkTab, prior != restoredLayout.splitPaneID,
+                   restoredLayout.workTabs.contains(where: { $0.id == prior }) {
+                    try restoredLayout.selectWorkTab(prior)
+                }
+                if route.panelWasCollapsed && route.owner.paneID == restoredLayout.workPanel.primaryPaneID {
+                    try restoredLayout.setWorkPanelCollapsed(true)
+                }
+            }
+            try restoredLayout.focus(route.owner.paneID)
+            layout = restoredLayout
+            focus(route.owner.paneID)
+            if route.sideChatID != nil { setPanelSideChatPresented(true) }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
 
     private func browserOwner(for paneID: UUID, requiresVisibleChat: Bool = true) -> WorkspaceBrowserStore.ChatOwner? {
         guard let chat = chatStoreStorage[paneID], !requiresVisibleChat || isPaneVisible(paneID) else { return nil }
@@ -4487,15 +5110,28 @@ final class WorkspaceStore {
     }
 
     private func addPane(_ kind: PaneKind, browserOwner: WorkspaceBrowserStore.ChatOwner? = nil,
-                         privateBrowser: Bool = false) -> UUID? {
+                         privateBrowser: Bool = false, preserveCurrentFocus: Bool = false) -> UUID? {
         guard admitWorkPanelChange(reportingFailure: true) else { return nil }
+        let previouslyFocusedPaneID = layout.focusedPaneID
         do {
-            let pane = try layout.add(kind)
+            var nextLayout = layout
+            let pane = try nextLayout.add(kind)
+            if preserveCurrentFocus {
+                // A chat in the work panel needs the browser as its split
+                // pane. Publish the completed layout without moving focus.
+                if previouslyFocusedPaneID != nextLayout.workPanel.primaryPaneID &&
+                    previouslyFocusedPaneID != nextLayout.splitPaneID {
+                    try nextLayout.setSplitPane(pane.id)
+                }
+                try nextLayout.focus(previouslyFocusedPaneID)
+            }
+            layout = nextLayout
             if kind == .browser { browsers.associate(pane.id, with: browserOwner, privateTab: privateBrowser) }
             ensureEditorPanes()
             ensureChatPanes()
             ensureBrowserPanes()
-            focus(pane.id)
+            if preserveCurrentFocus { maximizedPaneID = nil }
+            else { focus(pane.id) }
             return pane.id
         } catch {
             errorMessage = error.localizedDescription
@@ -4515,6 +5151,9 @@ final class WorkspaceStore {
         }
         do {
             try layout.focus(id)
+            if pane.kind == .chat, let notice = chatActionNotice, notice.scope != chatActionScope {
+                chatActionNotice = nil
+            }
             if maximizedPaneID != id { maximizedPaneID = nil }
             if id != layout.workPanel.primaryPaneID {
                 setNewTabPagePresented(false)
@@ -4543,7 +5182,7 @@ final class WorkspaceStore {
     /// These gates change presentation only. Background run/grant ownership
     /// remains registry-based so hiding a running chat does not cancel its tools.
     var canChangeWorkPanelPresentation: Bool {
-        !isClosed && !hasPendingConfirmation && sourceSaveLossDrainTask == nil && !terminals.hasMarkedText &&
+        !isClosed && !hasConfirmationBlockingProjectRead && sourceSaveLossDrainTask == nil && !terminals.hasMarkedText &&
         projects?.editors.hasPendingClose != true && projects?.sourceSaves?.isBusy != true &&
         !chatStoreStorage.values.contains { $0.hasPendingBranchConfirmation } &&
         !(projects?.editors.panes.values.contains { pane in
@@ -5096,14 +5735,16 @@ final class WorkspaceStore {
         }
     }
 
-    private func openBrowserTab(from sourceID: UUID, url: URL?) {
+    private func openBrowserTab(from sourceID: UUID, url: URL?, initiatedByAgent: Bool = false) {
         guard !isClosed, !isInputFrozen, isPaneVisible(sourceID),
               browsers.session(for: sourceID) != nil else { return }
         if let url, case .failure = LocalPreviewURLPolicy.validate(url) { return }
         let owner = browsers.owner(of: sourceID)
         let inheritsPrivateStorage = browsers.session(for: sourceID)?.isAgentOwned == true
-        guard let paneID = addPane(.browser, browserOwner: owner, privateBrowser: inheritsPrivateStorage),
-              let session = browsers.session(for: paneID) else { return }
+        let opened = initiatedByAgent
+            ? addAgentBrowser(owner: owner, privateBrowser: inheritsPrivateStorage)
+            : addPane(.browser, browserOwner: owner, privateBrowser: inheritsPrivateStorage)
+        guard let paneID = opened, let session = browsers.session(for: paneID) else { return }
         if let url { session.navigate(to: url.absoluteString) }
         else { focusActiveBrowserAddress() }
     }
@@ -5142,7 +5783,7 @@ final class WorkspaceStore {
             if action == "select", tabID == sourceID { return }
             self.browsers.stopAgentAccess(keepSelectedTab: true)
             switch action {
-            case "new": self.openBrowserTab(from: sourceID, url: url)
+            case "new": self.openBrowserTab(from: sourceID, url: url, initiatedByAgent: true)
             case "select": if let tabID { self.selectWorkTab(id: tabID) }
             case "close": if let tabID { self.requestClose(tabID) }
             default: break
@@ -5175,6 +5816,7 @@ final class WorkspaceStore {
         guard !isClosed else { return }
         let retainedIDs = Set(layout.panes.filter { $0.kind == .browser }.map(\.id))
         let removedIDs = Set(browsers.sessions.keys).subtracting(retainedIDs)
+        for id in removedIDs { agentBrowserReturns[id] = nil }
         browsers.retire(paneIDs: removedIDs)
         for id in retainedIDs {
 #if FUSION_CHATSTORE_69E_QA_PROFILE
@@ -5221,11 +5863,34 @@ final class WorkspaceStore {
                      project: chatAgentProject(for: chat.sideExtensionProject)?.selection)
     }
 
+    private func addAgentBrowser(owner: WorkspaceBrowserStore.ChatOwner?, privateBrowser: Bool,
+                                 sideChatID: UUID? = nil) -> UUID? {
+        let focused = layout.focusedPaneID
+        let canKeepFocus = !workPanelCompactMode && !isNewTabPagePresented && !isPanelGalaxyPresented &&
+            !isPanelSideChatPresented && !isRavenSelected && destination.paneKind != nil &&
+            (focused == layout.workPanel.primaryPaneID || focused == layout.splitPaneID || layout.splitPaneID == nil)
+        let route = owner.map {
+            AgentBrowserReturn(owner: $0, priorWorkTab: layout.workPanel.selectedTabID,
+                               panelWasCollapsed: layout.workPanel.isPanelCollapsed, sideChatID: sideChatID)
+        }
+        guard let paneID = addPane(.browser, browserOwner: owner, privateBrowser: privateBrowser,
+                                   preserveCurrentFocus: canKeepFocus) else { return nil }
+        if !canKeepFocus {
+            // With only one visible pane, show the browser using the ordinary
+            // tab path and retain all preexisting panes and their drafts.
+            isRavenSelected = false
+            setPanelSideChatPresented(false)
+            agentBrowserReturns[paneID] = route
+        }
+        return paneID
+    }
+
     private func browserOpening(from chat: NativeChatPaneStore, parent id: UUID, text: String,
                                 existing: NativeBrowserSendTarget?) -> NativeBrowserSendTarget? {
         guard !isClosed, !isInputFrozen, let owner = browserOwner(for: id),
               let scope = browserOpeningScope(from: chat, parent: id) else { return nil }
         let review = chat.browserNavigationReview
+        let sideChatID = sideChat?.pane === chat ? chat.paneID : nil
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak chat] in
             guard let self, let chat, chat.isRunning, !self.isClosed, !self.isInputFrozen,
                   self.browserOpeningScope(from: chat, parent: id) == scope,
@@ -5244,7 +5909,8 @@ final class WorkspaceStore {
                 }
                 self.openingBrowserFor = current
                 defer { self.openingBrowserFor = nil }
-                guard let paneID = self.addPane(.browser, browserOwner: current, privateBrowser: true),
+                guard let paneID = self.addAgentBrowser(owner: current, privateBrowser: true,
+                                                       sideChatID: sideChatID),
                       let tab = self.browsers.session(for: paneID) else {
                     throw NativeBrowserAuthority.Failure.unavailable
                 }
@@ -5256,7 +5922,7 @@ final class WorkspaceStore {
     private func ensureChatPanes() {
         guard !isClosed else { return }
         let retainedIDs = Set(layout.panes.filter { $0.kind == .chat }.map(\.id))
-        if let sideChat, !retainedIDs.contains(sideChat.parentPaneID) { closeSideChat() }
+        if let ownedSide = sideChat ?? lastClosedSideChat?.side, !retainedIDs.contains(ownedSide.parentPaneID) { closeSideChat() }
         let removedIDs = chatStoreStorage.keys.filter { !retainedIDs.contains($0) }
         for id in removedIDs {
             if let retired = chatStoreStorage.removeValue(forKey: id) {
@@ -5630,7 +6296,20 @@ final class WorkspaceStore {
     /// All selectedThreadID changes, including branch publication and deletion,
     /// pass through the pane's property observer into this owner-bound transition.
     private func chatSelectionDidChange(paneID: UUID) {
+        if let notice = chatActionNotice, notice.scope.paneID == paneID, notice.scope != chatActionScope {
+            chatActionNotice = nil
+        }
+        // Navigation closes an active Side Chat. The last already-closed pane
+        // remains cached; Reopen requires returning to its unchanged owner/source.
+        if let ownedSide = sideChat, ownedSide.parentPaneID == paneID,
+           let parent = chatStoreStorage[paneID],
+           parent.selectedThreadID != ownedSide.parentThreadID || parent.selectionGeneration != ownedSide.selectionGeneration {
+            closeSideChat()
+        }
         if chatModelChooserRequest?.paneID == paneID { chatModelChooserRequest = nil }
+        if let owner = chatModelChooserPresentation, owner.paneID == paneID {
+            retireChatModelChooserPresentation(owner.id)
+        }
         if pendingFullAccessConfirmation?.paneID == paneID { pendingFullAccessConfirmation = nil }
         if fullAccessFolderHandoff?.request.paneID == paneID { fullAccessFolderHandoff = nil }
         guard let chat = chatStoreStorage[paneID], let library = chatLibrary, library.state == .ready else { return }
@@ -5657,6 +6336,7 @@ final class WorkspaceStore {
         let target = ComposerTarget(ownerID: library.ownerID, threadID: missing ?? chat.selectedThreadID)
         composerTargets[paneID] = target
         restoreRememberedProjectAccess(paneID: paneID)
+        refreshGitAfterSameProjectChatSelection(paneID: paneID)
         if missing != nil { errorMessage = "This draft's original chat is unavailable. Its text is retained and will not be sent to another chat." }
         if previous == target { schedulePresentationUpdate(); return }
         var recoveredRecord = composerDrafts.first { $0.ownerID == target.ownerID && $0.paneID == paneID && $0.threadID == target.threadID }
@@ -5817,12 +6497,12 @@ final class WorkspaceStore {
 
     func openPreviewInEditor(paneID: UUID, previewID: UUID, documentID: UUID,
                              isOriginCurrent: @escaping () -> Bool = { true }, sourceLine: Int? = nil) {
-        guard isOriginCurrent(), !hasPendingConfirmation, !isInputFrozen, !isClosed, nativeCloseIsProtected(), compositionIsClear(),
+        guard isOriginCurrent(), !hasConfirmationBlockingProjectRead, !isInputFrozen, !isClosed, nativeCloseIsProtected(), compositionIsClear(),
               layout.panes.contains(where: { $0.id == paneID && $0.kind == .code }), let projects else { return }
         do {
             let buffer = try projects.openPreviewInEditor(previewID: previewID, documentID: documentID, paneID: paneID) { [weak self, weak projects] in
                 guard let self, let projects else { return false }
-                return isOriginCurrent() && self.projects === projects && !self.hasPendingConfirmation && !self.isInputFrozen && !self.isClosed &&
+                return isOriginCurrent() && self.projects === projects && !self.hasConfirmationBlockingProjectRead && !self.isInputFrozen && !self.isClosed &&
                     self.nativeCloseIsProtected() && self.compositionIsClear() &&
                     self.layout.panes.contains(where: { $0.id == paneID && $0.kind == .code })
             }

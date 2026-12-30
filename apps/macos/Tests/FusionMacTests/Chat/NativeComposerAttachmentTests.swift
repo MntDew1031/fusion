@@ -8,6 +8,25 @@ import XCTest
 final class NativeComposerAttachmentTests: XCTestCase {
     private typealias Attachment = NativeComposerAttachment
 
+    func testAttachmentChipBoundsItsWidthAndKeepsRemoveReachable() throws {
+        let macos = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: macos.appendingPathComponent(
+            "Sources/FusionMac/Views/ChatComposerAttachments.swift"), encoding: .utf8)
+        let listStart = try XCTUnwrap(source.range(of: "struct NativeComposerAttachmentList:"))
+        let listEnd = try XCTUnwrap(source.range(of: "struct NativeComposerContextInspector:",
+            range: listStart.upperBound..<source.endIndex))
+        let list = source[listStart.lowerBound..<listEnd.lowerBound]
+        let label = try XCTUnwrap(list.range(of: "Label("))
+        let remove = try XCTUnwrap(list.range(of: "Button(\"Remove ", range: label.upperBound..<list.endIndex))
+        XCTAssertFalse(list[label.lowerBound..<remove.lowerBound].contains("fixedSize(horizontal: true"),
+            "A long name must yield its excess width so Remove fits")
+        XCTAssertTrue(list.contains(".frame(maxWidth: attachmentViewportWidth"),
+            "An attachment chip must fit within the measured scroll viewport")
+        XCTAssertTrue(list.contains(".onGeometryChange(for: CGFloat.self"),
+            "Narrow panes must update the available width")
+    }
+
     func testProjectSnapshotUsesNormalTextAttachmentLimitsAndRetainsOnlyBytes() throws {
         let initial = try Attachment.admittingProjectText(name: "source.swift",
             bytes: Data("let value = 1\n".utf8), existing: [])

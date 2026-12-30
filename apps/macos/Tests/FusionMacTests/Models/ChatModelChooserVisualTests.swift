@@ -42,11 +42,11 @@ import XCTest
             choose: { _ in }, refresh: {}, settings: {})
         let host = NSHostingView(rootView: panel)
         host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(host.fittingSize.width, 360, accuracy: 1)
+        XCTAssertEqual(host.fittingSize.width, 312, accuracy: 1)
         XCTAssertLessThanOrEqual(host.fittingSize.height, 600)
     }
 
-    func testLocalOutputAllowanceDetailsRenderAtCompactWidth() async throws {
+    func testLocalPickerKeepsLimitsInSettings() async throws {
         _ = NSApplication.shared
         let model = NativeChatModelOption(id: "example-legacy-qwen3.8:27b", displayName: "example-legacy-qwen3.8:27b")
         let presentation = ChatModelChooserPresentation(provider: .litellm,
@@ -61,7 +61,7 @@ import XCTest
                 catalogIDs: [model.wireID], presentation: presentation, canChoose: true, canRefresh: true,
                 choose: { _ in }, refresh: {}, settings: {}, scopeLabel: "This chat · running responses stay unchanged",
                 contextLimit: .constant(""), applyContext: {}, effectiveOutputAllowance: label,
-                outputAllowance: .constant(value), applyOutputAllowance: {}, showsDetails: true)
+                outputAllowance: .constant(value), applyOutputAllowance: {})
             let host = NSHostingView(rootView: panel.environment(\.colorScheme, .dark)
                 .frame(width: 360, height: 700, alignment: .top).background(Spectrum.surface))
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 700),
@@ -74,9 +74,8 @@ import XCTest
             host.layoutSubtreeIfNeeded()
             let natural = NSHostingView(rootView: panel)
             natural.layoutSubtreeIfNeeded()
-            XCTAssertEqual(natural.fittingSize.width, 360, accuracy: 1)
-            XCTAssertGreaterThan(natural.fittingSize.height, 450, "Expanded request limits must actually be rendered")
-            XCTAssertLessThanOrEqual(natural.fittingSize.height, 700)
+            XCTAssertEqual(natural.fittingSize.width, 312, accuracy: 1)
+            XCTAssertLessThan(natural.fittingSize.height, 450, "Limits belong in Models settings")
             if let directory = ProcessInfo.processInfo.environment["FUSION_CHOOSER_CAPTURES"],
                DisposableTestRoot.isCapturePath(directory, prefix: "fusion-model-chooser-") {
                 let root = URL(fileURLWithPath: directory)

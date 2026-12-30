@@ -6,6 +6,7 @@ import Observation
 @MainActor
 @Observable
 final class NativeGitSession {
+    private typealias CommitAllStop = NativeGitIndexMutationOperation.Outcome.CommitAllStop
     enum Phase { case idle, reading, cancelling, ready, cancelled, stale, failed, cleanupIncomplete }
     typealias MakeOperation = @MainActor @Sendable (ProjectRepositoryReadAuthorization, UUID, UUID,
         ContinuousClock.Instant) async throws -> any NativeGitReadOperating
@@ -28,6 +29,7 @@ final class NativeGitSession {
         var discardPreview: NativeGitReadOperation.PreviewReceipt? = nil
         var resolutionPreview: NativeGitReadOperation.PreviewReceipt? = nil
         var commit: NativeGitCommitRequest? = nil
+        var expectedIndex: NativeGitExpectedIndex? = nil
     }
 
     let id = UUID()
@@ -43,17 +45,22 @@ final class NativeGitSession {
     @ObservationIgnored private let makeRepositoryMutation: MakeRepositoryMutation?
     @ObservationIgnored private var active: Run?
     @ObservationIgnored private var mutation: MutationRun?
+    @ObservationIgnored private var stagingBatch: StagingBatch?
+    @ObservationIgnored private var pendingCommitAllStop: PendingCommitAllStop?
     @ObservationIgnored private let makeMutationOperation: MakeMutationOperation?
     @ObservationIgnored private var completedMutation: NativeGitIndexMutationOperation.Outcome?
+    @ObservationIgnored private var failedStage: (operationID: UUID, anchor: NativeGitPreviewSelection)?
     @ObservationIgnored private var currentGeneration = UUID()
     @ObservationIgnored private var currentReadRevision = UUID()
     @ObservationIgnored private var completedGeneration: UUID?
     @ObservationIgnored private var completedPhase: Phase = .idle
     @ObservationIgnored private var completedReceipt: NativeGitReadOperation.Receipt?
+    @ObservationIgnored private var statusRefreshedAt: Date?
     @ObservationIgnored private var completedChanges: NativeGitChangesPresentation?
     @ObservationIgnored private var completedFailure: NativeGitReadOperation.Failure?
     @ObservationIgnored private var pending: NativeGitReadRequest?
     @ObservationIgnored private var selectedPreview: NativeGitPreviewSelection?
+    @ObservationIgnored private var preferredPreviewRowID: NativeGitChangesPresentation.Row.ID?
     @ObservationIgnored private var completedPreview: NativeGitReadOperation.PreviewReceipt?
     @ObservationIgnored private var previewFailureValue: NativeGitReadOperation.Failure?
     @ObservationIgnored private var previewCompletedGeneration: UUID?
@@ -100,6 +107,36 @@ final class NativeGitSession {
         }
     }
 
+    private final class StagingBatch {
+        let head: GitStatusSnapshot.Head
+        let branch: Data?
+        let message: String?
+        let paths: [Data]
+        let previouslyStaged: Set<Data>
+        let recoveryPaths: Set<Data>
+        var stagedCount = 0
+        var expectedIndex: NativeGitExpectedIndex
+        var awaitingStatus = false
+        var committing = false
+        var stopReason: CommitAllStop.Reason = .stageFailed
+
+        init(receipt: NativeGitReadOperation.Receipt, message: String?, paths: [Data], previouslyStaged: Set<Data>) {
+            head = receipt.status.head; branch = receipt.status.branch; self.message = message
+            self.paths = paths; self.previouslyStaged = previouslyStaged
+            recoveryPaths = receipt.recognizedRecoveryPaths
+            expectedIndex = receipt.indexSHA256.map(NativeGitExpectedIndex.sha256) ?? .absent
+        }
+
+        var stagesOnly: Bool { message == nil }
+    }
+
+    private struct PendingCommitAllStop {
+        let stop: CommitAllStop
+        let operationID: UUID
+        let generation: UUID
+        let path: Data
+    }
+
     init?(scope: ProjectRepositoryReadScope, makePreviewOperation: MakePreviewOperation? = nil,
           makeMutationOperation: MakeMutationOperation? = nil,
           makeRepositoryRead: MakeRepositoryRead? = nil,
@@ -123,6 +160,23 @@ final class NativeGitSession {
     var mutationOutcome: NativeGitIndexMutationOperation.Outcome? {
         _ = notification; return isCurrent ? completedMutation : nil
     }
+    func retryStageSelection() -> MutationSelection? {
+        guard let failedStage, mutationOutcome?.operationID == failedStage.operationID,
+              let receipt, receipt.status.head == failedStage.anchor.head,
+              receipt.status.branch == failedStage.anchor.branch else { return nil }
+        let entry = failedStage.anchor.entry
+        guard receipt.status.entries.first(where: { $0.path.bytes == entry.path.bytes }) == entry else { return nil }
+        let group: NativeGitChangesPresentation.Group = entry.kind == .untracked ? .untracked : .unstaged
+        let row = NativeGitChangesPresentation.Row.ID(group: group, path: entry.path.bytes)
+        guard let retry = mutationSelection(rowID: row), canMutate(selection: retry) else { return nil }
+        return retry
+    }
+
+    var lastStatusRefreshAt: Date? {
+        _ = notification
+        return isCurrent ? statusRefreshedAt : nil
+    }
+
     var isBusy: Bool { !isSettled }
     var phase: Phase {
         _ = notification
@@ -168,7 +222,7 @@ final class NativeGitSession {
     }
     var canSelectPreview: Bool {
         _ = notification
-        return isCurrent && !refreshHeld && drainCalls == 0 && makePreviewOperation != nil &&
+        return isCurrent && stagingBatch == nil && !refreshHeld && drainCalls == 0 && makePreviewOperation != nil &&
             completedReceipt != nil && active?.cleanupPending != true && mutation == nil
     }
 
@@ -190,6 +244,7 @@ final class NativeGitSession {
             head: receipt.status.head, branch: receipt.status.branch, scope: kind)
         currentGeneration = UUID(); currentReadRevision = currentGeneration
         selectedPreview = anchor; completedPreview = nil; previewFailureValue = nil
+        preferredPreviewRowID = rowID
         previewCompletedGeneration = currentGeneration; previewCompletedPhase = .reading
         pending = .selectedFile(anchor)
         if let active { cancel(active); changed() }
@@ -198,7 +253,7 @@ final class NativeGitSession {
     }
 
     var canReadRepositoryDetails: Bool {
-        isCurrent && receipt != nil && !notifying && !refreshHeld && !isBusy &&
+        isCurrent && stagingBatch == nil && receipt != nil && !notifying && !refreshHeld && !isBusy &&
             drainCalls == 0 && makeRepositoryRead != nil
     }
 
@@ -229,7 +284,12 @@ final class NativeGitSession {
     }
 
     /// At most one newest refresh waits for the previous owner's actual drain.
-    func refresh() {
+    func refresh(preservingStagingBatch: Bool = false) {
+        let stoppedBatch = !preservingStagingBatch && stagingBatch != nil
+        defer { if stoppedBatch { changed() } }
+        if !preservingStagingBatch, let batch = stagingBatch {
+            stopStagingBatch(batch, reason: isCurrent ? .cancelled : .accessChanged)
+        }
         guard drainCalls == 0, !refreshHeld else { return }
         guard isCurrent else { retire(); return }
         guard active?.cleanupPending != true, mutation?.cleanupPending != true else { return }
@@ -247,7 +307,15 @@ final class NativeGitSession {
         else { startPendingRequest() }
     }
 
-    func cancel() {
+    func cancel(preservingStagingBatch: Bool = false) {
+        cancel(preservingStagingBatch: preservingStagingBatch, commitAllStopReason: .cancelled)
+    }
+
+    private func cancel(preservingStagingBatch: Bool,
+                        commitAllStopReason: CommitAllStop.Reason) {
+        if !preservingStagingBatch, let batch = stagingBatch {
+            stopStagingBatch(batch, reason: commitAllStopReason)
+        }
         pending = nil; currentGeneration = UUID()
         clearRepositoryDetails()
         if selectedPreview == nil || !isCurrent {
@@ -266,10 +334,10 @@ final class NativeGitSession {
         guard refreshHeld != held else { return }
         refreshHeld = held
         if held {
-            if selectedPreview != nil || mutation != nil {
+            if selectedPreview != nil || mutation != nil || stagingBatch != nil {
                 // A loss hold invalidates preview publication but not the
                 // captured read revision used by its cleanup receipt.
-                cancel()
+                cancel(preservingStagingBatch: false, commitAllStopReason: .accessChanged)
             }
             pending = nil
         }
@@ -278,7 +346,8 @@ final class NativeGitSession {
 
     func retire() {
         guard !retired else { return }
-        retired = true; scope.revoke(); cancel()
+        retired = true; scope.revoke()
+        cancel(preservingStagingBatch: false, commitAllStopReason: .accessChanged)
     }
 
     /// Bounded join of the original attempt, including a still-pending lease
@@ -378,6 +447,195 @@ final class NativeGitSession {
                                  statusGeneration: receipt.generation, rowID: staged.id, commit: request)
     }
 
+    private var canStartStagingBatch: Bool {
+        _ = notification
+        return stagingBatch == nil && !notifying && isCurrent && !refreshHeld && drainCalls == 0 &&
+            active == nil && mutation == nil && makeMutationOperation != nil && completedReceipt != nil
+    }
+
+    private func stagingCandidates(allowPreviouslyStaged: Bool) -> (paths: [Data], previouslyStaged: Set<Data>)? {
+        guard let changes = completedChanges,
+              !changes.sections.contains(where: { $0.id == .conflicts }) else { return nil }
+        let staged = changes.sections.first(where: { $0.id == .staged })?.rows ?? []
+        guard allowPreviouslyStaged || staged.isEmpty else { return nil }
+        let rows = changes.sections.flatMap(\.rows).filter { $0.id.group == .unstaged || $0.id.group == .untracked }
+        guard !rows.isEmpty, rows.count == Set(rows.map { $0.id.path }).count,
+              rows.allSatisfy({ mutationAnchor($0.id) != nil }) else { return nil }
+        return (rows.map { $0.id.path }.sorted { $0.lexicographicallyPrecedes($1) }, Set(staged.map { $0.id.path }))
+    }
+
+    func canStageAll() -> Bool {
+        canStartStagingBatch && stagingCandidates(allowPreviouslyStaged: true) != nil
+    }
+
+    @discardableResult
+    func stageAll() -> Bool {
+        guard canStartStagingBatch, let receipt = completedReceipt,
+              let candidates = stagingCandidates(allowPreviouslyStaged: true) else { return false }
+        return startStagingBatch(.init(receipt: receipt, message: nil, paths: candidates.paths,
+                                       previouslyStaged: candidates.previouslyStaged))
+    }
+
+    func canCommitAll(message: String) -> Bool {
+        guard canStartStagingBatch, let receipt = completedReceipt, receipt.status.branch != nil,
+              stagingCandidates(allowPreviouslyStaged: false) != nil else { return false }
+        return NativeGitCommitRequest(head: receipt.status.head, branch: receipt.status.branch,
+            indexSHA256: receipt.indexSHA256 ?? Data(repeating: 0, count: 32), message: message).hasUsableMessage
+    }
+
+    @discardableResult
+    func commitAll(message: String) -> Bool {
+        guard canCommitAll(message: message), let receipt = completedReceipt,
+              let candidates = stagingCandidates(allowPreviouslyStaged: false) else { return false }
+        return startStagingBatch(.init(receipt: receipt, message: message, paths: candidates.paths,
+                                       previouslyStaged: candidates.previouslyStaged))
+    }
+
+    private func startStagingBatch(_ batch: StagingBatch) -> Bool {
+        stagingBatch = batch
+        guard advanceStagingBatch(batch) else {
+            stopStagingBatch(batch, reason: batch.stopReason)
+            changed()
+            return false
+        }
+        changed()
+        return true
+    }
+
+    private func stopStagingBatch(_ batch: StagingBatch, reason: CommitAllStop.Reason) {
+        guard stagingBatch === batch else { return }
+        stagingBatch = nil
+        // Once Commit was submitted its own physical outcome is authoritative;
+        // it may still report an uncertain publication.
+        guard !batch.committing else { return }
+        var stop = CommitAllStop(stagedCount: batch.stagedCount,
+                                 totalCount: batch.paths.count, reason: reason, stagesOnly: batch.stagesOnly)
+        if var outcome = completedMutation {
+            if let run = mutation, run.intent.action == .stage,
+               batch.stagedCount < batch.paths.count,
+               run.intent.rawPath == batch.paths[batch.stagedCount],
+               outcome.operationID == run.id, outcome.generation == run.generation,
+               outcome.intent.rawPath == run.intent.rawPath {
+                var count = stop.stagedCount
+                if case .committed = outcome.index { count += 1 }
+                let dispositionReason: CommitAllStop.Reason = outcome.index == .publicationUnknown
+                    ? .stagePublicationUnknown : reason
+                stop = CommitAllStop(stagedCount: count, totalCount: stop.totalCount,
+                                     reason: dispositionReason, stagesOnly: stop.stagesOnly)
+            }
+            outcome.commitAllStop = stop
+            completedMutation = outcome
+        } else if let run = mutation, run.intent.action == .stage,
+                  batch.stagedCount < batch.paths.count,
+                  run.intent.rawPath == batch.paths[batch.stagedCount] {
+            pendingCommitAllStop = PendingCommitAllStop(stop: stop, operationID: run.id,
+                                                        generation: run.generation, path: run.intent.rawPath)
+        }
+    }
+
+    private func applyPendingCommitAllStop() {
+        guard let pending = pendingCommitAllStop, var outcome = completedMutation else { return }
+        pendingCommitAllStop = nil
+        guard outcome.operationID == pending.operationID,
+              outcome.generation == pending.generation,
+              outcome.intent.action == .stage,
+              outcome.intent.rawPath == pending.path else { return }
+        var stagedCount = pending.stop.stagedCount
+        if case .committed = outcome.index { stagedCount += 1 }
+        let reason: CommitAllStop.Reason
+        if outcome.index == .publicationUnknown { reason = .stagePublicationUnknown }
+        else if !outcome.isSettled { reason = .cleanupIncomplete }
+        else { reason = pending.stop.reason }
+        outcome.commitAllStop = CommitAllStop(stagedCount: min(stagedCount, pending.stop.totalCount),
+                                              totalCount: pending.stop.totalCount, reason: reason,
+                                              stagesOnly: pending.stop.stagesOnly)
+        completedMutation = outcome
+    }
+
+    /// Each continuation is admitted only from a fresh status receipt. A
+    /// successful Stage receipt is the next expected index; no path is inferred
+    /// from a partially completed attempt.
+    private func advanceStagingBatch(_ batch: StagingBatch) -> Bool {
+        guard stagingBatch === batch else { return false }
+        guard isCurrent, !refreshHeld, drainCalls == 0 else {
+            batch.stopReason = .accessChanged; return false
+        }
+        guard active == nil, mutation == nil, let receipt = completedReceipt else {
+            batch.stopReason = .readUnavailable; return false
+        }
+        guard receipt.status.head == batch.head, receipt.status.branch == batch.branch else {
+            batch.stopReason = .headChanged; return false
+        }
+        guard batch.expectedIndex.matches(receipt.indexSHA256) else {
+            batch.stopReason = .indexChanged; return false
+        }
+        guard receipt.recognizedRecoveryPaths == batch.recoveryPaths else {
+            batch.stopReason = .recoverySetChanged; return false
+        }
+        guard !receipt.status.entries.contains(where: { $0.kind == .unmerged }) else {
+            batch.stopReason = .conflictsAppeared; return false
+        }
+        let sections = completedChanges?.sections ?? []
+        let stagedRows = sections.first(where: { $0.id == .staged })?.rows ?? []
+        let remainingRows = sections.filter { $0.id == .unstaged || $0.id == .untracked }.flatMap(\.rows)
+        let staged = Set(stagedRows.map { $0.id.path })
+        let remaining = Set(remainingRows.map { $0.id.path })
+        let processed = Set(batch.paths.prefix(batch.stagedCount))
+        // Staging the working copy can restore a previously staged path to HEAD.
+        // The exact index and all unprocessed paths still have to match.
+        let matchesStaged = batch.stagesOnly
+            ? staged.subtracting(processed) == batch.previouslyStaged.subtracting(processed)
+            : staged == processed
+        guard matchesStaged, stagedRows.count == staged.count,
+              remaining == Set(batch.paths.dropFirst(batch.stagedCount)),
+              remainingRows.count == batch.paths.count - batch.stagedCount else {
+            batch.stopReason = .fileSetChanged; return false
+        }
+        var selection: MutationSelection
+        if batch.stagedCount == batch.paths.count {
+            if batch.stagesOnly {
+                guard var outcome = completedMutation else { batch.stopReason = .stageFailed; return false }
+                outcome.stageAllCompletedCount = batch.stagedCount
+                completedMutation = outcome
+                stagingBatch = nil
+                return true
+            }
+            guard let message = batch.message, let branch = batch.branch, let digest = receipt.indexSHA256,
+                  let stagedRow = completedChanges?.sections.first(where: { $0.id == .staged })?.rows.first else {
+                batch.stopReason = .fileSetChanged; return false
+            }
+            let request = NativeGitCommitRequest(head: batch.head, branch: branch,
+                indexSHA256: digest, message: message)
+            guard request.hasUsableMessage else { batch.stopReason = .stageFailed; return false }
+            selection = MutationSelection(sessionID: id, statusOperationID: receipt.operationID,
+                statusGeneration: receipt.generation, rowID: stagedRow.id)
+            selection.commit = request
+        } else {
+            let path = batch.paths[batch.stagedCount]
+            let rowID = completedChanges?.sections.flatMap(\.rows).first {
+                $0.id.path == path && ($0.id.group == .unstaged || $0.id.group == .untracked)
+            }?.id
+            guard let rowID, mutationAnchor(rowID) != nil else {
+                batch.stopReason = .fileSetChanged; return false
+            }
+            selection = MutationSelection(sessionID: id, statusOperationID: receipt.operationID,
+                statusGeneration: receipt.generation, rowID: rowID)
+            selection.expectedIndex = batch.expectedIndex
+        }
+        guard let (anchor, intent) = resolvedMutation(selection), let makeMutationOperation else {
+            batch.stopReason = .accessChanged; return false
+        }
+        batch.committing = selection.commit != nil
+        let started = beginMutation(anchor: anchor, intent: intent, onFactoryRefusal: {
+            batch.committing = false
+            self.stopStagingBatch(batch, reason: .accessChanged)
+        }) { id, generation, current in
+            try makeMutationOperation(anchor, intent, id, generation, current)
+        }
+        if !started && stagingBatch === batch { batch.stopReason = .stageFailed }
+        return started
+    }
+
     private func resolvedMutation(_ selection: MutationSelection)
         -> (NativeGitPreviewSelection, NativeGitIndexMutationIntent)? {
         guard let receipt = completedReceipt else { return nil }
@@ -404,7 +662,7 @@ final class NativeGitSession {
         guard let intent = try? NativeGitIndexMutationIntent(action: action, rawPath: selection.rowID.path,
             statusOperationID: receipt.operationID, statusGeneration: receipt.generation, sessionID: id,
             hunk: selection.hunk, discardPreview: selection.discardPreview,
-            resolutionPreview: selection.resolutionPreview) else { return nil }
+            resolutionPreview: selection.resolutionPreview, expectedIndex: selection.expectedIndex) else { return nil }
         return (anchor, intent)
     }
 
@@ -413,7 +671,7 @@ final class NativeGitSession {
         guard let selection, selection.sessionID == id,
               selection.statusOperationID == completedReceipt?.operationID,
               selection.statusGeneration == completedReceipt?.generation else { return false }
-        return !notifying && isCurrent && !refreshHeld && drainCalls == 0 && active == nil && mutation == nil &&
+        return stagingBatch == nil && !notifying && isCurrent && !refreshHeld && drainCalls == 0 && active == nil && mutation == nil &&
             makeMutationOperation != nil && resolvedMutation(selection) != nil
     }
 
@@ -484,12 +742,13 @@ final class NativeGitSession {
     }
 
     private func beginMutation(anchor: NativeGitPreviewSelection?, intent: NativeGitIndexMutationIntent,
+        onFactoryRefusal: (() -> Void)? = nil,
         makeOperation: (UUID, UUID, @escaping @MainActor @Sendable () -> Bool) throws -> any NativeGitIndexMutationOperating
     ) -> Bool {
         let run = MutationRun(generation: UUID(), anchor: anchor, intent: intent)
         // Reserve before factory calls or Observation notification. A synchronous
         // reentrant click/freeze cannot mint another action or replace this owner.
-        mutation = run; pending = nil; completedMutation = nil
+        mutation = run; pending = nil; completedMutation = nil; pendingCommitAllStop = nil
         currentGeneration = run.generation; currentReadRevision = run.generation
         completedPreview = nil; previewFailureValue = nil
         do {
@@ -514,6 +773,7 @@ final class NativeGitSession {
             completedMutation = .init(operationID: run.id, generation: run.generation, selection: self.selection,
                 intent: intent, index: .notCommitted, blob: nil, failure: .accessRevoked,
                 needsInspection: false, isSettled: true)
+            onFactoryRefusal?()
             changed(); return false
         }
     }
@@ -526,6 +786,8 @@ final class NativeGitSession {
             return completedReceipt?.indexSHA256 == commit.indexSHA256 &&
                 completedReceipt?.status.head == commit.head && completedReceipt?.status.branch == commit.branch
         }
+        if let expected = run.intent.expectedIndex,
+           !expected.matches(completedReceipt?.indexSHA256) { return false }
         if let branch = run.intent.branch {
             return completedReceipt?.status.head == branch.expectedHead && completedReceipt?.status.branch == branch.expectedBranch
         }
@@ -537,24 +799,32 @@ final class NativeGitSession {
     }
 
     private func startMutation(_ run: MutationRun) {
-        guard let operation = run.operation, run.task == nil else { return }
-        run.task = Task { [self, run, operation] in
-            if !mutationIsCurrent(run) || Task.isCancelled { operation.cancel() }
-            let outcome = await operation.result()
-            // Keep physical outcome even if cancellation or selection retirement
-            // wins after commit. It must never be turned into cancelled/no-change.
-            run.outcome = outcome
-            if !operation.isSettled {
-                _ = await operation.drain()
-                if !operation.isSettled {
-                    run.cleanupPending = true; pending = nil; run.task = nil
-                    if outcomeMatches(outcome, run: run) { completedMutation = outcome }
-                    changed(); return
-                }
-            }
+        guard run.operation != nil, run.task == nil else { return }
+        run.task = Task { [self, run] in
+            guard await executeMutation(run) else { return }
             run.task = nil
             finishMutation(run)
         }
+    }
+
+    private func executeMutation(_ run: MutationRun) async -> Bool {
+        guard let operation = run.operation else { return false }
+        if !mutationIsCurrent(run) || Task.isCancelled { operation.cancel() }
+        let outcome = await operation.result()
+        // Keep physical outcome even if cancellation or selection retirement
+        // wins after commit. It must never be turned into cancelled/no-change.
+        run.outcome = outcome
+        if !operation.isSettled {
+            _ = await operation.drain()
+            if !operation.isSettled {
+                run.cleanupPending = true; pending = nil; run.task = nil
+                if outcomeMatches(outcome, run: run) { completedMutation = outcome }
+                applyPendingCommitAllStop()
+                if let batch = stagingBatch { stopStagingBatch(batch, reason: .cleanupIncomplete) }
+                changed(); return false
+            }
+        }
+        return true
     }
 
     private func outcomeMatches(_ outcome: NativeGitIndexMutationOperation.Outcome, run: MutationRun) -> Bool {
@@ -571,13 +841,59 @@ final class NativeGitSession {
                 intent: run.intent, index: .publicationUnknown, blob: nil, failure: .unavailable,
                 needsInspection: true, isSettled: true)
         }
+        applyPendingCommitAllStop()
+        var preservingBatch = false
+        if let batch = stagingBatch {
+            if batch.committing {
+                stagingBatch = nil
+            } else if !run.cancelled, let outcome = completedMutation,
+                      outcome.failure == nil, !outcome.needsInspection, outcome.isSettled,
+                      case .committed(let published) = outcome.index,
+                      run.intent.action == .stage,
+                      run.intent.rawPath == batch.paths[batch.stagedCount] {
+                batch.stagedCount += 1
+                batch.expectedIndex = .sha256(published.candidate.sha256)
+                batch.awaitingStatus = true
+                preservingBatch = true
+            } else {
+                if let outcome = completedMutation,
+                   case .committed = outcome.index,
+                   run.intent.action == .stage,
+                   batch.stagedCount < batch.paths.count,
+                   run.intent.rawPath == batch.paths[batch.stagedCount] {
+                    batch.stagedCount += 1
+                }
+                let reason: CommitAllStop.Reason
+                if run.cancelled { reason = .cancelled }
+                else if completedMutation?.index == .publicationUnknown { reason = .stagePublicationUnknown }
+                else if completedMutation?.isSettled == false { reason = .cleanupIncomplete }
+                else if completedMutation?.failure == .accessRevoked { reason = .accessChanged }
+                else if completedMutation?.failure == .repositoryChanged { reason = .repositoryChanged }
+                else { reason = .stageFailed }
+                stopStagingBatch(batch, reason: reason)
+            }
+        }
+        failedStage = retryableStage(from: completedMutation, run: run)
         // Invalidate old status before any user callback can admit another action.
         completedReceipt = nil; completedChanges = nil; selectedPreview = nil; completedPreview = nil
         if let outcome = completedMutation, outcome.index != .notCommitted || outcome.commitHash != nil ||
             outcome.discarded || outcome.branchResult != nil || outcome.worktreeResult != nil || outcome.needsInspection {
-            NativeGitSessionObservations.shared.repositoryChanged(root: selection.rootIdentity, sourceID: id)
+            NativeGitSessionObservations.shared.repositoryChanged(root: selection.rootIdentity, sourceID: id,
+                preservingSourceBatch: preservingBatch)
         } else { repositoryChanged() }
         changed()
+    }
+
+    private func retryableStage(from outcome: NativeGitIndexMutationOperation.Outcome?, run: MutationRun)
+        -> (operationID: UUID, anchor: NativeGitPreviewSelection)? {
+        guard let outcome, let anchor = run.anchor, !run.cancelled, outcome.index == .notCommitted,
+              outcome.isSettled, !outcome.needsInspection, outcome.intent.action == .stage,
+              outcome.intent.hunk == nil, outcome.intent.expectedIndex == nil else { return nil }
+        switch outcome.failure {
+        case .busy, .indexLocked, .repositoryChanged, .staleSelection, .timedOut, .commandFailed:
+            return (outcome.operationID, anchor)
+        default: return nil
+        }
     }
 
     private func cancelMutation(_ run: MutationRun) {
@@ -613,8 +929,9 @@ final class NativeGitSession {
 
     /// A mutation in any window invalidates observations of this physical root.
     /// This is an invalidation signal only; it carries no file data or authority.
-    fileprivate func repositoryChanged(refresh: Bool = true) {
-        cancel()
+    fileprivate func repositoryChanged(refresh: Bool = true, preservingStagingBatch: Bool = false) {
+        cancel(preservingStagingBatch: preservingStagingBatch,
+               commitAllStopReason: .repositoryChanged)
         completedReceipt = nil; completedChanges = nil; selectedPreview = nil; completedPreview = nil
         clearRepositoryDetails()
         if !refresh || refreshHeld || drainCalls != 0 || !isCurrent {
@@ -622,7 +939,7 @@ final class NativeGitSession {
             if let active { cancel(active) }
             changed(); return
         }
-        self.refresh()
+        self.refresh(preservingStagingBatch: preservingStagingBatch)
     }
 
     static func workingTreeChanged(root: ProjectFileIdentity) {
@@ -668,6 +985,9 @@ final class NativeGitSession {
                 if !owned.isSettled {
                     let drained = await owned.drain()
                     if !drained || !owned.isSettled {
+                        if let batch = stagingBatch {
+                            stopStagingBatch(batch, reason: .cleanupIncomplete)
+                        }
                         run.cleanupPending = true; pending = nil; run.task = nil
                         changed()
                         return
@@ -684,6 +1004,10 @@ final class NativeGitSession {
             active = nil
             if isCurrent, currentGeneration == run.generation {
                 publish(outcome, for: run)
+            }
+            if let batch = stagingBatch, batch.awaitingStatus {
+                batch.awaitingStatus = false
+                if !advanceStagingBatch(batch) { stopStagingBatch(batch, reason: batch.stopReason) }
             }
             changed()
             startPendingRequest()
@@ -705,6 +1029,7 @@ final class NativeGitSession {
             if case .ready(let value) = outcome, value.operationID == run.id,
                value.generation == run.generation, value.selection == selection {
                 completedReceipt = value; completedChanges = NativeGitChangesPresentation(snapshot: value.status, recognizedRecoveryPaths: value.recognizedRecoveryPaths)
+                statusRefreshedAt = Date()
                 completedFailure = nil; completedPhase = .ready
             } else {
                 let reason = failure(outcome)
@@ -748,6 +1073,27 @@ final class NativeGitSession {
             }
         }
     }
+
+    /// A status receipt is the only source for this convenience selection. A
+    /// former row may move between staged and unstaged after an explicit action.
+    var suggestedPreviewRowID: NativeGitChangesPresentation.Row.ID? {
+        _ = notification
+        return preferredOrSolePreviewRowID()
+    }
+
+    private func preferredOrSolePreviewRowID() -> NativeGitChangesPresentation.Row.ID? {
+        guard let changes = completedChanges else { return nil }
+        let rows = changes.sections.flatMap(\.rows).filter { $0.id.group != .recoveryMetadata }
+        if let preferredPreviewRowID {
+            if rows.contains(where: { $0.id == preferredPreviewRowID }) { return preferredPreviewRowID }
+            let matching = rows.filter { $0.id.path == preferredPreviewRowID.path }
+            if let row = matching.first(where: { $0.id.group == .unstaged }) ?? matching.first {
+                return row.id
+            }
+        }
+        guard let path = rows.first?.id.path, rows.allSatisfy({ $0.id.path == path }) else { return nil }
+        return (rows.first { $0.id.group == .unstaged } ?? rows.first)?.id
+    }
 }
 
 /// MainActor weak membership; no observer task can extend a window's lifetime.
@@ -759,8 +1105,11 @@ private final class NativeGitSessionObservations {
     func register(_ session: NativeGitSession) {
         sessions = sessions.filter { $0.value.value != nil }; sessions[session.id] = Weak(session)
     }
-    func repositoryChanged(root: ProjectFileIdentity, sourceID: UUID?) {
+    func repositoryChanged(root: ProjectFileIdentity, sourceID: UUID?, preservingSourceBatch: Bool = false) {
         let current = sessions.values.compactMap(\.value).filter { $0.selection.rootIdentity == root }
-        for session in current { session.repositoryChanged(refresh: sourceID == nil || session.id == sourceID) }
+        for session in current {
+            session.repositoryChanged(refresh: sourceID == nil || session.id == sourceID,
+                preservingStagingBatch: preservingSourceBatch && session.id == sourceID)
+        }
     }
 }

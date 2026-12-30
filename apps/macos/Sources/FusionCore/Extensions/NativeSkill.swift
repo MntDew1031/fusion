@@ -69,7 +69,7 @@ public struct NativeSkillCatalog: Codable, Equatable, Sendable {
     public let owner: LocalProfileID
     public var revision: UInt64
     public private(set) var skills: [NativeSkill]
-    /// The unreadable file this one replaced, until the user has seen the notice about it.
+    /// The kept file this one replaced, until the user has seen the notice about it.
     public var recoveredFrom: String?
     /// Set when the user turned "Create a skill" off. The skill itself is never saved.
     public var creatorIsOff: Bool?
@@ -84,6 +84,18 @@ public struct NativeSkillCatalog: Codable, Equatable, Sendable {
     public init(owner: LocalProfileID, recovering old: [NativeExtensionSkill], from file: String) {
         self.init(owner: owner, copying: old)
         for index in skills.indices { skills[index].isOn = false }
+        creatorIsOff = true
+        recoveredFrom = file
+    }
+
+    public init(owner: LocalProfileID, offeringMovedSkills skills: [NativeSkill], from file: String) {
+        self.init(owner: owner)
+        self.skills = skills.map { original in
+            var skill = original
+            skill.isOn = false
+            skill.projectKeys = []
+            return skill
+        }
         creatorIsOff = true
         recoveredFrom = file
     }

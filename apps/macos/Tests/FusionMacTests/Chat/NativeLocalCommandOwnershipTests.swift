@@ -77,9 +77,9 @@ final class NativeLocalCommandOwnershipTests: XCTestCase {
             publicationFence: fixture.binding.publicationFence
         )
         let token = UUID()
-        let expected = fixture.call(command: "printf expected")
+        let expected = fixture.call(command: "printf expected > changed.txt")
         let actual = fixture.call(
-            command: "printf actual",
+            command: "printf actual > changed.txt",
             callID: expected.callID
         )
         var handle: NativeAgentCommandAccessSettlement? = try await execute(
@@ -319,7 +319,7 @@ final class NativeLocalCommandOwnershipTests: XCTestCase {
         }
 
         func call(
-            command: String = "printf local-command",
+            command: String = "printf local-command > changed.txt",
             callID: String = UUID().uuidString.lowercased()
         ) -> NativeWorkspaceToolCall {
             .init(

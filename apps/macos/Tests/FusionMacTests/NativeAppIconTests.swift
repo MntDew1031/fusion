@@ -89,12 +89,12 @@ final class NativeAppIconTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(5)
         var notices: AXUIElement?
         repeat {
-            notices = try sidebarCleanupFindAX(windowTitle: window.title,
+            notices = try sidebarCleanupFindAX(window: window,
                 label: "Third-party notices")
             if notices == nil { try await Task.sleep(for: .milliseconds(20)) }
         } while notices == nil && ContinuousClock.now < deadline
         XCTAssertNotNil(notices)
-        XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title,
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window,
             label: "Version 1.2.3 (489)", role: kAXStaticTextRole))
     }
 
@@ -156,19 +156,18 @@ final class NativeAppIconPickerAXTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(5)
         var firstRadio: AXUIElement?
         repeat {
-            firstRadio = try sidebarCleanupFindAX(windowTitle: window.title, label: nil,
+            firstRadio = try sidebarCleanupFindAX(window: window, label: nil,
                                                 role: kAXRadioButtonRole)
             if firstRadio == nil { try await Task.sleep(for: .milliseconds(20)) }
         } while firstRadio == nil && ContinuousClock.now < deadline
         if firstRadio == nil {
-            let publishedWindow = try sidebarCleanupFindAX(windowTitle: window.title,
-                label: window.title, role: kAXWindowRole)
+            let publishedWindow = fixtureAXWindow(window)
             XCTFail(publishedWindow == nil ? "Hosted icon window was absent from AXWindows"
                 : "Hosted icon window was visible in AX without a radio control")
             return
         }
         for label in ["Galaxy app icon", "Drops app icon"] {
-            XCTAssertNotNil(try sidebarCleanupFindAX(windowTitle: window.title,
+            XCTAssertNotNil(try sidebarCleanupFindAX(window: window,
                 label: label, role: kAXRadioButtonRole), "Missing radio button: \(label)")
         }
     }

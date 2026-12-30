@@ -20,6 +20,7 @@ import Observation
     }
 
     private var record: NativeModelUsageRecord
+    private var successfulNamedReplies: [NativeNamedModelReplyRoute: Date] = [:]
     private var monthKey: String
     private var dayKey: String
     private(set) var isLoaded = false
@@ -46,6 +47,19 @@ import Observation
     }
 
     var policy: NativeModelUsagePolicy { record.policy }
+
+    /// A completed reply is session evidence only. Reservation counters also
+    /// include failed calls, so they cannot establish that a route worked.
+    func noteSuccessfulReply(provider: NativeLocalModelProvider) {
+        guard let route = provider.namedReplyRoute, provider.providerId == route.connectionID.uuidString.lowercased()
+        else { return }
+        successfulNamedReplies[route] = now()
+    }
+
+    func lastSuccessfulReply(for connection: NativeNamedModelConnection) -> Date? {
+        guard connection.isEnabled else { return nil }
+        return successfulNamedReplies[NativeNamedModelReplyRoute(connection)]
+    }
     var currentMonth: NativeModelUsageMonth {
         _ = monthKey // Keep the existing calendar-change notification observable.
         let key = NativeModelUsageMonth.key(for: now(), timeZone: timeZone)

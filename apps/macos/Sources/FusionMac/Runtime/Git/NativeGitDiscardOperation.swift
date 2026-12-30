@@ -14,6 +14,12 @@ enum NativeGitDiscardOperation {
         case publicationUnknown(temporaryName: String)
     }
 
+    /// Shared with the checkpoint plan so the recorded postimage uses exactly
+    /// the permissions that publication applies. Git records owner-execute only.
+    static func stagedPermissions(existingMode: mode_t?, indexMode: UInt32) -> mode_t {
+        (existingMode ?? 0o600) & 0o677 | (indexMode == 0o100755 ? 0o100 : 0)
+    }
+
     static func restore(root: Int32, expectedRoot: ProjectFileIdentity, path: Data,
                         expectedFile: NativeGitSelectedFileObservation.Snapshot,
                         indexBytes: Data, blobBytes: Data, budget: ProjectResourceBudget,
@@ -72,10 +78,9 @@ enum NativeGitDiscardOperation {
         }
         // Git records owner-execute only. Preserve all other rwx bits
         // on existing files and use owner-only access when recreating a file.
-        let permissions = (expectedFile.file?.mode ?? 0o600) & 0o677 |
-            (entry.mode == 0o100755 ? 0o100 : 0)
+        let permissions = stagedPermissions(existingMode: expectedFile.file?.mode, indexMode: entry.mode)
         guard fchmod(fd, permissions) == 0,
-              fsync(fd) == 0 else { throw Failure.unavailable }
+              fsync(fd) == 0, fcntl(fd, F_FULLFSYNC) == 0 else { throw Failure.unavailable }
         try check()
         try parent.revalidate(check: check)
         let staged = try fileSystem.metadata(at: temporaryName, in: parent.fd)

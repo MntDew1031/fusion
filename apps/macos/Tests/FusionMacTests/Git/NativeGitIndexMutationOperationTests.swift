@@ -21,6 +21,689 @@ private struct NativeGitHunkSelection {
 final class NativeGitIndexMutationOperationTests: XCTestCase {
     typealias Operation = NativeGitIndexMutationOperation
 
+    func testStageFileWhileAnIndependentProcessUpdatesGitWatcherCookies() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        let gitDirectory = h.git.repo.appendingPathComponent(".git")
+        XCTAssertEqual(chmod(gitDirectory.path, 0o700), 0)
+        let cookies = gitDirectory.appendingPathComponent("fsmonitor--daemon/cookies", isDirectory: true)
+        try FileManager.default.createDirectory(at: cookies, withIntermediateDirectories: true)
+        let transient = cookies.appendingPathComponent("temporary-cookie")
+        let witness = cookies.appendingPathComponent("watcher-finished")
+        let stagedBytes = Data("tracked after Stage File\n".utf8)
+        try stagedBytes.write(to: h.git.repo.appendingPathComponent("sample.txt"))
+        let home = h.git.home.path
+        let operation = try await h.operation(path: "sample.txt", action: .stage, hooks: .init(checkpoint: { phase in
+            guard phase == .preparing else { return }
+            let watcher = Process()
+            watcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+            watcher.environment = ["PATH": "/usr/bin:/bin", "HOME": home, "CFFIXED_USER_HOME": home]
+            watcher.arguments = ["-c", #"printf cookie > "$1" && /bin/rm "$1" && printf finished > "$2""#,
+                                 "fixture-watcher", transient.path, witness.path]
+            watcher.standardInput = FileHandle.nullDevice
+            do {
+                try watcher.run()
+                watcher.waitUntilExit()
+                XCTAssertEqual(watcher.terminationStatus, 0)
+            } catch { XCTFail("The fixture watcher did not launch: \(error)") }
+        }))
+        assertCommitted(await operation.result())
+        XCTAssertEqual(try Data(contentsOf: witness), Data("finished".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: transient.path))
+        let staged = try await h.command(["show", ":sample.txt"])
+        XCTAssertEqual(staged, stagedBytes)
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testStageFileOnSecondVolumeWithRecoveryOnProjectVolume() async throws {
+        let h = try Harness(rootURL: secondVolumeFixtureRoot())
+        try await h.initialize(); defer { h.remove() }
+        XCTAssertEqual(chmod(h.git.repo.appendingPathComponent(".git").path, 0o700), 0)
+        let bytes = Data("same-volume recovery\n".utf8)
+        try bytes.write(to: h.git.repo.appendingPathComponent("outside.txt"))
+        let operation = try await h.operation(path: "outside.txt", action: .stage)
+        assertCommitted(await operation.result())
+        let staged = try await h.command(["show", ":outside.txt"])
+        XCTAssertEqual(staged, bytes)
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testStageFilePublishesWithVerifiedOriginalOnASeparateVolume() async throws {
+        let journalRoot = try expectedExternalGitJournal()
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+        try await h.initialize(); defer { h.remove() }
+        let oldFile = h.git.repo.appendingPathComponent("gone.txt")
+        try Data("original\n".utf8).write(to: oldFile)
+        _ = try await h.command(["add", "--", "gone.txt"])
+        _ = try await h.command(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                 "commit", "-m", "Original fixture"])
+        try FileManager.default.removeItem(at: oldFile)
+        try Data("new file\n".utf8).write(to: h.git.repo.appendingPathComponent("new.txt"))
+        let index = h.git.repo.appendingPathComponent(".git/index")
+        for name in ["new.txt", "gone.txt"] {
+            let before = try Data(contentsOf: index)
+            let operation = try await h.operation(path: name, action: .stage)
+            let outcome = await operation.result()
+            assertCommitted(outcome)
+            XCTAssertFalse(outcome.needsInspection)
+            let attempt = journalRoot.appendingPathComponent(operation.operationID.uuidString.lowercased())
+            XCTAssertEqual(try Data(contentsOf: attempt.appendingPathComponent("original.index")), before)
+            let candidate = try Data(contentsOf: attempt.appendingPathComponent("candidate.index"))
+            XCTAssertEqual(try Data(contentsOf: index), candidate)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: attempt.appendingPathComponent("committed.bin").path))
+        }
+        let status = String(decoding: try await h.command(["status", "--short"]), as: UTF8.self)
+        XCTAssertTrue(status.contains("A  new.txt"), status)
+        XCTAssertTrue(status.contains("D  gone.txt"), status)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: h.journal.path).isEmpty)
+        let project = try XCTUnwrap(h.store?.selection)
+        let reader = NativeGitRecoveryOperation(rootURL: h.journal, request: .inspect, budget: h.budget,
+            repository: .init(url: h.git.repo, identity: project.rootIdentity))
+        guard case .inventory(let inventory) = await reader.result() else {
+            return XCTFail("Recovery could not reopen the same external Git journal")
+        }
+        let locate = NativeGitRecoveryOperation(rootURL: h.journal, request: .locateFolder(inventory), budget: h.budget,
+            repository: .init(url: h.git.repo, identity: project.rootIdentity))
+        let folder = await locate.result()
+        guard case .folder(let location) = folder else { return XCTFail("Expected the inspected external folder") }
+        XCTAssertEqual(location.path, journalRoot.path)
+        var metadata = stat()
+        XCTAssertEqual(lstat(journalRoot.path, &metadata), 0)
+        XCTAssertEqual(inventory.rootIdentity.device, metadata.st_dev)
+        XCTAssertGreaterThanOrEqual(inventory.entries.filter { $0.state == .completed }.count, 2)
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testCrossVolumeStageRefusesAReplacedProjectOrRecoveryRootAtPublication() async throws {
+        for detachRecovery in [false, true] {
+            let journalRoot = try expectedExternalGitJournal()
+            let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+            try await h.initialize(); defer { h.remove() }
+            let sample = h.git.repo.appendingPathComponent("sample.txt")
+            try Data("staged before\n".utf8).write(to: sample)
+            _ = try await h.command(["add", "--", "sample.txt"])
+            try Data("saved work\n".utf8).write(to: sample)
+            let original = try Data(contentsOf: h.git.repo.appendingPathComponent(".git/index"))
+            let target = detachRecovery ? journalRoot : h.git.repo
+            let detached = target.deletingLastPathComponent().appendingPathComponent("detached-" + UUID().uuidString)
+            let operation = try await h.operation(path: "sample.txt", action: .stage, hooks: .init(checkpoint: { phase in
+                guard phase == .publishing else { return }
+                do {
+                    try FileManager.default.moveItem(at: target, to: detached)
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false,
+                                                            attributes: [.posixPermissions: 0o700])
+                } catch { XCTFail("Could not detach the fixture directory: \(error)") }
+            }))
+            let result = await operation.result()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: detached.path), "The cut must reach publication.")
+            XCTAssertEqual(result.index, .notCommitted)
+            XCTAssertNotNil(result.failure)
+            let realProject = detachRecovery ? h.git.repo : detached
+            let realJournal = detachRecovery ? detached : journalRoot
+            let attempt = realJournal.appendingPathComponent(operation.operationID.uuidString.lowercased())
+            XCTAssertEqual(try Data(contentsOf: realProject.appendingPathComponent(".git/index")), original)
+            XCTAssertEqual(try Data(contentsOf: attempt.appendingPathComponent("original.index")), original)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: attempt.appendingPathComponent("committed.bin").path))
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: target.path).isEmpty)
+            if detachRecovery {
+                try FileManager.default.removeItem(at: target)
+                try FileManager.default.moveItem(at: detached, to: target)
+            }
+            await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+        }
+    }
+
+    func testFullPrivateRecoveryVolumeCannotPublishAnExternalIndex() async throws {
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+        try await h.initialize(); defer { h.remove() }
+        let file = h.git.repo.appendingPathComponent("sample.txt")
+        try Data("old stage\n".utf8).write(to: file)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        let index = h.git.repo.appendingPathComponent(".git/index")
+        let original = try Data(contentsOf: index)
+        let live = Data("new saved bytes\n".utf8)
+        try live.write(to: file)
+        let identity = try XCTUnwrap(h.store?.selection).rootIdentity
+        let gitDirectory = h.git.repo.appendingPathComponent(".git")
+        var git = stat(), old = stat()
+        XCTAssertEqual(lstat(gitDirectory.path, &git), 0)
+        XCTAssertEqual(lstat(index.path, &old), 0)
+        let payload = NativeGitIndexJournalRecord.Payload(
+            byteCount: original.count, sha256: Data(SHA256.hash(data: original)))
+        let intent = NativeGitIndexJournalRecord.Intent(operationID: UUID(), generation: UUID(),
+            profileID: UUID(), projectID: UUID(), rootIdentity: identity.bytes,
+            gitIdentity: try ProjectDescriptorIdentity(metadata: git).fileIdentity.bytes,
+            action: .unstage, rawPath: Data("sample.txt".utf8), capturedHead: nil,
+            original: .init(identity: try ProjectDescriptorIdentity(metadata: old).fileIdentity.bytes, payload: payload),
+            candidate: payload, plannedBlob: nil)
+        let journalRoot = try NativeGitIndexRecoveryLocation.resolve(preferredRoot: h.journal,
+            repository: .init(url: h.git.repo, identity: identity), budget: h.budget)
+        XCTAssertEqual(journalRoot.path, try expectedExternalGitJournal().path)
+        let journal = try NativeGitIndexJournal(intent: intent, rootURL: journalRoot, budget: h.budget) { boundary in
+            if boundary == .fileWritten("candidate.index") { throw POSIXError(.ENOSPC) }
+        }
+        XCTAssertThrowsError(try journal.allocate(original: original, candidate: original) {}) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .ENOSPC)
+        }
+        XCTAssertTrue(journal.createdAttempt)
+        let attempt = journalRoot.appendingPathComponent(intent.operationID.uuidString.lowercased())
+        XCTAssertEqual(try Data(contentsOf: attempt.appendingPathComponent("original.index")), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: attempt.appendingPathComponent("prepared.bin").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gitDirectory.appendingPathComponent("index.lock").path))
+        XCTAssertEqual(try Data(contentsOf: index), original)
+        XCTAssertEqual(try Data(contentsOf: file), live)
+        journal.closeAfterDrain()
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testStageLeavesIndexAndFileIntactOnAFullDisposableVolume() async throws {
+        _ = try expectedExternalGitJournal()
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+        try await h.initialize(); defer { h.remove() }
+        let index = h.git.repo.appendingPathComponent(".git/index")
+        let sample = h.git.repo.appendingPathComponent("sample.txt")
+        try Data("old index data\n".utf8).write(to: sample)
+        // A tiny index can fit in the space APFS can still allocate after a
+        // user file reaches ENOSPC. Make the preimage wider than that margin.
+        let tracked = h.git.repo.appendingPathComponent("tracked", isDirectory: true)
+            .appendingPathComponent(String(repeating: "a", count: 176), isDirectory: true)
+            .appendingPathComponent(String(repeating: "b", count: 176), isDirectory: true)
+            .appendingPathComponent(String(repeating: "c", count: 176), isDirectory: true)
+        try FileManager.default.createDirectory(at: tracked, withIntermediateDirectories: true)
+        let seed = h.git.root.appendingPathComponent("index-fixture-seed")
+        try Data("Made-up tracked entries\n".utf8).write(to: seed)
+        let prefix = String(repeating: "f", count: 192)
+        for ordinal in 0..<11_000 {
+            try FileManager.default.linkItem(at: seed, to: tracked.appendingPathComponent(prefix + "-\(ordinal)"))
+        }
+        _ = try await h.command(["add", "--", "sample.txt", "tracked"])
+        _ = try await h.command(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                 "commit", "--quiet", "-m", "Populate the volume fixture"])
+        let original = try Data(contentsOf: index)
+        XCTAssertGreaterThan(original.count, 8 * 1_048_576)
+        let saved = Data("new saved file data\n".utf8)
+        try saved.write(to: sample)
+        let filler = h.git.root.appendingPathComponent("owned-fill-" + UUID().uuidString)
+        let operation = try await h.operation(path: "sample.txt", action: .stage,
+                                              deadline: .now.advanced(by: .seconds(45)), hooks: .init(checkpoint: { phase in
+            guard phase == .allocatingJournal else { return }
+            do { try Self.fillTestImage(filler, requiredBytes: original.count) }
+            catch { XCTFail("The capped test-volume fill did not reach ENOSPC: \(error)") }
+        }))
+        let result = await operation.result()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: filler.path), "Must reach the controlled full disk boundary.")
+        try FileManager.default.removeItem(at: filler)
+        XCTAssertEqual(result.index, .notCommitted)
+        XCTAssertNotNil(result.failure)
+        XCTAssertEqual(try Data(contentsOf: index), original)
+        XCTAssertEqual(try Data(contentsOf: sample), saved)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.git.repo.appendingPathComponent(".git/index.lock").path))
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    nonisolated private static func fillTestImage(_ filler: URL, requiredBytes: Int) throws {
+        let upperLimit = 220 * 1_048_576
+        let parent = open(filler.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { Darwin.close(parent) }
+        var volume = statfs()
+        guard fstatfs(parent, &volume) == 0,
+              UInt64(volume.f_blocks) * UInt64(volume.f_bsize) < UInt64(upperLimit) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let fd = openat(parent, filler.lastPathComponent, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(fd) }
+        let zeros = Data(repeating: 0, count: 1_048_576)
+        var chunk = zeros.count
+        var written = 0
+        while written < upperLimit {
+            let count = zeros.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, min(chunk, upperLimit - written)) }
+            if count > 0 { written += count; continue }
+            if count == -1 && errno == ENOSPC {
+                if chunk > 4096 { chunk = 4096; continue }
+                let flush = fsync(fd)
+                guard flush == 0 || errno == ENOSPC else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                guard fstatfs(parent, &volume) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                let available = UInt64(volume.f_bavail) * UInt64(volume.f_bsize)
+                XCTAssertLessThan(available, UInt64(requiredBytes))
+                print("Reached ENOSPC with \(available) available bytes and a \(requiredBytes)-byte Git index.")
+                return
+            }
+            if count == -1 && errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        throw CocoaError(.fileWriteUnknown)
+    }
+
+    private struct CutFixture: Codable {
+        let repository: URL
+        let journal: URL
+        let operationID: UUID
+        let originalIndex: Data
+        let phase: String
+    }
+
+    private struct CutDiscardFixture: Codable {
+        let repository: URL
+        let profileID: UUID
+        let originalIndex: Data
+    }
+
+    private func cutFixtureDirectory() throws -> URL {
+        guard let path = ProcessInfo.processInfo.environment["FUSION_TEST_GIT_CUT_DIRECTORY"] else {
+            throw XCTSkip("The forced-exit fixture is run and reopened by the isolated Git test driver.")
+        }
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        var metadata = stat()
+        guard directory.path.hasPrefix("/private/tmp/fusion-git-stage-"),
+              directory.lastPathComponent.hasPrefix("cut-"),
+              lstat(directory.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFDIR,
+              metadata.st_uid == geteuid(), metadata.st_mode & 0o777 == 0o700 else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        return directory
+    }
+
+    func testAbruptExitDuringExternalStage() async throws {
+        let directory = try cutFixtureDirectory()
+        let phase = directory.lastPathComponent
+        guard phase == "cut-before" || phase == "cut-after" else { throw CocoaError(.fileReadInvalidFileName) }
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: directory.appendingPathComponent("recovery"))
+        try await h.initialize(); defer { h.remove() }
+        let sample = h.git.repo.appendingPathComponent("sample.txt")
+        try Data("old\n".utf8).write(to: sample)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        let original = try Data(contentsOf: h.git.repo.appendingPathComponent(".git/index"))
+        try Data("new\n".utf8).write(to: sample)
+        let marker = directory.appendingPathComponent("witness.json")
+        let actual = try expectedExternalGitJournal()
+        let repository = h.git.repo
+        let box = OperationBox()
+        let operation = try await h.operation(path: "sample.txt", action: .stage, hooks: .init(checkpoint: { current in
+            guard current == (phase == "cut-before" ? .publishing : .finalizing) else { return }
+            do {
+                let started = try XCTUnwrap(box.value)
+                let witness = try JSONEncoder().encode(CutFixture(repository: repository, journal: actual,
+                    operationID: started.operationID, originalIndex: original, phase: phase))
+                try witness.write(to: marker, options: .withoutOverwriting)
+                // End the owned XCTest process without running Swift cleanup.
+                Darwin._exit(86)
+            } catch { XCTFail("Could not write the cut fixture: \(error)") }
+        }))
+        box.value = operation
+        let result = await operation.result()
+        XCTFail("The process did not reach the requested publication boundary: \(String(describing: result.failure))")
+        await h.close()
+    }
+
+    func testReopenExternalStageAfterAbruptExit() throws {
+        let directory = try cutFixtureDirectory()
+        let witness = try JSONDecoder().decode(CutFixture.self,
+            from: Data(contentsOf: directory.appendingPathComponent("witness.json")))
+        let externalFixture = try XCTUnwrap(ProcessInfo.processInfo.environment["FUSION_TEST_GIT_SECOND_VOLUME"])
+        XCTAssertTrue(witness.repository.path.hasPrefix(externalFixture + "/repo-fixture-"))
+        XCTAssertEqual(witness.journal.path, try expectedExternalGitJournal().path)
+        let budget = ProjectResourceBudget()
+        let recovery = NativeGitIndexRecoveryStore(rootURL: witness.journal, budget: budget)
+        defer { recovery.closeAfterDrain() }
+        let snapshot = try recovery.inspect {}
+        let name = Data(witness.operationID.uuidString.lowercased().utf8)
+        let entry = try XCTUnwrap(snapshot.entries.first { $0.name == name })
+        XCTAssertEqual(entry.state, .unresolved)
+        XCTAssertEqual(entry.graph?.state, .preparedUnknown)
+        XCTAssertFalse(entry.canRemove)
+        let attempt = witness.journal.appendingPathComponent(String(decoding: entry.name, as: UTF8.self))
+        XCTAssertEqual(try Data(contentsOf: attempt.appendingPathComponent("original.index")), witness.originalIndex)
+        let candidate = try Data(contentsOf: attempt.appendingPathComponent("candidate.index"))
+        XCTAssertNotEqual(candidate, witness.originalIndex)
+        let actual = try Data(contentsOf: witness.repository.appendingPathComponent(".git/index"))
+        XCTAssertEqual(actual, witness.phase == "cut-before" ? witness.originalIndex : candidate)
+        XCTAssertEqual(try Data(contentsOf: witness.repository.appendingPathComponent("sample.txt")), Data("new\n".utf8))
+    }
+
+    func testAbruptExitAfterExternalDiscardKeepsItsCheckpoint() async throws {
+        let directory = try cutFixtureDirectory()
+        guard directory.lastPathComponent == "cut-discard" else { throw CocoaError(.fileReadInvalidFileName) }
+        let h = try Harness(rootURL: secondVolumeFixtureRoot())
+        try await h.initialize(); defer { h.remove() }
+        let store = try XCTUnwrap(h.store), selection = try XCTUnwrap(store.selection)
+        store.reviewedFileCheckpoints = NativeProjectCheckpointStore(rootURL: directory.appendingPathComponent("checkpoints"))
+        let file = h.git.repo.appendingPathComponent("sample.txt")
+        try Data("staged before Discard\n".utf8).write(to: file)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        try Data("working bytes before Discard\n".utf8).write(to: file)
+        let index = try Data(contentsOf: h.git.repo.appendingPathComponent(".git/index"))
+        let witness = CutDiscardFixture(repository: h.git.repo, profileID: selection.profileID.rawValue, originalIndex: index)
+        try JSONEncoder().encode(witness).write(to: directory.appendingPathComponent("discard-witness.json"), options: .withoutOverwriting)
+        let preview = try await h.preview(path: "sample.txt", staged: false)
+        let operation = try await h.operation(path: "sample.txt", action: .discard, discardPreview: preview,
+            hooks: .init(checkpoint: { if $0 == .finalizing { Darwin._exit(86) } }))
+        let result = await operation.result()
+        XCTFail("The Discard process missed the cut after replacement: \(String(describing: result.failure))")
+        await h.close()
+    }
+
+    func testReopenExternalDiscardCheckpointAfterAbruptExit() async throws {
+        let directory = try cutFixtureDirectory()
+        let witness = try JSONDecoder().decode(CutDiscardFixture.self,
+            from: Data(contentsOf: directory.appendingPathComponent("discard-witness.json")))
+        let externalFixture = try XCTUnwrap(ProcessInfo.processInfo.environment["FUSION_TEST_GIT_SECOND_VOLUME"])
+        XCTAssertTrue(witness.repository.path.hasPrefix(externalFixture + "/repo-fixture-"))
+        var project = stat()
+        XCTAssertEqual(lstat(witness.repository.path, &project), 0)
+        let key = NativeProjectCheckpointStore.ProjectKey(profileID: LocalProfileID(witness.profileID),
+            rootIdentity: try ProjectDescriptorIdentity(metadata: project).fileIdentity)
+        let checkpoints = NativeProjectCheckpointStore(rootURL: directory.appendingPathComponent("checkpoints"))
+        let saved = try await checkpoints.list(project: key)
+        XCTAssertEqual(saved.count, 1)
+        let pending = try await checkpoints.load(id: XCTUnwrap(saved.first?.id), project: key)
+        XCTAssertFalse(pending.isVerified)
+        XCTAssertEqual(pending.files.first?.before.data, Data("working bytes before Discard\n".utf8))
+        XCTAssertEqual(try Data(contentsOf: witness.repository.appendingPathComponent("sample.txt")), Data("staged before Discard\n".utf8))
+        XCTAssertEqual(try Data(contentsOf: witness.repository.appendingPathComponent(".git/index")), witness.originalIndex)
+    }
+
+    func testCommitOnSeparateVolumeKeepsThePreviousCommitAndSavedFiles() async throws {
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+        try await h.initialize(); defer { h.remove() }
+        _ = try await h.command(["config", "user.name", "Fixture"])
+        _ = try await h.command(["config", "user.email", "fixture@example.invalid"])
+        let file = h.git.repo.appendingPathComponent("sample.txt")
+        try Data("previous\n".utf8).write(to: file)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        _ = try await h.command(["commit", "-m", "Original fixture"])
+        let previousHead = try await h.command(["rev-parse", "HEAD"])
+        try Data("staged now\n".utf8).write(to: file)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        try Data("separate saved draft\n".utf8).write(to: file)
+        let index = h.git.repo.appendingPathComponent(".git/index")
+        let before = try Data(contentsOf: index)
+        let session = try XCTUnwrap(h.store?.makeGitSession(paneID: h.pane, gitJournalRoot: h.journal,
+            commitIdentityHomeForTesting: h.git.home))
+        session.refresh(); await session.waitForRead()
+        XCTAssertTrue(session.mutate(selection: session.commitMutationSelection(message: "Commit staged only")))
+        await session.waitForMutation(); await session.waitForRead()
+        let outcome = try XCTUnwrap(session.mutationOutcome)
+        let commit = try XCTUnwrap(outcome.commitHash, outcome.diagnostic ?? String(describing: outcome.failure))
+        XCTAssertFalse(outcome.needsInspection)
+        let parent = try await h.command(["rev-parse", "HEAD^"])
+        let clean = try await h.command(["show", "HEAD:sample.txt"])
+        let reflog = try await h.command(["reflog", "--format=%H", "-1"])
+        XCTAssertEqual(parent, previousHead)
+        XCTAssertEqual(clean, Data("staged now\n".utf8))
+        XCTAssertEqual(reflog, Data((commit + "\n").utf8))
+        XCTAssertEqual(try Data(contentsOf: index), before)
+        XCTAssertEqual(try Data(contentsOf: file), Data("separate saved draft\n".utf8))
+        session.retire(); _ = await session.drain()
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testDiscardOnSeparateVolumeSavesAnExactPrivateWorkingCopy() async throws {
+        try await exerciseSeparateVolumeDiscard(recoveryBlocked: false)
+    }
+
+    func testDiscardCannotOverwriteWhenPrivateRecoveryIsUnavailable() async throws {
+        try await exerciseSeparateVolumeDiscard(recoveryBlocked: true)
+    }
+
+    func testRefusedDiscardDoesNotLeaveAPendingCheckpoint() async throws {
+        for foreignLock in [true, false] {
+            let h = try Harness(); try await h.initialize(); defer { h.remove() }
+            let store = try XCTUnwrap(h.store), selection = try XCTUnwrap(store.selection)
+            let checkpoints = try XCTUnwrap(store.reviewedFileCheckpoints)
+            let project = NativeProjectCheckpointStore.ProjectKey(profileID: selection.profileID, rootIdentity: selection.rootIdentity)
+            let file = h.git.repo.appendingPathComponent("sample.txt")
+            let index = h.git.repo.appendingPathComponent(".git/index")
+            let foreign = h.git.repo.appendingPathComponent(".git/index.lock")
+            let working = Data("saved working copy\n".utf8), newer = Data("newer working copy\n".utf8)
+            let lock = Data("foreign lock".utf8)
+            try Data("staged\n".utf8).write(to: file)
+            _ = try await h.command(["add", "--", "sample.txt"])
+            try working.write(to: file)
+            let before = try Data(contentsOf: index)
+            let preview = try await h.preview(path: "sample.txt", staged: false)
+            let operation = try await h.operation(path: "sample.txt", action: .discard, discardPreview: preview,
+                hooks: .init(checkpoint: { phase in
+                    do {
+                        if foreignLock, phase == .acquiringLock { try lock.write(to: foreign, options: .withoutOverwriting) }
+                        if !foreignLock, phase == .publishing { try newer.write(to: file) }
+                    } catch { XCTFail("Could not prepare the Discard refusal: \(error)") }
+                }))
+            let result = await operation.result()
+            XCTAssertFalse(result.discarded)
+            XCTAssertEqual(result.failure, foreignLock ? .indexLocked : .repositoryChanged)
+            XCTAssertEqual(try Data(contentsOf: file), foreignLock ? working : newer)
+            XCTAssertEqual(try Data(contentsOf: index), before)
+            if foreignLock { XCTAssertEqual(try Data(contentsOf: foreign), lock) }
+            let remaining = try await checkpoints.list(project: project)
+            XCTAssertTrue(remaining.isEmpty, "A refusal before the file replacement must retire its own checkpoint.")
+            await h.close()
+        }
+    }
+
+    private func exerciseSeparateVolumeDiscard(recoveryBlocked: Bool) async throws {
+        let checkpointRoot = try disposablePath("git-discard-recovery")
+        let h = try Harness(rootURL: secondVolumeFixtureRoot(), journalRootURL: disposablePath("git-recovery"))
+        try await h.initialize(); defer { h.remove() }
+        if recoveryBlocked { try Data("unavailable recovery fixture\n".utf8).write(to: checkpointRoot) }
+        let store = try XCTUnwrap(h.store)
+        let checkpoints = NativeProjectCheckpointStore(rootURL: checkpointRoot)
+        store.reviewedFileCheckpoints = checkpoints
+        let project = try XCTUnwrap(store.selection)
+        let key = NativeProjectCheckpointStore.ProjectKey(profileID: project.profileID, rootIdentity: project.rootIdentity)
+        let file = h.git.repo.appendingPathComponent("sample.txt")
+        let staged = Data("staged\n".utf8)
+        let working = Data("saved working copy\n".utf8)
+        try staged.write(to: file)
+        _ = try await h.command(["add", "--", "sample.txt"])
+        try working.write(to: file)
+        let index = h.git.repo.appendingPathComponent(".git/index")
+        let oldIndex = try Data(contentsOf: index)
+        let session = try XCTUnwrap(store.makeGitSession(paneID: h.pane, gitJournalRoot: h.journal))
+        let row = NativeGitChangesPresentation.Row.ID(group: .unstaged, path: Data("sample.txt".utf8))
+        session.refresh(); await session.waitForRead()
+        XCTAssertTrue(session.selectPreview(rowID: row))
+        await session.waitForRead()
+        XCTAssertTrue(session.mutate(selection: try XCTUnwrap(session.discardMutationSelection(rowID: row))))
+        await session.waitForMutation(); await session.waitForRead()
+        let outcome = try XCTUnwrap(session.mutationOutcome)
+        XCTAssertEqual(outcome.discarded, !recoveryBlocked)
+        XCTAssertEqual(try Data(contentsOf: index), oldIndex)
+        XCTAssertEqual(try Data(contentsOf: file), recoveryBlocked ? working : staged)
+        if !recoveryBlocked {
+            let reopened = NativeProjectCheckpointStore(rootURL: checkpointRoot)
+            let summaries = try await reopened.list(project: key)
+            let checkpoint = try await reopened.load(id: XCTUnwrap(summaries.first?.id), project: key)
+            let saved = try XCTUnwrap(checkpoint.files.first)
+            XCTAssertEqual(saved.before.data, working)
+            XCTAssertEqual(saved.expectedAfter?.data, staged)
+        }
+        session.retire(); _ = await session.drain()
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testStageFileWithOrdinary0755GitDirectoryPermissions() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        XCTAssertEqual(chmod(h.git.repo.appendingPathComponent(".git").path, 0o755), 0)
+        let bytes = Data("ordinary permissions\n".utf8)
+        try bytes.write(to: h.git.repo.appendingPathComponent("ordinary.txt"))
+        let operation = try await h.operation(path: "ordinary.txt", action: .stage)
+        assertCommitted(await operation.result())
+        let staged = try await h.command(["show", ":ordinary.txt"])
+        XCTAssertEqual(staged, bytes)
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testStageFileRetryUsesFreshStatusAfterAConfirmedIndexLockRefusal() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        let file = h.git.repo.appendingPathComponent("retry.txt")
+        let bytes = Data("saved text\n".utf8)
+        try bytes.write(to: file)
+        let session = try XCTUnwrap(h.store?.makeGitSession(paneID: h.pane, gitJournalRoot: h.journal))
+        session.refresh(); await session.waitForRead()
+        let row = NativeGitChangesPresentation.Row.ID(group: .untracked, path: Data("retry.txt".utf8))
+        let first = try XCTUnwrap(session.mutationSelection(rowID: row))
+        let lock = h.git.repo.appendingPathComponent(".git/index.lock")
+        let foreign = Data("another Git process\n".utf8)
+        try foreign.write(to: lock)
+        XCTAssertTrue(session.mutate(selection: first))
+        await session.waitForMutation(); await session.waitForRead()
+        XCTAssertEqual(session.mutationOutcome?.failure, .indexLocked)
+        XCTAssertEqual(session.mutationOutcome?.index, .notCommitted)
+        XCTAssertEqual(try Data(contentsOf: lock), foreign)
+        let retry = try XCTUnwrap(session.retryStageSelection())
+        XCTAssertEqual(retry.rowID, first.rowID)
+        XCTAssertNotEqual(retry.statusOperationID, first.statusOperationID)
+
+        try FileManager.default.removeItem(at: lock)
+        XCTAssertTrue(session.mutate(selection: retry))
+        await session.waitForMutation(); await session.waitForRead()
+        assertCommitted(try XCTUnwrap(session.mutationOutcome))
+        XCTAssertNil(session.retryStageSelection())
+        let staged = try await h.command(["show", ":retry.txt"])
+        XCTAssertEqual(staged, bytes)
+        session.retire(); _ = await session.drain()
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    private func expectedExternalGitJournal() throws -> URL {
+        let fixture = try secondVolumeFixtureRoot().deletingLastPathComponent()
+        guard let mount = ProcessInfo.processInfo.environment["FUSION_TEST_GIT_FIXTURE_MOUNT"],
+              mount.hasSuffix("/repository-volume"), fixture.deletingLastPathComponent().path == mount else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let fd = open(fixture.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { Darwin.close(fd) }
+        var volume = statfs()
+        guard fstatfs(fd, &volume) == 0,
+              withUnsafeBytes(of: volume.f_mntonname, { Data($0.prefix { $0 != 0 }) }) == Data(mount.utf8) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        return URL(fileURLWithPath: mount, isDirectory: true)
+            .appendingPathComponent(".fusion-agent-recovery-store-\(geteuid())", isDirectory: true)
+            .appendingPathComponent("git-index", isDirectory: true)
+    }
+
+    private func secondVolumeFixtureRoot() throws -> URL {
+        guard let raw = ProcessInfo.processInfo.environment["FUSION_TEST_GIT_SECOND_VOLUME"] else {
+            throw XCTSkip("Set FUSION_TEST_GIT_SECOND_VOLUME to a disposable directory on a second APFS volume.")
+        }
+        let root = URL(fileURLWithPath: raw, isDirectory: true)
+        var candidate = stat(), temporary = stat()
+        guard root.lastPathComponent.hasPrefix("fusion-git-volume-proof-"),
+              lstat(root.path, &candidate) == 0, candidate.st_mode & S_IFMT == S_IFDIR,
+              candidate.st_mode & 0o777 == 0o700, candidate.st_uid == geteuid(),
+              stat("/private/tmp", &temporary) == 0, temporary.st_dev != candidate.st_dev else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        let descriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { Darwin.close(descriptor) }
+        guard try ProjectContentPOSIXFileSystem().isLocalAPFS(descriptor) else {
+            throw CocoaError(.featureUnsupported)
+        }
+        return root.appendingPathComponent("repo-fixture-" + UUID().uuidString, isDirectory: true)
+    }
+
+    func testStageAllStagesSavedChangesWithoutCommittingAndKeepsEarlierStages() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        let repo = h.git.repo
+        for name in ["gone.txt", "partial.txt", "reverted.txt", "retained.txt"] {
+            try Data("baseline\n".utf8).write(to: repo.appendingPathComponent(name))
+        }
+        _ = try await h.command(["add", "--", "gone.txt", "partial.txt", "reverted.txt", "retained.txt"])
+        _ = try await h.command(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                 "commit", "-m", "Original fixture"])
+        let head = try await h.command(["rev-parse", "HEAD"])
+        for name in ["partial.txt", "reverted.txt", "retained.txt"] {
+            try Data("earlier stage\n".utf8).write(to: repo.appendingPathComponent(name))
+        }
+        _ = try await h.command(["add", "--", "partial.txt", "reverted.txt", "retained.txt"])
+        try FileManager.default.removeItem(at: repo.appendingPathComponent("gone.txt"))
+        try Data("new file\n".utf8).write(to: repo.appendingPathComponent("new.txt"))
+        try Data("saved now\n".utf8).write(to: repo.appendingPathComponent("partial.txt"))
+        try Data("baseline\n".utf8).write(to: repo.appendingPathComponent("reverted.txt"))
+
+        let session = try XCTUnwrap(h.store?.makeGitSession(paneID: h.pane, gitJournalRoot: h.journal))
+        XCTAssertNil(session.lastStatusRefreshAt)
+        session.refresh(); await session.waitForRead()
+        let before = try XCTUnwrap(session.lastStatusRefreshAt)
+        XCTAssertTrue(session.canStageAll())
+        XCTAssertTrue(session.stageAll())
+        for _ in 0..<40 {
+            await session.waitForMutation()
+            await session.waitForRead()
+            if session.mutationOutcome?.stageAllCompletedCount != nil || session.mutationOutcome?.commitAllStop != nil { break }
+            await Task.yield()
+        }
+        let outcome = try XCTUnwrap(session.mutationOutcome)
+        XCTAssertEqual(outcome.stageAllCompletedCount, 4, String(describing: outcome.commitAllStop))
+        XCTAssertNil(outcome.commitHash)
+        XCTAssertFalse(session.canStageAll())
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(session.lastStatusRefreshAt), before)
+        let finalHead = try await h.command(["rev-parse", "HEAD"])
+        XCTAssertEqual(finalHead, head)
+        let readback = [
+            "new.txt": "new file\n", "partial.txt": "saved now\n",
+            "reverted.txt": "baseline\n", "retained.txt": "earlier stage\n",
+        ]
+        for (name, expected) in readback {
+            let staged = try await h.command(["show", ":\(name)"])
+            XCTAssertEqual(staged, Data(expected.utf8), name)
+        }
+        let diff = String(decoding: try await h.command(["diff", "--cached", "--name-status"]), as: UTF8.self)
+        XCTAssertTrue(diff.contains("D\tgone.txt"), diff)
+        XCTAssertFalse(diff.contains("reverted.txt"), diff)
+        session.retire(); _ = await session.drain()
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testCommitAllStagesTwoExactPathsThenCommitsTheCompleteSet() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        _ = try await h.command(["config", "user.name", "Fixture"])
+        _ = try await h.command(["config", "user.email", "fixture@example.invalid"])
+        try Data("first\n".utf8).write(to: h.git.repo.appendingPathComponent("first.txt"))
+        try Data("second\n".utf8).write(to: h.git.repo.appendingPathComponent("second.txt"))
+        let session = try XCTUnwrap(h.store?.makeGitSession(paneID: h.pane, gitJournalRoot: h.journal,
+            commitIdentityHomeForTesting: h.git.home))
+        session.refresh(); await session.waitForRead()
+        XCTAssertTrue(session.canCommitAll(message: "Both files"))
+        XCTAssertTrue(session.commitAll(message: "Both files"))
+        for _ in 0..<40 {
+            await session.waitForMutation()
+            await session.waitForRead()
+            if session.mutationOutcome?.commitHash != nil { break }
+            await Task.yield()
+        }
+        XCTAssertNotNil(session.mutationOutcome?.commitHash)
+        let first = try await h.command(["show", "HEAD:first.txt"])
+        let second = try await h.command(["show", "HEAD:second.txt"])
+        XCTAssertEqual(first, Data("first\n".utf8))
+        XCTAssertEqual(second, Data("second\n".utf8))
+        session.retire(); let drained = await session.drain(); XCTAssertTrue(drained)
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
+    func testBatchStageRefusesAnIndexThatChangedAfterItsReceipt() async throws {
+        let h = try Harness(); try await h.initialize(); defer { h.remove() }
+        try Data("chosen\n".utf8).write(to: h.git.repo.appendingPathComponent("chosen.txt"))
+        try Data("other\n".utf8).write(to: h.git.repo.appendingPathComponent("other.txt"))
+        _ = try await h.command(["add", "--", "other.txt"])
+        let operation = try await h.operation(path: "chosen.txt", action: .stage,
+            expectedIndex: .absent)
+        let result = await operation.result()
+        XCTAssertEqual(result.failure, .repositoryChanged)
+        XCTAssertEqual(result.index, .notCommitted)
+        let staged = try await h.command(["show", ":other.txt"])
+        XCTAssertEqual(staged, Data("other\n".utf8))
+        await h.close(); XCTAssertEqual(h.budget.snapshot().reservations, 0)
+    }
+
     func testResolvingOneConflictRequiresSavedMarkerFreeFileAndStagesOnlyThatPath() async throws {
         let root = try disposablePath("FusionConflictFixture")
         let h = try Harness(rootURL: root); try await h.initialize(); defer { h.remove() }
@@ -553,9 +1236,9 @@ final class NativeGitIndexMutationOperationTests: XCTestCase {
         var tool: NativeGitToolLocator.Tool?
         var operations: [Operation] = []
         var lastActionLiveness: ProjectRepositoryIndexLiveness?
-        init(rootURL: URL? = nil) throws {
+        init(rootURL: URL? = nil, journalRootURL: URL? = nil) throws {
             git = try GitSandboxFixture(rootURL: rootURL)
-            journal = git.repo.deletingLastPathComponent().appendingPathComponent("journal-" + UUID().uuidString)
+            journal = journalRootURL ?? git.repo.deletingLastPathComponent().appendingPathComponent("journal-" + UUID().uuidString)
             service = ProjectAccessService(storage: ProjectGrantStorage(rootURL: git.repo.deletingLastPathComponent().appendingPathComponent("metadata-" + UUID().uuidString), budget: budget),
                 bookmarks: Bookmarks(), budget: budget, indexSecurityScoping: Scoping(), profileID: LocalProfileID())
         }
@@ -564,6 +1247,8 @@ final class NativeGitIndexMutationOperationTests: XCTestCase {
             _ = try await command(["init", "--initial-branch=main"])
             let store = ProjectWindowStore(access: service, reader: LocalDirectoryReader(budget: budget), budget: budget)
             self.store = store
+            store.reviewedFileCheckpoints = NativeProjectCheckpointStore(
+                rootURL: git.root.appendingPathComponent("fixture-checkpoints", isDirectory: true))
             await store.syncPanes([pane])
             let request = try XCTUnwrap(store.chooseFolder())
             store.pickerCompleted(.success([git.repo]), request: request)
@@ -590,17 +1275,19 @@ final class NativeGitIndexMutationOperationTests: XCTestCase {
         func operation(path: String, action: NativeGitIndexMutationIntent.Action,
                        hunk: NativeGitHunkSelection? = nil,
                        resolutionPreview: NativeGitReadOperation.PreviewReceipt? = nil,
+                       discardPreview: NativeGitReadOperation.PreviewReceipt? = nil,
+                       expectedIndex: NativeGitExpectedIndex? = nil,
                        deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(15)),
                        hooks: Operation.TestHooks = .init()) async throws -> Operation {
             let status = try GitStatusParser.parse(try await command(["status", "--porcelain=v2", "-z", "--branch", "--ahead-behind", "--untracked-files=all", "--no-renames"]))
             let entry = try XCTUnwrap(status.entries.first { $0.path.bytes == Data(path.utf8) })
             let store = try XCTUnwrap(store), selection = try XCTUnwrap(store.selection)
             let scope: NativeGitPreviewScope = action == .unstage ? .staged : entry.kind == .untracked ? .untracked : .workingTree
-            let anchor = hunk?.preview.anchor ?? resolutionPreview?.anchor ?? NativeGitPreviewSelection(statusOperationID: UUID(), statusGeneration: UUID(), sessionID: UUID(), paneID: pane,
+            let anchor = hunk?.preview.anchor ?? resolutionPreview?.anchor ?? discardPreview?.anchor ?? NativeGitPreviewSelection(statusOperationID: UUID(), statusGeneration: UUID(), sessionID: UUID(), paneID: pane,
                 project: selection, entry: entry, head: status.head, branch: status.branch, scope: scope)
             let intent = try NativeGitIndexMutationIntent(action: action, rawPath: entry.path.bytes,
                 statusOperationID: anchor.statusOperationID, statusGeneration: anchor.statusGeneration, sessionID: anchor.sessionID,
-                resolutionPreview: resolutionPreview)
+                discardPreview: discardPreview, resolutionPreview: resolutionPreview, expectedIndex: expectedIndex)
             let actionScope = try XCTUnwrap(ProjectRepositoryIndexActionScope.request(in: store, paneID: pane, intent: intent) { true })
             let authorization = try actionScope.authorizeOperation()
             lastActionLiveness = authorization.actionLiveness
@@ -609,7 +1296,8 @@ final class NativeGitIndexMutationOperationTests: XCTestCase {
                 service: service, journalRoot: journal, registry: registry, deadline: deadline, budget: budget, hooksForTesting: hooks)
 #else
             let operation = Operation(authorization: authorization, actionScope: actionScope, anchor: anchor,
-                service: service, journalRoot: journal, registry: registry, deadline: deadline, budget: budget, hooksForTesting: hooks, hunk: hunk)
+                service: service, journalRoot: journal, discardCheckpoints: store.reviewedFileCheckpoints,
+                registry: registry, deadline: deadline, budget: budget, hooksForTesting: hooks, hunk: hunk)
 #endif
             operations.append(operation); return operation
         }

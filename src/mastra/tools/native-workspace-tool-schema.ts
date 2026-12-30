@@ -2,7 +2,7 @@ import { z } from "zod";
 import { hasValidUnicode } from "./native-file-proposal-schema";
 
 export const NATIVE_WORKSPACE_TOOL_NAMES = ["listDirectory", "readFile", "readFileRange", "searchFiles", "createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"] as const;
-export const NATIVE_WORKSPACE_APPROVAL_TOOL_NAMES = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "runCommand"] as const;
+export const NATIVE_WORKSPACE_APPROVAL_TOOL_NAMES = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath", "runCommand"] as const;
 export const NATIVE_WORKSPACE_OUTSIDE_EDIT_TOOL_NAMES = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"] as const;
 export const NATIVE_WORKSPACE_TEXT_BYTES = 262_144;
 export const NATIVE_WORKSPACE_FRAGMENT_BYTES = 16_384;
@@ -58,7 +58,7 @@ export const nativeWorkspaceFullAccessInputSchemas = {
   createDirectory: z.object({ path: fullAccessPathSchema }).strict(),
   movePath: z.object({ path: fullAccessPathSchema, destination: fullAccessPathSchema }).strict(),
   runCommand: nativeWorkspaceInputSchemas.runCommand,
-  trashPath: z.object({ path: fullAccessPathSchema }).strict(),
+  trashPath: z.object({ path: pathSchema }).strict(),
 };
 
 /** The exact first Qwen 3.8 Local Worker range-read is deliberately more

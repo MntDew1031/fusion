@@ -2,7 +2,7 @@ import SwiftUI
 
 /// One setting that search can find and show.
 enum NativeSetting: String, CaseIterable, Identifiable {
-    case provider, apiKey, modelID, modelLimits, homeNetwork, chatGPT, claudeCode
+    case provider, apiKey, modelID, modelLimits, chatLimits, homeNetwork, chatGPT, claudeCode
     case monthlyRequests, monthlyTokens, dailyRequests, dailyTokens
     case approval
     case mcpServers, runbooks
@@ -20,7 +20,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
 
     var tab: NativeSettingsTab {
         switch self {
-        case .provider, .apiKey, .modelID, .modelLimits, .homeNetwork, .chatGPT, .claudeCode: .models
+        case .provider, .apiKey, .modelID, .modelLimits, .chatLimits, .homeNetwork, .chatGPT, .claudeCode: .models
         case .monthlyRequests, .monthlyTokens, .dailyRequests, .dailyTokens: .usage
         case .approval: .agentAccess
         case .mcpServers, .runbooks: .extensions
@@ -43,6 +43,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .apiKey: "API key"
         case .modelID: "Exact model ID"
         case .modelLimits: "Advanced model limits"
+        case .chatLimits: "Chat context & reply reserve"
         case .homeNetwork: "Home network and away routing"
         case .chatGPT: "ChatGPT"
         case .claudeCode: "Claude Code"
@@ -94,6 +95,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .apiKey: "token secret password credential"
         case .modelID: "choose model name pick"
         case .modelLimits: "context window longest reply length size tokens"
+        case .chatLimits: "this chat default new chats context reply reserve tokens"
         case .homeNetwork: "Tailscale VPN away travel remote Wi-Fi location"
         case .chatGPT: "Codex OpenAI subscription sign in log in connect disconnect plan"
         case .claudeCode: "Anthropic subscription sign in log in connect disconnect plan"

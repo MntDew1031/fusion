@@ -21,7 +21,7 @@ final class NativeChatProjectToolPresentationTests: XCTestCase {
             approvalMode: .askForApproval,
             allowsEditing: true,
             allowsCommands: false
-        ).contains("asks before each file change"))
+        ).contains("review before each file change"))
     }
 
     func testCommandCapableCodexOffersReviewedCommandsOnlyWithAllCapabilities() {

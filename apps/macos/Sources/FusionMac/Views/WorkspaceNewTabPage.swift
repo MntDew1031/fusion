@@ -23,6 +23,8 @@ struct WorkspaceNewTabPage: View {
     var body: some View {
         let files = suggestedFiles
         let pages = suggestedPages
+        let sideChatSource = workspace.displayedSideChatSource
+        let canOpenSideChat = sideChatSource.map { workspace.canOpenSideChat(from: $0) } == true
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -44,18 +46,20 @@ struct WorkspaceNewTabPage: View {
                         dismiss()
                         workspace.openGitChangesFromNewTab()
                     }
-                    tool("Side Chat", symbol: "rectangle.split.2x1", shortcut: hasFocusedChat ? WorkspaceShortcut.sideChat.hint : nil,
-                         hint: hasFocusedChat ? nil : "Focus a chat",
-                         enabled: workspace.canOpenSideChat(from: workspace.layout.focusedPaneID)) {
-                        let paneID = workspace.layout.focusedPaneID
+                    tool("Side Chat", symbol: "rectangle.split.2x1", shortcut: sideChatSource == nil ? nil : WorkspaceShortcut.sideChat.hint,
+                         hint: sideChatSource == nil ? "Open a chat first" : nil, enabled: canOpenSideChat) {
+                        guard let sideChatSource, workspace.displayedSideChatSource == sideChatSource,
+                              workspace.canOpenSideChat(from: sideChatSource) else { return }
                         dismiss()
-                        workspace.openSideChat(from: paneID)
+                        workspace.openSideChat(from: sideChatSource)
                     }
-                    .help(!hasFocusedChat
-                        ? "Focus a chat to open Side Chat"
-                        : workspace.canOpenSideChat(from: workspace.layout.focusedPaneID)
-                            ? "Open a Side Chat from the focused chat"
-                            : "Side Chat is unavailable for this chat")
+                    .help(canOpenSideChat ? "Open a Side Chat from the displayed chat" : "Side Chat is unavailable")
+                    if workspace.canReopenLastSideChat {
+                        tool("Reopen Side Chat", symbol: "arrow.uturn.backward") {
+                            dismiss()
+                            workspace.reopenLastSideChat()
+                        }
+                    }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     heading("Suggested")
@@ -93,10 +97,6 @@ struct WorkspaceNewTabPage: View {
         return Array(workspace.layout.panes.compactMap { editors.pane(paneID: $0.id) }
             .flatMap { pane in pane.buffers.map { SuggestedFile(pane: pane, buffer: $0) } }
             .suffix(6).reversed())
-    }
-
-    private var hasFocusedChat: Bool {
-        workspace.layout.panes.contains { $0.id == workspace.layout.focusedPaneID && $0.kind == .chat }
     }
 
     private var suggestedPages: [SuggestedPage] {

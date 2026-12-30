@@ -102,6 +102,10 @@ struct SidebarView: View {
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
+    var macDestination: Binding<NativeMacWorkspaceDestination?>? = nil
+#endif
     @AppStorage("fusion.native.dismissedUpdateBuild") private var dismissedUpdateBuild = -1
     @Bindable var workspace: WorkspaceStore
     var memoryVaultName: String? = nil
@@ -124,6 +128,7 @@ struct SidebarView: View {
     @State private var sharingRefreshID = UUID()
     @State private var sharingActionInProgress = false
     @FocusState private var focusedChatAction: UUID?
+    @FocusState private var focusedChatRename: UUID?
     @FocusState private var searchFocused: Bool
 
     private var requestedRows: SidebarRows {
@@ -141,16 +146,37 @@ struct SidebarView: View {
             hasSearchQuery: !query.isEmpty)
     }
     private var currentChatID: UUID? {
-        guard !workspace.isRavenSelected, !showsDailyBrief, workspace.destination != .memory else { return nil }
+        guard !isViewingMac, !workspace.isRavenSelected, !showsDailyBrief, workspace.destination != .memory else { return nil }
         return workspace.focusedChatThreadID ??
             workspace.chatStore(for: workspace.layout.workPanel.primaryPaneID)?.selectedThreadID
     }
+    private var isViewingMac: Bool {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macDestination?.wrappedValue != nil && macLinks?.client != nil
+#else
+        false
+#endif
+    }
+    private func leaveMac() {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macDestination?.wrappedValue = nil
+#endif
+    }
     private func selectChat(_ id: UUID) {
+        leaveMac()
         closeDailyBrief()
         workspace.selectChat(threadID: id)
     }
 
+    private func revealPendingChatRename() {
+        guard let rename = workspace.pendingChatRename,
+              ObjectIdentifier(chats) == rename.libraryIdentity,
+              let thread = chats.thread(id: rename.threadID) else { return }
+        if let project = thread.project { collapsedProjects.remove(project.key) }
+    }
+
     private func selectRaven(paired: Bool = false) {
+        leaveMac()
         closeDailyBrief()
         workspace.selectRaven(paired: paired)
     }
@@ -167,7 +193,13 @@ struct SidebarView: View {
 
     @ViewBuilder
     private func chatRowLabel(_ thread: NativeChatThreadRecord, isCurrent: Bool) -> some View {
-        HStack(spacing: 0) {
+        HStack(spacing: Spectrum.Space.xs) {
+            if thread.lineage != nil {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: Spectrum.TypeSize.small))
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityHidden(true)
+            }
             Text(thread.title)
                 .foregroundStyle(isCurrent ? Spectrum.text : Spectrum.body)
                 .font(.system(size: Spectrum.TypeSize.control))
@@ -254,52 +286,77 @@ struct SidebarView: View {
             } else {
                 let showsActions = hoveredChat == thread.id || focusedChatAction == thread.id
                 ZStack(alignment: .trailing) {
-                    Button { selectChat(thread.id) } label: {
-                        chatRowLabel(thread, isCurrent: isCurrent)
-                            .padding(.trailing, showsActions ? Spectrum.Metric.control : 0)
+                    if let rename = workspace.pendingChatRename, rename.threadID == thread.id {
+                        TextField("Chat title", text: $workspace.chatRenameDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: Spectrum.TypeSize.control))
+                            .padding(.horizontal, Spectrum.Space.sm)
+                            .frame(height: Spectrum.Metric.sidebarRow)
+                            .focused($focusedChatRename, equals: thread.id)
+                            .onSubmit { workspace.confirmChatRename(rename.id) }
+                            .onExitCommand { workspace.cancelChatRename(rename.id) }
+                            .onAppear { focusedChatRename = thread.id }
+                            .onChange(of: focusedChatRename) { old, new in
+                                if old == thread.id && new != thread.id { workspace.cancelChatRename(rename.id) }
+                            }
+                            .accessibilityIdentifier("sidebar.chat.inlineRename")
+                    } else {
+                        Button { selectChat(thread.id) } label: {
+                            chatRowLabel(thread, isCurrent: isCurrent)
+                                .padding(.trailing, showsActions ? Spectrum.Metric.control : 0)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .focusEffectDisabled()
+                        .accessibilityHidden(true)
+                        .sidebarReorderHandle(.chat(thread.id), among: siblings, in: reorder, click: { double in
+                            if double {
+                                workspace.requestChatRename(threadID: thread.id)
+                            } else {
+                                selectChat(thread.id)
+                            }
+                        }) {
+                            move(.chat(thread.id), to: $0.target, after: $0.after)
+                        }
+                        .overlay {
+                            SidebarChatAccessibility(
+                                label: lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)",
+                                isCurrent: isCurrent,
+                                help: lineage?.text ?? thread.title,
+                                select: { selectChat(thread.id) })
+                        }
+                        .contextMenu {
+                            moveActions(.chat(thread.id), among: siblings)
+                            chatListActions(thread)
+                            Button("Export chat…") { portability = .export(thread.id) }
+                            Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
+                                .disabled(!chats.canMutate)
+                            Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
+                                .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
+                        }
+                        Menu {
+                            moveActions(.chat(thread.id), among: siblings)
+                            chatListActions(thread)
+                            Button("Export chat…") { portability = .export(thread.id) }
+                            Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
+                                .disabled(!chats.canMutate)
+                            Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
+                                .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                        .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                        .foregroundStyle(Spectrum.secondary)
+                        .focused($focusedChatAction, equals: thread.id)
+                        .focusEffectDisabled()
+                        .accessibilityLabel("Actions for \(thread.title)")
+                        .opacity(showsActions ? 1 : 0)
+                        .allowsHitTesting(showsActions)
+                        .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredChat == thread.id || focusedChatAction == thread.id)
                     }
-                    .buttonStyle(.plain)
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .focusEffectDisabled()
-                    .accessibilityHidden(true)
-                    .overlay {
-                        SidebarChatAccessibility(
-                            label: lineage?.chatAccessibilityLabel(title: thread.title) ?? "Chat: \(thread.title)",
-                            isCurrent: isCurrent,
-                            help: lineage?.text ?? thread.title,
-                            select: { selectChat(thread.id) })
-                    }
-                    .contextMenu {
-                        moveActions(.chat(thread.id), among: siblings)
-                        chatListActions(thread)
-                        Button("Export chat…") { portability = .export(thread.id) }
-                        Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
-                            .disabled(!chats.canMutate)
-                        Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
-                            .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
-                    }
-                    Menu {
-                        moveActions(.chat(thread.id), among: siblings)
-                        chatListActions(thread)
-                        Button("Export chat…") { portability = .export(thread.id) }
-                        Button("Rename…") { workspace.requestChatRename(threadID: thread.id) }
-                            .disabled(!chats.canMutate)
-                        Button("Delete…", role: .destructive) { workspace.requestChatDelete(threadID: thread.id) }
-                            .disabled(!chats.canMutate || workspace.chatDeletionProgress != nil)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                    .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
-                    .foregroundStyle(Spectrum.secondary)
-                    .focused($focusedChatAction, equals: thread.id)
-                    .focusEffectDisabled()
-                    .accessibilityLabel("Actions for \(thread.title)")
-                    .opacity(showsActions ? 1 : 0)
-                    .allowsHitTesting(showsActions)
-                    .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hoveredChat == thread.id || focusedChatAction == thread.id)
                 }
                 .onHover { hovering in
                     if hovering { hoveredChat = thread.id }
@@ -316,9 +373,6 @@ struct SidebarView: View {
                 .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["chatFill:" + thread.id.uuidString: $0] }
         }
         .sidebarRowLayout()
-        .sidebarReorderHandle(.chat(thread.id), among: siblings, in: reorder) {
-            move(.chat(thread.id), to: $0.target, after: $0.after)
-        }
         .sidebarReorderFrame(.chat(thread.id), in: reorder)
         .help(lineage?.text ?? thread.title)
     }
@@ -336,12 +390,18 @@ struct SidebarView: View {
               fusionNeedsAttention: connection.hasError, codexHasFailed: codexFailed, claudeHasFailed: claudeFailed)
     }
 
+    private func presentChatSearch(_ presented: Bool) {
+        isSearching = presented
+        if !presented { workspace.chatSearchQuery = "" }
+    }
+
     private var sidebarHeader: some View {
         VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: Spectrum.Space.sm) {
                 FusionWordmark()
                 Spacer(minLength: 0)
                 Button("New chat", systemImage: "square.and.pencil") {
+                    leaveMac()
                     closeDailyBrief()
                     workspace.createChat()
                 }
@@ -352,21 +412,29 @@ struct SidebarView: View {
                     .disabled(!workspace.canCreateChat)
                     .help("New chat outside any project (Command-N)")
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["headerFirst": $0] }
-                Button("Search chats", systemImage: "magnifyingglass") { isSearching = true }
+                Button("Search chats", systemImage: "magnifyingglass") { presentChatSearch(!isSearching) }
                     .labelStyle(.iconOnly)
                     .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
                     .focusEffectDisabled()
                     .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
                     .foregroundStyle(workspace.chatSearchQuery.isEmpty ? Spectrum.secondary : Spectrum.accent)
                     .disabled(!workspace.canUseChatLibrary)
-                    .popover(isPresented: $isSearching) {
+                    .popover(isPresented: Binding(get: { isSearching }, set: presentChatSearch)) {
                         HStack(spacing: Spectrum.Space.sm) {
                             Image(systemName: "magnifyingglass").foregroundStyle(Spectrum.secondary)
                             TextField("Search chats", text: $workspace.chatSearchQuery)
                                 .textFieldStyle(.plain)
                                 .focused($searchFocused)
                                 .focusEffectDisabled()
-                                .onSubmit { workspace.openUniqueChatSearchResult() }
+                                .onSubmit {
+                                    let before = workspace.focusedChatThreadID
+                                    workspace.openUniqueChatSearchResult()
+                                    if workspace.focusedChatThreadID != before { leaveMac() }
+                                }
+                                .onKeyPress(.escape) {
+                                    presentChatSearch(false)
+                                    return .handled
+                                }
                             if !workspace.chatSearchQuery.isEmpty {
                                 Button("Clear search", systemImage: "xmark.circle.fill") { workspace.chatSearchQuery = "" }
                                     .labelStyle(.iconOnly).buttonStyle(.plain).focusEffectDisabled()
@@ -384,11 +452,16 @@ struct SidebarView: View {
                         .padding(Spectrum.Space.sm)
                         .frame(width: 268)
                         .onAppear { searchFocused = true }
+                        .onExitCommand { presentChatSearch(false) }
                     }
                     .accessibilityLabel("Search chats")
                     .accessibilityIdentifier("sidebar.searchChats")
+                    .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["headerSearch": $0] }
                     .help("Search recent chats")
-                Button("Select chats", systemImage: "checklist") { workspace.beginChatSelection() }
+                Button("Select chats", systemImage: "checklist") {
+                    leaveMac()
+                    workspace.beginChatSelection()
+                }
                     .labelStyle(.iconOnly)
                     .buttonStyle(FusionInteractiveSurfaceButtonStyle(pressedScale: 0.94))
                     .focusEffectDisabled()
@@ -438,6 +511,7 @@ struct SidebarView: View {
             .padding(.horizontal, Spectrum.Space.lg)
 
             Button {
+                leaveMac()
                 closeDailyBrief()
                 workspace.createChat()
             } label: {
@@ -463,7 +537,7 @@ struct SidebarView: View {
                     status: hasCachedRaven && !accountRavenController.shouldShowInSidebar ? "Offline"
                         : (current ? accountRavenController.statusText : "Checking Cloud account"),
                     presence: current ? accountRavenController.presenceStatus : .offline,
-                    selected: !showsDailyBrief && workspace.isRavenSelected && !workspace.isPairedRavenSelected,
+                    selected: !isViewingMac && !showsDailyBrief && workspace.isRavenSelected && !workspace.isPairedRavenSelected,
                     action: { selectRaven() }
                 )
                 .contextMenu {
@@ -475,7 +549,7 @@ struct SidebarView: View {
                 ravenRow(
                     status: ravenController.statusText,
                     presence: ravenController.presenceStatus,
-                    selected: !showsDailyBrief && workspace.isRavenSelected,
+                    selected: !isViewingMac && !showsDailyBrief && workspace.isRavenSelected,
                     action: { selectRaven(paired: true) }
                 )
             }
@@ -619,10 +693,11 @@ struct SidebarView: View {
 
     private func projectRow(_ group: NativeChatProjectGroup, expanded: Bool, isCurrent: Bool,
                             among siblings: [SidebarItem]) -> some View {
-        let showsCurrentProject = isCurrent && !workspace.isRavenSelected && !showsDailyBrief &&
+        let showsCurrentProject = isCurrent && !isViewingMac && !workspace.isRavenSelected && !showsDailyBrief &&
             workspace.destination != .memory
         return HStack(spacing: Spectrum.Space.xs) {
             Button {
+                leaveMac()
                 if group.threads.isEmpty {
                     closeDailyBrief()
                     workspace.openListedProject(group.project)
@@ -666,6 +741,7 @@ struct SidebarView: View {
             .accessibilityIdentifier("sidebar.project.\(group.id)")
             .help("\(group.project.displayName)\n\(ProjectFileOrigin.thisMac.detail)")
             Button {
+                leaveMac()
                 closeDailyBrief()
                 workspace.createChat(in: group.project)
             } label: {
@@ -703,12 +779,16 @@ struct SidebarView: View {
         .contentShape(Rectangle())
         .contextMenu {
             Button("New chat in \(group.project.displayName)", systemImage: "square.and.pencil") {
+                leaveMac()
                 closeDailyBrief()
                 workspace.createChat(in: group.project)
             }
             .disabled(!workspace.canCreateChat || workspace.isSelectingChats)
             if !isCurrent {
-                Button("Open Project", systemImage: "folder") { workspace.openListedProject(group.project) }
+                Button("Open Project", systemImage: "folder") {
+                    leaveMac()
+                    workspace.openListedProject(group.project)
+                }
                     .disabled(workspace.projects?.canChooseFolder != true || workspace.isSelectingChats)
             }
             Divider()
@@ -770,7 +850,10 @@ struct SidebarView: View {
 
     private var openFolderRow: some View {
         let canChooseFolder = workspace.projects?.canChooseFolder == true
-        return Button { workspace.openProject() } label: {
+        return Button {
+            leaveMac()
+            workspace.openProject()
+        } label: {
             Label {
                 Text("Open a Project")
                     .foregroundStyle(SidebarOpenFolderButtonStyle.titleColor)
@@ -823,12 +906,16 @@ struct SidebarView: View {
     private var iconRail: some View {
         VStack(spacing: Spectrum.Space.sm) {
             if let openDailyBrief {
-                railButton("Daily Brief", symbol: "house", selected: showsDailyBrief, action: openDailyBrief)
+                railButton("Daily Brief", symbol: "house", selected: !isViewingMac && showsDailyBrief) {
+                    leaveMac()
+                    openDailyBrief()
+                }
                     .accessibilityIdentifier("sidebar.rail.dailyBrief")
                     .anchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { ["railFirst": $0] }
             }
             railButton("Chats", symbol: NavigationDestination.chat.symbol,
-                       selected: !showsDailyBrief && !workspace.isRavenSelected && currentChatID == nil && workspace.destination == .chat) {
+                       selected: !isViewingMac && !showsDailyBrief && !workspace.isRavenSelected && currentChatID == nil && workspace.destination == .chat) {
+                leaveMac()
                 closeDailyBrief()
                 workspace.select(.chat)
             }
@@ -836,7 +923,8 @@ struct SidebarView: View {
                 openDailyBrief == nil ? ["railFirst": $0] : [:]
             }
             railButton(NavigationDestination.memory.title, symbol: NavigationDestination.memory.symbol,
-                       selected: !showsDailyBrief && !workspace.isRavenSelected && workspace.destination == .memory) {
+                       selected: !isViewingMac && !showsDailyBrief && !workspace.isRavenSelected && workspace.destination == .memory) {
+                leaveMac()
                 closeDailyBrief()
                 workspace.select(.memory)
             }
@@ -929,8 +1017,49 @@ struct SidebarView: View {
                         .sidebarReorderFrame(.project(group.id), in: reorder)
                     }
                 }
-                sectionLabel(rows.showsArchivedChats ? "Archived" : "Chats",
-                             showsChatActions: !rows.showsArchivedChats || chats.usesFolderStorage)
+#if DEBUG && !FUSION_RELEASE_BUILD
+                if !rows.showsArchivedChats, let client = macLinks?.client, let macDestination {
+                    NativeMacLinkedSidebarSection(client: client,
+                        selection: Binding(get: {
+                            if case .chat(let id)? = macDestination.wrappedValue { return id }
+                            return nil
+                        }, set: { id in
+                            macDestination.wrappedValue = id.map(NativeMacWorkspaceDestination.chat)
+                        }),
+                        openChat: { id in
+                            closeDailyBrief()
+                            macDestination.wrappedValue = .chat(id)
+                        },
+                        onNewChat: { projectID in
+                            closeDailyBrief()
+                            macDestination.wrappedValue = .newChat(projectID)
+                        },
+                        selectedNewProjectID: {
+                            if case .newChat(let id)? = macDestination.wrappedValue { return id }
+                            return nil
+                        }(), peerName: macLinks?.peerName)
+                        .padding(.top, Spectrum.Space.sm)
+                }
+#endif
+                if rows.showsArchivedChats {
+                    HStack(spacing: Spectrum.Space.sm) {
+                        Button("Back", systemImage: "chevron.left") { workspace.toggleArchivedChats() }
+                            .buttonStyle(.plain)
+                            .disabled(!workspace.canShowArchivedChats)
+                            .accessibilityIdentifier("sidebar.archived.back")
+                        Text("Archived")
+                            .foregroundStyle(Spectrum.subtleText)
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        if chats.usesFolderStorage { chatSectionActions }
+                    }
+                    .font(.system(size: Spectrum.TypeSize.control))
+                    .padding(.horizontal, Spectrum.Space.sm)
+                    .frame(height: Spectrum.Metric.sidebarSectionHeight)
+                    .sidebarRowLayout()
+                } else {
+                    sectionLabel("Chats", showsChatActions: true)
+                }
                 if rows.isSearching {
                     Label("Searching archived messages…", systemImage: "magnifyingglass")
                         .font(.caption).foregroundStyle(Spectrum.secondary)
@@ -983,8 +1112,26 @@ struct SidebarView: View {
                     .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) {
                         values, anchor in values["header"] = anchor
                     }
+                if !workspace.showsArchivedChats, workspace.canUndoRecentlyArchivedChat,
+                   let archive = workspace.recentChatArchive {
+                    HStack(spacing: Spectrum.Space.xs) {
+                        Text("Chat archived.")
+                        Button("Undo") { workspace.undoRecentlyArchivedChat(archive.id) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("sidebar.chat.archiveUndo")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Spectrum.secondary)
+                    .sidebarRowLayout()
+                }
                 chatList(rowUpdates.displayed)
-                    .onChange(of: requestedRows, initial: true) { _, rows in rowUpdates.schedule(rows) }
+                    .onChange(of: requestedRows, initial: true) { _, rows in
+                        rowUpdates.schedule(rows)
+                        if let rename = workspace.pendingChatRename,
+                           !rows.threads.contains(where: { $0.id == rename.threadID }) {
+                            workspace.cancelChatRename(rename.id)
+                        }
+                    }
                     .transformAnchorPreference(key: SidebarLayoutBounds.self, value: .bounds) { values, anchor in
                         values["list"] = anchor
                     }
@@ -1012,19 +1159,26 @@ struct SidebarView: View {
             NativeLocalChatTrashView(chats: chats)
         }
         .onChange(of: chats.generation) { _, _ in workspace.reconcileChatSelection() }
+        .onChange(of: currentChatID, initial: true) { _, chatID in
+            if let chatID, let project = chats.thread(id: chatID)?.project {
+                collapsedProjects.remove(project.key)
+            }
+        }
+        .onChange(of: collapsedProjects) { _, collapsed in
+            if let rename = workspace.pendingChatRename,
+               let project = chats.thread(id: rename.threadID)?.project,
+               collapsed.contains(project.key) {
+                workspace.cancelChatRename(rename.id)
+            }
+        }
+        .onChange(of: workspace.pendingChatRename?.id, initial: true) { _, _ in
+            revealPendingChatRename()
+        }
         .task(id: archivedSearchKey) {
             await workspace.searchArchivedChats(key: archivedSearchKey)
         }
         .task(id: sharingRequest) {
             await loadProjectSharingMenu(for: sharingRequest)
-        }
-        .alert("Rename Chat", isPresented: $workspace.isRenamingChat,
-               presenting: workspace.pendingChatRename) { intent in
-            TextField("Chat title", text: $workspace.chatRenameDraft)
-            Button("Rename") { workspace.confirmChatRename(intent.id) }
-            Button("Cancel", role: .cancel) { workspace.cancelChatRename(intent.id) }
-        } message: { intent in
-            Text("Rename “\(intent.title)”.")
         }
         .confirmationDialog(workspace.pendingProjectRemoval?.title ?? "Remove Project?",
                             isPresented: $workspace.isConfirmingProjectRemoval,
@@ -1134,7 +1288,7 @@ struct SidebarOpenFolderButtonStyle: ButtonStyle {
     }
 }
 
-private extension View {
+extension View {
     func sidebarRowLayout() -> some View {
         frame(maxWidth: .infinity, minHeight: Spectrum.Metric.sidebarRow, alignment: .leading)
             .padding(.vertical, 1)

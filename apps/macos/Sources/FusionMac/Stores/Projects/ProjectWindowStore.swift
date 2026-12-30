@@ -36,6 +36,7 @@ final class ProjectWindowStore {
     @ObservationIgnored var keepAndCloseAgentCommandTabs:
         (@MainActor ([NativeAgentCommandTabBlocker], @escaping @MainActor () -> Bool) async throws -> Void)?
     @ObservationIgnored var projectOpened: @MainActor (URL, ProjectSelectionContext) -> Void = { _, _ in }
+    @ObservationIgnored var ownerProjectOpened: @MainActor (ProjectSelectionContext) -> Void = { _ in }
     @ObservationIgnored var projectSelectionInvalidated: @MainActor () -> Void = {}
     @ObservationIgnored var reviewedFileCheckpoints: NativeProjectCheckpointStore?
     /// A rolled-back project selection is a candidate for independent
@@ -147,8 +148,12 @@ final class ProjectWindowStore {
     var isShowingConsent = false
     var rememberAccess = false
     var errorMessage: String?
+    private var hasDeferredOwnerProjectRequest: Bool {
+        guard phase == .idle, let requestID else { return false }
+        return directOpenProjectRequestID == requestID
+    }
     var canChooseFolder: Bool {
-        !agentMutationHold && !agentReadPromotionInProgress && phase == .idle && recoveryID == nil && recoveryConfirmationID == nil && quitHoldID == nil && !isClosed && !isConfirmingFileRead && sourceSaves?.isBusy != true
+        !hasDeferredOwnerProjectRequest && !agentMutationHold && !agentReadPromotionInProgress && phase == .idle && recoveryID == nil && recoveryConfirmationID == nil && quitHoldID == nil && !isClosed && !isConfirmingFileRead && sourceSaves?.isBusy != true
     }
     var isConfirmingProfileRecovery: Bool { recoveryConfirmationID != nil }
     var isConfirmingFileRead: Bool { filePreview?.hasPendingConsent == true }
@@ -161,7 +166,7 @@ final class ProjectWindowStore {
         if quitHoldID != nil { return "A project is already preparing to close. Wait for that Quit attempt to finish or cancel it, then try again." }
         if recoveryConfirmationID != nil { return "Project recovery is awaiting a decision. Cancel or resolve its confirmation, then try Quit again." }
         if isConfirmingFileRead { return "A file preview is awaiting consent. Cancel or resolve its consent dialog, then try Quit again." }
-        if phase == .picking || phase == .awaitingConsent {
+        if phase == .picking || phase == .awaitingConsent || hasDeferredOwnerProjectRequest {
             return "Project selection is awaiting a decision. Cancel or finish selecting the folder, then try Quit again."
         }
         if !canPrepareForQuit {
@@ -171,7 +176,7 @@ final class ProjectWindowStore {
     }
 
     var canPrepareForQuit: Bool {
-        !agentMutationHold && !isClosed && quitHoldID == nil && recoveryConfirmationID == nil && !isConfirmingFileRead &&
+        !hasDeferredOwnerProjectRequest && !agentMutationHold && !isClosed && quitHoldID == nil && recoveryConfirmationID == nil && !isConfirmingFileRead &&
             ((phase == .idle && recoveryID == nil) || (phase == .profileRecoveryFailed && recoveryID != nil))
     }
 
@@ -271,19 +276,24 @@ final class ProjectWindowStore {
         let purposeIsBusy = quickOpenDiscoveries.values.contains {
             $0.purpose == purpose && (purpose == .quickOpen || $0.targetPaneID == paneID)
         }
-        guard canRequestFilePreview, let selection,
-              !purposeIsBusy,
-              wantedPanes.contains(paneID), let visibleTree = trees[paneID],
-              !visibleTree.isResetting else { return nil }
+        let visibleTree = trees[paneID]
+        guard let selection, !purposeIsBusy else { return nil }
+        if purpose == .composerReference {
+            guard canChooseFolder else { return nil }
+        } else {
+            guard canRequestFilePreview, wantedPanes.contains(paneID),
+                  visibleTree?.isResetting == false else { return nil }
+        }
         let epoch = authorityEpoch
         let hiddenEpoch = hiddenPreferenceEpoch
         let access = access
         let current: @MainActor () -> Bool = { [weak self, weak visibleTree] in
-            guard let self, let visibleTree else { return false }
-            return !self.isClosed && self.phase == .idle && self.recoveryID == nil &&
-                self.recoveryConfirmationID == nil && self.quitHoldID == nil &&
-                self.authorityEpoch == epoch && self.hiddenPreferenceEpoch == hiddenEpoch &&
-                self.selection == selection && self.wantedPanes.contains(paneID) && self.trees[paneID] === visibleTree
+            guard let self, !self.isClosed, self.phase == .idle, self.recoveryID == nil,
+                  self.recoveryConfirmationID == nil, self.quitHoldID == nil,
+                  self.authorityEpoch == epoch, self.hiddenPreferenceEpoch == hiddenEpoch,
+                  self.selection == selection else { return false }
+            if purpose == .composerReference { return self.canChooseFolder }
+            return visibleTree != nil && self.wantedPanes.contains(paneID) && self.trees[paneID] === visibleTree
         }
         let provider: ProjectTreeStore.LeaseProvider = {
             guard await current() else { throw ProjectError.cancelled }
@@ -291,7 +301,7 @@ final class ProjectWindowStore {
         }
         let tree = ProjectTreeStore(windowID: windowID, paneID: UUID(), reader: reader, budget: budget)
         let discovery = ProjectQuickOpenDiscovery(owner: self, selection: selection, targetPaneID: paneID,
-            tree: tree, showHidden: visibleTree.showHidden, leaseProvider: provider,
+            tree: tree, showHidden: visibleTree?.showHidden ?? showHidden, leaseProvider: provider,
             purpose: purpose, repositoryBudget: budget, repositoryService: access as? any ProjectRepositoryReadServing,
             ownerIsCurrent: current)
         quickOpenDiscoveries[tree.paneID] = discovery
@@ -347,8 +357,15 @@ final class ProjectWindowStore {
             }
     }
 
+    var canLocateGitRecovery: Bool { selection == nil || openedProjectURL?.selection == selection }
+
     func makeGitRecoveryOperation(request: NativeGitRecoveryOperation.Request) -> NativeGitRecoveryOperation {
-        NativeGitRecoveryOperation(rootURL: NativeGitIndexRecoveryLocation.rootURL, request: request, budget: budget)
+        let repository = openedProjectURL.flatMap { opened -> NativeGitIndexRecoveryLocation.Repository? in
+            guard opened.selection == selection else { return nil }
+            return .init(url: opened.url, identity: opened.selection.rootIdentity)
+        }
+        return NativeGitRecoveryOperation(rootURL: NativeGitIndexRecoveryLocation.rootURL, request: request,
+                                          budget: budget, repository: repository)
     }
 
     func gitDiscardHasClearEditor(path: Data? = nil) -> Bool {
@@ -364,7 +381,8 @@ final class ProjectWindowStore {
         }
     }
 
-    func makeGitSession(paneID: UUID, gitJournalRoot: URL? = nil) -> NativeGitSession? {
+    func makeGitSession(paneID: UUID, gitJournalRoot: URL? = nil,
+                        commitIdentityHomeForTesting: URL? = nil) -> NativeGitSession? {
         guard let service = access as? any ProjectRepositoryReadServing,
               let scope = ProjectRepositoryReadScope.request(in: self, paneID: paneID) else { return nil }
         let budget = self.budget
@@ -383,14 +401,20 @@ final class ProjectWindowStore {
                         }) else { throw ProjectAccessError.staleSelection }
                 let authorization = try actionScope.authorizeOperation()
                 if intent.action == .commit {
+                    var commitHooks = NativeGitCommitOperation.TestHooks()
+#if DEBUG && !FUSION_RELEASE_BUILD
+                    commitHooks.identityHome = commitIdentityHomeForTesting
+#endif
                     let operation = NativeGitCommitOperation(authorization: authorization, actionScope: actionScope,
-                        service: service, operationID: id, generation: generation, budget: budget)
+                        service: service, operationID: id, generation: generation, budget: budget,
+                        hooksForTesting: commitHooks)
                     _ = actionScope.onRevocation { [weak operation] in operation?.cancel() }
                     return operation
                 }
                 let operation = NativeGitIndexMutationOperation(authorization: authorization,
                     actionScope: actionScope, anchor: anchor, service: service,
                     journalRoot: gitJournalRoot ?? NativeGitIndexRecoveryLocation.rootURL,
+                    discardCheckpoints: self.reviewedFileCheckpoints,
                     operationID: id, generation: generation, budget: budget)
                 _ = actionScope.onRevocation { [weak operation] in operation?.cancel() }
                 return operation
@@ -634,17 +658,25 @@ final class ProjectWindowStore {
     }
 
     private(set) var isChatAgentFolderConsent = false
+    @ObservationIgnored private var directOpenProjectRequestID: UUID?
 
     @discardableResult
-    func chooseFolder(forAgentChat: Bool = false, requiringProject: NativeChatProjectReference? = nil) -> UUID? {
+    func chooseFolder(forAgentChat: Bool = false, requiringProject: NativeChatProjectReference? = nil,
+                      ownerOpenProject: Bool = false) -> UUID? {
         guard canChooseFolder, !isClosed else { return nil }
-        filePreview?.closePreview()
         let id = UUID()
         isChatAgentFolderConsent = forAgentChat
         requiredPickerProject = requiringProject
-        requestID = id; phase = .picking
+        directOpenProjectRequestID = ownerOpenProject && !forAgentChat && requiringProject == nil ? id : nil
+        let keepCurrentProject = directOpenProjectRequestID == id && selection != nil
+        requestID = id
+        if !keepCurrentProject {
+            filePreview?.closePreview()
+            phase = .picking
+            errorMessage = nil
+        }
         consentURL = nil; rememberAccess = true
-        isChoosingFolder = true; errorMessage = nil
+        isChoosingFolder = true
         return id
     }
 
@@ -853,8 +885,21 @@ final class ProjectWindowStore {
         // select a folder again through normal consent.
     }
 
+    /// Only the SwiftUI file importer calls this entry point. Programmatic
+    /// results keep the separate consent step, even for a matching request ID.
+    func userPickerCompleted(_ result: Result<[URL], Error>, request expected: UUID) {
+        completePicker(result, request: expected, fromUserPicker: true)
+    }
+
     func pickerCompleted(_ result: Result<[URL], Error>, request expected: UUID) {
-        guard requestID == expected, phase == .picking, !isClosed else { return }
+        completePicker(result, request: expected, fromUserPicker: false)
+    }
+
+    private func completePicker(_ result: Result<[URL], Error>, request expected: UUID,
+                                fromUserPicker: Bool) {
+        guard requestID == expected, consentURL == nil,
+              phase == .picking || hasDeferredOwnerProjectRequest, !isClosed else { return }
+        let keptCurrentProject = hasDeferredOwnerProjectRequest
         isChoosingFolder = false
         switch result {
         case .success(let urls):
@@ -867,27 +912,47 @@ final class ProjectWindowStore {
                 errorMessage = "Choose this chat’s project folder. A different folder cannot restore its access."
                 return
             }
-            consentURL = url; rememberAccess = true
-            phase = .awaitingConsent; isShowingConsent = true
+            if fromUserPicker, directOpenProjectRequestID == expected,
+               !isChatAgentFolderConsent, requiredPickerProject == nil {
+                // The owner's exact picker choice is the consent for this folder.
+                if keptCurrentProject {
+                    filePreview?.closePreview()
+                    errorMessage = nil
+                }
+                phase = .opening
+                openingTask = Task { [weak self] in
+                    await self?.open(url: url, request: expected, persistence: .rememberedWithAgentReading)
+                }
+            } else {
+                consentURL = url; rememberAccess = true
+                if !keptCurrentProject { phase = .awaitingConsent }
+                isShowingConsent = true
+            }
         case .failure:
             finishRequest(); errorMessage = "The folder could not be selected. Your previous project is still open."
         }
     }
 
     func pickerCancelled(request expected: UUID) {
-        guard requestID == expected, phase == .picking else { return }
+        guard requestID == expected, consentURL == nil,
+              phase == .picking || hasDeferredOwnerProjectRequest else { return }
         finishRequest()
     }
 
     /// Sheet dismissal may precede a button action. The presentation Boolean
     /// alone never removes the pending URL/transaction.
     func cancelConsent() {
-        guard phase == .awaitingConsent else { return }
+        guard consentURL != nil, phase == .awaitingConsent || hasDeferredOwnerProjectRequest else { return }
         finishRequest()
     }
 
     func confirmConsent() {
-        guard phase == .awaitingConsent, let requestID, let url = consentURL, !isClosed else { return }
+        guard phase == .awaitingConsent || hasDeferredOwnerProjectRequest,
+              let requestID, let url = consentURL, !isClosed else { return }
+        if hasDeferredOwnerProjectRequest {
+            filePreview?.closePreview()
+            errorMessage = nil
+        }
         let persistence: ProjectGrantPersistence
         if rememberAccess {
             persistence = .rememberedWithAgentReading
@@ -1122,6 +1187,7 @@ final class ProjectWindowStore {
         recoveryConfirmationID = nil
         isChoosingFolder = false; isShowingConsent = false
         requestID = nil; consentURL = nil; restoringReference = nil; requiredPickerProject = nil; completedRestorationID = nil
+        directOpenProjectRequestID = nil
         openingTask?.cancel()
         windowClosing(windowID)
         let task = Task { @MainActor in
@@ -1187,8 +1253,10 @@ final class ProjectWindowStore {
             }
             guard isCurrent(operation.epoch), requestID == request else { return }
             openedProjectURL = (url, published)
+            let ownerChoseProject = directOpenProjectRequestID == request
             finishRequest()
             projectOpened(url, published)
+            if ownerChoseProject { ownerProjectOpened(published) }
             agentReadAccessRequested(url, published) { [weak self] in
                 guard let self else { return false }
                 return self.isCurrent(operation.epoch) && self.phase == .idle && self.selection == published
@@ -1292,6 +1360,7 @@ final class ProjectWindowStore {
         requestID = nil; consentURL = nil
         restoringReference = nil
         requiredPickerProject = nil
+        directOpenProjectRequestID = nil
         isChoosingFolder = false; isShowingConsent = false
         rememberAccess = false
         if !isClosed, recoveryID == nil {
@@ -1354,6 +1423,7 @@ final class ProjectWindowStore {
         recoveryConfirmationID = nil
         requestID = nil; consentURL = nil; rememberAccess = false
         restoringReference = nil; requiredPickerProject = nil; completedRestorationID = nil
+        directOpenProjectRequestID = nil
         isChoosingFolder = false; isShowingConsent = false
         openingTask?.cancel()
         recoveryTrees = Array(trees.values); trees.removeAll(); selection = nil; remembered = []

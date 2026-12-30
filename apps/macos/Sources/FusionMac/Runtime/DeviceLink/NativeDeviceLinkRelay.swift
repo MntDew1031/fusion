@@ -84,9 +84,14 @@ enum NativeDeviceLinkRelayError: Error, Equatable, LocalizedError, Sendable {
 
 protocol NativeDeviceLinkRelaying: Sendable {
     var binding: NativeDeviceLinkBinding { get }
+    var supportsMacPeers: Bool { get }
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws
     func offer() async throws -> NativeDeviceLinkOffer
     func offers() async throws -> [NativeDeviceLinkOffer]
+#if DEBUG && !FUSION_RELEASE_BUILD
+    func offerMacPeer() async throws -> NativeDeviceLinkOffer
+    func macPeerOffers() async throws -> [NativeDeviceLinkOffer]
+#endif
     func claim(linkID: String) async throws -> NativeDeviceLinkOffer
     func links() async throws -> [NativeDeviceLinkRelayLink]
     func accountLinks() async throws -> [NativeDeviceLinkRelayLink]
@@ -99,6 +104,15 @@ protocol NativeDeviceLinkRelaying: Sendable {
 }
 
 extension NativeDeviceLinkRelaying {
+    var supportsMacPeers: Bool { false }
+#if DEBUG && !FUSION_RELEASE_BUILD
+    func offerMacPeer() async throws -> NativeDeviceLinkOffer {
+        throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
+    func macPeerOffers() async throws -> [NativeDeviceLinkOffer] {
+        throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
+    }
+#endif
     func offers() async throws -> [NativeDeviceLinkOffer] {
         throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
     }
@@ -130,6 +144,7 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
     private let sessionRejected: @Sendable () async -> Void
     private var wireIssuer: NativeIssuer
     private let supportsPresence: Bool
+    let supportsMacPeers: Bool
     private let streamConfiguration: @Sendable () -> URLSessionConfiguration
     private let presenceRefusal = PresenceRefusal()
 
@@ -146,12 +161,13 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
 
     init(grant: NativeSessionGrant, transport: any NativeHTTPTransport = CookieFreeNativeHTTPTransport(),
          authorize: @escaping @Sendable () throws -> Void, now: @escaping @Sendable () -> Date = { Date() },
-         supportsPresence: Bool = false,
+         supportsPresence: Bool = false, supportsMacPeers: Bool = false,
          streamConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral },
          sessionRejected: @escaping @Sendable () async -> Void = {}) {
         self.grant = grant
         self.streamConfiguration = streamConfiguration
         self.supportsPresence = supportsPresence
+        self.supportsMacPeers = supportsMacPeers
         self.transport = transport
         self.authorize = authorize
         self.now = now
@@ -256,8 +272,22 @@ struct NativeDeviceLinkRelay: NativeDeviceLinkRelaying {
         try decodeOffer(await requestJSON(post: ["action": "offer"], status: 201))
     }
 
-    func offers() async throws -> [NativeDeviceLinkOffer] {
-        let fields = try await requestJSON(action: "offers", status: 200)
+    func offers() async throws -> [NativeDeviceLinkOffer] { try await readOffers(action: "offers") }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    func offerMacPeer() async throws -> NativeDeviceLinkOffer {
+        guard supportsMacPeers else { throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported) }
+        return try decodeOffer(await requestJSON(post: ["action": "offer", "peer": "macos"], status: 201))
+    }
+
+    func macPeerOffers() async throws -> [NativeDeviceLinkOffer] {
+        guard supportsMacPeers else { throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported) }
+        return try await readOffers(action: "mac-offers")
+    }
+
+#endif
+    private func readOffers(action: String) async throws -> [NativeDeviceLinkOffer] {
+        let fields = try await requestJSON(action: action, status: 200)
         guard Set(fields.keys) == ["offers"], let values = fields["offers"] as? [[String: Any]],
               values.count <= 3 else { throw NativeDeviceLinkRelayError.invalidResponse }
         return try values.map(decodeOffer)

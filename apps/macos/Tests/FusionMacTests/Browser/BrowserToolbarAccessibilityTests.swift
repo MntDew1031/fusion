@@ -29,12 +29,12 @@ import XCTest
         var match: AXUIElement?
         let deadline = ContinuousClock.now + .seconds(5)
         repeat {
-            match = try sidebarCleanupFindAX(windowTitle: window.title,
+            match = try sidebarCleanupFindAX(window: window,
                                              label: name, role: kAXMenuButtonRole)
             if match == nil { try await Task.sleep(for: .milliseconds(100)) }
         } while match == nil && ContinuousClock.now < deadline
         if match == nil {
-            let fallback = try sidebarCleanupFindAX(windowTitle: window.title, label: name)
+            let fallback = try sidebarCleanupFindAX(window: window, label: name)
             var role: CFTypeRef?
             if let fallback {
                 _ = AXUIElementCopyAttributeValue(fallback, kAXRoleAttribute as CFString, &role)
@@ -49,9 +49,9 @@ import XCTest
                                                      &description), .success)
         XCTAssertEqual(description as? String, name,
                        "The native menu description must name the action, not its SF Symbol")
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Go to address"))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Allow Agent Access"))
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Agent is using the browser"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Go to address"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Allow Agent Access"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Agent is using the browser"))
     }
 
     func testAgentStatusAppearsOnlyForAnActiveRunAndKeepsBothControls() async throws {
@@ -69,7 +69,7 @@ import XCTest
         defer { window.orderOut(nil); window.close() }
         active.layoutSubtreeIfNeeded()
         try await waitForLabels(["Agent is using the browser", "Take over", "Stop"], in: window)
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title, label: "Allow Agent Access"))
+        XCTAssertNil(try sidebarCleanupFindAX(window: window, label: "Allow Agent Access"))
 
         active.rootView = BrowserAgentAccessBar(
             isWorking: false, isUserInControl: true,
@@ -83,7 +83,7 @@ import XCTest
         var missing: [String]
         repeat {
             _ = window.accessibilityChildren()
-            missing = try labels.filter { try sidebarCleanupFindAX(windowTitle: window.title, label: $0) == nil }
+            missing = try labels.filter { try sidebarCleanupFindAX(window: window, label: $0) == nil }
             if !missing.isEmpty { try await Task.sleep(for: .milliseconds(100)) }
         } while !missing.isEmpty && ContinuousClock.now < deadline
         XCTAssertTrue(missing.isEmpty, "Hosted controls missing: \(missing.joined(separator: ", "))")

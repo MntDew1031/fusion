@@ -22,6 +22,15 @@ struct ChatReviewedCodeBlock {
         return (String(parts[0]), (try? relativePath(suffix)) == nil ? nil : suffix)
     }
 
+    static func isEligible(language: String?, path: String?, hasEditorSelection: Bool) -> Bool {
+        if path != nil { return true }
+        guard hasEditorSelection, let language else { return false }
+        switch language.lowercased() {
+        case "", "text", "plaintext", "output", "console", "terminal": return false
+        default: return true
+        }
+    }
+
     static func precedingPath(_ line: String?) -> String? {
         guard let line else { return nil }
         let pieces = line.split(separator: "`", omittingEmptySubsequences: false)

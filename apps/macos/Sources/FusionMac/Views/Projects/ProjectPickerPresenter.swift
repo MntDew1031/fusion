@@ -11,10 +11,13 @@ struct ProjectPickerPresenter: View {
             .frame(width: 0, height: 0)
             .fileImporter(isPresented: $projects.isChoosingFolder, allowedContentTypes: [.folder],
                 allowsMultipleSelection: false, onCompletion: { result in
-                    if let request { projects.pickerCompleted(result, request: request) }
+                    if let request { projects.userPickerCompleted(result, request: request) }
                 }, onCancellation: {
                     if let request { projects.pickerCancelled(request: request) }
                 })
+            .fileDialogMessage(projects.isChatAgentFolderConsent
+                ? "Choose this chat’s Project folder. Fusion will ask before saving agent access."
+                : "Opening a Project lets this workspace and its chats read and work in the folder. Fusion saves access on this Mac until you remove it in Settings.")
             .sheet(isPresented: $projects.isShowingConsent) {
                 ProjectConsentView(projects: projects)
                     // Only explicit Cancel/Open actions resolve this transaction.

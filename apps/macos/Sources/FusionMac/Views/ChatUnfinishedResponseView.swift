@@ -18,7 +18,7 @@ struct ChatUnfinishedResponseView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Label(presentation.title, systemImage: presentation.systemImage)
-                    .font(.caption.weight(.semibold))
+                    .font(presentation.status == .cancelled ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
                     .accessibilityLabel("\(presentation.title) unfinished response")
                 Spacer(minLength: Spectrum.Space.sm)
             }
@@ -97,12 +97,12 @@ struct ChatUnfinishedResponseView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Text("\(presentation.providerText) · \(presentation.modelText)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(presentation.status == .cancelled ? .subheadline.weight(.medium) : .caption)
+                .foregroundStyle(presentation.status == .cancelled ? Color.primary : Color.secondary)
                 .textSelection(.enabled)
             Text(presentation.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(presentation.status == .cancelled ? .subheadline : .caption)
+                .foregroundStyle(presentation.status == .cancelled ? Color.primary : Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if copySucceeded == false {
                 Text("Could not copy the text. Try again.")

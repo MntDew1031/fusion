@@ -110,10 +110,8 @@ final class WorkspaceAgentCommandAccessTests: XCTestCase {
         store.disconnect(); await commands.revoke()
     }
 
-    func testOrdinaryProjectCommandsCompleteWithoutReviewInAskAndApproveForMe() async throws {
-        for mode in [NativeAgentApprovalMode.askForApproval, .approveForMe] {
-            try await runOrdinaryCommandsWithoutReview(mode: mode)
-        }
+    func testOrdinaryProjectCommandsCompleteWithoutReviewInApproveForMe() async throws {
+        try await runOrdinaryCommandsWithoutReview(mode: .approveForMe)
     }
 
     private func runOrdinaryCommandsWithoutReview(mode: NativeAgentApprovalMode) async throws {
@@ -247,12 +245,18 @@ final class WorkspaceAgentCommandAccessTests: XCTestCase {
         XCTAssertEqual(loopback.requestCount, 0, networkReceipt.output)
 
         let gitMarker = url.appendingPathComponent("git-marker.txt")
-        let gitCall = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
-            toolName: "runCommand", arguments: .init(path: ".", command:
-                "sh -c 'printf marker > git-marker.txt; printf changed > .git/config'"))
-        let gitResult = await binding.handler(gitCall, .unmanaged)
-        XCTAssertFalse(gitResult.success, gitResult.output)
-        let gitReceipt = try JSONDecoder().decode(CommandAccessReceipt.self, from: Data(gitResult.output.utf8))
+        let gitCommand = "sh -c 'printf marker > git-marker.txt; printf changed > .git/config'"
+        let gitReceipt: CommandAccessReceipt
+        if mode == .askForApproval {
+            gitReceipt = try await approveAndRun(gitCommand, marker: gitMarker, store: store, binding: binding,
+                                                grantID: host.grantID)
+        } else {
+            let gitCall = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
+                toolName: "runCommand", arguments: .init(path: ".", command: gitCommand))
+            let gitResult = await binding.handler(gitCall, .unmanaged)
+            XCTAssertFalse(gitResult.success, gitResult.output)
+            gitReceipt = try JSONDecoder().decode(CommandAccessReceipt.self, from: Data(gitResult.output.utf8))
+        }
         XCTAssertTrue(FileManager.default.fileExists(atPath: gitMarker.path))
         XCTAssertEqual(try String(contentsOf: git.appendingPathComponent("config"), encoding: .utf8), "original-config")
         XCTAssertTrue(gitReceipt.output.contains("Operation not permitted"), gitReceipt.output)
@@ -261,7 +265,7 @@ final class WorkspaceAgentCommandAccessTests: XCTestCase {
         await commands.revoke()
     }
 
-    func testSymlinkOperandIsReviewedBeforeCommandLaunch() async throws {
+    func testApproveForMeStillReviewsSymlinkOperands() async throws {
         let (url, host, commands, selected) = try fixture()
         defer { try? FileManager.default.removeItem(at: url) }
         let original = url.appendingPathComponent("README.md")
@@ -269,7 +273,7 @@ final class WorkspaceAgentCommandAccessTests: XCTestCase {
         try Data("synthetic source\n".utf8).write(to: original)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: original)
         let settings = NativeAgentApprovalSettings()
-        settings.setMode(.askForApproval)
+        settings.setMode(.approveForMe)
         let store = NativeAgentWorkspaceAccessStore(approvalSettings: settings)
         store.acquireCommandLease = { _ in XCTFail("Declined symlink command acquired a lease"); return NativeAgentEditorMutationLease {} }
         await store.replaceHost(host, selection: selected, commands: commands)
@@ -351,11 +355,12 @@ final class WorkspaceAgentCommandAccessTests: XCTestCase {
         let context = NativeWorkspaceToolExecutionContext(beginApproval: {}, endApproval: {},
             beginExecution: { await store.disconnect() })
         let task = Task { await binding.handler(.init(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
-            toolName: "runCommand", arguments: .init(path: ".", command: "printf output")), context) }
+            toolName: "runCommand", arguments: .init(path: ".", command: "printf output > attempted.txt")), context) }
         let review = try await waitForReview(store)
         store.resolveReview(id: review.id, approved: true)
         let result = await task.value
         XCTAssertFalse(result.success)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathComponent("attempted.txt").path))
         XCTAssertFalse(store.isEnabled(for: selected))
         XCTAssertNotNil(store.lastCommandOutput)
         XCTAssertTrue(store.hasCommandOutput(for: selected))

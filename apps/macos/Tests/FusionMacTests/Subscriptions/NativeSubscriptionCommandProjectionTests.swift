@@ -15,7 +15,7 @@ final class NativeSubscriptionCommandProjectionTests: XCTestCase {
         XCTAssertFalse(NativeSubscriptionWorkspaceCapability.reads.allowsReviewedMutations)
         XCTAssertTrue(NativeSubscriptionWorkspaceCapability.reviewedCommands.allowsReviewedMutations)
         XCTAssertFalse(NativeSubscriptionWorkspaceCapability.reviewedMutations.allowsReviewedCommands)
-        XCTAssertThrowsError(try commands.validate("trashPath"))
+        XCTAssertNoThrow(try commands.validate("trashPath"))
         let onlyRead = try NativeWorkspaceConfiguration(grantID: configuration.grantId, tools: ["readFile"])
         XCTAssertEqual(try NativeSubscriptionToolCatalog(configuration: onlyRead, capability: .reviewedCommands).names, ["readFile"])
         let transfer = try NativeSubscriptionTransferLimits(frameBytes: 4096, replyBytesPerTurn: 4096, maximumProjectedTextUTF16Units: 4096)

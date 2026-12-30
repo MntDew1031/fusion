@@ -8,14 +8,38 @@ enum SidebarCleanupAXError: Error {
     case invalidPosition
 }
 
-@MainActor func sidebarCleanupFindAX(windowTitle: String, label: String?, role: String? = nil) throws -> AXUIElement? {
-    try sidebarCleanupMatchingAX(windowTitle: windowTitle, label: label, role: role, limit: 1).first
+/// Bind an AX window to the exact NSWindow owned by this fixture. A title is not
+/// an identity: another app or another test window may use the same one.
+@MainActor func fixtureAXWindow(_ window: NSWindow) -> AXUIElement? {
+    let number = window.windowNumber
+    guard number > 0 else { return nil }
+    let identifier = "fusion.fixture.window.\(getpid()).\(number)"
+    if window.accessibilityIdentifier() != identifier { window.setAccessibilityIdentifier(identifier) }
+    let application = AXUIElementCreateApplication(getpid())
+    guard AXUIElementSetMessagingTimeout(application, 0.25) == .success else { return nil }
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &value) == .success,
+          let windows = value as? [AXUIElement] else { return nil }
+    var match: AXUIElement?
+    for candidate in windows {
+        guard AXUIElementSetMessagingTimeout(candidate, 0.25) == .success else { continue }
+        var candidateID: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(candidate, kAXIdentifierAttribute as CFString, &candidateID) == .success,
+              candidateID as? String == identifier else { continue }
+        // Ambiguous accessibility publication must not select a different window.
+        guard match == nil else { return nil }
+        match = candidate
+    }
+    return match
 }
 
-@MainActor func sidebarCleanupMatchingAX(windowTitle: String, label: String?, role: String? = nil,
+@MainActor func sidebarCleanupFindAX(window: NSWindow, label: String?, role: String? = nil) throws -> AXUIElement? {
+    try sidebarCleanupMatchingAX(window: window, label: label, role: role, limit: 1).first
+}
+
+@MainActor func sidebarCleanupMatchingAX(window: NSWindow, label: String?, role: String? = nil,
                                            limit: Int = .max) throws -> [AXUIElement] {
     let deadline = ContinuousClock.now + .seconds(2)
-    let application = AXUIElementCreateApplication(getpid())
     func read(_ element: AXUIElement, _ attribute: String) throws -> CFTypeRef? {
         guard ContinuousClock.now < deadline else { throw SidebarCleanupAXError.traversalLimit }
         let timeout = AXUIElementSetMessagingTimeout(element, 0.25)
@@ -25,13 +49,7 @@ enum SidebarCleanupAXError: Error {
         if status == .apiDisabled || status == .cannotComplete { throw SidebarCleanupAXError.unavailable(status) }
         return status == .success ? value : nil
     }
-    guard let windows = try read(application, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-    var target: AXUIElement?
-    for window in windows where try read(window, kAXTitleAttribute) as? String == windowTitle {
-        target = window
-        break
-    }
-    guard let target else { return [] }
+    guard let target = fixtureAXWindow(window) else { return [] }
     var queue: [(AXUIElement, Int)] = [(target, 0)]
     var seen: [AXUIElement] = []
     var matches: [AXUIElement] = []
@@ -41,10 +59,13 @@ enum SidebarCleanupAXError: Error {
         guard depth <= 20 else { throw SidebarCleanupAXError.traversalLimit }
         if seen.contains(where: { CFEqual($0, element) }) { continue }
         seen.append(element)
-        let labels = try [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXValueAttribute]
+        let foundRole = try read(element, kAXRoleAttribute) as? String
+        let attributes = foundRole == kAXWindowRole
+            ? [kAXDescriptionAttribute, kAXIdentifierAttribute, kAXValueAttribute]
+            : [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, kAXValueAttribute]
+        let labels = try attributes
             .compactMap { try read(element, $0) as? String }
         if label.map(labels.contains) ?? true {
-            let foundRole = try read(element, kAXRoleAttribute) as? String
             if role == nil || foundRole == role {
                 matches.append(element)
                 if matches.count == limit { return matches }

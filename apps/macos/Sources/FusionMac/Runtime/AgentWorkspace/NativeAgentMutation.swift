@@ -4,8 +4,8 @@ import Foundation
 import FusionCore
 
 enum NativeAgentMutationOperation: String, Equatable, Sendable {
-    case createFile, replaceFile, createDirectory, moveFile
-    static let toolNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"]
+    case createFile, replaceFile, createDirectory, moveFile, trashPath
+    static let toolNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"]
 }
 
 /// Native-owned immutable review. Models never receive or mint review IDs.
@@ -23,17 +23,22 @@ struct NativeAgentMutationReview: Identifiable, Equatable, Sendable {
     /// contents; their UI must use `operation` and `destination` instead.
     let newText: String
     let selectedHunkCount: Int?
-    var affectedPaths: [String] { destination.map { [path, $0] } ?? [path] }
+    let deleteReview: NativeAgentDeleteReview?
+    var affectedPaths: [String] { deleteReview?.entries.map(\.path) ?? (destination.map { [path, $0] } ?? [path]) }
 
     init(call: NativeWorkspaceToolCall, oldText: String?, sourceIdentity: ProjectFileIdentity?,
-         proposedText: String?, selectedHunkCount: Int? = nil) throws {
+         proposedText: String?, selectedHunkCount: Int? = nil, deleteReview: NativeAgentDeleteReview? = nil) throws {
         switch call.toolName {
         case "createFile": operation = .createFile
         case "replaceFile", "editFile": operation = .replaceFile
         case "createDirectory": operation = .createDirectory
         case "movePath": operation = .moveFile
+        case "trashPath":
+            guard deleteReview != nil else { throw NativeAgentDeleteFailure.unsupported }
+            operation = .trashPath
         default: throw AgentWorkspaceFailure.unsupportedTool
         }
+        guard (operation == .trashPath) == (deleteReview != nil) else { throw NativeAgentDeleteFailure.unsupported }
         if operation == .createFile || operation == .replaceFile {
             guard let text = proposedText ?? call.arguments.text else { throw NativeAgentMutationFailure.unavailable }
             newText = text
@@ -46,6 +51,7 @@ struct NativeAgentMutationReview: Identifiable, Equatable, Sendable {
         path = call.arguments.path; toolName = call.toolName
         self.sourceIdentity = sourceIdentity; self.oldText = oldText
         self.selectedHunkCount = selectedHunkCount
+        self.deleteReview = deleteReview
     }
 }
 
@@ -94,6 +100,7 @@ enum NativeAgentMutationDisposition: Sendable {
 struct NativeAgentMutationCommitResult: Sendable {
     let toolResult: NativeWorkspaceToolResult
     let disposition: NativeAgentMutationDisposition
+    var needsFreshDeleteReview = false
 }
 
 enum NativeAgentMutationBoundary: Sendable { case recoveryReady, beforeCommit, afterCommit }
@@ -124,6 +131,7 @@ struct NativeAgentPreparedMutation {
     let originalIdentity: AgentWorkspaceMetadata?
     let provenance: Data?
     let destination: NativeAgentPreparedDestination?
+    var deletion: NativeAgentPreparedDelete? = nil
 
     func selectingHunks(call: NativeWorkspaceToolCall, hunkIDs: Set<Int>) throws -> Self {
         guard review.operation == .replaceFile, review.selectedHunkCount == nil, let original = review.oldText,
@@ -242,6 +250,10 @@ extension AgentWorkspaceRoot {
     func commitMutation(_ pending: NativeAgentPreparedMutation,
                         authorization: NativeWorkspacePublicationFence,
                         checkpoint: @Sendable (NativeAgentMutationBoundary) throws -> Void) -> NativeAgentMutationCommitResult {
+        if pending.review.operation == .trashPath {
+            return .init(toolResult: .init(success: false, output: "Delete requires the native Trash writer. No file was written."),
+                         disposition: .noCommit)
+        }
         if pending.review.operation == .createDirectory || pending.review.operation == .moveFile {
             // Open buffers remain excluded from path operations. Conservatively retain
             // uncertainty here; only file replacement produces an editor receipt.
@@ -450,17 +462,24 @@ extension AgentWorkspaceRoot {
     /// pathname marker can invoke this without exact, revalidated file contents.
     func rotateVerifiedRecovery(leaf: String, journal: AgentWorkspaceDescriptor, expected: AgentWorkspaceMetadata,
                                 files: [String: Data], recoveryPath: inout String?,
-                                archive preparedArchive: AgentWorkspaceDescriptor? = nil) throws {
+                                archive preparedArchive: AgentWorkspaceDescriptor? = nil,
+                                deleteProof: NativeAgentDeleteArchiveProof? = nil) throws {
+        func authenticateContents() throws {
+            if let deleteProof { try deleteProof.authenticate(journal: journal, files: files) }
+            else { try authenticateRecoveryContents(journal, files: files) }
+        }
         try validate()
         guard try journal.metadata().sameIdentity(as: expected) else { throw NativeAgentMutationFailure.conflict }
         try authenticateMutationDirectory(parent: descriptor.value, leaf: leaf, expected: expected)
-        try authenticateRecoveryContents(journal, files: files)
+        try authenticateContents()
         let archive = try preparedArchive ?? recoveryArchive(create: true)
         let archiveIdentity = try authenticateRecoveryArchive(archive)
         try authenticateMutationDirectory(parent: descriptor.value, leaf: leaf, expected: expected)
         try authenticateMutationDirectory(parent: descriptor.value, leaf: Self.recoveryArchiveName, expected: archiveIdentity)
         let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
-        guard Darwin.renameatx_np(descriptor.value, leaf, archive.value, leaf, flags) == 0 else {
+        func move() -> Int32 { Darwin.renameatx_np(descriptor.value, leaf, archive.value, leaf, flags) }
+        let result = try deleteProof?.authorizeArchiveRename(move) ?? move()
+        guard result == 0 else {
             throw NativeAgentMutationFailure.conflict
         }
         recoveryPath = Self.recoveryArchiveName + "/" + leaf
@@ -470,7 +489,7 @@ extension AgentWorkspaceRoot {
         try authenticateMutationDirectory(parent: descriptor.value, leaf: Self.recoveryArchiveName, expected: archiveIdentity)
         try authenticateMutationDirectory(parent: archive.value, leaf: leaf, expected: expected)
         _ = try authenticateRecoveryArchive(archive)
-        try authenticateRecoveryContents(journal, files: files)
+        try authenticateContents()
     }
 
     private func authenticateRecoveryContents(_ journal: AgentWorkspaceDescriptor, files: [String: Data]) throws {

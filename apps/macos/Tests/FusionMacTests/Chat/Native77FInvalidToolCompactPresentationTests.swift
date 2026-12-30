@@ -4,7 +4,7 @@ import XCTest
 @testable import FusionMac
 
 final class Native77FInvalidToolCompactPresentationTests: XCTestCase {
-    func test77FInvalidToolFailureWithUncoveredPromptIsCompactableContent() throws {
+    func test77FOneFailedToolPromptOffersRetryWithoutManualCompact() throws {
         for code: NativeChatExecutionFailureCode in [.toolArgumentsInvalid, .toolInvalidStreak] {
             let prompt = try NativeChatMessageRecord(role: .user, content: "Synthetic failed tool request",
                 createdAt: Date(timeIntervalSince1970: 0.001))
@@ -22,16 +22,21 @@ final class Native77FInvalidToolCompactPresentationTests: XCTestCase {
                 "The latest invalid tool request is an uncovered compactable source")
             XCTAssertFalse(ChatCompactionEligibility.hasContent(thread: thread, checkpointMessageID: prompt.id),
                 "A checkpoint through the failed prompt removes that source")
-            XCTAssertTrue(ChatCompactionEligibility.canOfferManualCompact(
+            let terminal = try XCTUnwrap(NativeChatTranscriptPresenter.items(for: thread).compactMap { item in
+                if case .terminal(_, let presentation) = item { return presentation }
+                return nil
+            }.first)
+            XCTAssertTrue(terminal.isRetryEligible)
+            XCTAssertFalse(ChatCompactionEligibility.canOfferManualCompact(
                 thread: thread, checkpointMessageID: nil, provider: .litellm,
-                historyTokens: nil, capacity: nil),
-                "Stale context telemetry must not hide Compact after this persisted failure")
+                historyTokens: 40, capacity: 8_192),
+                "An invalid tool call should offer Retry instead of Compact in a short chat")
             let archivedCheckpoint = ChatCompactionEligibility.checkpointInLoadedTail(
                 UUID(), coveredMessages: 60, totalMessages: 61, loadedMessages: thread.messages.count)
             XCTAssertTrue(ChatCompactionEligibility.canOfferManualCompact(
                 thread: thread, checkpointMessageID: archivedCheckpoint, provider: .litellm,
-                historyTokens: nil, capacity: nil),
-                "A rolling checkpoint before the loaded message page must not hide Compact")
+                historyTokens: 6_000, capacity: 8_192),
+                "Measured context pressure in a long chat still offers Compact")
             XCTAssertFalse(ChatCompactionEligibility.canOfferManualCompact(
                 thread: thread, checkpointMessageID: prompt.id, provider: .litellm,
                 historyTokens: nil, capacity: nil))

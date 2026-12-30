@@ -18,7 +18,7 @@ import XCTest
         try await withHarness(mode: mode) { h in
             h.pane.draft = "Perform five native changes"
             XCTAssertTrue(h.pane.send())
-            let reviewedTools = mode == .reviewChanges ? NativeSubscriptionToolCatalog.mutationNames :
+            let reviewedTools = mode == .reviewChanges ? NativeSubscriptionToolCatalog.mutationNames.filter { $0 != "trashPath" } :
                 ["createFile", "replaceFile", "editFile"]
             try await h.approveChanges(reviewedTools)
             try await h.wait { !h.pane.isRunning }
@@ -111,6 +111,7 @@ import XCTest
     let serverError: FileHandle
     let client: NativeClaudeAccountClient
     let host: NativeAgentWorkspaceHost
+    let approvalMode: NativeAgentApprovalMode
     let store: NativeClaudeSubscriptionStore
     let storage: NativeChatFolderThreadStorage
     let profileID: LocalProfileID
@@ -128,7 +129,7 @@ import XCTest
                  client: NativeClaudeAccountClient, host: NativeAgentWorkspaceHost,
                  mode: NativeAgentApprovalMode) {
         self.root = root; self.workspace = workspace; self.server = server; self.serverError = serverError
-        self.client = client; self.host = host
+        self.client = client; self.host = host; approvalMode = mode
         let owner = LocalProfileID(); profileID = owner
         let settings = NativeAgentApprovalSettings(); settings.setMode(mode)
         access = NativeAgentWorkspaceAccessStore(approvalSettings: settings)
@@ -222,7 +223,10 @@ import XCTest
                     guard let h else { throw NativeRuntimeError.cancelled }
                     let original = try XCTUnwrap(h.access.binding(selection: h.selection, isCurrent: { true }))
                     XCTAssertEqual(original.configuration.grantId, h.host.grantID)
-                    XCTAssertEqual(Set(original.configuration.tools), Set(NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames))
+                    let mutations = NativeSubscriptionToolCatalog.mutationNames.filter {
+                        h.approvalMode == .askForApproval || $0 != "trashPath"
+                    }
+                    XCTAssertEqual(Set(original.configuration.tools), Set(NativeSubscriptionToolCatalog.readNames + mutations))
                     XCTAssertFalse(original.configuration.tools.contains("runCommand"))
                     let receipts = h.receipts
                     let observed = original.observingResults { call, result in receipts.capture(call, result) }
@@ -285,7 +289,7 @@ import XCTest
         XCTAssertFalse(fm.fileExists(atPath: workspace.appendingPathComponent("a.txt").path))
         XCTAssertEqual(access.mutationStatus, "Moved and verified: folder/moved.txt")
         let captures = receipts.values
-        XCTAssertEqual(captures.map(\.name), NativeSubscriptionToolCatalog.mutationNames)
+        XCTAssertEqual(captures.map(\.name), NativeSubscriptionToolCatalog.mutationNames.filter { $0 != "trashPath" })
         XCTAssertTrue(captures.allSatisfy { $0.grantID == host.grantID && $0.success })
         let records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("requests.json"))) as? [[String: Any]])
         let requests = records.filter { !(($0["path"] as? String)?.contains("count_tokens") ?? true) }
@@ -294,7 +298,10 @@ import XCTest
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(last))) as? [String: Any])
         let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
         let names = tools.compactMap { $0["name"] as? String }
-        let expected = (NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames).map { "mcp__fusion__" + $0 }
+        let mutations = NativeSubscriptionToolCatalog.mutationNames.filter {
+            approvalMode == .askForApproval || $0 != "trashPath"
+        }
+        let expected = (NativeSubscriptionToolCatalog.readNames + mutations).map { "mcp__fusion__" + $0 }
         XCTAssertEqual(names.count, expected.count); XCTAssertEqual(Set(names), Set(expected))
         let transcript = try XCTUnwrap(body["messages"] as? [[String: Any]])
         let results = transcript.flatMap { $0["content"] as? [[String: Any]] ?? [] }.filter { $0["type"] as? String == "tool_result" }

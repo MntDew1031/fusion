@@ -142,16 +142,16 @@ import XCTest
         repeat {
             host.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            saveButton = try sidebarCleanupFindAX(windowTitle: window.title,
+            saveButton = try sidebarCleanupFindAX(window: window,
                                                    label: "Save", role: kAXButtonRole)
             // SwiftUI may expose the TextField's current value instead of its
             // visible prompt as the AX label. Match the synthetic endpoint value.
-            endpointField = try sidebarCleanupFindAX(windowTitle: window.title,
+            endpointField = try sidebarCleanupFindAX(window: window,
                                                       label: original.baseURL, role: kAXTextFieldRole)
             if saveButton == nil || endpointField == nil { try await Task.sleep(for: .milliseconds(25)) }
         } while (saveButton == nil || endpointField == nil) && ContinuousClock.now < deadline
         guard let field = endpointField else {
-            let candidates = try sidebarCleanupMatchingAX(windowTitle: window.title,
+            let candidates = try sidebarCleanupMatchingAX(window: window,
                                                            label: nil, role: kAXTextFieldRole, limit: 20)
             let values = candidates.map { candidate -> String in
                 var value: CFTypeRef?
@@ -168,7 +168,7 @@ import XCTest
         XCTAssertEqual(endpointValue as? String, "http://127.0.0.1:42422/v1")
         host.layoutSubtreeIfNeeded()
         _ = window.accessibilityChildren()
-        let button = try XCTUnwrap(sidebarCleanupFindAX(windowTitle: window.title,
+        let button = try XCTUnwrap(sidebarCleanupFindAX(window: window,
                                                          label: "Save", role: kAXButtonRole))
         var enabled: CFTypeRef?
         XCTAssertEqual(AXUIElementCopyAttributeValue(button, kAXEnabledAttribute as CFString, &enabled), .success)

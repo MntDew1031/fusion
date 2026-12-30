@@ -14,6 +14,8 @@ actor NativeAgentWorkspaceHost {
     private var root: AgentWorkspaceRoot?
     nonisolated let enabledToolNames: [String]
     private var pendingMutation: NativeAgentPreparedMutation?
+    private var deleteInProgress = false
+    private let deleteRecycler: @Sendable (URL) async -> URL?
     private var pendingEnforcesProtectedPaths = true
     private var pendingOutsideAuthority: NativeAgentOutsideMutationAuthority?
     private var pendingOutsideMutation: NativeAgentPreparedOutsideMutation?
@@ -23,7 +25,8 @@ actor NativeAgentWorkspaceHost {
     init(rootURL: URL, allowsEditing: Bool = false,
          recoveryLocation: NativeAgentRecoveryLocation = .project,
          protectedPaths: NativeAgentProtectedPaths = .fusionPrivateStorage,
-         mutationCheckpoint: @escaping @Sendable (NativeAgentMutationBoundary) throws -> Void = { _ in }) throws {
+         mutationCheckpoint: @escaping @Sendable (NativeAgentMutationBoundary) throws -> Void = { _ in },
+         deleteRecycler: @escaping @Sendable (URL) async -> URL? = { await NativeAgentDeleteTrash.recycle($0) }) throws {
         try protectedPaths.validateGrantRoot(rootURL)
         let grant = try AgentWorkspaceRoot(url: rootURL, recoveryProtection: protectedPaths.recoveryOnly, recoveryLocation: recoveryLocation)
         try protectedPaths.validateGrantRoot(rootURL, openedRootDescriptor: grant.descriptor.value)
@@ -32,6 +35,7 @@ actor NativeAgentWorkspaceHost {
         self.protectedPaths = protectedPaths
         enabledToolNames = Self.advertisedToolNames + (allowsEditing ? NativeAgentMutationOperation.toolNames : [])
         self.mutationCheckpoint = mutationCheckpoint
+        self.deleteRecycler = deleteRecycler
         var metadata = stat()
         guard Darwin.fstat(grant.descriptor.value, &metadata) == 0 else { throw AgentWorkspaceFailure.unavailable }
         rootIdentity = try ProjectDescriptorIdentity(metadata: metadata).fileIdentity
@@ -52,10 +56,18 @@ actor NativeAgentWorkspaceHost {
                          outsideAuthority: NativeAgentOutsideMutationAuthority? = nil) async throws -> NativeAgentMutationReview {
         try Task.checkCancellation()
         guard let root else { throw AgentWorkspaceFailure.revoked }
-        guard pendingMutation == nil, pendingOutsideMutation == nil else { throw NativeAgentMutationFailure.pending }
+        guard !deleteInProgress, pendingMutation == nil, pendingOutsideMutation == nil else { throw NativeAgentMutationFailure.pending }
         guard call.grantID == grantID, NativeWorkspaceToolLimits.validID(call.callID),
               enabledToolNames.contains(call.toolName), NativeAgentMutationOperation.toolNames.contains(call.toolName) else {
             throw AgentWorkspaceFailure.unsupportedTool
+        }
+        if call.toolName == "trashPath" {
+            // Delete always stays inside this exact grant, including Full access.
+            try call.arguments.validate(tool: call.toolName)
+            let prepared = try root.prepareDelete(call, policy: protectedPaths)
+            pendingMutation = prepared
+            pendingEnforcesProtectedPaths = true
+            return prepared.review
         }
         try call.arguments.validate(tool: call.toolName, allowAbsolutePaths: allowOutsidePaths)
         // Preserve the historical Full access call shape; restricted outside
@@ -164,6 +176,27 @@ actor NativeAgentWorkspaceHost {
         guard let root, let pending = pendingMutation, pending.review.id == reviewID else {
             return .init(toolResult: .init(success: false, output: "The reviewed change is no longer active. No file was written."),
                          disposition: .noCommit)
+        }
+        if pending.review.operation == .trashPath {
+            pendingMutation = nil; pendingEnforcesProtectedPaths = true
+            deleteInProgress = true
+            defer { deleteInProgress = false }
+            do {
+                let stage = try root.makeDeleteStage(pending, policy: protectedPaths,
+                    authorization: authorization, checkpoint: mutationCheckpoint)
+                do {
+                    try stage.publish(checkpoint: mutationCheckpoint)
+                    try stage.validateBeforeRecycle()
+                    let destination = await deleteRecycler(stage.itemURL)
+                    guard self.root === root, !Task.isCancelled,
+                          authorization.authorize(grantID: grantID) else { throw CancellationError() }
+                    return try stage.finish(recycledTo: destination)
+                } catch { return stage.failure(error) }
+            } catch {
+                let reason = (error as? LocalizedError)?.errorDescription ?? "The reviewed delete could not be prepared safely."
+                return .init(toolResult: .init(success: false, output: reason + " No project item was moved or deleted."),
+                             disposition: .noCommit, needsFreshDeleteReview: NativeAgentDeleteFailure.isStaleReview(error))
+            }
         }
         let enforceProtectedPaths = pendingEnforcesProtectedPaths
         let saved: NativeProjectCheckpointStore.Checkpoint?

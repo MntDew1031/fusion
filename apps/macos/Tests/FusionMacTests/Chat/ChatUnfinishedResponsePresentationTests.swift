@@ -36,6 +36,16 @@ final class ChatUnfinishedResponsePresentationTests: XCTestCase {
         }
     }
 
+    func testStoppedReplyUsesPlainCopyAndKeepsRetryEligibility() throws {
+        let fixture = try makeThread(status: .cancelled, failureCode: .userStopped)
+        guard case .unfinished(_, let presentation) = NativeChatTranscriptPresenter.items(for: fixture.thread)[1] else {
+            return XCTFail("Expected stopped reply")
+        }
+        XCTAssertEqual(presentation.failureDetail, "You stopped this reply.")
+        XCTAssertTrue(presentation.detail.contains("You stopped this reply."))
+        XCTAssertTrue(presentation.isRetryEligible)
+    }
+
     func testInheritedUnfinishedThinkingKeepsAnswerSeparate() throws {
         let context = try NativeChatInheritedResponseContext(userMessageID: UUID(),
             sourceThreadID: UUID(), sourceUserMessageID: UUID(), sourceExecutionID: "source-run",

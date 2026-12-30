@@ -558,7 +558,7 @@ final class NativeLanguageServiceDocumentsTests: XCTestCase {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !window.isKeyWindow, ContinuousClock.now < deadline {
             for _ in 0..<64 {
-                guard let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) else { break }
+                guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(), inMode: .default, dequeue: true) else { break }
                 NSApp.sendEvent(event)
             }
             try? await Task.sleep(for: .milliseconds(10))

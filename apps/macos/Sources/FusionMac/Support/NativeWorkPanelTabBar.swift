@@ -587,7 +587,7 @@ import SwiftUI
         setSideChatSelected(true)
     }
 
-    @objc private func closeSideChatTab() { workspace.closeSideChat() }
+    @objc private func closeSideChatTab() { workspace.requestCloseSideChat() }
 
     func setSideChatSelected(_ selected: Bool) {
         guard showsSideChatTab != selected else { return }

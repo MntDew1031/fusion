@@ -1,10 +1,52 @@
 import AppKit
+import SwiftUI
 import WebKit
 import XCTest
 @testable import FusionMac
 
 @MainActor
 final class NativeBrowserResizeTests: XCTestCase {
+    func testResponsivePageGetsTheActualBrowserPaneWidthWithNavigationVisible() async throws {
+        let workspace = WorkspaceStore()
+        workspace.nativeCloseIsProtected = { true }
+        defer { _ = workspace.finishNativeClose() }
+        workspace.add(.browser)
+        let paneID = workspace.layout.focusedPaneID
+        let browser = try XCTUnwrap(workspace.browsers.session(for: paneID))
+        let host = NSHostingView(rootView: LocalPreviewActiveSessionView(
+            workspace: workspace, paneID: paneID, session: browser))
+        let window = NSWindow(contentRect: .init(x: -2000, y: -2000, width: 420, height: 440),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        let page = """
+        <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0}header{display:flex;justify-content:space-between}</style>
+        <header><span>Sample page</span><button id="end">Right edge</button></header>
+        """
+        browser.webView.loadHTMLString(page, baseURL: URL(string: "http://127.0.0.1/fixture"))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.currentURL == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertNotNil(browser.currentURL)
+        for width in [CGFloat(420), 286] {
+            window.setContentSize(.init(width: width, height: 440))
+            try await settle(host)
+            let raw = try await browser.webView.evaluateJavaScript(
+                "[innerWidth, document.documentElement.scrollWidth, document.querySelector('#end').getBoundingClientRect().right]")
+            let sizes = try XCTUnwrap(raw as? [Double])
+            XCTAssertEqual(sizes.count, 3)
+            XCTAssertEqual(browser.webView.bounds.width, width, accuracy: 2, "The toolbar must not widen the browser")
+            XCTAssertEqual(sizes[0], width, accuracy: 2)
+            XCTAssertEqual(sizes[1], width, accuracy: 2)
+            XCTAssertEqual(sizes[2], width, accuracy: 2, "The right edge is inside the visible pane")
+        }
+    }
+
     func testResizeChangesActualViewportAfterSavedPanelWidth() async throws {
         let fixture = try makeFixture()
         defer { fixture.close() }

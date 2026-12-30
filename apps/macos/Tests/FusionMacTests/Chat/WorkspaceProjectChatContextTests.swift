@@ -73,6 +73,189 @@ final class WorkspaceProjectChatContextTests: XCTestCase {
         XCTAssertEqual(fixture.budget.snapshot().reservations, 0)
     }
 
+    func testMentionTargetsTheFocusedComposerWhenTwoChatsAreVisible() async throws {
+        let files = try ProjectDirectoryFixture()
+        defer { try? files.remove() }
+        let root = files.root.appendingPathComponent("repository", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try Data("// synthetic file bytes stay local\n".utf8).write(to: root.appendingPathComponent("source.swift"))
+        let fixture = ProjectSearchTestWindow(metadataRoot: files.root.appendingPathComponent("grants"))
+        addTeardownBlock { @MainActor in await fixture.close() }
+
+        let workspace = WorkspaceStore()
+        workspace.projects = fixture.owner
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        let code = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .code }))
+        _ = try await fixture.open(root: root, paneID: code.id)
+        let library = NativeChatLibraryService(ownerID: fixture.profileID, profile: ContextTestProfile(fixture.profileID),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        workspace.bindChatLibrary(library)
+        addTeardownBlock { @MainActor in
+            if let drain = workspace.finishNativeClose() { _ = await drain.value }
+        }
+        workspace.add(.chat)
+        let panes = workspace.layout.panes.filter { $0.kind == .chat && workspace.isPaneVisible($0.id) }
+        XCTAssertEqual(panes.count, 2, "The control requires two visible composers")
+        guard panes.count == 2 else { return }
+        let first = try XCTUnwrap(workspace.chatStore(for: panes[0].id))
+        let second = try XCTUnwrap(workspace.chatStore(for: panes[1].id))
+
+        workspace.focus(first.paneID)
+        first.draft = "Inspect @sour"
+        second.draft = "Other composer"
+        XCTAssertNil(workspace.projectChatContextTarget,
+                     "Editor actions with no composer origin still require a unique visible chat")
+        let input = NativeProjectMention.input(workspace: workspace, chat: first)
+        XCTAssertEqual(input.target?.paneID, first.paneID)
+        XCTAssertNotNil(input.selection)
+        guard input.selection != nil else { return }
+        XCTAssertNil(NativeProjectMention.input(workspace: workspace, chat: second).selection)
+
+        let mention = NativeProjectMention()
+        defer { mention.close() }
+        mention.update(input, workspace: workspace)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while mention.rows.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let offered = try XCTUnwrap(mention.rows.first)
+        XCTAssertEqual(offered.entry.id.relativePath.checkpointDisplayPath, "source.swift")
+        workspace.focus(second.paneID)
+        XCTAssertFalse(mention.pick(offered, workspace: workspace, chat: first), "Old proposals cannot follow focus")
+        XCTAssertTrue(second.projectChatContext.items.isEmpty)
+        XCTAssertEqual(second.draft, "Other composer")
+
+        workspace.focus(first.paneID)
+        XCTAssertTrue(mention.pick(offered, workspace: workspace, chat: first))
+        XCTAssertEqual(first.projectChatContext.items.map(\.label), ["source.swift"])
+        XCTAssertEqual(first.draft, "Inspect ")
+        XCTAssertTrue(first.composerAttachments.isEmpty)
+        XCTAssertTrue(second.projectChatContext.items.isEmpty)
+        XCTAssertEqual(fixture.owner.filePreview?.state, .idle)
+        XCTAssertTrue(library.recentThreads.isEmpty, "Choosing a reference never sends")
+        mention.close()
+        if let drain = workspace.finishNativeClose() { _ = await drain.value }
+        await fixture.close()
+    }
+
+    func testComposerMentionProposesOnlyTheGrantedProjectFileWithoutReadingOrSending() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let files = try ProjectDirectoryFixture()
+        defer { try? files.remove() }
+        let root = files.root.appendingPathComponent("repository", isDirectory: true)
+        let outside = files.root.appendingPathComponent("outside", isDirectory: true)
+        for folder in [root, outside] {
+            let source = folder.appendingPathComponent("src", isDirectory: true)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        }
+        try Data("// granted project body\n".utf8)
+            .write(to: root.appendingPathComponent("src/source.swift"))
+        try Data("// same name outside the grant\n".utf8)
+            .write(to: outside.appendingPathComponent("src/source.swift"))
+
+        let fixture = ProjectSearchTestWindow(metadataRoot: files.root.appendingPathComponent("grants"))
+        do {
+            try await exerciseHostedComposerMention(fixture: fixture, root: root)
+        } catch {
+            await fixture.close()
+            throw error
+        }
+        await fixture.close()
+        XCTAssertEqual(fixture.budget.snapshot().reservations, 0)
+    }
+
+    private func exerciseHostedComposerMention(fixture: ProjectSearchTestWindow, root: URL) async throws {
+        let suite = "FusionProjectMention-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = WorkspaceStore()
+        workspace.projects = fixture.owner
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        workspace.requestPreset(.chatCode)
+        let codeID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .code })?.id)
+        _ = try await fixture.open(root: root, paneID: codeID)
+        let selection = try XCTUnwrap(fixture.owner.selection)
+        let library = NativeChatLibraryService(ownerID: fixture.profileID, profile: ContextTestProfile(fixture.profileID),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let models = NativeModelConnectionStore(preferences: UserDefaultsNativeModelPreferences(defaults: defaults),
+            vault: ContextMentionVault())
+        await models.load()
+        let modelSelection = NativeChatModelSelectionStore(defaults: defaults, synchronize: { true })
+        modelSelection.load(local: models)
+        try modelSelection.initializeLibrary(library)
+        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
+            openBrowser: { _ in false })
+        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
+            openBrowser: { _ in false })
+        workspace.bindChatLibrary(library)
+        addTeardownBlock { @MainActor in
+            if let drain = workspace.finishNativeClose() { _ = await drain.value }
+        }
+        let target = try XCTUnwrap(workspace.projectChatContextTarget)
+        let chat = try XCTUnwrap(workspace.chatStore(for: target.paneID))
+        let view = ContextMentionChatPane(workspace: workspace, paneID: target.paneID)
+            .environment(library).environment(models).environment(modelSelection)
+            .environment(codex).environment(claude).defaultAppStorage(defaults)
+            .frame(width: 700, height: 600)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 700, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Project mention proposal \(UUID())"
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+        host.layoutSubtreeIfNeeded()
+
+        let welcome = "Ask a question about \(selection.displayName)."
+        let welcomeDeadline = ContinuousClock.now + .seconds(2)
+        var projectWelcome: AXUIElement?
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            projectWelcome = try sidebarCleanupFindAX(window: window, label: welcome)
+            if projectWelcome != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < welcomeDeadline
+        XCTAssertNotNil(projectWelcome, "The empty chat must name the project that's already open")
+
+        // A draft update follows the same binding as ordinary typing in the real composer.
+        chat.draft = "Inspect @sour"
+        let proposalID = "chat.composer.projectMention.proposal.src/source.swift"
+        let deadline = ContinuousClock.now + .seconds(4)
+        var proposal: AXUIElement?
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            proposal = try sidebarCleanupFindAX(window: window, label: proposalID, role: kAXButtonRole)
+            if proposal != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        let button = try XCTUnwrap(proposal, "Typing @sour must offer the file in the open project")
+        XCTAssertNil(try sidebarCleanupFindAX(window: window,
+            label: "chat.composer.projectMention.proposal.outside/src/source.swift", role: kAXButtonRole))
+        XCTAssertTrue(chat.projectChatContext.items.isEmpty)
+        XCTAssertTrue(chat.composerAttachments.isEmpty)
+        XCTAssertEqual(fixture.owner.filePreview?.state, .idle)
+        XCTAssertFalse(workspace.hasChatProjectReadAccess(paneID: target.paneID))
+        XCTAssertTrue(library.recentThreads.isEmpty)
+        XCTAssertEqual(chat.state, .idle)
+        XCTAssertFalse(chat.draft.contains("granted project body"))
+        XCTAssertFalse(chat.draft.contains("same name outside the grant"))
+
+        XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
+        XCTAssertEqual(chat.projectChatContext.items.map(\.label), ["src/source.swift"])
+        XCTAssertEqual(chat.projectChatContext.selection, selection)
+        XCTAssertTrue(chat.composerAttachments.isEmpty)
+        XCTAssertEqual(fixture.owner.filePreview?.state, .idle)
+        XCTAssertTrue(library.recentThreads.isEmpty)
+        XCTAssertEqual(chat.state, .idle)
+    }
+
     private func exerciseHostedSearch(fixture: ProjectSearchTestWindow, root: URL) async throws {
         let workspace = WorkspaceStore()
         workspace.projects = fixture.owner
@@ -109,7 +292,7 @@ final class WorkspaceProjectChatContextTests: XCTestCase {
         func element(_ label: String, role: String? = nil) async throws -> AXUIElement {
             let deadline = ContinuousClock.now + .seconds(4)
             repeat {
-                if let element = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) {
+                if let element = try sidebarCleanupFindAX(window: window, label: label, role: role) {
                     return element
                 }
                 try await Task.sleep(for: .milliseconds(25))
@@ -271,4 +454,18 @@ private actor ContextTestProfile: NativeDeviceProfileProviding {
         sequence += 1
         return try NativeChatMutationID(sequence: sequence)
     }
+}
+
+private struct ContextMentionChatPane: View {
+    let workspace: WorkspaceStore
+    let paneID: UUID
+    @FocusState private var focus: PaneKeyboardTarget?
+    var body: some View {
+        ChatPaneView(workspace: workspace, paneID: paneID, keyboardFocus: $focus, localWorker: nil)
+    }
+}
+
+private struct ContextMentionVault: NativeModelCredentialVault {
+    func load(kind: NativeLocalProviderKind, endpoint: String) async throws -> String? { nil }
+    func save(_ value: String?, kind: NativeLocalProviderKind, endpoint: String) async throws {}
 }

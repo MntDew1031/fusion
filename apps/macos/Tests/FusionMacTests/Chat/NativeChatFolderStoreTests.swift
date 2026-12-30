@@ -443,8 +443,10 @@ final class NativeChatFolderStoreTests: XCTestCase {
         let base = fixture.store(), source = fixture.metadata()
         let prefix = try record("prefix"), target = try record("target")
         let original = try await base.create(metadata: source, initialRecords: [prefix, target])
-        let branch = fixture.metadata(), operationID = UUID()
+        let operationID = UUID()
         let submitted = try NativeChatMessageRecord(role: .user, content: "edited", createdAt: Date(timeIntervalSince1970: 2))
+        var branch = fixture.metadata()
+        branch.updatedAtMilliseconds = submitted.createdAtMilliseconds
         let failing = fixture.store { if $0 == .chatPublished { throw Injected.stop } }
         do { _ = try await failing.clonePrefix(sourceThreadID: source.id, target: target.messages[0],
                 expectedSourceRevision: original.metadata.revision, metadata: branch, submitted: submitted, operationID: operationID)

@@ -4,6 +4,55 @@ import XCTest
 @testable import FusionMac
 
 final class ChatToolHistoryPresentationTests: XCTestCase {
+    func testToolsUsePlainWordsWithoutExposingBrowserPathsOrQueries() throws {
+        let browser = try NativeChatToolRecord(executionID: "fixture", callID: "site", sequence: 1,
+            toolName: "browser_snapshot", relativePath: "example.invalid/path?fixture=hidden",
+            requestedAtMilliseconds: 1, outcome: NativeChatToolOutcome(status: .completed, observedAtMilliseconds: 2,
+                output: NativeChatToolOutput(observedUTF8: """
+                    {"origin":"https://example.invalid","url":"https://example.invalid/path?fixture=hidden","title":"Sample"}
+                    """)), delivery: .delivered)
+        let edit = try NativeChatToolRecord(executionID: "fixture", callID: "edit", sequence: 2,
+            toolName: "editFile", relativePath: "trail.py", requestedAtMilliseconds: 3)
+        let browserRow = ChatToolRowPresentation(record: browser, executionStatus: .complete)
+        let editRow = ChatToolRowPresentation(record: edit, executionStatus: .running)
+        XCTAssertEqual(browserRow.toolLabel, "Reading example.invalid")
+        XCTAssertNil(browserRow.scopeLabel, "The collapsed browser row must show only the host and activity")
+        XCTAssertNil(browserRow.recordedRelativePath, "A browser scope is not a local file path")
+        XCTAssertEqual(browserRow.record.relativePath, "example.invalid/path?fixture=hidden")
+        XCTAssertFalse(browserRow.accessibilityLabel.contains("/path"))
+        XCTAssertFalse(browserRow.accessibilityLabel.contains("fixture=hidden"))
+        XCTAssertEqual(editRow.toolLabel, "Editing trail.py")
+        XCTAssertEqual(editRow.outcomeLabel, "Requested · outcome unknown")
+        XCTAssertEqual(editRow.record, edit)
+    }
+
+    func testRecordedRelativePathsSurviveToolRowLabelDeduplication() throws {
+        for (tool, label) in [("readFile", "Reading src/file.swift"),
+                              ("readFileRange", "Reading src/file.swift"),
+                              ("editFile", "Editing src/file.swift"),
+                              ("createFile", "Creating src/file.swift"),
+                              ("replaceFile", "Editing src/file.swift"),
+                              ("runCommand", "Running a command in src/file.swift")] {
+            let record = try NativeChatToolRecord(executionID: "fixture", callID: tool, sequence: 1,
+                toolName: tool, relativePath: "src/file.swift", requestedAtMilliseconds: 1)
+            let row = ChatToolRowPresentation(record: record, executionStatus: .running)
+            XCTAssertEqual(row.recordedRelativePath, "src/file.swift")
+            XCTAssertEqual(row.toolLabel, label)
+            XCTAssertNil(row.scopeLabel, "The tool row must not repeat its title's path")
+            XCTAssertEqual(row.accessibilityLabel.components(separatedBy: "src/file.swift").count, 2)
+            XCTAssertEqual(row.record, record)
+        }
+        let directory = ChatToolRowPresentation(record: try NativeChatToolRecord(executionID: "fixture",
+            callID: "list", sequence: 1, toolName: "listDirectory", relativePath: "src", requestedAtMilliseconds: 1),
+            executionStatus: .running)
+        XCTAssertEqual(directory.scopeLabel, "src", "A title without a path still needs its scope")
+        let root = ChatToolRowPresentation(record: try NativeChatToolRecord(executionID: "fixture",
+            callID: "root", sequence: 1, toolName: "runCommand", relativePath: ".", requestedAtMilliseconds: 1),
+            executionStatus: .running)
+        XCTAssertNil(root.recordedRelativePath)
+        XCTAssertNil(root.scopeLabel)
+    }
+
     func testDisclosureDurationUsesObservedReceiptsAndDoesNotClaimUnfinishedWorkCompleted() throws {
         let completed = ChatToolRowPresentation(record: try tool("run", call: "one", sequence: 1,
             requestedAt: 1_000, outcome: NativeChatToolOutcome(status: .completed,
@@ -68,7 +117,7 @@ final class ChatToolHistoryPresentationTests: XCTestCase {
         XCTAssertTrue(ChatToolReviewPresentation.label(for: .awaitingDecision, expired: false)
             .contains("cannot approve or resume"))
         XCTAssertEqual(ChatToolReviewPresentation.label(for: .acceptedForThisAttempt, expired: true),
-                       "Approved for that attempt only")
+                       "Approved once for this action")
         XCTAssertEqual(ChatToolReviewPresentation.label(for: .declined, expired: false), "Review declined")
         XCTAssertEqual(ChatToolReviewPresentation.label(for: .interrupted, expired: false),
                        "Review interrupted · no approval retained")
@@ -191,7 +240,7 @@ final class ChatToolHistoryPresentationTests: XCTestCase {
         XCTAssertEqual(cancelled.outcomeLabel, "Cancelled")
         XCTAssertEqual(unknown.outcomeLabel, "Outcome unknown")
         XCTAssertEqual(unknown.deliveryLabel, "Runtime delivery uncertain")
-        XCTAssertEqual(denied.deliveryLabel, "Sent to runtime")
+        XCTAssertEqual(denied.deliveryLabel, "Result shared with the model")
     }
 
     func testDisplayedOutputExcludesControlAndDirectionFormatting() throws {

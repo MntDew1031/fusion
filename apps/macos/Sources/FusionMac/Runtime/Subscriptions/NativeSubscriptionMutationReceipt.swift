@@ -53,6 +53,16 @@ enum NativeSubscriptionMutationReceipt {
                 _ = try sha256(object["sha256"])
             }
             try identity(object["identity"], directory: !moving)
+        case "trashPath":
+            guard selected == nil,
+                  Set(object.keys) == ["operation", "path", "fileCount", "directoryCount", "byteCount", "recoveryPath", "status"],
+                  exact(object["operation"], "trashPath"), exact(object["status"], "verified") else {
+                throw NativeSubscriptionToolError.invalidResult
+            }
+            let files = try integer(object["fileCount"], maximum: 128)
+            let folders = try integer(object["directoryCount"], maximum: 128)
+            _ = try integer(object["byteCount"], maximum: 4_194_304)
+            guard (1...128).contains(files + folders) else { throw NativeSubscriptionToolError.invalidResult }
         default: throw NativeSubscriptionToolError.unsupported
         }
     }

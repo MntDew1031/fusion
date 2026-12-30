@@ -104,7 +104,7 @@ import XCTest
         XCTAssertEqual(settings.size, CGSize(width: 36, height: 36))
 
         if updates.readyPresentation == nil {
-            XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title,
+            XCTAssertNil(try sidebarCleanupFindAX(window: window,
                 label: "fusion.update.ready", role: kAXButtonRole), "Unstaged update must not appear in the rail")
             XCTAssertNil(frames.values["railUpdateReady"])
             return frames.values
@@ -153,7 +153,7 @@ import XCTest
     private func railElement(_ label: String, role: String? = nil, in window: NSWindow) async throws -> AXUIElement {
         let deadline = ContinuousClock.now + .seconds(3)
         repeat {
-            if let element = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) {
+            if let element = try sidebarCleanupFindAX(window: window, label: label, role: role) {
                 return element
             }
             try await Task.sleep(for: .milliseconds(25))

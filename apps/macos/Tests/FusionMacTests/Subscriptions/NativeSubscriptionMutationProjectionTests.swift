@@ -13,7 +13,8 @@ final class NativeSubscriptionMutationProjectionTests: XCTestCase {
         XCTAssertEqual(try NativeSubscriptionToolCatalog(configuration: configuration).names, NativeSubscriptionToolCatalog.readNames)
         let editing = try NativeSubscriptionToolCatalog(configuration: configuration, capability: .reviewedMutations)
         XCTAssertEqual(editing.names, NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames)
-        for name in ["runCommand", "trashPath", "Write", "Bash"] { XCTAssertThrowsError(try editing.validate(name)) }
+        XCTAssertNoThrow(try editing.validate("trashPath"))
+        for name in ["runCommand", "Write", "Bash"] { XCTAssertThrowsError(try editing.validate(name)) }
         let onlyRead = try NativeWorkspaceConfiguration(grantID: configuration.grantId, tools: ["readFile"])
         XCTAssertEqual(try NativeSubscriptionToolCatalog(configuration: onlyRead, capability: .reviewedMutations).names, ["readFile"])
         let transfer = try NativeSubscriptionTransferLimits(frameBytes: 4096, replyBytesPerTurn: 4096, maximumProjectedTextUTF16Units: 4096)

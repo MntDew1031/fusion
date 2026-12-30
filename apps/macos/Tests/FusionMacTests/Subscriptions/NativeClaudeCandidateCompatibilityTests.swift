@@ -16,6 +16,7 @@ final class NativeClaudeCandidateCompatibilityTests: XCTestCase {
     private static let textPrompt = "Reply using the synthetic text fixture."
     private static let stallPrompt = "Wait for the synthetic cancellation fixture."
     private static let fixtureSettings = #"{"disableAllHooks":true,"autoMemoryEnabled":false,"enabledPlugins":{"cc-plugin-agents-md@builtin":false,"cc-plugin-plugin-authoring@builtin":false}}"#
+    private static let fixtureMutationNames = NativeSubscriptionToolCatalog.mutationNames.filter { $0 != "trashPath" }
 
     private func verifiedCandidateDigest() throws -> String {
         let vendor = Self.vendor
@@ -216,8 +217,11 @@ final class NativeClaudeCandidateCompatibilityTests: XCTestCase {
         }
 
         let mode = scenario.rawValue
+        let offeredMutations = NativeSubscriptionToolCatalog.mutationNames.filter {
+            approvalMode == .askForApproval || $0 != "trashPath"
+        }
         let toolNames = NativeSubscriptionToolCatalog.readNames
-            + (mutations || commands ? NativeSubscriptionToolCatalog.mutationNames : [])
+            + (mutations || commands ? offeredMutations : [])
             + (commands ? NativeSubscriptionToolCatalog.commandNames : [])
         let fixtureServer = try await startFixtureServer(root: root, mode: mode)
         let server = fixtureServer.process, serverError = fixtureServer.error
@@ -377,7 +381,7 @@ final class NativeClaudeCandidateCompatibilityTests: XCTestCase {
                         throw ExpectedFixtureOutcome.reviewStopped
                     }
                     if mutations && approvalMode == .reviewChanges {
-                        for (index, name) in NativeSubscriptionToolCatalog.mutationNames.enumerated() {
+                        for (index, name) in Self.fixtureMutationNames.enumerated() {
                             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
                             while access.pendingReview == nil && !events.finished {
                                 guard ContinuousClock.now < deadline else { throw NativeRuntimeError.timedOut }
@@ -429,7 +433,7 @@ final class NativeClaudeCandidateCompatibilityTests: XCTestCase {
                 let preamble = scenario == .textTool ? "I will inspect the fixture. " : "The fixture tool call is ready. "
                 XCTAssertEqual(events.deltas, mixed ? [preamble, finalText] : [finalText])
                 XCTAssertEqual(calls.values, commands ? (declined || outputLimit ? ["runCommand:false"] : ["runCommand:true", "runCommand:false", "runCommand:false"])
-                    : mutations ? NativeSubscriptionToolCatalog.mutationNames.map { $0 + ":true" }
+                    : mutations ? Self.fixtureMutationNames.map { $0 + ":true" }
                     : thinking ? [] : mixed ? ["listDirectory:true"] : transfer ? Array(repeating: "readFile:true", count: 4)
                     : (allReads ? (0..<(scenario == .fullBudget ? 24 : 4)).map { NativeSubscriptionToolCatalog.readNames[$0 % 4] + ":true" } : ["readFile:true"]))
                 if mutations {

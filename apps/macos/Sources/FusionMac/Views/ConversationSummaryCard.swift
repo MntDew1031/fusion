@@ -19,7 +19,7 @@ struct ConversationSummaryPresentation {
         outputs = Self.unique(rows.compactMap { row in
             guard row.record.outcome?.status == .completed else { return nil }
             switch row.record.toolName {
-            case "createFile", "editFile", "replaceFile": return row.scopeLabel
+            case "createFile", "editFile", "replaceFile": return row.recordedRelativePath
             case "movePath": return row.record.review?.action.destination
             default: return nil
             }
@@ -28,7 +28,7 @@ struct ConversationSummaryPresentation {
         let reads = rows.compactMap { row -> String? in
             guard row.record.outcome?.status == .completed,
                   row.record.toolName == "readFile" || row.record.toolName == "readFileRange" else { return nil }
-            return row.scopeLabel
+            return row.recordedRelativePath
         }
         sources = Self.unique(reads + [attachment].compactMap { $0 })
         self.changes = changes
@@ -100,7 +100,7 @@ struct ConversationSummaryCard: View {
     private func commandRow(_ command: ChatToolRowPresentation) -> some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
             Label("Reviewed command", systemImage: "terminal")
-            if let path = command.scopeLabel, path != "." {
+            if let path = command.recordedRelativePath {
                 Text(ChatToolDisplayText.sanitized(path))
             }
             Label([command.outcomeLabel, command.exitCodeLabel].compactMap { $0 }.joined(separator: " · "),

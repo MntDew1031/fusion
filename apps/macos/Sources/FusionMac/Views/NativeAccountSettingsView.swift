@@ -8,6 +8,9 @@ struct NativeAccountSettingsView: View {
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
+#endif
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
@@ -116,6 +119,12 @@ struct NativeAccountSettingsView: View {
                     onOpenFolder: { _ = workspaceRouter?.openProject() }
                 )
             }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if let macLinks {
+                NativeMacLinkedDevicesSettingsView(links: macLinks)
+            }
+#endif
 
             if ravenController?.ravenVisibilityEnabled == true {
                 if let accountRavenController, accountRavenController.shouldShowInSidebar,

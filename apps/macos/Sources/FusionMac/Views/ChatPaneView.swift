@@ -88,6 +88,7 @@ struct ChatPaneView: View {
         let canProject: Bool
     }
     @State private var skillList = NativeSkillSlashList()
+    @State private var projectMention = NativeProjectMention()
     @State private var skillDraftReviewer = NativeSkillDraftReviewer()
     @State private var composerRowIsNarrow = false
     @State private var showsApprovalPicker = false
@@ -103,6 +104,10 @@ struct ChatPaneView: View {
     @State private var hasRecordedBaseline = false
     @FocusState private var focusedMessageCopy: UUID?
     @FocusState private var focusedMessageActions: UUID?
+
+    private func selectedChatIsArchived(_ chat: NativeChatPaneStore) -> Bool {
+        chat.selectedThreadID.map { chats.archivedChatIDs.contains($0) } ?? false
+    }
 #if FUSION_VISUAL_QA_PROFILE
     @State private var sourceInspectionFixtureIsSaving = false
     @State private var sourceInspectionFixtureResult: NativeQASourceInspectionFixture.Result?
@@ -218,6 +223,11 @@ struct ChatPaneView: View {
         let showsWelcome = chat.transcriptItems.isEmpty && !chat.hasDisplayedStreamingResponse &&
             !chat.isRunning && !chat.showsArchiveHistoryPaging && chat.errorMessage == nil &&
             chat.runtimeCleanupPresentation == nil
+        let usageNotice = NativeModelLimitNotice(chat: chat, estimatedInputTokens: chat.hasComposerInput && !chat.isRunning
+            ? composerContextPreview.estimatedInput : nil)
+        let hasBlockingUsageNotice = chat.modelUsageLimitReached || chat.modelUsage?.currentLimitError == .dailyLimitReached ||
+            chat.errorMessage == NativeModelUsageError.dailyLimitReached.localizedDescription ||
+            chat.errorMessage == NativeModelUsageError.limitReached.localizedDescription
         return VStack(spacing: 0) {
             if !usesChatToolbar {
                 HStack(spacing: 8) {
@@ -360,10 +370,16 @@ struct ChatPaneView: View {
                         if chat.transcriptItems.isEmpty && !chat.hasDisplayedStreamingResponse {
                             emptyState(chat)
                         }
+                        let completedCommandOutputMessageID = chat.completedCommandOutputMessageID(
+                            for: workspace.agentAccess(for: paneID).commandOutputOwner)
+                        let interruptedCommandOutputExecutionID = chat.interruptedCommandOutputExecutionID(
+                            for: workspace.agentAccess(for: paneID).commandOutputOwner)
                         if !chat.transcriptItems.isEmpty {
                             LazyVStack(alignment: .leading, spacing: Spectrum.Space.xxl) {
                                 ForEach(chat.transcriptItems) { item in
-                                    transcriptItemView(item, chat: chat, checkpoints: checkpoints)
+                                    transcriptItemView(item, chat: chat, checkpoints: checkpoints,
+                                        commandOutputMessageID: completedCommandOutputMessageID,
+                                        interruptedCommandOutputExecutionID: interruptedCommandOutputExecutionID)
                                 }
                             }
                         }
@@ -388,13 +404,8 @@ struct ChatPaneView: View {
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(progress.accessibilityLabel)
                             .accessibilityIdentifier("chat.contextProgress")
-                        } else if !chat.hasDisplayedStreamingResponse && chat.isRunning {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text(chat.connectionQueueMessage ?? "Waiting for the model…")
-                                    .foregroundStyle(Spectrum.secondary)
-                            }
-                            .accessibilityElement(children: .combine)
+                        } else if !chat.hasDisplayedStreamingResponse && chat.isRunning && chat.toolActivity == nil {
+                            ChatReplyWaitingView(connectionMessage: chat.connectionQueueMessage)
                         }
                         if chat.isRunning, let activity = chat.toolActivity {
                             HStack(spacing: 8) {
@@ -405,23 +416,26 @@ struct ChatPaneView: View {
                                     .truncationMode(.middle)
                                 Spacer(minLength: 8)
                                 ProgressView().controlSize(.small)
-                                Text("Run active")
-                                    .foregroundStyle(Spectrum.info)
+                                    .accessibilityHidden(true)
                             }
                             .font(.caption)
                             .padding(8)
                             .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: 8))
                             .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("Run active. Latest agent activity: \(activity)")
+                            .accessibilityLabel(activity)
                             .help(activity)
                         }
-                        if workspace.chatProjectMatchesSelection(paneID: paneID),
-                           workspace.agentAccess(for: paneID).hasCommandOutput(for: workspace.projects?.selection),
+                        if chat.isRunning, completedCommandOutputMessageID == nil,
+                           workspace.chatProjectMatchesSelection(paneID: paneID),
+                           workspace.agentAccess(for: paneID).hasCommandOutput(for: workspace.projects?.selection,
+                               publication: chat.displayedWorkspacePublication),
                            let output = workspace.agentAccess(for: paneID).lastCommandOutput {
                             ChatCommandOutputCard(
                                 output: output,
                                 status: workspace.agentAccess(for: paneID).lastCommandStatus ?? .resultUnverified,
-                                cleanupPending: chat.runtimeCleanupPresentation != nil
+                                cleanupPending: chat.runtimeCleanupPresentation != nil,
+                                command: workspace.agentAccess(for: paneID).lastCommand,
+                                verifiedChangeSummary: workspace.agentAccess(for: paneID).lastVerifiedChangeSummary
                             )
                             .id(workspace.agentAccess(for: paneID).lastCommandOutputID)
                         }
@@ -524,6 +538,11 @@ struct ChatPaneView: View {
                 .onChange(of: ObjectIdentifier(chat), initial: true) { _, identity in
                     guard workspace.chatStore(for: paneID) === chat else { return }
                     latestScrollScheduler.bind(to: identity)
+                    chat.localSendAccepted = { [weak scroll = transcriptScroll] in scroll?.followLocalSend() }
+                }
+                .onChange(of: transcriptScroll.localSendRequest) { _, request in
+                    guard let request else { return }
+                    requestLatestScroll(proxy, chat: chat, request: request, immediate: true)
                 }
                 .overlay {
                     ChatScrollIntentMonitor(
@@ -555,9 +574,32 @@ struct ChatPaneView: View {
 
             if showsWelcome && usesChatToolbar { Spacer(minLength: 0) }
 
+            if let reviewOwner = workspace.inlineAgentMutationReviewOwner(for: paneID),
+               let review = reviewOwner.pendingReview {
+                NativeAgentMutationReviewView(review: review, decide: { approved in
+                    reviewOwner.resolveReview(id: review.id, approved: approved)
+                }, stop: { workspace.stopAgentReview(id: review.id) },
+                   isSavingDecision: reviewOwner.isSavingReviewDecision,
+                   hunkPlan: reviewOwner.pendingHunkPlan,
+                   onApplyHunks: { reviewOwner.approveHunkReview(id: review.id, hunkIDs: $0) },
+                   onRejectHunks: { reviewOwner.resolveHunkReview(id: review.id, hunkIDs: nil) },
+                   isInline: true)
+                    .id(review.id)
+                    .frame(maxHeight: 450)
+                    .padding(.horizontal, Spectrum.Space.md)
+                    .accessibilityIdentifier("chat.agentMutationReview")
+                    .onAppear { workspace.pinInlineAgentMutationReview(id: review.id, paneID: paneID) }
+            }
+
             VStack(alignment: .leading, spacing: 4) {
               VStack(alignment: .leading, spacing: 8) {
-                if let blockedVendor, let message = blockedVendor.chatBannerText {
+                if chat.browserNavigationReview.pending != nil {
+                    BrowserNavigationQuestionView(review: chat.browserNavigationReview)
+                } else if let cleanup = chat.runtimeCleanupPresentation {
+                    NativeDismissibleNoticeStrip(identity: "runtimeCleanup:\(cleanup.headline):\(cleanup.detail)") {
+                        runtimeCleanupStatus(cleanup, modelProblem: workspace.codexProjectModelProblem(paneID: paneID))
+                    }
+                } else if let blockedVendor, let message = blockedVendor.chatBannerText {
                     HStack(alignment: .top, spacing: 8) {
                         NativeDismissibleNoticeStrip(identity: "vendor:\(selectedProvider):\(message)") {
                         Label(message, systemImage: "exclamationmark.triangle")
@@ -587,8 +629,9 @@ struct ChatPaneView: View {
                     .padding(10)
                     .background(Spectrum.raised)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                if let error = chat.errorMessage {
+                } else if hasBlockingUsageNotice {
+                    usageNotice
+                } else if let error = chat.errorMessage {
                     NativeDismissibleNoticeStrip(identity: "chatError:\(error)", onDismiss: { chat.dismissError() }) {
                     HStack(alignment: .top, spacing: Spectrum.Space.sm) {
                         Label(error, systemImage: "exclamationmark.triangle")
@@ -606,27 +649,27 @@ struct ChatPaneView: View {
                     }
                     }
                     .fusionErrorShake(trigger: chatErrorShakeCount)
-                }
-
-                if let problem = workspace.codexProjectModelProblem(paneID: paneID) {
+                } else if let problem = workspace.codexProjectModelProblem(paneID: paneID) {
                     NativeDismissibleNoticeStrip(identity: "codexModel:\(problem)") {
                     Text(problem)
                         .font(.caption)
                         .foregroundStyle(Spectrum.warning)
                         .accessibilityIdentifier("chat.codexProjectModelProblem")
                     }
-                }
-
-                if let notice = chat.providerCapabilityNotice {
+                } else if let notice = workspace.subscriptionAttachmentNotice(paneID: paneID, chat: chat)
+                    ?? chat.localImageAttachmentNotice {
+                    NativeDismissibleNoticeStrip(identity: "attachmentCompatibility:\(notice)") {
+                        Text(notice).font(.caption).foregroundStyle(Spectrum.warning)
+                            .accessibilityIdentifier("chat.composer.attachmentCompatibility")
+                    }
+                } else if chat.hasComposerInput, let notice = chat.providerCapabilityNotice {
                     NativeDismissibleNoticeStrip(identity: "capability:\(notice)") {
                     Text(notice)
                         .font(.caption)
                         .foregroundStyle(Spectrum.secondary)
                         .accessibilityIdentifier("chat.providerCapabilityNotice")
                     }
-                }
-
-                if chats.folderThreadNearCapacity(chat.selectedThreadID) {
+                } else if chats.folderThreadNearCapacity(chat.selectedThreadID) {
                     NativeDismissibleNoticeStrip(identity: "folderNearCapacity:\(chat.selectedThreadID?.uuidString ?? "")") {
                     Label("This chat is nearing 100,000 messages. You can still read it. Start another chat to keep sending.",
                           systemImage: "externaldrive.badge.exclamationmark")
@@ -634,12 +677,8 @@ struct ChatPaneView: View {
                         .foregroundStyle(Spectrum.warning)
                         .accessibilityIdentifier("chat.folderMessageLimitWarning")
                     }
-                }
-
-                if let cleanup = chat.runtimeCleanupPresentation {
-                    NativeDismissibleNoticeStrip(identity: "runtimeCleanup:\(cleanup.headline):\(cleanup.detail)") {
-                        runtimeCleanupStatus(cleanup)
-                    }
+                } else {
+                    usageNotice
                 }
 
                 if let context = chat.fileAssistance?.contextPresentation {
@@ -657,131 +696,161 @@ struct ChatPaneView: View {
                     fileAssistanceError(chat)
                 }
 
-                projectChatContextControls(chat)
-                BrowserNavigationQuestionView(review: chat.browserNavigationReview)
                 if let threadID = chat.selectedThreadID, chats.archivedChatIDs.contains(threadID) {
-                    Text("Restore this chat to send new messages.")
-                        .font(.caption).foregroundStyle(Spectrum.secondary)
-                }
-                NativeComposerAttachmentList(chat: chat)
-                NativeSkillChips(chat: chat, provider: selectedProvider)
-                if let notice = workspace.subscriptionAttachmentNotice(paneID: paneID, chat: chat) ?? chat.localImageAttachmentNotice {
-                    NativeDismissibleNoticeStrip(identity: "attachmentCompatibility:\(notice)") {
-                    Text(notice).font(.caption).foregroundStyle(Spectrum.warning)
-                        .accessibilityIdentifier("chat.composer.attachmentCompatibility")
+                    HStack(spacing: Spectrum.Space.sm) {
+                        Text("This chat is archived.")
+                            .font(.caption).foregroundStyle(Spectrum.secondary)
+                        Spacer(minLength: Spectrum.Space.xs)
+                        Button("Restore chat") {
+                            workspace.setChatListFlag(.archived, value: false, threadID: threadID)
+                        }
+                        .disabled(!workspace.canUseChatLibrary || workspace.hasPendingConfirmation ||
+                            !chats.canChangeListFlags(threadID: threadID))
+                        .accessibilityIdentifier("chat.archived.restore")
                     }
-                }
-                if chat.latestPromptIncludedAttachments && !chat.isRunning {
-                    NativeDismissibleNoticeStrip(identity: "repeatAttachment:\(chat.selectedThreadID?.uuidString ?? "")") {
-                    Text("To repeat an attachment turn, add the files or notes again and send a new message.")
-                        .font(.caption)
-                        .foregroundStyle(Spectrum.secondary)
+                } else {
+                    projectChatContextControls(chat)
+                    NativeComposerAttachmentList(chat: chat)
+                    NativeSkillChips(chat: chat, provider: selectedProvider)
+                    if chat.hasComposerInput && !chat.isRunning && chat.localImageAttachmentNotice == nil && composerContextPreview.needsCompaction {
+                        NativeComposerContextPreviewRow(preview: composerContextPreview, compact: nil)
                     }
-                }
-
-                if chat.hasComposerInput && !chat.isRunning && chat.localImageAttachmentNotice == nil && composerContextPreview.needsCompaction {
-                    NativeComposerContextPreviewRow(preview: composerContextPreview, compact: nil)
-                }
-                if !selectedProvider.isSubscription && selectedThread != nil && (canCompact || chat.compactionStatus != nil) {
-                    compactionControls(chat, canCompact: canCompact)
-                }
-                NativeModelLimitNotice(chat: chat, estimatedInputTokens: chat.hasComposerInput && !chat.isRunning
-                    ? composerContextPreview.estimatedInput : nil)
-                unassignedChatScope(chat)
-                composerInput(chat)
-
-                awayRoutePrompt(chat)
-
-                HStack(spacing: Spectrum.Space.xs) {
-                    NativeComposerAttachmentPicker(chat: chat, ownerID: chats.ownerID,
-                        workspace: workspace, paneID: paneID,
-                        canUseFileAssistance: !chatModels.provider(for: modelSelectionKey(chat)).isSubscription
-                            && chat.fileAssistance?.contextPresentation == nil,
-                        manageSkills: { settingsTab = .skills; openWindow(id: FusionSettingsView.windowID) })
-                    NativeRunbookComposer(chat: chat, workspace: workspace)
-                    composerAccessControl(chat, presentation: projectToolPresentation)
-                    Spacer(minLength: Spectrum.Space.xs)
-                    ChatComposerContextControl(remaining: contextRemaining, usage: codexUsage) {
-                        showsComposerDetails.toggle()
+                    if !selectedProvider.isSubscription && selectedThread != nil && (canCompact || chat.compactionStatus != nil) {
+                        compactionControls(chat, canCompact: canCompact)
                     }
-                    .popover(isPresented: $showsComposerDetails, arrowEdge: .top) {
-                        ScrollView {
-                        VStack(alignment: .leading, spacing: Spectrum.Space.md) {
-                            NativeComposerContextInspector(chat: chat, preview: composerContextPreview)
-                            if let codexUsage {
-                                Text(codexUsage.label).font(.caption).foregroundStyle(Spectrum.secondary)
+                    unassignedChatScope(chat)
+                    if workspace.hasQueuedFollowup(chat) {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Text("Follow-up queued")
+                                .font(.caption)
+                            Spacer(minLength: 0)
+                            Button("Edit") {
+                                workspace.cancelQueuedFollowup(chat)
+                                keyboardFocus.wrappedValue = .composer(paneID)
                             }
-                            if let status = workspace.agentAccess(for: paneID).mutationStatus {
-                                Text(status).font(.caption).foregroundStyle(Spectrum.secondary).textSelection(.enabled)
+                            Button("Remove from queue", systemImage: "xmark") {
+                                workspace.cancelQueuedFollowup(chat)
                             }
-                            if contextStatus != nil || contextMemoryUnavailable {
-                                ChatContextStatusView(
-                                    presentation: contextStatus,
-                                    memoryUnavailable: contextMemoryUnavailable,
-                                    verifyContextCapacity: chatModels.provider(for: modelSelectionKey(chat)) == .litellm &&
-                                        NativeLiteLLMQwenFamily.matching(chatModels.modelID(for: .litellm, local: modelConnections, chat: modelSelectionKey(chat))) == .qwen38
-                                        ? { settingsTab = .models; openWindow(id: FusionSettingsView.windowID) } : nil
-                                )
-                            }
-                            if let accounting = runtimeContextStatus.accounting {
-                                DisclosureGroup("Context usage") {
-                                    Text(accounting.displayText)
-                                        .padding(.top, Spectrum.Space.xs)
-                                        .textSelection(.enabled)
-                                        .accessibilityLabel(accounting.accessibilityLabel)
+                            .labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("chat.followupQueued")
+                    }
+                    composerInput(chat)
+
+                    awayRoutePrompt(chat)
+
+                    HStack(spacing: Spectrum.Space.xs) {
+                        NativeComposerAttachmentPicker(chat: chat, ownerID: chats.ownerID,
+                            workspace: workspace, paneID: paneID,
+                            canUseFileAssistance: !chatModels.provider(for: modelSelectionKey(chat)).isSubscription
+                                && chat.fileAssistance?.contextPresentation == nil,
+                            manageSkills: { settingsTab = .skills; openWindow(id: FusionSettingsView.windowID) })
+                        NativeRunbookComposer(chat: chat, workspace: workspace)
+                        composerAccessControl(chat, presentation: projectToolPresentation)
+                        Spacer(minLength: Spectrum.Space.xs)
+                        ChatComposerContextControl(remaining: contextRemaining, usage: codexUsage) {
+                            showsComposerDetails.toggle()
+                        }
+                        .popover(isPresented: $showsComposerDetails, arrowEdge: .top) {
+                            ScrollView {
+                            VStack(alignment: .leading, spacing: Spectrum.Space.md) {
+                                NativeComposerContextInspector(chat: chat, preview: composerContextPreview)
+                                if let codexUsage {
+                                    Text(codexUsage.label).font(.caption).foregroundStyle(Spectrum.secondary)
                                 }
-                                .font(.caption)
-                                .foregroundStyle(Spectrum.secondary)
-                                .accessibilityIdentifier("chat.contextSummaryAccounting")
-                                .help(accounting.accessibilityLabel)
-                            }
-                            if chatModels.provider(for: modelSelectionKey(chat)).isSubscription {
-                                Text(projectToolPresentation.summary(
-                                    approvalMode: workspace.agentAccess(for: paneID).approvalMode,
-                                    allowsEditing: workspace.agentAccess(for: paneID).isEnabled(for: workspace.projects?.selection) && workspace.agentAccess(for: paneID).allowsEditing,
-                                    allowsCommands: workspace.agentAccess(for: paneID).allowsCommands
-                                ))
-                                .font(.caption)
-                                .foregroundStyle(Spectrum.secondary)
-                                .textSelection(.enabled)
-                            }
-                            if contextStatus == nil && !contextMemoryUnavailable && runtimeContextStatus.accounting == nil &&
-                                !chatModels.provider(for: modelSelectionKey(chat)).isSubscription {
-                                Text("Context details appear after the first request.")
+                                if let status = workspace.agentAccess(for: paneID).mutationStatus {
+                                    Text(status).font(.caption).foregroundStyle(Spectrum.secondary).textSelection(.enabled)
+                                }
+                                if contextStatus != nil || contextMemoryUnavailable {
+                                    ChatContextStatusView(
+                                        presentation: contextStatus,
+                                        memoryUnavailable: contextMemoryUnavailable,
+                                        verifyContextCapacity: chatModels.provider(for: modelSelectionKey(chat)) == .litellm &&
+                                            NativeLiteLLMQwenFamily.matching(chatModels.modelID(for: .litellm, local: modelConnections, chat: modelSelectionKey(chat))) == .qwen38
+                                            ? { settingsTab = .models; openWindow(id: FusionSettingsView.windowID) } : nil
+                                    )
+                                }
+                                if let accounting = runtimeContextStatus.accounting {
+                                    DisclosureGroup("Context usage") {
+                                        Text(accounting.displayText)
+                                            .padding(.top, Spectrum.Space.xs)
+                                            .textSelection(.enabled)
+                                            .accessibilityLabel(accounting.accessibilityLabel)
+                                    }
                                     .font(.caption)
                                     .foregroundStyle(Spectrum.secondary)
+                                    .accessibilityIdentifier("chat.contextSummaryAccounting")
+                                    .help(accounting.accessibilityLabel)
+                                }
+                                if chatModels.provider(for: modelSelectionKey(chat)).isSubscription {
+                                    Text(projectToolPresentation.summary(
+                                        approvalMode: workspace.agentAccess(for: paneID).approvalMode,
+                                        allowsEditing: workspace.agentAccess(for: paneID).isEnabled(for: workspace.projects?.selection) && workspace.agentAccess(for: paneID).allowsEditing,
+                                        allowsCommands: workspace.agentAccess(for: paneID).allowsCommands
+                                    ))
+                                    .font(.caption)
+                                    .foregroundStyle(Spectrum.secondary)
+                                    .textSelection(.enabled)
+                                }
+                                if contextStatus == nil && !contextMemoryUnavailable && runtimeContextStatus.accounting == nil &&
+                                    !chatModels.provider(for: modelSelectionKey(chat)).isSubscription {
+                                    Text("Context details appear after the first request.")
+                                        .font(.caption)
+                                        .foregroundStyle(Spectrum.secondary)
+                                }
                             }
+                            .padding(Spectrum.Space.lg)
+                            }
+                            .frame(width: 360, height: 420)
                         }
-                        .padding(Spectrum.Space.lg)
+                        WorkspaceChatModelPicker(workspace: workspace, paneID: paneID, chat: chat)
+                        primaryAction(chat)
+                    }
+                    .environment(\.composerRowIsNarrow, composerRowIsNarrow)
+                    .onGeometryChange(for: Bool.self) { $0.size.width < ComposerRowIsNarrow.width } action: { composerRowIsNarrow = $0 }
+                    if let loss = workspace.lostChatProjectAccess(for: chat) {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Text("Folder unavailable")
+                                .foregroundStyle(Spectrum.warning)
+                                .accessibilityIdentifier("chat.composer.sendUnavailable")
+                                .help(loss.message)
+                            Button("Reconnect") { workspace.regrantLostProjectAccess(from: chat, loss: loss) }
+                                .disabled(!workspace.canOpenProject(from: chat, allowReopen: true))
+                                .accessibilityIdentifier("chat.reconnectProjectAccess")
                         }
-                        .frame(width: 360, height: 420)
-                    }
-                    WorkspaceChatModelPicker(workspace: workspace, paneID: paneID, chat: chat)
-                    primaryAction(chat)
-                }
-                .environment(\.composerRowIsNarrow, composerRowIsNarrow)
-                .onGeometryChange(for: Bool.self) { $0.size.width < ComposerRowIsNarrow.width } action: { composerRowIsNarrow = $0 }
-                if let loss = workspace.lostChatProjectAccess(for: chat) {
-                    HStack(spacing: Spectrum.Space.sm) {
-                        Text("Folder unavailable")
-                            .foregroundStyle(Spectrum.warning)
-                            .accessibilityIdentifier("chat.composer.sendUnavailable")
-                            .help(loss.message)
-                        Button("Reconnect") { workspace.regrantLostProjectAccess(from: chat, loss: loss) }
-                            .disabled(!workspace.canOpenProject(from: chat, allowReopen: true))
-                            .accessibilityIdentifier("chat.reconnectProjectAccess")
-                    }
-                    .font(.caption)
-                } else if let reason = workspace.chatSendUnavailableReason(from: paneID) {
-                    Text(reason)
                         .font(.caption)
-                        .foregroundStyle(Spectrum.secondary)
-                        .accessibilityIdentifier("chat.composer.sendUnavailable")
+                    } else if let reason = workspace.chatSendUnavailableReason(from: paneID) {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("chat.composer.sendUnavailable")
+                    }
                 }
 
               }
               .chatComposerSurface(isFocused: keyboardFocus.wrappedValue == .composer(paneID))
-              .modifier(NativeSkillListModifier(list: skillList, chat: chat) { pickFromList($0, chat: chat) })
+              .modifier(NativeSkillListModifier(list: skillList, chat: chat,
+                  canPresent: !selectedChatIsArchived(chat)) { pickFromList($0, chat: chat) })
+              .onChange(of: NativeProjectMention.input(workspace: workspace, chat: chat), initial: true) { _, input in
+                  if selectedChatIsArchived(chat) { projectMention.close() }
+                  else { projectMention.update(input, workspace: workspace) }
+              }
+              .onChange(of: selectedChatIsArchived(chat)) { _, archived in
+                  if archived { projectMention.close() }
+              }
+              .onDisappear { projectMention.close() }
+              .overlay(alignment: .top) {
+                  if !selectedChatIsArchived(chat) && projectMention.isOpen {
+                      NativeProjectMentionList(list: projectMention) { item in
+                          if !selectedChatIsArchived(chat),
+                             projectMention.pick(item, workspace: workspace, chat: chat) {
+                              keyboardFocus.wrappedValue = .composer(paneID)
+                          }
+                      }
+                      .alignmentGuide(.top) { $0[.bottom] + Spectrum.Space.sm }
+                  }
+              }
 
             }
             .frame(maxWidth: Spectrum.Metric.threadWidth)
@@ -877,7 +946,11 @@ struct ChatPaneView: View {
                             workspace.layout.focusedPaneID == paneID && workspace.chatStore(for: paneID) === chat
                         },
                         onFocus: { workspace.recordKeyboardFocus(paneID) },
-                        listKey: { skillList.handle($0, draft: chat.draft) { pickFromList($0, chat: chat) } },
+                        listKey: { key in
+                            projectMention.handle(key, workspace: workspace, chat: chat) {
+                                keyboardFocus.wrappedValue = .composer(paneID)
+                            } || skillList.handle(key, draft: chat.draft) { pickFromList($0, chat: chat) }
+                        },
                         send: { send(chat) }
                     )
                 }
@@ -886,7 +959,7 @@ struct ChatPaneView: View {
 
     /// The slash text only searched the list, so picking replaces it.
     private func pickFromList(_ skill: NativeSkill, chat: NativeChatPaneStore) {
-        guard !workspace.isInputFrozen, chat.canPickSkill else { return }
+        guard !workspace.isInputFrozen, !selectedChatIsArchived(chat), chat.canPickSkill else { return }
         draft(chat).wrappedValue = ""
         chat.pick(skill)
         keyboardFocus.wrappedValue = .composer(paneID)
@@ -899,7 +972,9 @@ struct ChatPaneView: View {
             VStack(alignment: .center, spacing: 10) {
                 Text("What would you like to work on?")
                     .font(.system(size: 20, weight: .semibold))
-                Text("Ask a question, or open a project to start coding.")
+                let project = chat.threadProject ?? (chat.selectedThreadID == nil ? workspace.selectedChatProject : nil)
+                Text(project.map { "Ask a question about \($0.displayName)." } ??
+                    "Ask a question, or open a project to start coding.")
                     .font(.callout)
                     .foregroundStyle(Spectrum.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -957,10 +1032,17 @@ struct ChatPaneView: View {
     ) -> some View {
         let referenceThreadID = chat.selectedThreadID
         let referenceGeneration = chat.selectionGeneration
+        let visibleContent = message.content
         let sshProject = workspace.associatedProject(for: paneID) == nil ? workspace.currentSSHReviewedProject : nil
         let canReviewCode = message.role == .assistant && referenceThreadID != nil &&
             (sshProject != nil || (workspace.sshReviewedProject == nil &&
                 workspace.projects?.selection != nil && workspace.chatProjectMatchesSelection(paneID: paneID)))
+        let canReviewUntargetedCode = canReviewCode && sshProject == nil &&
+            workspace.projects.flatMap { project in
+                project.selection.flatMap { selection in
+                    codeReviewSelection([.init(text: "")], project: project, selection: selection)
+                }
+            } != nil
         let originIsCurrent = {
             workspace.chatStore(for: paneID) === chat && chat.selectedThreadID == referenceThreadID &&
                 chat.selectionGeneration == referenceGeneration && workspace.isPaneVisible(paneID) &&
@@ -987,14 +1069,16 @@ struct ChatPaneView: View {
             reviewChanges = { blocks in
                 guard originIsCurrent(), let threadID = referenceThreadID else { return }
                 if let sshProject {
+                    guard blocks.allSatisfy({ $0.pathHint != nil }) else { return }
                     reviewedCode = NativeReviewedCodeRequest(threadID: threadID, messageID: message.id,
                         blocks: blocks, destination: .ssh(sshProject), isCurrent: originIsCurrent)
                     return
                 }
                 guard let project = workspace.projects, let selection = project.selection else { return }
+                let editorSelection = codeReviewSelection(blocks, project: project, selection: selection)
+                guard blocks.allSatisfy({ $0.pathHint != nil }) || editorSelection != nil else { return }
                 reviewedCode = NativeReviewedCodeRequest(threadID: threadID, messageID: message.id,
-                    blocks: blocks, destination: .local(project, selection,
-                        codeReviewSelection(blocks, project: project, selection: selection))) {
+                    blocks: blocks, destination: .local(project, selection, editorSelection)) {
                             originIsCurrent() && workspace.projects === project && project.selection == selection
                         }
             }
@@ -1017,7 +1101,7 @@ struct ChatPaneView: View {
             if message.role == .assistant, let reasoning = message.reasoning {
                 ChatThinkingView(reasoning: reasoning, expansion: thinkingExpansion(metadata?.executionID))
             }
-            ChatMessageContentView(source: message.content, isStreaming: false,
+            ChatMessageContentView(source: visibleContent, isStreaming: false,
                 showMemoryCitations: message.role == .assistant, memoryCitation: memoryCitation,
                 verifiesPastedCitations: message.role == .user,
                 browserSources: metadata?.browserSources ?? [],
@@ -1029,7 +1113,8 @@ struct ChatPaneView: View {
                     guard let threadID = referenceThreadID else { return }
                     workspace.openChatWebSource(url, chat: chat, chatPaneID: paneID,
                         threadID: threadID, selectionGeneration: referenceGeneration)
-                } : nil, prepareRun: prepareRun, run: runSnippet, reviewCode: reviewChanges)
+                } : nil, prepareRun: prepareRun, run: runSnippet, reviewCode: reviewChanges,
+                canReviewUntargetedCode: canReviewUntargetedCode)
                 .font(.system(size: proseSize))
                 .chatMessageBubble(isUser: message.role == .user)
                 .environment(\.skillDraftReviewer, message.role == .assistant
@@ -1073,7 +1158,7 @@ struct ChatPaneView: View {
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: Spectrum.Space.sm) {
-                ChatCopyMessageButton(content: message.content, isIconOnly: true)
+                ChatCopyMessageButton(content: visibleContent, isIconOnly: true)
                     .focused($focusedMessageCopy, equals: message.id)
                 if chats.usesFolderStorage, let threadID = referenceThreadID {
                     Button {
@@ -1153,6 +1238,40 @@ struct ChatPaneView: View {
         }
     }
 
+    @ViewBuilder
+    private func compactMutationResults(for itemID: NativeChatTranscriptItem.ID, chat: NativeChatPaneStore) -> some View {
+        if case .execution(let executionID) = itemID {
+            compactMutationResults(for: executionID, chat: chat)
+        }
+    }
+
+    @ViewBuilder
+    private func compactMutationResults(for executionID: String, chat: NativeChatPaneStore) -> some View {
+        let threadID = chat.selectedThreadID
+        let generation = chat.selectionGeneration
+        ForEach(ChatToolMutationResultPresentation.results(for: executionID, in: chat.transcriptItems)) { result in
+            if workspace.toolMutationFileReference(for: result.record, chatPaneID: paneID) == result.reference {
+                Button {
+                    guard let threadID else { return }
+                    workspace.openToolMutationFile(result.reference, record: result.record, chat: chat,
+                        chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
+                } label: {
+                    Label(result.label, systemImage: "doc.badge.checkmark")
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Spectrum.workDisclosure)
+                .help("Open the current file in Editor. It may have changed since this reply.")
+                .accessibilityIdentifier("chat.verifiedFileResult")
+            } else {
+                Label(result.label, systemImage: "doc.badge.checkmark")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("chat.verifiedFileResult")
+            }
+        }
+    }
+
     private func codeReviewSelection(_ blocks: [ChatReviewedCodeBlock], project: ProjectWindowStore,
                                      selection: ProjectSelectionContext) -> NativeReviewedCodeRequest.Selection? {
         guard blocks.count == 1, let paneID = workspace.targetCodePaneID(),
@@ -1172,11 +1291,27 @@ struct ChatPaneView: View {
     private func transcriptItemView(
         _ item: NativeChatTranscriptItem,
         chat: NativeChatPaneStore,
-        checkpoints: [ChatCompactionMarker]
+        checkpoints: [ChatCompactionMarker],
+        commandOutputMessageID: UUID?,
+        interruptedCommandOutputExecutionID: String?
     ) -> some View {
         switch item {
         case .message(let message, let metadata):
             messageView(message, chat: chat, metadata: metadata)
+            if let executionID = metadata?.executionID {
+                compactMutationResults(for: executionID, chat: chat)
+            }
+            let access = workspace.agentAccess(for: paneID)
+            if workspace.chatProjectMatchesSelection(paneID: paneID),
+               access.hasCommandOutput(for: workspace.projects?.selection),
+               commandOutputMessageID == message.id,
+               let output = access.lastCommandOutput {
+                ChatCommandOutputCard(output: output, status: access.lastCommandStatus ?? .resultUnverified,
+                    cleanupPending: chat.runtimeCleanupPresentation != nil &&
+                        chat.displayedWorkspacePublication?.chatOutputOwner == access.commandOutputOwner,
+                    command: access.lastCommand, verifiedChangeSummary: access.lastVerifiedChangeSummary)
+                    .id(access.lastCommandOutputID)
+            }
             ForEach(checkpoints.filter { $0.throughMessageID == message.id }) { checkpoint in
                 compactionMarker(checkpoint)
             }
@@ -1218,6 +1353,7 @@ struct ChatPaneView: View {
                 retry: { requestWorkspaceChatRetry(workspace: workspace, paneID: paneID, chat: chat) },
                 retryIsEnabled: !workspace.isInputFrozen && chats.canMutate && chat.canRetryLastResponse
             )
+            compactMutationResults(for: item.id, chat: chat)
         case .unfinished(_, let presentation):
             ChatUnfinishedResponseView(presentation: presentation, retry: { requestWorkspaceChatRetry(workspace: workspace, paneID: paneID, chat: chat) },
                 retryIsEnabled: !workspace.isInputFrozen && chats.canMutate && chat.canRetryLastResponse,
@@ -1228,6 +1364,19 @@ struct ChatPaneView: View {
                     _ = chat.continueInterruptedResponse()
                 },
                 continueIsEnabled: !workspace.isInputFrozen && chats.canMutate && chat.canContinueInterruptedResponse)
+            compactMutationResults(for: item.id, chat: chat)
+        }
+        let access = workspace.agentAccess(for: paneID)
+        if let executionID = interruptedCommandOutputExecutionID,
+           item.id == .execution(executionID),
+           workspace.chatProjectMatchesSelection(paneID: paneID),
+           access.hasCommandOutput(for: workspace.projects?.selection),
+           let output = access.lastCommandOutput {
+            ChatCommandOutputCard(output: output, status: access.lastCommandStatus ?? .resultUnverified,
+                cleanupPending: chat.runtimeCleanupPresentation != nil &&
+                    chat.displayedWorkspacePublication?.chatOutputOwner == access.commandOutputOwner,
+                command: access.lastCommand, verifiedChangeSummary: access.lastVerifiedChangeSummary)
+                .id(access.lastCommandOutputID)
         }
     }
 
@@ -1389,7 +1538,7 @@ struct ChatPaneView: View {
     private func projectChatContextControls(_ chat: NativeChatPaneStore) -> some View {
         let items = chat.projectChatContext.items
         if let selection = chat.projectChatContext.selection, selection == workspace.projects?.selection, !items.isEmpty {
-            let target = workspace.projectChatContextTarget.flatMap { $0.paneID == paneID ? $0 : nil }
+            let target = workspace.projectChatContextTarget(for: chat)
             DisclosureGroup(isExpanded: $showsProjectChatContext) {
                 VStack(alignment: .leading, spacing: 5) {
                     ScrollView {
@@ -1724,7 +1873,7 @@ struct ChatPaneView: View {
     }
 
     @ViewBuilder
-    private func runtimeCleanupStatus(_ cleanup: NativeChatRuntimeCleanupPresentation) -> some View {
+    private func runtimeCleanupStatus(_ cleanup: NativeChatRuntimeCleanupPresentation, modelProblem: String?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(cleanup.headline, systemImage: cleanup.systemImage)
                 .font(.caption.weight(.semibold))
@@ -1733,6 +1882,10 @@ struct ChatPaneView: View {
                 .font(.caption)
                 .foregroundStyle(Spectrum.secondary)
                 .textSelection(.enabled)
+            if let modelProblem {
+                Text(modelProblem).font(.caption).foregroundStyle(Spectrum.warning)
+                    .accessibilityIdentifier("chat.codexProjectModelProblem")
+            }
             if let activity = cleanup.lastToolActivity {
                 Label("Latest agent action: \(activity)", systemImage: "wrench.and.screwdriver")
                     .font(.caption)
@@ -1744,13 +1897,13 @@ struct ChatPaneView: View {
         .background(Spectrum.raised)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .accessibilityIdentifier("chat.runtimeCleanupStatus")
-        .accessibilityLabel("\(cleanup.headline). \(cleanup.detail)")
+        .accessibilityLabel([cleanup.headline, cleanup.detail, modelProblem].compactMap { $0 }.joined(separator: ". "))
     }
 
     private func primaryAction(_ chat: NativeChatPaneStore) -> some View {
         ChatComposerPrimaryAction(isRunning: chat.isRunning && !chat.canQueueSendAfterCleanup,
             canContinue: chat.canContinueInterruptedResponse, draftIsEmpty: chat.draft.isEmpty,
-            canSend: workspace.canSubmitChat(from: paneID),
+            canSend: workspace.canActivateChatSend(from: paneID),
             continueIsEnabled: !workspace.isInputFrozen && chats.canMutate,
             unavailableReason: workspace.chatSendUnavailableReason(from: paneID)
                 ?? chat.runtimeCleanupPresentation?.detail
@@ -1760,7 +1913,7 @@ struct ChatPaneView: View {
                 ?? (chat.modelUsageLimitReached ? "Monthly model limit reached. Open Usage in Settings." : nil)
                 ?? (chats.folderThreadNearCapacity(chat.selectedThreadID)
                     ? "This chat is nearing 100,000 messages. Start another chat to keep sending." : nil),
-            stop: { chat.cancel() },
+            stop: { workspace.stopChat(chat) },
             continueResponse: { _ = chat.continueInterruptedResponse() },
             send: { send(chat) })
     }
@@ -1802,12 +1955,7 @@ struct ChatPaneView: View {
     }
 
     private func send(_ chat: NativeChatPaneStore) {
-        guard workspace.isPaneVisible(paneID),
-              workspace.chatStore(for: paneID) === chat else { return }
-        workspace.recordKeyboardFocus(paneID)
-        guard workspace.layout.focusedPaneID == paneID,
-              workspace.canSubmitChat(from: paneID) else { return }
-        workspace.sendChat(from: paneID)
+        workspace.activateChatSend(from: paneID, expectedChat: chat)
     }
 }
 
@@ -1825,14 +1973,13 @@ enum ChatCompactionEligibility {
                                       provider: NativeLocalProviderKind, historyTokens: Int?, capacity: Int?,
                                       historyRequiresPreparation: Bool = false) -> Bool {
         guard !provider.isSubscription else { return false }
-        if hasLatestInvalidToolFailure(thread: thread, checkpointMessageID: checkpointMessageID) { return true }
         return hasContent(thread: thread, checkpointMessageID: checkpointMessageID) &&
             reachedManualThreshold(provider: provider, historyTokens: historyTokens, capacity: capacity,
                 historyRequiresPreparation: historyRequiresPreparation)
     }
 
-    /// Only the latest terminal failure can bypass stale context telemetry.
-    /// Its exact prompt must still be uncovered by the selected checkpoint.
+    /// The latest invalid tool call can still contribute uncovered history
+    /// when context preparation is needed.
     static func hasLatestInvalidToolFailure(thread: NativeChatThreadRecord?, checkpointMessageID: UUID?) -> Bool {
         guard let thread, let latest = thread.executions.last, latest.status == .error,
               latest.failureCode == .toolArgumentsInvalid || latest.failureCode == .toolInvalidStreak,
@@ -2198,8 +2345,19 @@ struct ChatCommandOutputCard: View {
     let output: String
     let status: NativeAgentCommandOutputStatus
     let cleanupPending: Bool
+    let command: String?
+    let verifiedChangeSummary: String?
     @State private var revealsFinishedOutput = false
     @State private var copySucceeded: Bool?
+
+    init(output: String, status: NativeAgentCommandOutputStatus, cleanupPending: Bool,
+         command: String? = nil, verifiedChangeSummary: String? = nil) {
+        self.output = output
+        self.status = status
+        self.cleanupPending = cleanupPending
+        self.command = command
+        self.verifiedChangeSummary = verifiedChangeSummary
+    }
 
     private var expansion: Binding<Bool> {
         Binding(get: { status == .running || revealsFinishedOutput },
@@ -2207,6 +2365,8 @@ struct ChatCommandOutputCard: View {
     }
 
     var displayedOutput: String { ChatToolDisplayText.sanitized(output) }
+    var displayedCommand: String? { command.map(ChatToolDisplayText.sanitized) }
+    var displayedChangeSummary: String? { verifiedChangeSummary.map(ChatToolDisplayText.sanitized) }
 
     var body: some View {
         DisclosureGroup(isExpanded: expansion) {
@@ -2245,13 +2405,27 @@ struct ChatCommandOutputCard: View {
                 }
             }
         } label: {
-            HStack(spacing: 8) {
-                Label("Latest session command output", systemImage: "terminal")
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Label(status.title, systemImage: status.symbol)
-                    .foregroundStyle(status.color)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Label("Latest session command output", systemImage: "terminal")
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Label(status.title, systemImage: status.symbol)
+                        .foregroundStyle(status.color)
+                        .lineLimit(1)
+                }
+                if let displayedCommand, !displayedCommand.isEmpty {
+                    Text(displayedCommand)
+                        .font(.caption.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let displayedChangeSummary, !displayedChangeSummary.isEmpty {
+                    Text(displayedChangeSummary)
+                        .foregroundStyle(Spectrum.secondary)
+                } else if command != nil && status != .running {
+                    Text("File changes could not be verified.")
+                        .foregroundStyle(Spectrum.secondary)
+                }
             }
             .font(.caption.weight(.medium))
         }
@@ -2305,8 +2479,8 @@ struct ChatTerminalExecutionStatusView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Label(presentation.title, systemImage: presentation.systemImage)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .font(presentation.kind == .cancelled ? .subheadline.weight(.semibold) : .caption.weight(.medium))
+                    .foregroundStyle(presentation.kind == .cancelled ? Color.primary : Color.secondary)
                     .accessibilityLabel(presentation.accessibilityLabel)
 
                 if presentation.isRetryEligible {
@@ -2339,8 +2513,8 @@ struct ChatTerminalExecutionStatusView: View {
             }
             if let detail = presentation.detail {
                 Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(presentation.kind == .cancelled ? .subheadline : .caption)
+                    .foregroundStyle(presentation.kind == .cancelled ? Color.primary : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if presentation.localNetworkSettingsAvailable {
@@ -2361,6 +2535,29 @@ struct ChatTerminalExecutionStatusView: View {
         .fusionKeyboardFocusRing(isFocused: focusedElement == "container", cornerRadius: Spectrum.Radius.sm)
         .accessibilityElement(children: .contain)
         .onChange(of: presentation.failureDetails) { _, _ in showingFailureDetails = false }
+    }
+}
+
+private struct ChatReplyWaitingView: View {
+    let connectionMessage: String?
+    @State private var started = ContinuousClock.now
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let seconds = max(0, started.duration(to: .now).components.seconds)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                    .accessibilityHidden(true)
+                Text(connectionMessage ?? (seconds < 20 ? "Waiting for the model…" : "Still waiting for the model…"))
+                    .foregroundStyle(Spectrum.secondary)
+                Text("\(seconds)s")
+                    .accessibilityLabel("\(seconds) seconds")
+                    .monospacedDigit()
+                    .foregroundStyle(Spectrum.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("chat.waitingForReply")
+        }
     }
 }
 

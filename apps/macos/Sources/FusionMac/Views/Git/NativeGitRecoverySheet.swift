@@ -44,11 +44,24 @@ struct NativeGitRecoverySheet: View {
         NativeGitRecoveryView(snapshot: workspace.git.recoverySnapshot,
             isWorking: workspace.git.isRecovering, canRunActions: workspace.canUseGitRecovery(paneID: paneID),
             unavailableMessage: unavailableMessage, errorMessage: workspace.git.recoveryMessage,
+            refusedActionMessage: refusedActionMessage, canRetryRefusedAction: retryableStage != nil,
             canClose: !workspace.git.isRecovering,
             onRefresh: { _ = workspace.recoverGit(paneID: paneID, request: .inspect) },
+            onReadChanges: {
+                workspace.refreshVisibleGitChanges(paneID: paneID)
+                onClose()
+            },
+            onRetryRefusedAction: {
+                guard let retry = retryableStage else { return }
+                guard workspace.mutateGitIndex(paneID: paneID, selection: retry) else { return }
+                onClose()
+            },
             onCancel: { workspace.git.cancelRecovery() },
             onInspectFolder: {
-                NSWorkspace.shared.activateFileViewerSelecting([NativeGitIndexRecoveryLocation.rootURL])
+                guard let snapshot = workspace.git.recoverySnapshot else { return }
+                _ = workspace.recoverGit(paneID: paneID, request: .locateFolder(snapshot)) { folder in
+                    NSWorkspace.shared.activateFileViewerSelecting([folder])
+                }
             },
             onReviewRemoval: { snapshot, entry in
                 guard workspace.canUseGitRecovery(paneID: paneID) else { return }
@@ -77,5 +90,21 @@ struct NativeGitRecoverySheet: View {
         guard !workspace.canUseGitRecovery(paneID: paneID), !workspace.git.isRecovering else { return nil }
         if workspace.projects?.selection == nil { return "Open a project to use recovery." }
         return "Finish the current project action or confirmation to use recovery."
+    }
+
+    private var refusedActionMessage: String? {
+        guard let outcome = workspace.git.sessions[paneID]?.mutationOutcome,
+              outcome.index == .notCommitted,
+              outcome.needsInspection || outcome.failure != nil else { return nil }
+        if let diagnostic = outcome.diagnostic?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !diagnostic.isEmpty { return diagnostic }
+        return NativeGitMutationPresentation(isMutating: false, outcome: outcome)?.detail ??
+            "The Git index was not updated. Read the changes before trying again."
+    }
+
+    private var retryableStage: NativeGitSession.MutationSelection? {
+        guard let retry = workspace.git.sessions[paneID]?.retryStageSelection(),
+              workspace.canMutateGitIndex(paneID: paneID, selection: retry) else { return nil }
+        return retry
     }
 }

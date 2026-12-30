@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct LocalProjectPaneView: View {
@@ -118,18 +119,25 @@ struct LocalProjectPaneView: View {
                     // review without overwriting the editor's Explorer preference.
                     if changesVisible {
                         NativeGitChangesView(session: workspace.git.sessions[paneID],
-                            canRead: workspace.canReadGitChanges(paneID: paneID),
+                            canRead: workspace.isPaneVisible(paneID) && workspace.canReadGitChanges(paneID: paneID),
                             canRecover: workspace.canUseGitRecovery(paneID: paneID),
                             canRefresh: workspace.canRefreshGitChanges(paneID: paneID),
                             canSelectPreview: workspace.canSelectGitPreview(paneID: paneID),
                             canOpenCurrentFile: workspace.canOpenSelectedGitPreviewFile(paneID: paneID),
                             canMutate: { workspace.canMutateGitIndex(paneID: paneID, selection: $0) },
-                            onRead: { workspace.readGitChanges(paneID: paneID) },
+                            onRead: {
+                                guard changesVisible, workspace.isPaneVisible(paneID) else { return }
+                                workspace.readGitChanges(paneID: paneID)
+                            },
                             onChooseLinkedPrimary: { workspace.chooseLinkedGitPrimary(paneID: paneID) },
                             onRefresh: { workspace.refreshGitChanges(paneID: paneID) },
                             onSelectPreview: { workspace.selectGitPreview(paneID: paneID, rowID: $0) },
                             onOpenCurrentFile: { workspace.openSelectedGitPreviewFile(paneID: paneID) },
                             onMutate: { _ = workspace.mutateGitIndex(paneID: paneID, selection: $0) },
+                            canStageAll: { workspace.canStageAllGitChanges(paneID: paneID) },
+                            onStageAll: { _ = workspace.stageAllGitChanges(paneID: paneID) },
+                            canCommitAll: { workspace.canCommitAllGitChanges(paneID: paneID, message: $0) },
+                            onCommitAll: { _ = workspace.commitAllGitChanges(paneID: paneID, message: $0) },
                             onFocus: {
                                 guard changesVisible, workspace.canChangeCodeCanvas(paneID: paneID) else { return }
                                 workspace.recordKeyboardFocus(paneID)
@@ -193,6 +201,15 @@ struct LocalProjectPaneView: View {
             }
             .onChange(of: changesVisible, initial: true) { _, visible in
                 workspace.setGitChangesVisible(paneID: paneID, visible: visible)
+                if visible { workspace.refreshVisibleGitChanges(paneID: paneID) }
+            }
+            .onChange(of: workspace.isPaneVisible(paneID)) { _, visible in
+                guard visible, changesVisible else { return }
+                workspace.refreshVisibleGitChanges(paneID: paneID)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
+                guard changesVisible, let window = notification.object as? NSWindow else { return }
+                workspace.refreshGitChangesForForegroundWindow(paneID: paneID, window: window)
             }
             .onDisappear { workspace.setGitChangesVisible(paneID: paneID, visible: false) }
         }

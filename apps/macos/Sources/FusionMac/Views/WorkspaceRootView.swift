@@ -23,6 +23,10 @@ struct WorkspaceRootView: View {
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @Environment(NativeConnectionStore.self) private var ravenConnection: NativeConnectionStore?
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
+    @State private var macDestination: NativeMacWorkspaceDestination?
+#endif
     private struct QuitRegistration {
         let windowID: UUID
         let id: UUID
@@ -66,7 +70,8 @@ struct WorkspaceRootView: View {
     private var presentedError: String? {
         if let quitError = quitCoordinator.errorMessage { return quitError }
         if projectServices.localProjectAdmissionSuspended { return workspace.errorMessage }
-        return projectServices.cleanupWarning ?? workspace.projects?.errorMessage ?? workspace.errorMessage
+        return projectServices.cleanupWarning ?? workspace.projects?.errorMessage
+            ?? (showsMacDestination ? nil : workspace.errorMessage)
     }
 
     private func presentSidebar(_ visibility: NavigationSplitViewVisibility) {
@@ -104,9 +109,45 @@ struct WorkspaceRootView: View {
         }
     }
 
-    var body: some View { observeDailyBrief(in: workspaceContent) }
+    var body: some View {
+        observeDailyBrief(in: workspaceContent)
+#if DEBUG && !FUSION_RELEASE_BUILD
+            .onChange(of: macLinks?.generation) { _, _ in macDestination = nil }
+            .onChange(of: macLinks?.client == nil) { _, missing in
+                if missing { macDestination = nil }
+            }
+            .onChange(of: macLinks?.fixturePresentation) { _, presentation in
+                guard let presentation else { return }
+                switch presentation.destination {
+                case .thread(let id):
+                    guard macLinks?.client != nil else { return }
+                    closeRavenOverlay()
+                    macDestination = .chat(id)
+                case .newChat(let projectID):
+                    guard macLinks?.client != nil else { return }
+                    closeRavenOverlay()
+                    macDestination = .newChat(projectID)
+                case .settings:
+                    settingsRouter?.requestSettingsTab(.account)
+                    openWindow(id: FusionSettingsView.windowID)
+                }
+            }
+#endif
+    }
 
-    private var workspaceContent: some View {
+    private var sidebar: SidebarView {
+        var view = SidebarView(workspace: workspace,
+            memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) },
+            ravenDestination: ravenDestination, showsDailyBrief: showsHomeBrief,
+            openDailyBrief: canOpenHomeBrief ? openHomeBrief : nil,
+            closeDailyBrief: closeRavenOverlay)
+#if DEBUG && !FUSION_RELEASE_BUILD
+        view.macDestination = $macDestination
+#endif
+        return view
+    }
+
+    private var workspaceWindow: some View {
         let reviewWorkspace = !workspace.hasScheduledAgentReview
             ? settingsRouter?.phoneReviewWorkspace(in: workspace) ?? workspace : workspace
         let reviewAccess = reviewWorkspace.agentAccess
@@ -114,10 +155,7 @@ struct WorkspaceRootView: View {
             ?? reviewAccess.pendingCommandReview?.id
             ?? reviewAccess.pendingExternalActionReview?.id
         return NavigationSplitView(columnVisibility: $sidebarVisibility) {
-            SidebarView(workspace: workspace, memoryVaultName: deviceServices.profileID.flatMap { memoryVaults.name($0) },
-                        ravenDestination: ravenDestination, showsDailyBrief: showsHomeBrief,
-                        openDailyBrief: canOpenHomeBrief ? openHomeBrief : nil,
-                        closeDailyBrief: closeRavenOverlay)
+            sidebar
                 .opacity(sidebarContentVisible ? 1 : 0)
                 .allowsHitTesting(sidebarContentVisible)
                 .accessibilityHidden(!sidebarContentVisible)
@@ -246,6 +284,12 @@ struct WorkspaceRootView: View {
         .task {
             if let notice = updates?.takeInstalledUpdateNotice() { installedUpdateNotice = notice }
         }
+        .task(id: installedUpdateNotice) {
+            guard let notice = installedUpdateNotice else { return }
+            do { try await Task.sleep(for: .seconds(8)) }
+            catch { return }
+            if installedUpdateNotice == notice { installedUpdateNotice = nil }
+        }
         .onAppear {
             sidebarMotionDisabled = reduceMotion
             workspace.applyFocusFieldVisibility = { [visibility = $sidebarRequestedVisibility,
@@ -274,6 +318,9 @@ struct WorkspaceRootView: View {
             if disabled { presentSidebar(sidebarRequestedVisibility) }
         }
         .onChange(of: savedFocusField) { _, active in workspace.setFocusFieldActive(active) }
+        .onChange(of: workspace.pendingChatRename?.id) { _, renameID in
+            if renameID != nil { sidebarRequestedVisibility = .all }
+        }
         .onChange(of: sidebarVisibility) { _, visibility in
             guard sidebarPresentationTask == nil, presentedSidebarVisibility != visibility,
                   sidebarRequestedVisibility != visibility else { return }
@@ -281,6 +328,9 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: sidebarRequestedVisibility) { _, visibility in
             presentSidebar(visibility)
+            if visibility == .detailOnly, let rename = workspace.pendingChatRename {
+                workspace.cancelChatRename(rename.id)
+            }
             guard workspace.isFocusFieldActive, sidebarVisibilityBeforeFocus != nil,
                   visibility != .detailOnly else { return }
             sidebarVisibilityBeforeFocus = nil
@@ -314,7 +364,10 @@ struct WorkspaceRootView: View {
         .toolbarBackground(Spectrum.rail, for: .windowToolbar)
         .modifier(VisibleFullScreenToolbar())
         .sheet(isPresented: Binding(get: {
-            reviewAccess.pendingReview != nil || reviewAccess.pendingCommandReview != nil
+            (reviewAccess.pendingReview != nil &&
+                !(reviewWorkspace === workspace && workspace.hasReachableInlineMutationReview(
+                    for: reviewAccess, mainCanvasCovered: showsHomeBrief || showsHiddenRavenLink))) ||
+                reviewAccess.pendingCommandReview != nil
                 || reviewAccess.pendingExternalActionReview != nil || workspace.browserTransferReviews.pending != nil
         }, set: { shown in
             if !shown {
@@ -328,8 +381,9 @@ struct WorkspaceRootView: View {
                 }, stop: { reviewWorkspace.stopAgentReview(id: review.id) },
                    isSavingDecision: reviewAccess.isSavingReviewDecision,
                    hunkPlan: reviewAccess.pendingHunkPlan,
-                   onChooseHunks: { reviewAccess.resolveHunkReview(id: review.id, hunkIDs: $0) },
+                   onApplyHunks: { reviewAccess.approveHunkReview(id: review.id, hunkIDs: $0) },
                    onRejectHunks: { reviewAccess.resolveHunkReview(id: review.id, hunkIDs: nil) })
+                    .id(review.id)
             } else if let review = reviewAccess.pendingCommandReview {
                 NativeAgentCommandReviewView(review: review, resolve: { approved in
                     guard reviewAccess.pendingCommandReview?.id == review.id else { return }
@@ -417,6 +471,10 @@ struct WorkspaceRootView: View {
                 workspace.bindNativeWindowCloseAttachment(attachment)
             }).frame(width: 0, height: 0)
         }
+    }
+
+    private var workspaceContent: some View {
+        workspaceWindow
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { notification in
             if let window = notification.object as? NSWindow,
                workspace.browsers.sessions.values.contains(where: { $0.webView.window === window }) {
@@ -639,10 +697,10 @@ struct WorkspaceRootView: View {
 
     private var workspaceDetail: some View {
         destinationContent
-            .opacity(showsHomeBrief || showsHiddenRavenLink ? 0 : 1)
-            .allowsHitTesting(!showsHomeBrief && !showsHiddenRavenLink)
-            .accessibilityHidden(showsHomeBrief || showsHiddenRavenLink)
-            .disabled(showsHomeBrief || showsHiddenRavenLink)
+            .opacity(showsHomeBrief || showsHiddenRavenLink || showsMacDestination ? 0 : 1)
+            .allowsHitTesting(!showsHomeBrief && !showsHiddenRavenLink && !showsMacDestination)
+            .accessibilityHidden(showsHomeBrief || showsHiddenRavenLink || showsMacDestination)
+            .disabled(showsHomeBrief || showsHiddenRavenLink || showsMacDestination)
             .overlay {
                 if showsHiddenRavenLink && !ravenVisibilityEnabled {
                     VStack(spacing: Spectrum.Space.md) {
@@ -663,6 +721,8 @@ struct WorkspaceRootView: View {
                 } else if showsHomeBrief, let homeBrief {
                     NativeHomeBriefView(model: homeBrief, backTitle: workspace.isRavenSelected ? "Back to Raven" : "Back",
                                         onSignIn: openAccountForHomeBrief, onBack: leaveHomeBrief)
+                } else {
+                    linkedMacDetail
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -685,6 +745,37 @@ struct WorkspaceRootView: View {
         }
         return nil
     }
+
+    @ViewBuilder private var linkedMacDetail: some View {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        if let macDestination, let client = macLinks?.client {
+            macDetail(client: client, destination: macDestination)
+                .id(macLinks?.generation)
+        }
+#endif
+    }
+
+    private var showsMacDestination: Bool {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macDestination != nil && macLinks?.client != nil
+#else
+        false
+#endif
+    }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @ViewBuilder private func macDetail(client: NativeMacLinkedChatClient,
+                                         destination: NativeMacWorkspaceDestination) -> some View {
+        switch destination {
+        case .chat(let id):
+            NativeMacLinkedChatView(client: client, threadID: id, newProjectID: nil,
+                onBack: { macDestination = nil })
+        case .newChat(let projectID):
+            NativeMacLinkedChatView(client: client, threadID: nil, newProjectID: projectID,
+                onBack: { macDestination = nil })
+        }
+    }
+#endif
 
     private var showsHomeBrief: Bool { canOpenHomeBrief && homeBriefPresented && homeBrief != nil }
 
@@ -714,6 +805,9 @@ struct WorkspaceRootView: View {
 
     private func openHomeBrief() {
         guard canOpenHomeBrief, !homeBriefPresented else { return }
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macDestination = nil
+#endif
         homeRavenScrollAnchor.capture()
 #if DEBUG && !FUSION_RELEASE_BUILD
         if homeBrief == nil, homeBriefPreviewEnabled, let credential = ravenConnection?.connected?.credentialKey {
@@ -762,6 +856,9 @@ struct WorkspaceRootView: View {
 
     private func openRavenLink(_ url: URL) {
         guard let link = NativeRavenDestinationLink(url: url) else { return }
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macDestination = nil
+#endif
         guard ravenVisibilityEnabled else {
             showsHiddenRavenLink = true
             return

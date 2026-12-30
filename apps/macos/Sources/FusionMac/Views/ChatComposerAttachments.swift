@@ -185,41 +185,46 @@ struct NativeComposerAttachmentList: View {
     let chat: NativeChatPaneStore
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var previousCount = 0
+    @State private var attachmentViewportWidth: CGFloat = 200
 
     var body: some View {
         let ids = chat.composerAttachments.map(\.id)
         FusionMotionPresence(isPresented: !ids.isEmpty) {
-            DisclosureGroup {
-                ForEach(chat.composerAttachments) { attachment in
-                    HStack {
-                        Label(attachment.memory?.path ?? attachment.name,
-                              systemImage: attachment.isImage ? "photo" : attachment.memory == nil ? "doc" : "bookmark")
-                            .lineLimit(1)
-                        Spacer()
-                        Text(attachment.byteCount.formatted() + " bytes")
-                            .foregroundStyle(.secondary)
-                        Button("Remove \(attachment.name)", systemImage: "xmark.circle") {
-                            chat.replaceComposerAttachments(
-                                chat.composerAttachments.filter { $0.id != attachment.id },
-                                generation: chat.selectionGeneration)
+            VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                ScrollView(.horizontal) {
+                    HStack(spacing: Spectrum.Space.sm) {
+                        ForEach(chat.composerAttachments) { attachment in
+                            HStack(spacing: Spectrum.Space.xs) {
+                                let name = attachment.memory?.path ?? attachment.name
+                                Label(name, systemImage: attachment.isImage ? "photo" : attachment.memory == nil ? "doc" : "bookmark")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(name)
+                                Button("Remove \(attachment.name)", systemImage: "xmark.circle") {
+                                    chat.replaceComposerAttachments(
+                                        chat.composerAttachments.filter { $0.id != attachment.id },
+                                        generation: chat.selectionGeneration)
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .fixedSize()
+                                .layoutPriority(1)
+                                .disabled(chat.isRunning)
+                            }
+                            .padding(.horizontal, Spectrum.Space.sm)
+                            .padding(.vertical, Spectrum.Space.xs)
+                            .frame(maxWidth: attachmentViewportWidth, alignment: .leading)
+                            .background(Spectrum.raised, in: Capsule())
+                            .transition(reduceMotion ? .identity : FusionMotion.reveal)
                         }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .disabled(chat.isRunning)
                     }
-                    .transition(reduceMotion ? .identity : FusionMotion.reveal)
+                }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { width in
+                    if width > 0 { attachmentViewportWidth = width }
                 }
                 if chat.draft.isEmpty {
                     Text("An empty prompt sends “Review the attached context.”")
                         .foregroundStyle(.secondary)
-                }
-            } label: {
-                Label {
-                    Text("Attachments · \(ids.count)")
-                        .monospacedDigit()
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                } icon: {
-                    Image(systemName: "doc.on.doc")
                 }
             }
             .font(.caption)

@@ -54,7 +54,7 @@ enum NativeChatProjectToolPresentation: Equatable {
             let behavior: String
             switch approvalMode {
             case .askForApproval:
-                behavior = "Fusion asks before each file change is applied."
+                behavior = "Fusion shows a review before each file change, including moving files or folders to Trash. Nothing moves until you apply it."
             case .approveForMe, .fullAccess:
                 behavior = "Granted file changes run without per-action prompts."
             }
@@ -65,7 +65,7 @@ enum NativeChatProjectToolPresentation: Equatable {
                 let behavior: String
                 switch approvalMode {
                 case .askForApproval:
-                    behavior = "Ordinary offline commands can run without a prompt. Fusion asks before file changes and other commands."
+                    behavior = "Fusion reviews file changes, including moving files or folders to Trash. Offline commands first run with the project read-only. Reading commands need no question; a project write attempt stops and asks before that exact command runs with write access."
                 case .approveForMe:
                     behavior = "Ordinary project edits and offline commands can run without a prompt. Fusion asks before sensitive edits and other commands."
                 case .fullAccess:
@@ -75,7 +75,7 @@ enum NativeChatProjectToolPresentation: Equatable {
                 return "\(providerName) can read project files and use granted editing and strict offline commands. \(behavior) Browser tools and full terminal access are not available."
             }
             let behavior = approvalMode == .askForApproval
-                ? "Fusion asks before each file change is applied."
+                ? "Fusion shows a review before each file change, including moving files or folders to Trash."
                 : "Granted file changes run without per-action prompts."
             return "\(providerName) can read project files and use granted editing. \(behavior) Offline commands are supported but are not granted. Browser tools and full terminal access are not available."
         case .local, .codexReadOnly, .claudeReadOnly, .textOnly:

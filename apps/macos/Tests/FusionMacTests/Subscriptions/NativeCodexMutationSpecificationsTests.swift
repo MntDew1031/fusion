@@ -3,7 +3,7 @@ import XCTest
 @testable import FusionMac
 
 final class NativeCodexMutationSpecificationsTests: XCTestCase {
-    func testFiveFixedMutationSchemasMatchGrantAndNamespace() throws {
+    func testFixedMutationSchemasMatchGrantAndNamespace() throws {
         let configuration = try NativeWorkspaceConfiguration(grantID: UUID().uuidString.lowercased(), tools: NativeSubscriptionToolCatalog.mutationNames)
         let catalog = try NativeSubscriptionToolCatalog(configuration: configuration, capability: .reviewedMutations)
         let wrapper = try XCTUnwrap(NativeCodexWorkspaceToolSpecifications.specifications(catalog: catalog, namespace: "fusion").first)
@@ -11,7 +11,8 @@ final class NativeCodexMutationSpecificationsTests: XCTestCase {
         let functions = try XCTUnwrap(wrapper["tools"] as? [[String: Any]])
         XCTAssertEqual(functions.compactMap { $0["name"] as? String }, NativeSubscriptionToolCatalog.mutationNames.map { "fusion_" + $0 })
         let expected: [String: Set<String>] = ["createFile": ["path", "text"], "replaceFile": ["path", "text", "expectedHash"],
-            "editFile": ["path", "oldText", "newText", "expectedHash"], "createDirectory": ["path"], "movePath": ["path", "destination"]]
+            "editFile": ["path", "oldText", "newText", "expectedHash"], "createDirectory": ["path"],
+            "movePath": ["path", "destination"], "trashPath": ["path"]]
         for function in functions {
             let name = String(try XCTUnwrap(function["name"] as? String).dropFirst("fusion_".count))
             let schema = try XCTUnwrap(function["inputSchema"] as? [String: Any])
@@ -29,7 +30,8 @@ final class NativeCodexMutationSpecificationsTests: XCTestCase {
             ("createFile", ["path": "a", "text": ""]),
             ("replaceFile", ["path": "a", "text": "complete", "expectedHash": hash]),
             ("editFile", ["path": "a", "oldText": "old", "newText": "", "expectedHash": hash]),
-            ("createDirectory", ["path": "folder"]), ("movePath", ["path": "a", "destination": "folder/b"])
+            ("createDirectory", ["path": "folder"]), ("movePath", ["path": "a", "destination": "folder/b"]),
+            ("trashPath", ["path": "folder/b"])
         ]
         for (tool, object) in valid {
             XCTAssertNoThrow(try NativeCodexWorkspaceToolSpecifications.validateArguments(object, tool: tool))

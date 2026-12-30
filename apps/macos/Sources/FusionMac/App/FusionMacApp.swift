@@ -50,10 +50,25 @@ struct FusionMacApp: App {
 #endif
     @State private var agentRunStop = NativeAgentRunStopCoordinator()
     @State private var agentWorkerStopID: UUID?
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @State private var macLinks = NativeMacLinkedDevices()
+    private var macLinkScope: NativeMacLinkedDevices.Scope {
+        .init(profile: deviceServices.profileID, credential: connection.connected?.credentialKey)
+    }
+#endif
     @State private var updates = NativeUpdateController.shared
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
 
+    private var macLinkProofColorScheme: ColorScheme? {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        macLinks.fixtureColorScheme
+#else
+        nil
+#endif
+    }
+
     private var workspaceColorScheme: ColorScheme? {
+        if let macLinkProofColorScheme { return macLinkProofColorScheme }
 #if FUSION_VISUAL_QA_PROFILE
         if let captureAppearance = Native79EVisualEvidence.captureAppearance {
             return captureAppearance.colorScheme
@@ -111,6 +126,14 @@ struct FusionMacApp: App {
             .environment(claudeSubscription)
             .environment(\.chatGPTConnections, chatGPTConnections)
             .environment(deviceServices)
+#if DEBUG && !FUSION_RELEASE_BUILD
+            .environment(\.macLinks, macLinks)
+            .onChange(of: macLinkScope, initial: true) { _, scope in macLinks.bind(scope) }
+            .task { await macLinks.runFixtureCommands() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                macLinks.finish()
+            }
+#endif
             .environment(applicationDelegate.quitCoordinator)
             .environment(\.agentRunStopCoordinator, agentRunStop)
             .environment(updates)
@@ -235,6 +258,16 @@ struct FusionMacApp: App {
                 agentRunStop: agentRunStop, quitCoordinator: applicationDelegate.quitCoordinator)
             FusionSettingsCommands()
             NativeSetupGuideCommands()
+#if DEBUG && !FUSION_RELEASE_BUILD
+            CommandMenu("Developer") {
+                Button("Direct Mac connections…") {
+                    Task {
+                        do { try await NativeMacPeerConsentPreview.open() }
+                        catch { NSAlert(error: error).runModal() }
+                    }
+                }
+            }
+#endif
 #if FUSION_VISUAL_QA_PROFILE
             Native77MVisualWindowCommands()
 #endif
@@ -267,6 +300,10 @@ struct FusionMacApp: App {
                 .environment(vaultSync)
                 .environment(chatSync)
                 .environment(deviceServices)
+#if DEBUG && !FUSION_RELEASE_BUILD
+                .environment(\.macLinks, macLinks)
+                .onChange(of: macLinkScope, initial: true) { _, scope in macLinks.bind(scope) }
+#endif
                 .environment(connection)
                 .environment(modelConnections)
                 .environment(chatModels)
@@ -281,7 +318,7 @@ struct FusionMacApp: App {
                     chatGPTConnections.startUnifiedMigration(legacy: subscriptions)
                 }
             }
-                .preferredColorScheme(appearance.colorScheme)
+                .preferredColorScheme(macLinkProofColorScheme ?? appearance.colorScheme)
                 .tint(Spectrum.accent)
         }
         .defaultSize(width: FusionSettingsView.defaultWidth, height: FusionSettingsView.defaultHeight)

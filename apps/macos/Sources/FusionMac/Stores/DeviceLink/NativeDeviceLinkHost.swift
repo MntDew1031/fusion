@@ -316,6 +316,12 @@ final class NativeDeviceLinkHost {
         let deadline: Int64
         var choice: Bool?
     }
+    private struct MacInboxItem: Codable {
+        let digest: Data
+        var body: String?
+        var expiredRunID: String?
+    }
+
     private struct State: Codable {
         let identity: Data
         var signingIdentity: Data?
@@ -328,6 +334,8 @@ final class NativeDeviceLinkHost {
         var revocations: [Revocation] = []
         var approvals: [Approval] = []
         var issuedOffers: [String: IssuedOffer]?
+        var macInbox: [MacInboxItem]?
+        var macAdmissions: [Data]?
 
         init(identity: Data, signingIdentity: Data? = nil, owner: LocalProfileID? = nil,
              enabled: Bool = false, ceiling: NativeDeviceLinkMode = .askForApproval,
@@ -359,6 +367,8 @@ final class NativeDeviceLinkHost {
             revocations = try c.decodeIfPresent([Revocation].self, forKey: .revocations) ?? []
             approvals = try c.decodeIfPresent([Approval].self, forKey: .approvals) ?? []
             issuedOffers = try c.decodeIfPresent([String: IssuedOffer].self, forKey: .issuedOffers)
+            macInbox = try c.decodeIfPresent([MacInboxItem].self, forKey: .macInbox)
+            macAdmissions = try c.decodeIfPresent([Data].self, forKey: .macAdmissions)
         }
     }
     private struct RunKey: Hashable {
@@ -472,6 +482,23 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var listenerID = UUID()
     @ObservationIgnored private var connected = false
+    #if DEBUG && !FUSION_RELEASE_BUILD
+    struct MacApplicationScope: Equatable {
+        let linkID: String
+        let binding: NativeDeviceLinkBinding
+        let localKey: String
+        let peerKey: String
+    }
+
+    private struct MacApplication {
+        let scope: MacApplicationScope
+        let isCurrent: @MainActor () -> Bool
+        let write: @MainActor (NativeDeviceLinkBody, UInt64?) async throws -> Void
+    }
+
+    @ObservationIgnored private var macApplication: MacApplication?
+    @ObservationIgnored private var macInboxTask: Task<Void, Never>?
+    #endif
     @ObservationIgnored private var verifiedLinks: Set<String> = []
     private var peerPresenceByLink: [String: PeerPresence] = [:]
     /// Links whose device was reported away. Unlike the presence above, this outlives this Mac's own
@@ -810,6 +837,179 @@ final class NativeDeviceLinkHost {
         suspendConnection()
     }
 #endif
+
+    #if DEBUG && !FUSION_RELEASE_BUILD
+    /// Used on a dedicated host instance whose storage belongs to the paired Mac
+    /// application. The normal phone host and relay never adopt these records.
+    func bindMacApplication(scope: MacApplicationScope, owner: LocalProfileID, peerName: String,
+                            sharedProjects: Set<String>?,
+                            isCurrent: @escaping @MainActor () -> Bool,
+                            write: @escaping @MainActor (NativeDeviceLinkBody, UInt64?) async throws -> Void,
+                            projects: @escaping @MainActor () async throws -> [ProjectChoice],
+                            models: @escaping @MainActor () -> ModelCatalog, library: Library,
+                            start: @escaping StartRun) throws {
+        guard !isFixture, connection == nil, relay == nil, macApplication == nil, isCurrent(),
+              (sharedProjects?.count ?? 0) <= Self.maximumSharedProjects else { throw HostError.wrongScope }
+        try loadState()
+        guard let state, state.owner == nil || state.owner == owner,
+              state.links.keys.allSatisfy({ $0 == scope.linkID }) else { throw HostError.wrongScope }
+        if let prior = state.links[scope.linkID] {
+            guard prior.session == scope.binding.sessionID, prior.localOwner == owner,
+                  hasScope(prior, binding: scope.binding, owner: owner),
+                  prior.material.peerPublicKey == scope.peerKey,
+                  prior.material.localPublicKey == scope.localKey,
+                  prior.quarantined != true else { throw HostError.wrongScope }
+        }
+
+        let material: NativeDeviceLinkMaterial
+        if let prior = state.links[scope.linkID] { material = prior.material }
+        else {
+            // These keys protect only the existing host outbox on disk. The peer
+            // writer seals its own frame with the separately negotiated keys.
+            material = try .init(origin: scope.binding.issuer.rawValue, accountBinding: scope.binding.accountBinding,
+                linkId: scope.linkID, localPublicKey: scope.localKey, peerPublicKey: scope.peerKey,
+                sendKey: NativeDeviceLinkCrypto.randomBytes(count: 32), receiveKey: NativeDeviceLinkCrypto.randomBytes(count: 32))
+        }
+        profileID = owner
+        self.library = library
+        loadProjects = projects
+        loadModels = models
+        startRun = start
+        macApplication = .init(scope: scope, isCurrent: isCurrent, write: write)
+        do {
+            try change {
+                $0.owner = owner
+                $0.enabled = true
+                if $0.links[scope.linkID] == nil {
+                    $0.links[scope.linkID] = .init(material: material, session: scope.binding.sessionID,
+                        date: Date(), localOwner: owner, name: peerName, confirmed: true)
+                }
+            }
+            if let sharedProjects { try updateMacShares(sharedProjects) }
+        } catch {
+            macApplication = nil
+            throw error
+        }
+        verifiedLinks.insert(scope.linkID)
+        connected = true
+        // Wait for the remote Mac's first application request before announcing
+        // the computer name or offering any catalog data.
+        awayLinks.insert(scope.linkID)
+        drainMacInbox()
+    }
+
+    var macSharedProjectIDs: Set<String> {
+        guard macApplication?.isCurrent() == true else { return [] }
+        return state?.projects ?? []
+    }
+
+    func updateMacShares(_ projects: Set<String>) throws {
+        guard macApplication?.isCurrent() == true, projects.count <= Self.maximumSharedProjects,
+              let state else { throw HostError.wrongScope }
+        let removed = state.projects.subtracting(projects)
+        if !removed.isEmpty { _ = try removeSavedProjectShares(removed) }
+        if state.projects != projects { try change { $0.projects = projects } }
+        libraryMayHaveChanged()
+    }
+
+    func setMacApplicationOnline(_ online: Bool) {
+        guard let mac = macApplication else { return }
+        let id = mac.scope.linkID
+        if online, mac.isCurrent() {
+            connected = true
+            peerPresenceByLink[id] = .online
+            peerReturned(id)
+            drainMacInbox()
+            drain(id)
+        } else {
+            awayLinks.insert(id)
+            peerPresenceByLink[id] = .offline
+        }
+    }
+
+    func closeMacApplication(revoked: Bool) {
+        guard let mac = macApplication else { return }
+        macInboxTask?.cancel()
+        macInboxTask = nil
+        if revoked {
+            try? change {
+                $0.macInbox = nil
+                $0.macAdmissions = nil
+                $0.enabled = false
+            }
+            removeLink(mac.scope.linkID, notifyRelay: false)
+        } else {
+            for run in runs.values where run.linkID == mac.scope.linkID {
+                complete(run, reason: .stopped, cancel: true)
+            }
+            let unstarted = Set((state?.macInbox ?? []).compactMap { item -> String? in
+                guard let body = item.body,
+                      let parsed = try? NativeDeviceLinkBody.parse(NativeDeviceLinkWire.parseObject(Data(body.utf8)))
+                else { return nil }
+                switch parsed {
+                case .start(let id, _, _, _, _, _), .startInChat(let id, _, _, _, _, _, _),
+                     .startProjectless(let id, _, _, _, _, _): return id
+                default: return nil
+                }
+            }).subtracting(state?.links[mac.scope.linkID]?.admittedRuns ?? [])
+            if (try? change({ $0.macInbox = nil; $0.enabled = false })) != nil {
+                for runID in unstarted.sorted() { enqueue(.finished(runId: runID, reason: .stopped), linkID: mac.scope.linkID) }
+            }
+        }
+        closeTransport()
+        macApplication = nil
+    }
+
+    /// The transport calls this synchronously before sending its receipt.
+    func receiveMacApplication(_ opened: NativeDeviceLinkEnvelope.Opened, digest: Data) throws {
+        guard let mac = macApplication, linkCanContinue(mac.scope.linkID),
+              verifiedLinks.contains(mac.scope.linkID), digest.count == 32 else { throw HostError.wrongScope }
+        if state?.macAdmissions?.contains(digest) == true { return }
+        let item: MacInboxItem
+        switch opened {
+        case .message(let body) where body.originatesFromPhone:
+            item = .init(digest: digest, body: try body.json())
+        case .startExpired(let runID):
+            item = .init(digest: digest, expiredRunID: runID)
+        default: throw HostError.wrongScope
+        }
+        try change {
+            var inbox = $0.macInbox ?? []
+            guard inbox.count < 32,
+                  inbox.reduce(item.body?.utf8.count ?? 0, { $0 + ($1.body?.utf8.count ?? 0) }) < 384_000 else {
+                throw HostError.queueFull
+            }
+            inbox.append(item)
+            $0.macInbox = inbox
+            $0.macAdmissions = Array(($0.macAdmissions ?? []).suffix(127)) + [digest]
+        }
+        peerPresenceByLink[mac.scope.linkID] = .online
+        peerReturned(mac.scope.linkID)
+        publishComputerName(mac.scope.linkID)
+        drainMacInbox()
+    }
+
+    private func drainMacInbox() {
+        guard macInboxTask == nil, let id = macApplication?.scope.linkID, linkCanContinue(id) else { return }
+        macInboxTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.macInboxTask = nil }
+            while !Task.isCancelled, self.linkCanContinue(id), let first = self.state?.macInbox?.first {
+                if let run = first.expiredRunID {
+                    self.enqueue(.error(runId: run, code: .startExpired), linkID: id)
+                } else if let body = first.body,
+                          let parsed = try? NativeDeviceLinkBody.parse(NativeDeviceLinkWire.parseObject(Data(body.utf8))) {
+                    // Keep a newer first-page read in the durable inbox while
+                    // a previous page owns the single transport writer.
+                    if case .history(.read) = parsed, self.pages[id] != nil { return }
+                    await self.dispatch(parsed, linkID: id)
+                }
+                guard !Task.isCancelled, self.linkCanContinue(id), self.state?.macInbox?.first?.digest == first.digest,
+                      (try? self.change({ $0.macInbox?.removeFirst() })) != nil else { return }
+            }
+        }
+    }
+    #endif
 
     func setCeiling(_ mode: NativeDeviceLinkMode) {
         if state == nil { try? loadState() }
@@ -1318,7 +1518,7 @@ final class NativeDeviceLinkHost {
 
     private func refreshPresentation() {
         if let state, !secureStateLost {
-            isEnabled = isFixture ? state.enabled : presentedAccount.map(hasEnabledIntent(for:)) ?? false
+            isEnabled = (isFixture || isMacApplication) ? state.enabled : presentedAccount.map(hasEnabledIntent(for:)) ?? false
             ceiling = state.ceiling
         }
         availableProjects = projectNames.map { ProjectChoice(
@@ -1495,10 +1695,29 @@ final class NativeDeviceLinkHost {
             link.material.accountBinding == NativeDeviceLinkRelay.accountBinding(for: account)
     }
 
+    private var isMacApplication: Bool {
+        #if DEBUG && !FUSION_RELEASE_BUILD
+        macApplication != nil
+        #else
+        false
+        #endif
+    }
+
+    private var transportBinding: NativeDeviceLinkBinding? {
+        #if DEBUG && !FUSION_RELEASE_BUILD
+        if let macApplication { return macApplication.scope.binding }
+        #endif
+        return relay?.binding
+    }
+
+    private func hasScope(_ link: Link, binding: NativeDeviceLinkBinding, owner: LocalProfileID?) -> Bool {
+        (isFixture || owner != nil && (link.localOwner ?? state?.owner) == owner) &&
+            link.material.accountBinding == binding.accountBinding &&
+            link.material.origin == binding.issuer.rawValue
+    }
+
     private func hasScope(_ link: Link, over relay: any NativeDeviceLinkRelaying) -> Bool {
-        (isFixture || profileID != nil && (link.localOwner ?? state?.owner) == profileID) &&
-            link.material.accountBinding == relay.binding.accountBinding &&
-            link.material.origin == relay.binding.issuer.rawValue
+        hasScope(link, binding: relay.binding, owner: profileID)
     }
 
     private func ownsTransport(_ relay: any NativeDeviceLinkRelaying, listener: UUID, stream: UUID) -> Bool {
@@ -2513,7 +2732,7 @@ final class NativeDeviceLinkHost {
     private func canAnswerHistory(_ linkID: String, probe: HistoryProbe) -> Bool {
         sendsEarlierMessages && library.isReady() && connected && verifiedLinks.contains(linkID)
             && !awayLinks.contains(linkID) && linkCanContinue(linkID)
-            && historyPeers[linkID] == probe && (0...60_000).contains(now() - probe.time)
+            && historyPeers[linkID] == probe && (isMacApplication || (0...60_000).contains(now() - probe.time))
     }
 
     private func historyScope(_ query: NativeLinkedHistoryMessage.Query, thread: UUID) async -> HistoryScope? {
@@ -2623,8 +2842,9 @@ final class NativeDeviceLinkHost {
     /// Waits until nothing else is leaving on this link and the device is there.
     private func sendPage(_ linkID: String) {
         guard let page = pages[linkID], page.task == nil, sendTasks[linkID] == nil, connected,
-              verifiedLinks.contains(linkID), !awayLinks.contains(linkID), let relay, let link = state?.links[linkID],
-              link.outbox.isEmpty, link.session == relay.binding.sessionID, hasScope(link, over: relay) else { return }
+              verifiedLinks.contains(linkID), !awayLinks.contains(linkID), let binding = transportBinding,
+              let link = state?.links[linkID], link.outbox.isEmpty, link.session == binding.sessionID,
+              hasScope(link, binding: binding, owner: profileID) else { return }
         let task = Task { [weak self] in
             guard let self else { return }
             var accepted = false
@@ -2639,6 +2859,9 @@ final class NativeDeviceLinkHost {
                     }
                     if self.stoppedDeliveryTimeout != nil, self.sendTasks.isEmpty { self.closeTransport() }
                     else { self.drain(linkID); self.sendReplyPiece(linkID) }
+                    #if DEBUG && !FUSION_RELEASE_BUILD
+                    self.drainMacInbox()
+                    #endif
                 }
             }
             guard !Task.isCancelled, self.maySendPage(scope: page.scope, linkID: linkID),
@@ -2660,7 +2883,8 @@ final class NativeDeviceLinkHost {
                       $0.links[linkID]?.lostPages = (link.lostPages ?? 0) + 1
                   }) != nil, !Task.isCancelled, self.pages[linkID]?.id == page.id, page.isCurrent() else { return }
             if case .history(.page(_, _, let next)) = body { self.pages[linkID]?.offeredToken = next }
-            guard (try? await relay.send(linkID: linkID, frame: frame)) != nil, !Task.isCancelled,
+            guard (try? await self.writeTransport(link: link, frame: frame, counter: counter, ephemeralPage: true)) != nil,
+                  !Task.isCancelled,
                   self.pages[linkID]?.id == page.id else { return }
             accepted = true
             try? self.change { $0.links[linkID]?.lostPages = nil }
@@ -2673,7 +2897,13 @@ final class NativeDeviceLinkHost {
     /// The page can be with the relay already. Otherwise it no longer leaves.
     private func endPage(_ linkID: String) {
         guard let page = pages[linkID] else { return }
-        if let task = page.task { task.cancel() } else { pages[linkID] = nil }
+        if let task = page.task { task.cancel() }
+        else {
+            pages[linkID] = nil
+            #if DEBUG && !FUSION_RELEASE_BUILD
+            drainMacInbox()
+            #endif
+        }
     }
 
     /// Takes the text of unshared projects out of the messages that are already sealed. Messages leave one
@@ -2730,9 +2960,10 @@ final class NativeDeviceLinkHost {
     }
 
     private func drain(_ id: String) {
-        guard sendTasks[id] == nil, connected, verifiedLinks.contains(id), let relay, let link = state?.links[id],
-              link.confirmed, link.quarantined != true, link.session == relay.binding.sessionID,
-              hasScope(link, over: relay), !link.outbox.isEmpty else { return }
+        guard sendTasks[id] == nil, connected, verifiedLinks.contains(id), let binding = transportBinding,
+              let link = state?.links[id], link.confirmed, link.quarantined != true, link.session == binding.sessionID,
+              hasScope(link, binding: binding, owner: profileID), !link.outbox.isEmpty else { return }
+        if isMacApplication, awayLinks.contains(id) { return }
         let generation = listenerID
         let stream = streamID
         sendTasks[id] = Task { [weak self] in
@@ -2750,9 +2981,15 @@ final class NativeDeviceLinkHost {
             }
             var backoff = NativeDeviceLinkReconnectBackoff(unitRandom: self.unitRandom)
             while !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
-                  self.connected, self.verifiedLinks.contains(id), let wire = self.state?.links[id]?.outbox.first {
+                  self.connected, self.verifiedLinks.contains(id), let link = self.state?.links[id],
+                  let wire = link.outbox.first {
                 do {
-                    try await relay.send(linkID: id, frame: wire)
+                    if self.isMacApplication, self.awayLinks.contains(id) { return }
+                    if self.isMacApplication, link.sendCounter <= UInt64(link.outbox.count) {
+                        throw HostError.counterExhausted
+                    }
+                    try await self.writeTransport(link: link, frame: wire,
+                                                  counter: link.sendCounter - min(link.sendCounter, UInt64(link.outbox.count)))
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.verifiedLinks.contains(id), self.state?.links[id]?.outbox.first == wire else { return }
                     try self.change { $0.links[id]?.outbox.removeFirst(); $0.links[id]?.lostPages = nil }
@@ -2766,6 +3003,12 @@ final class NativeDeviceLinkHost {
                 } catch {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.state?.links[id]?.outbox.first == wire else { return }
+                    #if DEBUG && !FUSION_RELEASE_BUILD
+                    if self.isMacApplication, error as? NativeMacPeerRecoveryFailure == .hostDeliveryUnconfirmed {
+                        do { try self.retireUnconfirmedMacFrame(wire, link: link); backoff.reset(); continue }
+                        catch { self.quarantine(id, reason: .outboundFailure); return }
+                    }
+                    #endif
                     if Self.authoritativeRevocation(error) {
                         self.removeLink(id, notifyRelay: false)
                         return
@@ -2790,6 +3033,57 @@ final class NativeDeviceLinkHost {
                 }
             }
         }
+    }
+
+    #if DEBUG && !FUSION_RELEASE_BUILD
+    private func retireUnconfirmedMacFrame(_ frame: String, link: Link) throws {
+        let id = link.material.linkId
+        let counter = link.sendCounter - UInt64(link.outbox.count)
+        let missing = try macApplicationBody(frame, counter: counter, link: link)
+        let runID = missing.macRunIdentifier
+        let isRecoveryNotice: Bool = if case .error(_, .deliveryUnconfirmed) = missing { true } else { false }
+        try change { state in
+            guard var current = state.links[id], current.outbox.first == frame else { throw HostError.wrongScope }
+            current.outbox.removeFirst()
+            if let runID {
+                guard current.sendCounter < .max else { throw HostError.counterExhausted }
+                let notice = NativeDeviceLinkBody.error(runId: runID, code: .deliveryUnconfirmed)
+                current.outbox.append(try NativeDeviceLinkEnvelope.seal(notice, counter: current.sendCounter,
+                    timestamp: now(), material: current.material))
+                current.sendCounter += 1
+            }
+            state.links[id] = current
+        }
+        if !isRecoveryNotice, let runID, let run = runs[.init(linkID: id, id: runID)] {
+            complete(run, reason: .stopped, cancel: true)
+        }
+        sealWaitingEnds(id)
+    }
+
+    private func macApplicationBody(_ frame: String, counter: UInt64, link: Link) throws -> NativeDeviceLinkBody {
+        var body: NativeDeviceLinkBody?
+        _ = try NativeDeviceLinkEnvelope.rewrite(frame, counter: counter, material: link.material) {
+            body = $0
+            return nil
+        }
+        guard let body else { throw HostError.unavailable }
+        return body
+    }
+    #endif
+
+    private func writeTransport(link: Link, frame: String, counter: UInt64, ephemeralPage: Bool = false) async throws {
+        #if DEBUG && !FUSION_RELEASE_BUILD
+        if let macApplication {
+            guard macApplication.scope.linkID == link.material.linkId, macApplication.isCurrent() else {
+                throw HostError.wrongScope
+            }
+            let body = try macApplicationBody(frame, counter: counter, link: link)
+            try await macApplication.write(body, ephemeralPage ? nil : counter)
+            return
+        }
+        #endif
+        guard let relay else { throw HostError.unavailable }
+        try await relay.send(linkID: link.material.linkId, frame: frame)
     }
 
     /// Ends early when a short message joins the queue. The caller checks whether its own task goes on.
@@ -2989,14 +3283,17 @@ struct NativePhoneRunAdmissionError: Error {
 
 private extension NativeDeviceLinkHost {
     func authorizationIsCurrent() -> Bool {
+        #if DEBUG && !FUSION_RELEASE_BUILD
+        if let macApplication { return isEnabled && macApplication.isCurrent() }
+        #endif
         guard isEnabled, let relay else { return false }
         return isFixture || (profileID != nil && connection?.hostedSession?.deviceLinkRelay()?.binding == relay.binding)
     }
 
     func linkCanContinue(_ id: String) -> Bool {
-        guard authorizationIsCurrent(), let relay, let link = state?.links[id], link.confirmed,
-              link.quarantined != true, link.session == relay.binding.sessionID else { return false }
-        return hasScope(link, over: relay)
+        guard authorizationIsCurrent(), let binding = transportBinding, let link = state?.links[id], link.confirmed,
+              link.quarantined != true, link.session == binding.sessionID else { return false }
+        return hasScope(link, binding: binding, owner: profileID)
     }
 
     func mayUse(project: String, mode: NativeDeviceLinkMode) -> Bool {

@@ -190,7 +190,7 @@ import XCTest
                 appearance.scheme = scheme
                 try await Task.sleep(for: .milliseconds(500))
                 XCTAssertTrue(workspace.isFocusFieldActive)
-                XCTAssertNotNil(try findSidebarToggle(label: "Show Sidebar", windowTitle: window.title))
+                XCTAssertNotNil(try findSidebarToggle(label: "Show Sidebar", window: window))
                 let content = try XCTUnwrap(window.contentView)
                 let size = content.bounds.size
                 let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
@@ -277,7 +277,7 @@ import XCTest
             accessory.setSidebarVisible(true)
             try await Task.sleep(for: .milliseconds(700))
             raiseTitlebarFixture(window, axWindow: axWindow)
-            XCTAssertNotNil(try findSidebarToggle(label: "Hide Sidebar", windowTitle: window.title), "Round \(round)")
+            XCTAssertNotNil(try findSidebarToggle(label: "Hide Sidebar", window: window), "Round \(round)")
         }
     }
 
@@ -294,13 +294,13 @@ import XCTest
                 accessory.setSidebarVisible(sidebarVisible)
                 try await Task.sleep(for: .milliseconds(150))
                 let label = sidebarVisible ? "Hide Sidebar" : "Show Sidebar"
-                var toggle = try findSidebarToggle(label: label, windowTitle: window.title)
+                var toggle = try findSidebarToggle(label: label, window: window)
                 if phase == "windowed" {
                     let axDeadline = ContinuousClock.now + .seconds(2)
                     while toggle == nil, ContinuousClock.now < axDeadline {
                         raiseTitlebarFixture(window, axWindow: axWindow)
                         try await Task.sleep(for: .milliseconds(50))
-                        toggle = try findSidebarToggle(label: label, windowTitle: window.title)
+                        toggle = try findSidebarToggle(label: label, window: window)
                     }
                     XCTAssertNotNil(toggle, "Native sidebar button must remain reachable")
                 }
@@ -326,8 +326,8 @@ import XCTest
         }, "\(context): only native controls may occupy a sibling above the content view")
     }
 
-    private func findSidebarToggle(label: String, windowTitle: String) throws -> AXUIElement? {
-        try sidebarCleanupFindAX(windowTitle: windowTitle, label: label, role: kAXButtonRole)
+    private func findSidebarToggle(label: String, window: NSWindow) throws -> AXUIElement? {
+        try sidebarCleanupFindAX(window: window, label: label, role: kAXButtonRole)
     }
 
     private func requireHostedDisplay(_ context: String, window: NSWindow? = nil) throws {
@@ -388,7 +388,7 @@ import XCTest
             cursor += 1
             if nativeChrome.contains(where: { CFEqual($0, element) }) { continue }
             let role = read(element, kAXRoleAttribute) as? String
-            let label = (read(element, kAXTitleAttribute) as? String)
+            let label = (role == kAXWindowRole ? nil : read(element, kAXTitleAttribute) as? String)
                 ?? (read(element, kAXDescriptionAttribute) as? String)
                 ?? (read(element, kAXValueAttribute) as? String) ?? ""
             // Full screen AppKit can vend a second AX proxy for the same owned
@@ -460,21 +460,12 @@ import XCTest
     }
 
     private func waitForAXWindow(_ window: NSWindow) async throws -> AXUIElement {
-        var lastError: Error?
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
-            let title = window.title
-            if !title.isEmpty {
-                do {
-                    if let axWindow = try sidebarCleanupFindAX(windowTitle: title,
-                                                                label: title, role: kAXWindowRole) {
-                        return axWindow
-                    }
-                } catch { lastError = error }
-            }
+            if let axWindow = fixtureAXWindow(window) { return axWindow }
             try await Task.sleep(for: .milliseconds(50))
         }
-        throw lastError ?? SceneTitlebarFailure.missingAXWindow
+        throw SceneTitlebarFailure.missingAXWindow
     }
 
     private func assertOwnedChromeRail(window: NSWindow, accessory: WorkspaceSidebarAccessory,

@@ -42,7 +42,7 @@ struct NativeSubscriptionReadCapability: Sendable {
 
 struct NativeSubscriptionToolCatalog: Sendable {
     static let readNames = ["listDirectory", "readFile", "readFileRange", "searchFiles"]
-    static let mutationNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath"]
+    static let mutationNames = ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"]
     static let commandNames = ["runCommand"]
     let names: [String]
     let capability: NativeSubscriptionWorkspaceCapability
@@ -68,7 +68,7 @@ struct NativeSubscriptionToolCatalog: Sendable {
     }
     /// Transport admission permits a proposal only; the native binding authorizes it.
     func allowsAbsolutePaths(for name: String) -> Bool {
-        name != "runCommand" && (allowsOutsidePaths ||
+        name != "runCommand" && name != "trashPath" && (allowsOutsidePaths ||
             (allowsOutsideEdits && Self.mutationNames.contains(name)))
     }
 

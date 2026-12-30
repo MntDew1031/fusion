@@ -22,7 +22,10 @@ final class NativeChatReasoningPaneTests: XCTestCase {
         let request = try await runtime.nextRequest()
         await runtime.emit(.accepted, requestID: request.requestID)
         await runtime.emit(.reasoningDelta("Separate thought. "), requestID: request.requestID)
-        try await settle { pane.streamingMessage.reasoning == "Separate thought. " }
+        await runtime.emit(.toolActivity(toolName: "listDirectory", path: "."), requestID: request.requestID)
+        try await settle { pane.toolActivity != nil }
+        XCTAssertEqual(pane.streamingMessage.reasoning, "Separate thought. ",
+            "Structured reasoning keeps the separator before a later tagged thought")
         XCTAssertEqual(pane.streamingMessage.text, "")
         let streamingStartedAt = try XCTUnwrap(pane.streamingMessage.startedAt)
         await runtime.emit(.delta("<think>Tagged thought.</think>Answer."), requestID: request.requestID)
@@ -85,23 +88,43 @@ final class NativeChatReasoningPaneTests: XCTestCase {
     }
 
     func testPartialOpeningDelimiterWaitsWhileStreamingButFinalMalformedTextIsRetained() async throws {
-        for prefix in ["<", "<t", "<th", "<thi", "<thin", "<think", " \n<thi"] {
+        let prefixes = ["<", "<t", "<th", "<thi", "<thin", "<think", " \n<thi"]
+        let cases = prefixes.map { ($0, $0) } + [("<", "")]
+        for (prefix, finalText) in cases {
             let runtime = ReasoningPaneRuntime()
             let pane = NativeChatPaneStore(paneID: UUID(), runtime: runtime, provider: .developerDefault)
             pane.draft = "Fixture prompt"
-        try await settle { pane.canSend }
+            try await settle { pane.canSend }
             XCTAssertTrue(pane.send())
             let request = try await runtime.nextRequest()
             await runtime.emit(.delta(prefix), requestID: request.requestID)
-            try await settle { pane.streamingResponse == prefix }
+            await runtime.emit(.toolActivity(toolName: "listDirectory", path: "."), requestID: request.requestID)
+            try await settle { pane.toolActivity != nil }
+            XCTAssertEqual(pane.streamingResponse, prefix == "<" ? "" : prefix,
+                "A shared handoff-marker candidate remains withheld until classified")
             XCTAssertEqual(pane.streamingMessage.text, "", "Do not flash an incomplete opening delimiter")
             XCTAssertNil(pane.streamingMessage.reasoning)
             XCTAssertFalse(pane.hasDisplayedStreamingResponse)
-            await runtime.emit(.completed(text: prefix, finishReason: "stop", usage: nil), requestID: request.requestID)
-            try await settle { pane.state == .idle }
+            await runtime.emit(.completed(text: finalText, finishReason: "stop", usage: nil), requestID: request.requestID)
+            try await settle { pane.state == .idle || pane.state == .failed }
+            XCTAssertEqual(pane.state, .idle, "A final literal must complete rather than time out or fail")
             XCTAssertEqual(pane.messages.last?.content, prefix, "Final malformed text must remain exact")
             await pane.retire().value
         }
+    }
+
+    func testHandoffMarkerCandidatesStayWithheldUntilClassified() {
+        var handoff = NativeReceivedChatReply()
+        XCTAssertEqual(handoff.append("<"), "")
+        XCTAssertEqual(handoff.append("fusion-task-"), "")
+        XCTAssertEqual(handoff.append("handoff>Private note"), "")
+        XCTAssertEqual(handoff.append("</fusion-task-handoff>Visible answer."), "Visible answer.")
+        XCTAssertEqual(handoff.handoff, "Private note")
+
+        var literal = NativeReceivedChatReply()
+        XCTAssertEqual(literal.append("<"), "")
+        XCTAssertEqual(literal.append("tag>Literal answer."), "<tag>Literal answer.",
+            "A non-handoff prefix releases its exact original bytes")
     }
 
     func testKnownQwenLoneClosingTagNeverFlashesReasoningAsAnswer() async throws {

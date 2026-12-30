@@ -8,6 +8,248 @@ import XCTest
 
 @MainActor
 final class NativeChatFolderServiceTests: XCTestCase {
+    func testRenameCannotTrapBulkSelectionOrBlockAnotherChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let first = try await library.createThread()
+        let second = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: first.id)
+
+        workspace.beginChatSelection()
+        XCTAssertTrue(workspace.isSelectingChats)
+        workspace.requestChatRename(threadID: first.id)
+        XCTAssertNil(workspace.pendingChatRename, "Bulk selection must not acquire an invisible editor")
+        workspace.endChatSelection()
+
+        workspace.requestChatRename(threadID: first.id)
+        XCTAssertEqual(workspace.pendingChatRename?.threadID, first.id)
+        XCTAssertTrue(workspace.canCreateChat, "Inline Rename cannot reserve the workspace")
+        workspace.selectChat(threadID: second.id)
+        XCTAssertNil(workspace.pendingChatRename, "Choosing another chat ends inline Rename")
+        XCTAssertEqual(workspace.focusedChatThreadID, second.id)
+    }
+
+    func testRenameOfSearchResultKeepsItsActiveAndArchivedQueryOnCancel() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+        for archived in [false, true] {
+            if archived {
+                workspace.setChatListFlag(.archived, value: true, threadID: thread.id)
+                try await eventually { library.archivedChatIDs.contains(thread.id) &&
+                    library.canChangeListFlags(threadID: thread.id) }
+            }
+            workspace.showsArchivedChats = archived
+            workspace.chatSearchQuery = thread.title
+            XCTAssertEqual(workspace.recentChats.map(\.id), [thread.id])
+            workspace.requestChatRename(threadID: thread.id)
+            XCTAssertEqual(workspace.chatSearchQuery, thread.title)
+            workspace.cancelChatRename()
+            XCTAssertEqual(workspace.chatSearchQuery, thread.title)
+            XCTAssertEqual(workspace.recentChats.map(\.id), [thread.id])
+        }
+    }
+
+    func testFailedArchiveUndoRetainsOnlyTheSameExactRetry() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+        workspace.setChatListFlag(.archived, value: true, threadID: thread.id)
+        try await eventually { workspace.canUndoRecentlyArchivedChat }
+        let undoID = try XCTUnwrap(workspace.recentChatArchive?.id)
+
+        let metadata = try XCTUnwrap(FileManager.default.enumerator(at: fixture.root,
+            includingPropertiesForKeys: nil)?.allObjects.compactMap { $0 as? URL }
+            .first(where: { $0.lastPathComponent == "meta.json" }))
+        let held = metadata.deletingLastPathComponent().appendingPathComponent("meta.json.held")
+        try FileManager.default.moveItem(at: metadata, to: held)
+        defer {
+            if FileManager.default.fileExists(atPath: held.path) {
+                try? FileManager.default.moveItem(at: held, to: metadata)
+            }
+        }
+        workspace.undoRecentlyArchivedChat(undoID)
+        try await eventually { workspace.errorMessage != nil }
+        try FileManager.default.moveItem(at: held, to: metadata)
+        XCTAssertTrue(library.archivedChatIDs.contains(thread.id))
+        XCTAssertEqual(workspace.recentChatArchive?.id, undoID)
+        XCTAssertTrue(workspace.canUndoRecentlyArchivedChat)
+        workspace.undoRecentlyArchivedChat(undoID)
+        try await eventually { !library.archivedChatIDs.contains(thread.id) }
+        XCTAssertNil(workspace.recentChatArchive)
+        XCTAssertNil(workspace.errorMessage, "A successful retry clears the previous chat action warning")
+    }
+
+    func testFailedChatActionNoticeClearsWhenOpeningAnotherChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let first = try await library.createThread()
+        let second = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: first.id)
+        workspace.setChatListFlag(.archived, value: true, threadID: first.id)
+        try await eventually { workspace.canUndoRecentlyArchivedChat }
+        let undoID = try XCTUnwrap(workspace.recentChatArchive?.id)
+
+        let files = FileManager.default.enumerator(at: fixture.root, includingPropertiesForKeys: nil)
+        let metadata = try XCTUnwrap(files?.allObjects.compactMap { $0 as? URL }.first {
+            $0.lastPathComponent == "meta.json" &&
+                $0.deletingLastPathComponent().lastPathComponent.lowercased() == first.id.uuidString.lowercased()
+        })
+        let held = metadata.deletingLastPathComponent().appendingPathComponent("meta.json.held")
+        try FileManager.default.moveItem(at: metadata, to: held)
+        defer { try? FileManager.default.moveItem(at: held, to: metadata) }
+        workspace.undoRecentlyArchivedChat(undoID)
+        try await eventually { workspace.errorMessage != nil }
+
+        workspace.selectChat(threadID: second.id)
+        XCTAssertEqual(workspace.focusedChatThreadID, second.id)
+        XCTAssertNil(workspace.errorMessage)
+    }
+
+    func testArchivedChatRestoresToActiveListWithItsSelectionAndKeptDraft() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let pane = try XCTUnwrap(workspace.chatStore(for: workspace.layout.focusedPaneID))
+        pane.draft = "Retained draft"
+
+        workspace.setChatListFlag(.archived, value: true, threadID: thread.id)
+        try await eventually {
+            library.archivedChatIDs.contains(thread.id) && library.canChangeListFlags(threadID: thread.id)
+        }
+        workspace.showsArchivedChats = true
+        XCTAssertEqual(workspace.recentChats.map(\.id), [thread.id])
+        workspace.setChatListFlag(.archived, value: false, threadID: thread.id)
+        try await eventually {
+            !library.archivedChatIDs.contains(thread.id) && library.canChangeListFlags(threadID: thread.id)
+        }
+        XCTAssertFalse(workspace.showsArchivedChats)
+        XCTAssertEqual(workspace.focusedChatThreadID, thread.id)
+        XCTAssertEqual(workspace.recentChats.map(\.id), [thread.id])
+        XCTAssertEqual(pane.draft, "Retained draft")
+    }
+
+    func testArchiveUndoRestoresOnlyItsExactSavedChat() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let first = try await library.createThread()
+        let second = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: first.id)
+
+        workspace.setChatListFlag(.archived, value: true, threadID: first.id)
+        try await eventually { workspace.recentChatArchive?.threadID == first.id }
+        let undoID = try XCTUnwrap(workspace.recentChatArchive?.id)
+        workspace.undoRecentlyArchivedChat(UUID())
+        XCTAssertTrue(library.archivedChatIDs.contains(first.id))
+        workspace.undoRecentlyArchivedChat(undoID)
+        try await eventually { !library.archivedChatIDs.contains(first.id) && workspace.recentChatArchive == nil }
+        XCTAssertNil(workspace.recentChatArchive)
+        XCTAssertFalse(library.archivedChatIDs.contains(second.id))
+        XCTAssertEqual(workspace.focusedChatThreadID, first.id)
+    }
+
+    func testArchiveUndoExpiresWhenTheArchivedThreadChanges() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+        workspace.setChatListFlag(.archived, value: true, threadID: thread.id)
+        try await eventually { workspace.recentChatArchive?.threadID == thread.id }
+        let undoID = try XCTUnwrap(workspace.recentChatArchive?.id)
+        let archived = try XCTUnwrap(library.thread(id: thread.id))
+        _ = try await library.rename(threadID: thread.id, expectedRevision: archived.revision, title: "Changed while archived")
+        XCTAssertFalse(workspace.canUndoRecentlyArchivedChat)
+        workspace.undoRecentlyArchivedChat(undoID)
+        XCTAssertTrue(library.archivedChatIDs.contains(thread.id))
+    }
+
+    func testInlineRenameCancelKeepsTitleAndReturnUsesTheCapturedRevision() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+
+        workspace.requestChatRename(threadID: thread.id)
+        let canceled = try XCTUnwrap(workspace.pendingChatRename)
+        workspace.chatRenameDraft = "Canceled title"
+        workspace.cancelChatRename(canceled.id)
+        XCTAssertEqual(library.thread(id: thread.id)?.title, thread.title)
+        XCTAssertNil(workspace.pendingChatRename)
+
+        workspace.requestChatRename(threadID: thread.id)
+        let saved = try XCTUnwrap(workspace.pendingChatRename)
+        workspace.chatRenameDraft = "Saved inline title"
+        workspace.confirmChatRename(saved.id)
+        try await eventually { library.thread(id: thread.id)?.title == "Saved inline title" }
+        XCTAssertNil(workspace.pendingChatRename)
+    }
+
+    func testExternalRenameRevealsItsExactActiveOrArchivedChatAcrossSearch() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        let active = try await library.createThread()
+        let archived = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
+        workspace.bindChatLibrary(library)
+
+        workspace.showsArchivedChats = true
+        workspace.chatSearchQuery = "unmatched filter"
+        workspace.requestChatRename(threadID: active.id)
+        XCTAssertEqual(workspace.pendingChatRename?.threadID, active.id)
+        let oldIntentID = try XCTUnwrap(workspace.pendingChatRename?.id)
+        XCTAssertFalse(workspace.showsArchivedChats)
+        XCTAssertEqual(workspace.chatSearchQuery, "")
+        workspace.cancelChatRename()
+
+        workspace.setChatListFlag(.archived, value: true, threadID: archived.id)
+        try await eventually {
+            library.archivedChatIDs.contains(archived.id) && library.canChangeListFlags(threadID: archived.id)
+        }
+        workspace.showsArchivedChats = false
+        workspace.chatSearchQuery = "unmatched filter"
+        workspace.requestChatRename(threadID: archived.id)
+        workspace.cancelChatRename(oldIntentID)
+        XCTAssertEqual(workspace.pendingChatRename?.threadID, archived.id)
+        XCTAssertTrue(workspace.showsArchivedChats)
+        XCTAssertEqual(workspace.chatSearchQuery, "")
+        XCTAssertEqual(workspace.recentChats.map(\.id), [archived.id])
+    }
+
     func test77A4NotificationTapSelectsExactChat() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -210,6 +452,11 @@ final class NativeChatFolderServiceTests: XCTestCase {
         try await eventually { service.threads.count == 2 && workspace.focusedChatThreadID != source.id }
         let branch = try XCTUnwrap(service.threads.first { $0.id != source.id })
         XCTAssertEqual(workspace.focusedChatThreadID, branch.id)
+        XCTAssertEqual(branch.title, source.title + " (branch)")
+        let savedBranch = try await storage.metadata(threadID: branch.id)
+        XCTAssertEqual(savedBranch.title, branch.title)
+        XCTAssertEqual(pane.draft, "")
+        XCTAssertTrue(pane.composerAttachments.isEmpty)
         XCTAssertEqual(branch.lineage?.parentMessageID, target.id)
         XCTAssertEqual(branch.messages.last, target)
         XCTAssertTrue(branch.executions.isEmpty)
@@ -690,7 +937,7 @@ final class NativeChatFolderServiceTests: XCTestCase {
         await workspace.closeSideChat()?.value
     }
 
-    func testAskInSideChatDeckRequiresAnAdmittedFocusedChat() async throws {
+    func testAskInSideChatDeckUsesTheDisplayedChatAndRetainsAdmissionChecks() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let workspace = WorkspaceStore(makeChatRuntime: { NonDispatchingFolderRuntime() })
@@ -734,9 +981,18 @@ final class NativeChatFolderServiceTests: XCTestCase {
 
         workspace.add(.code)
         XCTAssertNotEqual(workspace.layout.focusedPaneID, parentID)
+        XCTAssertTrue(workspace.isPaneVisible(parentID))
+        let displayed = try sideChatAction()
+        XCTAssertTrue(displayed.isEnabled)
+        workspace.setWorkPanelCompactMode(true)
+        XCTAssertFalse(workspace.isPaneVisible(parentID))
         XCTAssertFalse(try sideChatAction().isEnabled)
-        enabled.run()
-        XCTAssertNil(workspace.sideChat, "A stale Deck action must not use the formerly focused chat")
+        displayed.run()
+        XCTAssertNil(workspace.sideChat, "A stale Deck action must not use a hidden chat")
+        workspace.setWorkPanelCompactMode(false)
+        try sideChatAction().run()
+        try await eventually { workspace.sideChat?.parentPaneID == parentID }
+        await workspace.closeSideChat()?.value
 
         workspace.focus(parentID)
         workspace.setNewTabPagePresented(true)
@@ -1143,6 +1399,111 @@ final class NativeChatFolderServiceTests: XCTestCase {
         XCTAssertEqual(unchanged, source)
     }
 
+    func testKeepSideChatAfterBranchRenameArchiveRestoreAttachmentAndDeclinedEdit() async throws {
+        try await assertKeepSideChatFromBranch(declinedEdit: true)
+    }
+
+    func testKeepSideChatAfterBranchRenameArchiveRestoreAndAttachmentWithoutReview() async throws {
+        try await assertKeepSideChatFromBranch(declinedEdit: false)
+    }
+
+    private func assertKeepSideChatFromBranch(declinedEdit: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let store = NativeChatFolderStore(rootURL: fixture.root, ownerID: fixture.owner)
+        let original = try await seed(store: store, owner: fixture.owner, count: 4)
+        let library = fixture.service(profile: FolderProfile(fixture.owner))
+        await library.load()
+        try await library.hydrateFolderThread(original.id)
+        let runtime = AutomaticMemoryRuntime { _ in
+            AutomaticMemoryRunProbe(events: [.completed(text: "Separate answer", finishReason: "stop", usage: nil)])
+        }
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: original.id)
+        let paneID = workspace.layout.focusedPaneID
+        try await eventually { workspace.focusedChatThreadID == original.id }
+        let pane = try XCTUnwrap(workspace.chatStore(for: paneID))
+        let boundary = try XCTUnwrap(library.thread(id: original.id)?.messages.last?.id)
+        workspace.branchFromMessage(paneID: paneID, threadID: original.id,
+            selectionGeneration: pane.selectionGeneration, messageID: boundary)
+        try await eventually { library.threads.count == 2 && workspace.focusedChatThreadID != original.id }
+        let branch = try XCTUnwrap(library.threads.first { $0.id != original.id })
+        let renamed = try await library.rename(threadID: branch.id,
+            expectedRevision: branch.revision, title: "Renamed fixture branch")
+        try await library.setListFlag(threadID: branch.id, revision: renamed.revision, flag: .archived, value: true)
+        let archived = try XCTUnwrap(library.thread(id: branch.id))
+        try await library.setListFlag(threadID: branch.id, revision: archived.revision, flag: .archived, value: false)
+
+        if declinedEdit {
+            let editOwner = NativeChatRunOwner(paneID: paneID, threadID: branch.id,
+                selectionGeneration: pane.selectionGeneration, requestID: UUID().uuidString.lowercased())
+            try library.reserveRun(editOwner)
+            _ = try await library.beginExecution(prompt: "Please make the edit.", userMessageID: UUID(),
+                assistantMessageID: UUID(), provider: .developerDefault, owner: editOwner)
+            let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(),
+                grantID: UUID().uuidString.lowercased(), toolName: "createFile",
+                arguments: .init(path: "sample.txt", text: "fixture"))
+            _ = try await library.beginToolCall(owner: editOwner, callID: call.callID,
+                toolName: call.toolName, relativePath: call.arguments.path)
+            let request = NativeChatToolReviewRequest(id: UUID(), selection: .init(
+                requestID: UUID(), windowID: UUID(), profileID: fixture.owner, grantID: ProjectGrantID(),
+                grantRevision: 1, rootIdentity: try ProjectFileIdentity(bytes: Data("fixture root".utf8)),
+                displayName: "Fixture", persistence: .sessionOnly), sessionEpoch: UUID(),
+                action: try .init(toolName: call.toolName, relativePath: call.arguments.path,
+                    proposedContent: .init(observedUTF8: "fixture")),
+                approvalMode: .askForApproval, reason: .approvalMode)
+            let review = try await library.prepareToolReview(owner: editOwner, call: call, request: request)
+            try await library.resolveToolReview(owner: editOwner, review: review, disposition: .declined)
+            _ = try await library.recordToolOutcome(owner: editOwner, callID: call.callID,
+                outcome: .init(status: .failed, observedAtMilliseconds: NativeChatMessageRecord.milliseconds(Date())))
+            _ = try await library.resolveToolDelivery(owner: editOwner, callID: call.callID, delivery: .delivered)
+            let earlier = try await library.completeExecution(text: "The edit was declined.",
+                finishReason: "stop", usage: nil, owner: editOwner)
+            library.releaseRun(editOwner)
+            XCTAssertEqual(earlier.toolHistory?.records.first?.review?.disposition, .declined)
+        }
+
+        let attachment = try NativeChatLocalAttachment(name: "trail.py", mediaType: "text/plain",
+            byteCount: Data("print(1)".utf8).count, previewImage: nil)
+        let attachmentOwner = NativeChatRunOwner(paneID: paneID, threadID: branch.id,
+            selectionGeneration: pane.selectionGeneration, requestID: UUID().uuidString.lowercased())
+        let pending = try library.makePendingBeginExecution(prompt: "Look at the attached file.",
+            userMessageID: UUID(), assistantMessageID: UUID(), provider: .developerDefault, owner: attachmentOwner,
+            composerAttachmentsIncluded: true,
+            syncAttachments: [.init(fileName: attachment.name, size: Int64(attachment.byteCount))],
+            localAttachments: [attachment])
+        try library.reserveRun(attachmentOwner)
+        _ = try await library.beginExecution(pending)
+        let source = try await library.completeExecution(text: "Reviewed the attachment.",
+            finishReason: "stop", usage: nil, owner: attachmentOwner)
+        library.releaseRun(attachmentOwner)
+
+        let before = try await store.snapshot(threadID: branch.id)
+        try await eventually { workspace.canOpenSideChat(from: paneID) }
+        await (try XCTUnwrap(workspace.openSideChat(from: paneID))).value
+        let side = try XCTUnwrap(workspace.sideChat?.pane)
+        side.draft = "Separate question"
+        XCTAssertTrue(side.send())
+        try await eventually { side.sideChatCanKeep }
+        await (try XCTUnwrap(workspace.keepSideChat())).value
+        XCTAssertNil(workspace.sideChat, workspace.errorMessage ?? "The saved Side Chat still occupies its pane")
+        let kept = try XCTUnwrap(library.threads.first { $0.id != original.id && $0.id != branch.id })
+        XCTAssertEqual(kept.lineage?.parentThreadID, branch.id)
+        let reopened = NativeChatFolderStore(rootURL: fixture.root, ownerID: fixture.owner)
+        let saved = try await reopened.snapshot(threadID: kept.id)
+        let projected = try NativeChatFolderThreadStorage.project(saved.metadata, saved.page.records)
+        XCTAssertEqual(projected.toolHistory?.records.first?.outcome?.status, declinedEdit ? .denied : nil)
+        XCTAssertNil(projected.toolHistory?.records.first?.review)
+        let keptMessages = saved.page.records.reversed().flatMap(\.messages)
+        XCTAssertEqual(keptMessages.map(\.content),
+            source.messages.map(\.content) + ["Separate question", "Separate answer"])
+        XCTAssertEqual(keptMessages.compactMap(\.localAttachments), [[attachment]])
+        let originalBranch = try await store.snapshot(threadID: branch.id)
+        XCTAssertEqual(originalBranch, before)
+    }
+
     func testSideChatQuitAndReopenRequireProvenStandaloneCleanup() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -1526,7 +1887,7 @@ final class NativeChatFolderServiceTests: XCTestCase {
         try await eventually { !pane.isRunning && service.canStartRun(threadID: branchID) }
         let unfinishedThread = try XCTUnwrap(service.thread(id: branchID))
         XCTAssertEqual(unfinishedThread.executions.last?.status, .error)
-        XCTAssertEqual(unfinishedThread.responseStates.last?.content, unfinished)
+        XCTAssertEqual(unfinishedThread.responseStates.last?.content, unfinished.trimmingCharacters(in: .whitespacesAndNewlines))
         let preview = await pane.composerHistoryPreview()
         XCTAssertEqual(preview?.requiresPreparation, true, "Over-budget history is eligible for compaction")
 
@@ -1683,7 +2044,7 @@ final class NativeChatFolderServiceTests: XCTestCase {
         XCTAssertTrue(pane.send())
         try await eventually { !pane.isRunning && service.canStartRun(threadID: branchID) }
         let before = try XCTUnwrap(service.thread(id: branchID))
-        XCTAssertEqual(before.responseStates.last?.content, unfinished)
+        XCTAssertEqual(before.responseStates.last?.content, unfinished.trimmingCharacters(in: .whitespacesAndNewlines))
         let preview = await pane.composerHistoryPreview()
         XCTAssertEqual(preview?.requiresPreparation, true)
         let queuedPrompt = "Continue this exact branch after compacting"

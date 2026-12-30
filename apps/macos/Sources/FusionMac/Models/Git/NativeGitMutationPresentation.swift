@@ -40,6 +40,42 @@ struct NativeGitMutationPresentation: Equatable, Sendable {
     }
 
     init?(isMutating: Bool, outcome: NativeGitIndexMutationOperation.Outcome?) {
+        if let count = outcome?.stageAllCompletedCount {
+            self.init(title: count == 1 ? "File staged" : "Files staged",
+                detail: "Staged saved changes for \(count) \(count == 1 ? "file" : "files").",
+                systemImage: "checkmark.circle", tone: .success)
+            return
+        }
+        if let stop = outcome?.commitAllStop {
+            let reason: String
+            switch stop.reason {
+            case .accessChanged: reason = "project access changed"
+            case .readUnavailable: reason = "Git status could not be read after staging"
+            case .repositoryChanged: reason = "the repository changed during staging"
+            case .headChanged: reason = "the branch or HEAD changed"
+            case .indexChanged: reason = "the Git index changed after staging"
+            case .recoverySetChanged: reason = "the set of protected recovery files changed"
+            case .conflictsAppeared: reason = "a merge conflict appeared"
+            case .fileSetChanged: reason = "the changed-file set no longer matched this batch"
+            case .stageFailed: reason = "a staging step failed"
+            case .stagePublicationUnknown: reason = "the latest staging result could not be confirmed"
+            case .cleanupIncomplete: reason = "Git cleanup did not finish"
+            case .cancelled: reason = "the action was cancelled"
+            }
+            if stop.stagesOnly {
+                let explanation = stop.reason == .stageFailed && outcome?.failure == .differentRecoveryVolume
+                    ? Self.failureCopy(.differentRecoveryVolume, action: .stage).detail
+                    : "Staging stopped because \(reason). Refresh to check the current changes."
+                self.init(title: "Stage all stopped",
+                    detail: "\(stop.stagedCount) of \(stop.totalCount) files staged. \(explanation)",
+                    systemImage: "exclamationmark.triangle", tone: .warning)
+            } else {
+                self.init(title: "Commit all stopped",
+                    detail: "\(stop.stagedCount) of \(stop.totalCount) files staged by Fusion before stopping. Commit all stopped because \(reason). No commit was attempted by Fusion. Refresh and inspect the repository before continuing.",
+                    systemImage: "exclamationmark.triangle", tone: .warning)
+            }
+            return
+        }
         if let outcome, outcome.intent.action == .commit || outcome.intent.action == .discard || outcome.intent.action == .resolve ||
             outcome.intent.branch != nil || outcome.intent.worktree != nil
             || outcome.intent.hunk != nil && outcome.failure == nil {
@@ -64,10 +100,11 @@ struct NativeGitMutationPresentation: Equatable, Sendable {
                     : (outcome.intent.action == .unstage ? "Hunk unstaged" : "Hunk staged")
             }
             if let success {
-                let detail = outcome.needsInspection ? "Review the repository before continuing."
+                let detail = outcome.needsInspection
+                    ? outcome.diagnostic ?? "Review the repository before continuing."
                     : (outcome.intent.action == .commit ? "The staged changes were committed."
                        : outcome.intent.action == .resolve ? "The saved file was staged."
-                       : (outcome.intent.action == .discard ? "Staged and committed work were preserved."
+                       : (outcome.intent.action == .discard ? "The saved working copy is in Project Checkpoints."
                           : outcome.intent.branch != nil || outcome.intent.worktree != nil
                             ? "Repository view refreshed." : "The working file was preserved."))
                 self.init(title: success, detail: detail,
@@ -202,6 +239,14 @@ struct NativeGitMutationPresentation: Equatable, Sendable {
         case .storageFull:
             return ("Git recovery storage limit reached",
                     "Review Fusion’s retained Git recovery records before trying again. The Git index was not changed.",
+                    "externaldrive.badge.exclamationmark", .failure)
+        case .differentRecoveryVolume:
+            return ("Git recovery is on a different volume",
+                    "Fusion needs a private recovery folder on the project’s volume. The Git index is unchanged.",
+                    "externaldrive.badge.exclamationmark", .failure)
+        case .discardRecoveryUnavailable:
+            return ("The working copy could not be backed up",
+                    "Check storage for Project Checkpoints, then try Discard again.",
                     "externaldrive.badge.exclamationmark", .failure)
         case .unsupportedStorage:
             return ("Git storage is not supported",

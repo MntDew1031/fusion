@@ -19,7 +19,7 @@ import XCTest
         defer { window.orderOut(nil); window.close() }
 
         _ = try await element("Updates", in: window)
-        XCTAssertNil(try sidebarCleanupFindAX(windowTitle: window.title,
+        XCTAssertNil(try sidebarCleanupFindAX(window: window,
             label: restartIdentifier, role: kAXButtonRole), "Unstaged Settings must hide Update")
 
         updates.stageForTesting(try manifest(version: "0.1.999", build: 999_999), in: fixture.root)
@@ -201,7 +201,7 @@ import XCTest
         repeat {
             window.contentView?.layoutSubtreeIfNeeded()
             _ = window.accessibilityChildren()
-            if let found = try sidebarCleanupFindAX(windowTitle: window.title, label: label, role: role) {
+            if let found = try sidebarCleanupFindAX(window: window, label: label, role: role) {
                 return found
             }
             try await Task.sleep(for: .milliseconds(25))

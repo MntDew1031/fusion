@@ -507,7 +507,10 @@ private final class ChooserModalFixture {
     }
     private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     private func sendKey(_ text: String, code: UInt16) throws {
-        let destination = try XCTUnwrap(NSApp.keyWindow)
+        let parent = try XCTUnwrap(window), destination = try XCTUnwrap(chooser)
+        try require(parent.attachedSheet === destination && destination.sheetParent === parent &&
+            destination.isVisible && NSApp.keyWindow === destination,
+            "SETUP synthetic key requires the exact fixture-owned chooser")
         for type in [NSEvent.EventType.keyDown, .keyUp] {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: destination.windowNumber,
@@ -517,7 +520,7 @@ private final class ChooserModalFixture {
     }
     private func pump() {
         for _ in 0..<64 {
-            guard let event = NSApp.nextEvent(matching: .any, until: Date(), inMode: .default, dequeue: true) else { break }
+            guard let event = NSApp.nextEvent(matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(), inMode: .default, dequeue: true) else { break }
             NSApp.sendEvent(event)
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.01))

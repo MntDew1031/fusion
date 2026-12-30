@@ -1,9 +1,46 @@
 import AppKit
+import ApplicationServices
+import FusionCore
+import SwiftUI
 import XCTest
 @testable import FusionMac
 
 @MainActor
 final class NativeAgentReviewTextTests: XCTestCase {
+    func testMultipleChangesStartInOneReviewWithOptionalChooseParts() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let middle = String(repeating: "keep\n", count: 20)
+        let old = "first\n" + middle + "last\n"
+        let next = "FIRST\n" + middle + "LAST\n"
+        let plan = try NativeAgentMutationHunkPlan(originalText: old, proposedText: next)
+        XCTAssertEqual(plan.hunks.count, 2)
+        let call = NativeWorkspaceToolCall(callID: "review-fixture", grantID: "fixture",
+            toolName: "replaceFile", arguments: .init(path: "src/example.txt", text: next,
+                expectedHash: "fixture"))
+        let review = try NativeAgentMutationReview(call: call, oldText: old,
+            sourceIdentity: nil, proposedText: next)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 640),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Inline review fixture \(UUID())"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: NativeAgentMutationReviewView(
+            review: review, decide: { _ in }, stop: {}, hunkPlan: plan))
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil); window.close() }
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if try sidebarCleanupFindAX(window: window,
+                label: "Choose parts", role: kAXButtonRole) != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window,
+            label: "Apply change", role: kAXButtonRole))
+        XCTAssertNotNil(try sidebarCleanupFindAX(window: window,
+            label: "Choose parts", role: kAXButtonRole))
+    }
+
     func testShortCommandOutputFitsAboveLegacyHorizontalScrollbar() throws {
         for lineCount in 1...3 {
             let text = Array(repeating: String(repeating: "output ", count: 20), count: lineCount).joined(separator: "\n")
@@ -120,6 +157,26 @@ final class NativeAgentReviewTextTests: XCTestCase {
         XCTAssertTrue(first.text.contains("- old"))
         XCTAssertFalse(second.text.contains("- old"))
         XCTAssertTrue(second.text.contains("+ c"))
+    }
+
+    func testOnlyFinalLineBreakDifferenceIsNamedInReview() throws {
+        let added = try XCTUnwrap(NativeAgentReviewDiff(original: "same", proposed: "same\n"))
+        let removed = try XCTUnwrap(NativeAgentReviewDiff(original: "same\n", proposed: "same"))
+        XCTAssertTrue(added.text.contains("final line break"))
+        XCTAssertTrue(removed.text.contains("final line break"))
+        XCTAssertEqual(added.added, 1)
+        XCTAssertEqual(removed.removed, 1)
+    }
+
+    func testCRLFOnlyLabelDoesNotHideAChangedLastCharacter() throws {
+        let removed = try XCTUnwrap(NativeAgentReviewDiff(original: "total = 10\r\n", proposed: "total = 10"))
+        XCTAssertTrue(removed.text.contains("Only the final line break is removed."))
+        let changed = try XCTUnwrap(NativeAgentReviewDiff(original: "total = 10\r\n", proposed: "total = 1"))
+        XCTAssertFalse(changed.text.contains("Only the final line break"))
+        XCTAssertTrue(changed.text.contains("- total = 10"))
+        XCTAssertTrue(changed.text.contains("+ total = 1"))
+        let added = try XCTUnwrap(NativeAgentReviewDiff(original: "total = 10", proposed: "total = 10\r\n"))
+        XCTAssertTrue(added.text.contains("Only the final line break is added."))
     }
 
     func testDisplayProjectionDoesNotChangeNativeReviewOrApprovalIdentity() throws {

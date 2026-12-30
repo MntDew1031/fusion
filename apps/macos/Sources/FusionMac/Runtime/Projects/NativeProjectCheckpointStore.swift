@@ -122,6 +122,27 @@ actor NativeProjectCheckpointStore {
                 plannedAfter: [NativeProjectCheckpointFile],
                 chatID: String? = nil, turnID: String? = nil,
                 createdAt: Date = .now, reviewedBundle: Bool = false) throws -> Checkpoint {
+        try create(project: project, files: files, plannedAfter: plannedAfter,
+                   chatID: chatID, turnID: turnID, createdAt: createdAt,
+                   reviewedBundle: reviewedBundle, durablyVerifyPublication: false)
+    }
+
+    /// Git Discard must retain its preimage on the recovery volume before the
+    /// project-local publication. This opts into device synchronization and a
+    /// named byte readback; a failure preserves any published pending record.
+    func createDurablyVerified(project: ProjectKey, files: [NativeProjectCheckpointFile],
+                               plannedAfter: [NativeProjectCheckpointFile],
+                               chatID: String? = nil, turnID: String? = nil,
+                               createdAt: Date = .now) throws -> Checkpoint {
+        try create(project: project, files: files, plannedAfter: plannedAfter,
+                   chatID: chatID, turnID: turnID, createdAt: createdAt,
+                   reviewedBundle: false, durablyVerifyPublication: true)
+    }
+
+    private func create(project: ProjectKey, files: [NativeProjectCheckpointFile],
+                        plannedAfter: [NativeProjectCheckpointFile], chatID: String?,
+                        turnID: String?, createdAt: Date, reviewedBundle: Bool,
+                        durablyVerifyPublication: Bool) throws -> Checkpoint {
         guard validLink(chatID), validLink(turnID), createdAt.timeIntervalSince1970.isFinite,
               !files.isEmpty, files.count <= Self.maximumFileCount,
               Set(files.map(\.path)).count == files.count,
@@ -146,7 +167,8 @@ actor NativeProjectCheckpointStore {
             guard records.count < Self.maximumEntries else { throw Failure.storageFull }
             let used = records.reduce(0) { $0 + $1.size }
             guard used <= Self.maximumRetainedBytes - bytes.count else { throw Failure.storageFull }
-            try publish(bytes, named: checkpoint.id.uuidString.lowercased(), in: root, replacing: false)
+            try publish(bytes, named: checkpoint.id.uuidString.lowercased(), in: root, replacing: false,
+                        durablyVerifyPublication: durablyVerifyPublication)
         }
         return checkpoint
     }
@@ -192,6 +214,18 @@ actor NativeProjectCheckpointStore {
             let checkpoint = try read(id, from: root)
             guard checkpoint.project == project else { throw Failure.wrongProject }
             return checkpoint
+        }
+    }
+
+    /// The Git writer calls this only when it has not attempted a file replacement.
+    /// Retire only the unchanged pending record from that operation.
+    func retireUnpublishedDiscard(_ backup: Checkpoint) throws {
+        guard !backup.isReviewedBundle, !backup.isVerified else { throw Failure.invalidInput }
+        let bytes = try encode(backup)
+        let name = backup.id.uuidString.lowercased()
+        try withLockedRoot { root in
+            guard try readFile(name, from: root) == bytes else { throw Failure.unsafeStorage }
+            guard unlinkat(root, name, 0) == 0, fsync(root) == 0 else { throw Failure.durabilityUncertain }
         }
     }
 
@@ -597,7 +631,8 @@ actor NativeProjectCheckpointStore {
         return result
     }
 
-    private func publish(_ bytes: Data, named name: String, in root: Int32, replacing: Bool) throws {
+    private func publish(_ bytes: Data, named name: String, in root: Int32, replacing: Bool,
+                         durablyVerifyPublication: Bool = false) throws {
         var existing = stat()
         if !replacing && fstatat(root, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 { throw Failure.unsafeStorage }
         let temp = ".pending-\(UUID().uuidString.lowercased()).tmp"
@@ -623,6 +658,40 @@ actor NativeProjectCheckpointStore {
         }
         guard renameat(root, temp, root, name) == 0 else { throw Failure.unavailable }
         guard fsync(root) == 0 else { throw Failure.durabilityUncertain }
+        if durablyVerifyPublication {
+            // Flush the published file after its directory synchronization so
+            // the recovery volume completes both before project mutation.
+            guard fcntl(fd, F_FULLFSYNC) == 0 else { throw Failure.durabilityUncertain }
+            do {
+                try verifyNamedRoot(root)
+                try verifyNamedFile(fd, named: name, in: root)
+                guard try readFile(name, from: root) == bytes else { throw Failure.corrupt }
+                try verifyNamedFile(fd, named: name, in: root)
+                try verifyNamedRoot(root)
+            } catch {
+                // Publication already happened. Keep the pending record even
+                // when readback or storage identity cannot be established.
+                throw Failure.durabilityUncertain
+            }
+        }
+    }
+
+    private func verifyNamedRoot(_ root: Int32) throws {
+        let named = try openRootNoFollow()
+        defer { Darwin.close(named) }
+        var held = stat(), current = stat()
+        guard fstat(root, &held) == 0, fstat(named, &current) == 0,
+              held.st_dev == current.st_dev, held.st_ino == current.st_ino,
+              held.st_gen == current.st_gen else { throw Failure.unsafeStorage }
+    }
+
+    private func verifyNamedFile(_ file: Int32, named name: String, in root: Int32) throws {
+        var held = stat(), current = stat()
+        try validateFile(file)
+        guard fstat(file, &held) == 0,
+              fstatat(root, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              held.st_dev == current.st_dev, held.st_ino == current.st_ino,
+              held.st_gen == current.st_gen else { throw Failure.unsafeStorage }
     }
 
     private func validateFile(_ fd: Int32) throws {

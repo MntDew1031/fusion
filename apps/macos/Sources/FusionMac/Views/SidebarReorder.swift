@@ -90,8 +90,10 @@ extension View {
     }
 
     func sidebarReorderHandle(_ item: SidebarItem, among siblings: [SidebarItem], in reorder: SidebarReorder,
+                              click: ((Bool) -> Void)? = nil,
                               move: @escaping (SidebarReorder.Landing) -> Void) -> some View {
-        modifier(SidebarReorderHandle(item: item, siblings: siblings, reorder: reorder, move: move))
+        modifier(SidebarReorderHandle(item: item, siblings: siblings, reorder: reorder,
+                                      click: click, move: move))
     }
 }
 
@@ -115,22 +117,48 @@ private struct SidebarReorderHandle: ViewModifier {
     let item: SidebarItem
     let siblings: [SidebarItem]
     let reorder: SidebarReorder
+    let click: ((Bool) -> Void)?
     let move: (SidebarReorder.Landing) -> Void
     @GestureState private var isActive = false
+    @State private var lastClick: (time: Date, point: CGPoint)?
+    private let movementThreshold: CGFloat = 5
+
+    private var drag: some Gesture {
+        DragGesture(minimumDistance: click == nil ? movementThreshold : 0,
+                    coordinateSpace: .named(SidebarReorder.space))
+            .updating($isActive) { _, active, _ in active = true }
+            .onChanged { value in
+                guard siblings.count > 1,
+                      reorder.dragging == item || movedPastThreshold(value.translation) else { return }
+                lastClick = nil
+                reorder.update(item, among: siblings, to: value.location)
+            }
+            .onEnded { value in
+                if reorder.dragging == item {
+                    reorder.update(item, among: siblings, to: value.location)
+                    if let landing = reorder.finish() { move(landing) }
+                } else if let click, !movedPastThreshold(value.translation) {
+                    let previous = lastClick
+                    let isDoubleClick = previous.map {
+                        value.time.timeIntervalSince($0.time) <= NSEvent.doubleClickInterval &&
+                            !movedPastThreshold(CGSize(width: value.location.x - $0.point.x,
+                                                       height: value.location.y - $0.point.y))
+                    } ?? false
+                    lastClick = isDoubleClick ? nil : (value.time, value.location)
+                    click(isDoubleClick)
+                }
+            }
+    }
+
+    private func movedPastThreshold(_ movement: CGSize) -> Bool {
+        hypot(movement.width, movement.height) >= movementThreshold
+    }
 
     func body(content: Content) -> some View {
+        // Chat rows use the same mouse gesture for clicks and drags so neither
+        // competes with the other. Their Button still handles keyboard focus.
         content
-            // A plain click never reaches the minimum distance, so it still opens the row.
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 5, coordinateSpace: .named(SidebarReorder.space))
-                    .updating($isActive) { _, active, _ in active = true }
-                    .onChanged { reorder.update(item, among: siblings, to: $0.location) }
-                    .onEnded { value in
-                        reorder.update(item, among: siblings, to: value.location)
-                        if let landing = reorder.finish() { move(landing) }
-                    },
-                including: siblings.count > 1 ? .all : .subviews)
-            // The system can end a drag without a final event.
+            .highPriorityGesture(drag, including: click != nil || siblings.count > 1 ? .all : .subviews)
             .onChange(of: isActive) { _, active in
                 if !active, reorder.dragging == item { reorder.cancel() }
             }

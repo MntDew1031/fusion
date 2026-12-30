@@ -219,8 +219,11 @@ final class WorkspaceSelectedProjectChatTests: XCTestCase {
         XCTAssertTrue(workspace.canOpenProject(from: chat))
         let generation = chat.selectionGeneration
         func choose() throws -> UUID {
+            let current = owner.selection
             workspace.openProject(from: chat, threadID: thread.id, selectionGeneration: generation, owner: owner)
-            XCTAssertEqual(owner.phase, .picking)
+            XCTAssertTrue(owner.isChoosingFolder)
+            XCTAssertEqual(owner.phase, current == nil ? .picking : .idle)
+            XCTAssertEqual(owner.selection, current)
             return try XCTUnwrap(owner.requestID)
         }
         // A stale association alone must never open a folder or enable the agent.
@@ -231,6 +234,7 @@ final class WorkspaceSelectedProjectChatTests: XCTestCase {
         owner.pickerCancelled(request: request)
         XCTAssertNil(owner.selection)
         XCTAssertEqual(library.thread(id: thread.id), thread)
+        workspace.add(.code)
         let codeID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .code })?.id)
         workspace.createNewFile(paneID: codeID)
         let buffer = try XCTUnwrap(owner.editors.pane(paneID: codeID)?.selectedBuffer)
@@ -300,10 +304,10 @@ final class WorkspaceSelectedProjectChatTests: XCTestCase {
         XCTAssertNil(owner.requestID, "Returning to the same thread must not revive a retained menu")
         let currentGeneration = chat.selectionGeneration
         func attempt() { workspace.openProject(from: chat, threadID: a.id, selectionGeneration: currentGeneration, owner: owner) }
-        workspace.requestChatRename(threadID: a.id)
+        workspace.requestChatDelete(threadID: a.id)
         XCTAssertFalse(workspace.canOpenProject(from: chat)); attempt()
         XCTAssertNil(owner.requestID)
-        workspace.cancelChatRename()
+        workspace.cancelChatDelete()
         let pendingPicker = try XCTUnwrap(owner.chooseFolder())
         XCTAssertFalse(workspace.canOpenProject(from: chat)); attempt()
         XCTAssertEqual(owner.requestID, pendingPicker)

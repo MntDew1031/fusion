@@ -3,6 +3,28 @@ import FusionCore
 import SwiftUI
 
 enum ChatToolDisplayText {
+    static func activity(_ tool: String, path: String? = nil, webHost: String? = nil) -> String {
+        let target = path.flatMap { $0.isEmpty || $0 == "." ? nil : sanitized($0) }
+        switch tool {
+        case "browser_snapshot": return webHost.map { "Reading \($0)" } ?? "Reading a web page"
+        case "browser_open", "browser_navigate": return webHost.map { "Opening \($0)" } ?? "Opening a web page"
+        case "browser_download": return "Downloading a file"
+        case "browser_upload": return "Uploading a file"
+        case "readFile", "readFileRange", "read_file", "read_file_range":
+            return target.map { "Reading \($0)" } ?? "Reading a file"
+        case "listDirectory", "list_directory": return "Looking through files"
+        case "searchFiles", "search_files": return "Searching files"
+        case "editFile", "replaceFile", "edit_file", "replace_file":
+            return target.map { "Editing \($0)" } ?? "Editing a file"
+        case "createFile", "create_file": return target.map { "Creating \($0)" } ?? "Creating a file"
+        case "trashPath": return target.map { "Moving \($0) to Trash" } ?? "Moving an item to Trash"
+        case "deleteFile", "delete_file": return target.map { "Deleting \($0)" } ?? "Deleting a file"
+        case "moveFile", "move_file": return target.map { "Moving \($0)" } ?? "Moving a file"
+        case "runCommand", "run_command": return target.map { "Running a command in \($0)" } ?? "Running a command"
+        default: return tool.hasPrefix("browser_") ? "Using the browser" : "Using a tool"
+        }
+    }
+
     static func sanitized(_ source: String) -> String {
         var displayed = ""
         for scalar in source.unicodeScalars {
@@ -23,9 +45,26 @@ struct ChatToolRowPresentation: Identifiable, Equatable, Sendable {
 
     var id: String { record.id }
     var toolLabel: String {
-        record.isBrowserRendererTermination ? (record.outcome?.detail ?? record.toolName) : record.toolName
+        if record.isBrowserRendererTermination {
+            return record.outcome?.detail.map(ChatToolDisplayText.sanitized) ?? "The page stopped unexpectedly."
+        }
+        if let file = ChatToolMutationResultPresentation(row: self) { return file.expandedLabel }
+        let browserSource = ChatAssistantExecutionPresentation.observedBrowserSources(executionID: record.executionID,
+            records: [record]).first
+        return ChatToolDisplayText.activity(record.toolName, path: record.relativePath, webHost: browserSource?.destination.host)
     }
-    var scopeLabel: String? { record.relativePath }
+
+    /// The record validates local relative paths. Keep that data available even
+    /// when the row title already names it; browser scopes are not file paths.
+    var recordedRelativePath: String? {
+        guard !record.toolName.hasPrefix("browser_"), let path = record.relativePath, path != "." else { return nil }
+        return ChatToolDisplayText.sanitized(path)
+    }
+
+    var scopeLabel: String? {
+        guard let label = recordedRelativePath else { return nil }
+        return toolLabel.hasSuffix(" " + label) ? nil : label
+    }
     var output: NativeChatToolOutput? { record.outcome?.output }
     var displayedOutput: String? {
         guard let output else { return nil }
@@ -91,7 +130,7 @@ struct ChatToolRowPresentation: Identifiable, Equatable, Sendable {
     var deliveryLabel: String {
         switch record.delivery {
         case .pending: return "Runtime delivery unconfirmed"
-        case .delivered: return "Sent to runtime"
+        case .delivered: return "Result shared with the model"
         case .notDelivered: return "Not sent to runtime"
         case .uncertain: return "Runtime delivery uncertain"
         }
@@ -131,10 +170,38 @@ enum ChatToolReviewPresentation {
         case .awaitingDecision:
             return expired ? "Review expired · no approval is active" :
                 "Review requested · saved history cannot approve or resume it after interruption or restart"
-        case .acceptedForThisAttempt: return "Approved for that attempt only"
+        case .acceptedForThisAttempt: return "Approved once for this action"
         case .declined: return "Review declined"
         case .interrupted: return "Review interrupted · no approval retained"
         case .cancelled: return "Review cancelled · no approval retained"
+        }
+    }
+}
+
+/// A verified saved file write. This display value grants no file access; the
+/// workspace rechecks the selected chat, project and receipt when it is opened.
+struct ChatToolMutationResultPresentation: Identifiable {
+    let record: NativeChatToolRecord
+    let reference: ChatFileReference
+    let label: String
+    let expandedLabel: String
+
+    var id: String { record.id }
+
+    init?(row: ChatToolRowPresentation) {
+        guard let reference = ChatToolMutationFileReference.parse(row.record) else { return nil }
+        record = row.record
+        self.reference = reference
+        let path = GitStatusPath.escaped(Data(reference.relativeComponents.joined(separator: "/").utf8))
+        let created = row.record.toolName == "createFile"
+        label = "\(path) \(created ? "created" : "updated")"
+        expandedLabel = "File \(created ? "created" : "updated"): \(path)"
+    }
+
+    static func results(for executionID: String, in items: [NativeChatTranscriptItem]) -> [Self] {
+        items.flatMap { item -> [Self] in
+            guard case .toolHistory(let id, let rows) = item, id == executionID else { return [] }
+            return rows.filter { $0.record.executionID == executionID }.compactMap { Self(row: $0) }
         }
     }
 }

@@ -34,6 +34,35 @@ final class ChatToolMutationFileReferenceTests: XCTestCase {
         XCTAssertNil(ChatToolMutationFileReference.parse(try makeRecord(tool: "editFile", output: oversized)))
     }
 
+    func testCompactResultNamesOnlyVerifiedWritesFromItsOwnReply() throws {
+        let create = try makeRecord(tool: "createFile", path: "packing.md", output: receipt(path: "packing.md"), callID: "create", sequence: 1)
+        let replace = try makeRecord(tool: "replaceFile", path: "src/list.txt", output: receipt(path: "src/list.txt"), callID: "replace", sequence: 2)
+        let edit = try makeRecord(tool: "editFile", path: "src/notes.txt", output: receipt(path: "src/notes.txt"), callID: "edit", sequence: 3)
+        let unrelated = try makeRecord(tool: "createFile", path: "other.txt", output: receipt(path: "other.txt"),
+                                       executionID: "other-reply", callID: "other")
+        let rows = [create, replace, edit, unrelated].map { ChatToolRowPresentation(record: $0, executionStatus: .complete) }
+        let items: [NativeChatTranscriptItem] = [.toolHistory(id: "mutation-source-test", rows: rows)]
+        let results = ChatToolMutationResultPresentation.results(for: "mutation-source-test", in: items)
+        XCTAssertEqual(results.map(\.label), ["packing.md created", "src/list.txt updated", "src/notes.txt updated"])
+        XCTAssertEqual(results.map(\.expandedLabel), ["File created: packing.md", "File updated: src/list.txt", "File updated: src/notes.txt"])
+        XCTAssertEqual(results.map(\.record), [create, replace, edit])
+        XCTAssertEqual(results.first?.reference, ChatToolMutationFileReference.parse(create))
+        XCTAssertTrue(ChatToolMutationResultPresentation.results(for: "old-reply", in: items).isEmpty)
+    }
+
+    func testCompactResultRejectsFailedAndUnverifiedReceipts() throws {
+        let valid = try receipt(path: "packing.md")
+        let cases = [
+            try makeRecord(tool: "createFile", path: "packing.md", status: .failed, output: valid),
+            try makeRecord(tool: "replaceFile", path: "packing.md", output: receipt(path: "elsewhere.md")),
+            try makeRecord(tool: "editFile", path: "packing.md", output: valid, sourceTruncated: true),
+            try makeRecord(tool: "runCommand", path: "packing.md", output: valid),
+        ]
+        for record in cases {
+            XCTAssertNil(ChatToolMutationResultPresentation(row: .init(record: record, executionStatus: .complete)))
+        }
+    }
+
     private func receipt(path: String) throws -> String {
         let object: [String: Any] = [
             "path": path,
@@ -47,8 +76,9 @@ final class ChatToolMutationFileReferenceTests: XCTestCase {
 
     private func makeRecord(tool: String, path: String = "src/file.swift",
                             status: NativeChatToolOutcomeStatus = .completed, output: String,
-                            sourceTruncated: Bool = false) throws -> NativeChatToolRecord {
-        try NativeChatToolRecord(executionID: "mutation-source-test", callID: "call", sequence: 1,
+                            sourceTruncated: Bool = false, executionID: String = "mutation-source-test",
+                            callID: String = "call", sequence: Int = 1) throws -> NativeChatToolRecord {
+        try NativeChatToolRecord(executionID: executionID, callID: callID, sequence: sequence,
             toolName: tool, relativePath: path, requestedAtMilliseconds: 1,
             outcome: NativeChatToolOutcome(status: status, observedAtMilliseconds: 2,
                 output: NativeChatToolOutput(observedUTF8: output, sourceTruncated: sourceTruncated)),

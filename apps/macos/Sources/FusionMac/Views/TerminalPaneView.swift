@@ -191,47 +191,51 @@ struct TerminalPaneView: View {
                           : terminalIssue ?? "Start a local shell in the shown project folder")
                     .accessibilityIdentifier("terminal.start.\(paneID)")
             }
+            Menu("Terminal actions", systemImage: "ellipsis.circle") {
 #if !FUSION_CHATSTORE_69E_QA_PROFILE || FUSION_SSH_RECONNECT_QA_PROFILE
-            Button(binding?.isRemote == true && binding?.state == .exited ? "Reconnect…" : "SSH Hosts…",
-                   systemImage: "network") { showsSSHHosts = true }
-                .disabled(starting || workspace.hasPendingConfirmation || workspace.isInputFrozen)
-                .accessibilityIdentifier("terminal.ssh.hosts")
+                Button(binding?.isRemote == true && binding?.state == .exited ? "Reconnect…" : "SSH Hosts…",
+                       systemImage: "network") { showsSSHHosts = true }
+                    .disabled(starting || workspace.hasPendingConfirmation || workspace.isInputFrozen)
+                    .accessibilityIdentifier("terminal.ssh.hosts")
 #endif
 #if !FUSION_CHATSTORE_69E_QA_PROFILE
-            Button("Container Workspaces…", systemImage: "shippingbox") { showsContainers = true }
-                .disabled(starting || workspace.hasPendingConfirmation || workspace.isInputFrozen)
-                .accessibilityIdentifier("terminal.container.workspaces")
+                Button("Container Workspaces…", systemImage: "shippingbox") { showsContainers = true }
+                    .disabled(starting || workspace.hasPendingConfirmation || workspace.isInputFrozen)
+                    .accessibilityIdentifier("terminal.container.workspaces")
 #endif
-            if let binding {
-                if remoteNeedsAttention {
-                    if binding.remoteCanReconnect {
-                        Button("Reconnect", systemImage: "arrow.clockwise") { Task { await binding.session.reconnect() } }
+                if let binding {
+                    if remoteNeedsAttention {
+                        if binding.remoteCanReconnect {
+                            Button("Reconnect", systemImage: "arrow.clockwise") { Task { await binding.session.reconnect() } }
+                                .disabled(!admitsInteraction)
+                        }
+                        Button("Close", systemImage: "xmark", role: .destructive) { workspace.requestClose(paneID) }
                             .disabled(!admitsInteraction)
+                            .help("Close this pane to start a new terminal")
                     }
-                    Button("Close", systemImage: "xmark", role: .destructive) { workspace.requestClose(paneID) }
-                        .disabled(!admitsInteraction)
-                        .help("Close this pane to start a new terminal")
-                }
-                let chatTarget = workspace.projectChatContextTarget
-                Button("Ask about selection", systemImage: "text.quote") {
-                    guard admitsInteraction, workspace.terminals.renderers[paneID] === binding else { return }
-                    guard let selection = binding.renderer.selectedText else {
-                        workspace.errorMessage = "Select text in the terminal first."
-                        return
+                    let chatTarget = workspace.projectChatContextTarget
+                    Button("Ask about selection", systemImage: "text.quote") {
+                        guard admitsInteraction, workspace.terminals.renderers[paneID] === binding else { return }
+                        guard let selection = binding.renderer.selectedText else {
+                            workspace.errorMessage = "Select text in the terminal first."
+                            return
+                        }
+                        workspace.quoteSelectionInChat(selection, target: chatTarget)
                     }
-                    workspace.quoteSelectionInChat(selection, target: chatTarget)
+                    .help("Quote selected text in Chat")
+                    .disabled(chatTarget == nil)
                 }
-                .help("Quote selected text in Chat")
-                .disabled(chatTarget == nil)
+                Button("Interrupt", systemImage: "pause.fill") { workspace.interruptTerminal(paneID: paneID) }
+                    .disabled(!workspace.canInterruptTerminal(paneID: paneID))
+                    .help("Interrupt the foreground terminal job (Control-C)")
+                    .accessibilityIdentifier("terminal.interrupt.\(paneID)")
             }
-            Button("Interrupt", systemImage: "pause.fill") { workspace.interruptTerminal(paneID: paneID) }
-                .disabled(!workspace.canInterruptTerminal(paneID: paneID))
-                .help("Interrupt the foreground terminal job (Control-C)")
-                .accessibilityIdentifier("terminal.interrupt.\(paneID)")
+            .accessibilityIdentifier("terminal.actions")
             Button("Stop", systemImage: "stop.fill", role: .destructive) { workspace.stopTerminal(paneID: paneID) }
                 .disabled(!workspace.canStopTerminal(paneID: paneID))
                 .help("Stop this terminal session and check its remaining jobs")
                 .accessibilityIdentifier("terminal.stop.\(paneID)")
+                .labelStyle(.titleAndIcon)
         }.buttonStyle(.bordered).controlSize(.small)
     }
 

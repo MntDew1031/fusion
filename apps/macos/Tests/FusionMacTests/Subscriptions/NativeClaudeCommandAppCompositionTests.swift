@@ -18,7 +18,7 @@ import XCTest
             let admission = try XCTUnwrap(h.store.chatAdmissionID)
             h.pane.draft = "Execute six native command fixture calls"
             XCTAssertTrue(h.pane.send())
-            if mode == .reviewChanges { try await h.approveFiveCommands() }
+            if mode == .reviewChanges { try await h.approveTheOnlyWriteCommand() }
             try await h.wait { !h.pane.isRunning }
             try h.assertNativeCommandsAndReceipts()
             let original = try XCTUnwrap(h.lastBinding)
@@ -43,7 +43,7 @@ import XCTest
             XCTAssertEqual(reused.executions.map(\.status), [.complete, .complete])
             XCTAssertEqual(h.observer.messages.map(\.content), reused.messages.map(\.content))
             XCTAssertEqual(h.store.chatAdmissionID, admission)
-            XCTAssertEqual(h.receipts.values.count, 6); XCTAssertEqual(h.releases, 5)
+            XCTAssertEqual(h.receipts.values.count, 6); XCTAssertEqual(h.releases, mode == .reviewChanges ? 1 : 5)
             XCTAssertEqual(Data(try XCTUnwrap(h.access.lastCommandOutput).utf8), CommandAppHarness.fullOutputLimit)
             XCTAssertFalse(FileManager.default.fileExists(atPath: h.root.appendingPathComponent("fixture-error.txt").path))
         }
@@ -98,6 +98,7 @@ import XCTest
     let serverError: FileHandle
     let client: NativeClaudeAccountClient
     let host: NativeAgentWorkspaceHost
+    let approvalMode: NativeAgentApprovalMode
     let store: NativeClaudeSubscriptionStore
     let storage: NativeChatFolderThreadStorage
     let profileID: LocalProfileID
@@ -115,7 +116,7 @@ import XCTest
                  client: NativeClaudeAccountClient, host: NativeAgentWorkspaceHost,
                  mode: NativeAgentApprovalMode) {
         self.root = root; self.workspace = workspace; self.server = server; self.serverError = serverError
-        self.client = client; self.host = host
+        self.client = client; self.host = host; approvalMode = mode
         let owner = LocalProfileID(); profileID = owner
         let settings = NativeAgentApprovalSettings(); settings.setMode(mode)
         access = NativeAgentWorkspaceAccessStore(approvalSettings: settings)
@@ -213,7 +214,10 @@ import XCTest
                     guard let h else { throw NativeRuntimeError.cancelled }
                     let original = try XCTUnwrap(h.access.binding(selection: h.selection, isCurrent: { true }))
                     XCTAssertEqual(original.configuration.grantId, h.host.grantID)
-                    XCTAssertEqual(Set(original.configuration.tools), Set(NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand"]))
+                    let mutations = NativeSubscriptionToolCatalog.mutationNames.filter {
+                        h.approvalMode == .askForApproval || $0 != "trashPath"
+                    }
+                    XCTAssertEqual(Set(original.configuration.tools), Set(NativeSubscriptionToolCatalog.readNames + mutations + ["runCommand"]))
                     XCTAssertTrue(original.configuration.tools.contains("runCommand"))
                     let receipts = h.receipts
                     let observed = original.observingResults { call, result in receipts.capture(call, result) }
@@ -255,24 +259,21 @@ import XCTest
             with: Data(contentsOf: root.appendingPathComponent("requests.json"))) as? [[String: Any]])
         return records.filter { !(($0["path"] as? String) ?? "").contains("count_tokens") }.count
     }
-    func approveFiveCommands() async throws {
-        for (index, command) in Self.commands.enumerated() {
-            try await wait { access.pendingCommandReview != nil || !pane.isRunning }
-            let review = try XCTUnwrap(access.pendingCommandReview, pane.errorMessage ?? "Native command review did not appear")
-            XCTAssertEqual(Data(review.command.utf8), Data(command.utf8))
-            XCTAssertEqual(review.workingDirectory, ".")
-            XCTAssertEqual(review.timeoutSeconds, [5, 30, 1, 5, 5][index])
-            XCTAssertEqual(releases, index)
-            XCTAssertFalse(access.isApplying)
-            if index == 0 {
-                XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("marker.txt").path))
-            }
-            access.resolveReview(id: review.id, approved: true)
-        }
+    func approveTheOnlyWriteCommand() async throws {
+        try await wait { access.pendingCommandReview != nil || !pane.isRunning }
+        let review = try XCTUnwrap(access.pendingCommandReview, pane.errorMessage ?? "Native command review did not appear")
+        XCTAssertEqual(Data(review.command.utf8), Data(try XCTUnwrap(Self.commands.first).utf8))
+        XCTAssertEqual(review.workingDirectory, ".")
+        XCTAssertEqual(review.timeoutSeconds, 5)
+        XCTAssertTrue(review.projectWriteDeniedBeforeApproval)
+        XCTAssertEqual(releases, 0)
+        XCTAssertFalse(access.isApplying)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("marker.txt").path))
+        access.resolveReview(id: review.id, approved: true)
     }
     func assertNativeCommandsAndReceipts() throws {
         XCTAssertNil(access.pendingCommandReview); XCTAssertFalse(access.isApplying)
-        XCTAssertEqual(releases, 5)
+        XCTAssertEqual(releases, approvalMode == .reviewChanges ? 1 : 5)
         XCTAssertEqual(try Data(contentsOf: workspace.appendingPathComponent("marker.txt")), Data(Self.marker.utf8))
         let native = receipts.values
         try validateNativeReceipts(native)
@@ -330,7 +331,10 @@ import XCTest
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(file))) as? [String: Any])
             let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
             let names = tools.compactMap { $0["name"] as? String }
-            let expected = (NativeSubscriptionToolCatalog.readNames + NativeSubscriptionToolCatalog.mutationNames + ["runCommand"]).map { "mcp__fusion__" + $0 }
+            let mutations = NativeSubscriptionToolCatalog.mutationNames.filter {
+                approvalMode == .askForApproval || $0 != "trashPath"
+            }
+            let expected = (NativeSubscriptionToolCatalog.readNames + mutations + ["runCommand"]).map { "mcp__fusion__" + $0 }
             XCTAssertEqual(names.sorted(), expected.sorted(), "No vendor Bash or foreign command capability")
             let transcript = try XCTUnwrap(body["messages"] as? [[String: Any]])
             let results = transcript.flatMap { $0["content"] as? [[String: Any]] ?? [] }.filter { $0["type"] as? String == "tool_result" }

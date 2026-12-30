@@ -25,13 +25,32 @@ const memoryRequestContextSchema = z.object({
   "user-tool-policy": userToolPolicySchema.optional(),
 });
 
+const inspectMemoryVaultArguments = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("search"), query: z.string().trim().min(2).max(160) }).strict(),
+  z.object({ action: z.literal("read"), path: memoryVaultPathSchema }).strict(),
+]);
+
+// Local providers may only inspect top-level JSON Schema properties. Keep all
+// choices visible there, then enforce the action-specific contract at runtime.
+const inspectMemoryVaultInputSchema = z.object({
+  action: z.enum(["search", "read"]),
+  query: z.string().nullish().describe("Search text, 2 to 160 characters after trimming; search only."),
+  path: z.string().nullish().describe("Exact Memory Vault inventory path; read only."),
+}).strict().transform((input, context) => {
+  const result = inspectMemoryVaultArguments.safeParse({
+    action: input.action,
+    ...(input.query != null ? { query: input.query } : {}),
+    ...(input.path != null ? { path: input.path } : {}),
+  });
+  if (result.success) return result.data;
+  for (const issue of result.error.issues) context.addIssue({ ...issue });
+  return z.NEVER;
+});
+
 export const inspectMemoryVaultTool = createTool({
   id: "inspect-memory-vault",
   description: "Search or read the signed-in user's portable Memory Vault. Search spans shared, workspace, and handoff memories; read uses an exact path from the vault inventory.",
-  inputSchema: z.discriminatedUnion("action", [
-    z.object({ action: z.literal("search"), query: z.string().trim().min(2).max(160) }),
-    z.object({ action: z.literal("read"), path: memoryVaultPathSchema }),
-  ]),
+  inputSchema: inspectMemoryVaultInputSchema,
   outputSchema: z.union([
     z.object({ action: z.literal("search"), matches: z.array(z.object({ path: memoryVaultPathSchema, excerpt: z.string(), updatedAt: z.number() })).max(20) }),
     z.object({ action: z.literal("read"), document: memoryVaultDocumentSchema }),

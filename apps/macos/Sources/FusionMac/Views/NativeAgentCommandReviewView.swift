@@ -6,6 +6,11 @@ struct NativeAgentCommandReviewView: View {
     let stop: () -> Void
     var isSavingDecision = false
 
+    private var showsProjectWriteRetry: Bool {
+        review.projectWriteDeniedBeforeApproval && review.gitCommitMessage == nil &&
+        !review.initializesGitRepository && review.shellNetwork == nil && review.networkRequest == nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ScrollView {
@@ -32,6 +37,11 @@ struct NativeAgentCommandReviewView: View {
                         NativeAgentReviewText(text: request.destination, accessibilityTitle: "Complete network destination")
                             .frame(height: 52)
                         Text(request.riskReason).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if showsProjectWriteRetry {
+                        Label("Run command with project write access", systemImage: "terminal")
+                            .font(.title2.weight(.semibold))
+                        Text("Fusion first ran this command with the project read-only. It tried to change project files, so Fusion stopped the command and everything it started. Run executes this exact command once with project write access. Decline leaves the project unchanged.")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else {
                         Label("Run project command", systemImage: "terminal").font(.title2.weight(.semibold))
                         Text("This command can create, change, or delete project files. Network access is disabled. Some build tools are unavailable in this command preview.")
@@ -83,13 +93,19 @@ struct NativeAgentCommandReviewView: View {
                 Button("Stop Response", systemImage: "stop.fill", action: stop)
                     .help("Cancel this response without running the command")
                     .accessibilityIdentifier("agentReview.stopResponse")
-                Button("Deny") { resolve(false) }.keyboardShortcut(.cancelAction)
+                Button(showsProjectWriteRetry ? "Decline" : "Deny") { resolve(false) }
+                    .keyboardShortcut(.cancelAction)
                     .disabled(isSavingDecision)
-                    .help("Deny this command and let the agent respond")
-                Button(review.gitCommitMessage != nil ? "Review staged changes in Git" :
+                    .help(showsProjectWriteRetry
+                        ? "Decline this command's project write access and let the agent respond"
+                        : "Deny this command and let the agent respond")
+                    .accessibilityIdentifier(showsProjectWriteRetry ? "agentReview.declineCommandWrite" : "agentReview.denyCommand")
+                Button(showsProjectWriteRetry ? "Run" :
+                    review.gitCommitMessage != nil ? "Review staged changes in Git" :
                     review.tabBlockers.isEmpty ? "Allow" : "Close tabs and run") { resolve(true) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(isSavingDecision)
+                    .accessibilityIdentifier(showsProjectWriteRetry ? "agentReview.runCommandWrite" : "agentReview.allowCommand")
             }
         }
         .padding(24)

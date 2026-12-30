@@ -129,6 +129,13 @@ final class NativeGitIndexRecoveryStore {
         return .init(rootIdentity: root!.identity, entries: result, cleanups: retention.cleanups, preparations: retention.preparations)
     }
 
+    func verifyFolder(identity: ProjectDescriptorIdentity, check: () throws -> Void) throws {
+        _ = try openForWork(check: check)
+        guard root?.identity == identity else { throw Failure.changed }
+        try check()
+        _ = try rootDescriptor()
+    }
+
     private func openForWork(check: () throws -> Void) throws -> Int32 {
         guard !closed, !inspected else { throw Failure.invalidState }
         inspected = true

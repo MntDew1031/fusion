@@ -38,7 +38,7 @@ struct NativeGitPreviewView: View {
                 Divider()
                 preview.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                Text("Read-only · Fresh Git observation · Unsaved edits excluded")
+                Text("Preview shows saved files. Edits still open in the editor are not included.")
                     .font(.caption).foregroundStyle(Spectrum.secondary).padding(10)
             } else {
                 notice("Select a changed file", "Choose a conflict, staged, working-tree or untracked row to preview it.", icon: "doc.text.magnifyingglass")
@@ -67,8 +67,8 @@ struct NativeGitPreviewView: View {
                         VStack(spacing: 0) {
                             if !text.hunkLineIndices.isEmpty {
                                 HStack(spacing: 8) {
-                                    Text(hunk.map { "Hunk \($0 + 1) of \(text.hunkLineIndices.count)" }
-                                         ?? "\(text.hunkLineIndices.count) hunks")
+                                    Text(hunk.map { "Change \($0 + 1) of \(text.hunkLineIndices.count)" }
+                                         ?? "\(text.hunkLineIndices.count) \(text.hunkLineIndices.count == 1 ? "change" : "changes")")
                                         .font(.caption).foregroundStyle(Spectrum.secondary)
                                     Spacer(minLength: 0)
                                     Button("Previous Hunk", systemImage: "chevron.up") {
@@ -85,6 +85,7 @@ struct NativeGitPreviewView: View {
                                 hunkActions(text, receiptID: receipt.operationID)
                             }
                             NativeGitPreviewText(text: text, receiptID: receipt.operationID,
+                                isPatch: session.previewSelection?.scope != .untracked,
                                 selectedHunk: hunk, onFocus: onFocus)
                         }
                     }
@@ -119,7 +120,7 @@ struct NativeGitPreviewView: View {
                             onFocus()
                             hunk = offset
                         } label: {
-                            Text("Hunk \(offset + 1) · \(lines[line])").lineLimit(1)
+                            Text("Change \(offset + 1) · \(lines[line])").lineLimit(1)
                         }
                         .buttonStyle(.plain)
                         .font(.system(.caption, design: .monospaced))
@@ -166,9 +167,9 @@ struct NativeGitPreviewView: View {
 
     private func scopeLabel(_ scope: NativeGitPreviewScope) -> String {
         switch scope {
-        case .staged: "Staged · HEAD → index"
-        case .workingTree: "Working tree · Index → disk"
-        case .untracked: "Untracked file · On disk"
+        case .staged: "Staged changes"
+        case .workingTree: "Changes on disk"
+        case .untracked: "New file on disk"
         }
     }
 
@@ -182,11 +183,48 @@ struct NativeGitPreviewView: View {
     }
 }
 
+/// A display-only projection. The receipt's raw bytes and hunk ordinals stay
+/// untouched for protected patch parsing and explicit index actions.
+struct NativeGitPreviewPresentation {
+    let attributedText: NSAttributedString
+    let hunkRanges: [NSRange]
+
+    init(text: GitSelectedDiffText, isPatch: Bool) {
+        let result = NSMutableAttributedString(string: "")
+        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let hunkLines = Set(text.hunkLineIndices)
+        var ranges: [NSRange] = []
+        var changeNumber = 0
+        let lines = text.displayText.split(separator: "\n", omittingEmptySubsequences: false)
+        let firstHunk = text.hunkLineIndices.first ?? Int.max
+        for (index, fragment) in lines.enumerated() {
+            let line = String(fragment)
+            if isPatch && index < firstHunk &&
+               (line.hasPrefix("diff --git ") || line.hasPrefix("index ") ||
+                line.hasPrefix("--- a/") || line == "--- /dev/null" ||
+                line.hasPrefix("+++ b/") || line == "+++ /dev/null") { continue }
+            let isHunk = isPatch && hunkLines.contains(index)
+            if isHunk { changeNumber += 1 }
+            let shown = isHunk ? "Change \(changeNumber)" : line
+            let newline = index < lines.count - 1 ? "\n" : ""
+            let color: NSColor = isPatch && line.hasPrefix("+") ? .systemGreen
+                : isPatch && line.hasPrefix("-") ? .systemRed : .labelColor
+            let start = result.length
+            result.append(NSAttributedString(string: shown + newline,
+                attributes: [.font: font, .foregroundColor: color]))
+            if isHunk { ranges.append(NSRange(location: start, length: (shown + newline).utf16.count)) }
+        }
+        attributedText = result
+        hunkRanges = ranges
+    }
+}
+
 /// Native text layout keeps a bounded large preview out of a SwiftUI node per
 /// line. The coordinator caches display offsets only, keyed to this receipt.
 struct NativeGitPreviewText: NSViewRepresentable {
     let text: GitSelectedDiffText
     let receiptID: UUID
+    var isPatch = false
     let selectedHunk: Int?
     let onFocus: () -> Void
 
@@ -225,18 +263,9 @@ struct NativeGitPreviewText: NSViewRepresentable {
         let coordinator = context.coordinator
         if coordinator.receiptID != receiptID {
             coordinator.receiptID = receiptID; coordinator.selectedHunk = nil
-            view.string = text.displayText
-            var ranges: [NSRange] = [], line = 0, offset = 0, start = 0
-            let wanted = Set(text.hunkLineIndices)
-            for unit in text.displayText.utf16 {
-                offset += 1
-                if unit == 10 {
-                    if wanted.contains(line) { ranges.append(NSRange(location: start, length: offset - start)) }
-                    line += 1; start = offset
-                }
-            }
-            if wanted.contains(line) { ranges.append(NSRange(location: start, length: offset - start)) }
-            coordinator.hunkRanges = ranges
+            let display = NativeGitPreviewPresentation(text: text, isPatch: isPatch)
+            view.textStorage?.setAttributedString(display.attributedText)
+            coordinator.hunkRanges = display.hunkRanges
             view.setSelectedRange(NSRange(location: 0, length: 0))
             view.scrollRangeToVisible(NSRange(location: 0, length: 0))
         }

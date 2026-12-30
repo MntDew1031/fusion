@@ -4,6 +4,27 @@ import XCTest
 @testable import FusionMac
 
 final class Native74WNoticePresentationTests: XCTestCase {
+    func testComposerWarningsChooseOneApplicableNotice() throws {
+        let source = try viewSource("ChatPaneView")
+        let start = try XCTUnwrap(source.range(of: "if chat.browserNavigationReview.pending != nil"))
+        let end = try XCTUnwrap(source.range(of: "if let context = chat.fileAssistance", range: start.lowerBound..<source.endIndex))
+        let notices = source[start.lowerBound..<end.lowerBound]
+        let cleanup = try XCTUnwrap(notices.range(of: "else if let cleanup"))
+        let failure = try XCTUnwrap(notices.range(of: "else if let error"))
+        XCTAssertLessThan(cleanup.lowerBound, failure.lowerBound, "Pending cleanup must remain visible alongside a failed reply")
+        for branch in ["else if let error", "else if let problem", "else if let cleanup",
+                       "else if let notice = workspace.subscriptionAttachmentNotice", "else if chat.hasComposerInput"] {
+            XCTAssertTrue(notices.contains(branch), branch)
+        }
+    }
+
+    func testInstalledUpdateToastExpiresAndCanStillBeDismissed() throws {
+        let source = try viewSource("WorkspaceRootView")
+        XCTAssertTrue(source.contains(".task(id: installedUpdateNotice)"))
+        XCTAssertTrue(source.contains("if installedUpdateNotice == notice { installedUpdateNotice = nil }"))
+        XCTAssertTrue(source.contains("Button(\"Dismiss update notice\", systemImage: \"xmark\") { self.installedUpdateNotice = nil }"))
+    }
+
     func testComposerStripsHaveDismissControlsWithoutClearingAdmissionReasons() throws {
         let source = try viewSource("ChatPaneView")
         for strip in ["chat.vendorRouteBlocked", "chat.providerCapabilityNotice",

@@ -106,6 +106,43 @@ final class NativeDeviceLinkTransportTests: XCTestCase {
         XCTAssertEqual(payload, ["action": "send", "linkId": relayLink, "frame": "YQ"])
     }
 
+    func testMacOffersUseSeparateRelayRoutesAndRequireCapability() async throws {
+        let grant = try makeGrant(scope: [.deviceLink])
+        let binding = NativeDeviceLinkRelay.accountBinding(for: grant.session)
+        let entry = "{\"linkId\":\"\(relayLink)\",\"accountBinding\":\"\(binding)\",\"expiresAt\":\"1970-01-01T00:05:00.000Z\"}"
+        let fixtures = DeviceLinkTestHTTP([(201, entry), (200, "{\"offers\":[\(entry)]}"),
+                                           (201, entry), (200, "{\"offers\":[\(entry)]}")])
+        let legacy = NativeDeviceLinkRelay(grant: grant, transport: fixtures, authorize: {}, now: now)
+        do { _ = try await legacy.offerMacPeer(); XCTFail("Legacy relay created a Mac offer") }
+        catch let error as NativeDeviceLinkRelayError {
+            XCTAssertEqual(error, .http(status: 426, code: .protocolUnsupported))
+        }
+        do { _ = try await legacy.macPeerOffers(); XCTFail("Legacy relay listed Mac offers") }
+        catch let error as NativeDeviceLinkRelayError {
+            XCTAssertEqual(error, .http(status: 426, code: .protocolUnsupported))
+        }
+        let upstream = NativeDeviceLinkRelay(grant: grant, transport: fixtures, authorize: {}, now: now,
+                                             supportsMacPeers: true)
+        let relay = NativeDeviceLinkStreamMultiplexer(upstream: upstream).makeClient()
+        XCTAssertTrue(relay.supportsMacPeers)
+        let offered = try await relay.offerMacPeer()
+        let listed = try await relay.macPeerOffers()
+        XCTAssertEqual(listed, [offered])
+        _ = try await relay.offer()
+        _ = try await relay.offers()
+
+        let requests = await fixtures.requests
+        XCTAssertEqual(requests.count, 4)
+        guard requests.count == 4 else { return }
+        for (index, expected) in [(0, ["action": "offer", "peer": "macos"]), (2, ["action": "offer"])] {
+            let data = try XCTUnwrap(requests[index].httpBody)
+            let body = try JSONSerialization.jsonObject(with: data) as? [String: String]
+            XCTAssertEqual(body, expected)
+        }
+        XCTAssertEqual(requests[1].url?.query, "action=mac-offers")
+        XCTAssertEqual(requests[3].url?.query, "action=offers")
+    }
+
     func testRelayWithNoConsentSendsNothing() async throws {
         let transport = DeviceLinkTestHTTP([])
         let relay = NativeDeviceLinkRelay(grant: try makeGrant(scope: []), transport: transport,

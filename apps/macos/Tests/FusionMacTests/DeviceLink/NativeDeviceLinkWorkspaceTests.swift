@@ -553,6 +553,41 @@ final class NativeDeviceLinkWorkspaceTests: XCTestCase {
         XCTAssertEqual(f.resolved.count, 0)
     }
 
+    func testLinkedPhoneNeverReceivesSplitOrCompletedInternalHandoff() async throws {
+        let model = try await makeNamedChatModels([.init(id: "synthetic-phone", displayName: "Synthetic phone")])
+        let f = try await makeNamedChats(models: model, allowsProjectless: true)
+        let thread = try await f.makeListedChat(project: nil)
+        try model.models.initializeLibrary(f.library)
+        let key = NativeChatModelSelectionKey(ownerID: f.owner, threadID: thread.id)
+        try model.models.selectProvider(.llamacpp, for: key)
+        try model.models.selectModel("synthetic-phone", local: model.local, chat: key)
+        let handle = try await f.startProjectless(thread.id)
+        try handle.begin()
+        var received: [String] = []
+        var finish: NativeDeviceLinkBody.FinishReason?
+        let receive = Task { @MainActor in
+            for await event in handle.events {
+                if case .reply(let part) = event { received.append(part) }
+                if case .finished(let reason) = event { finish = reason }
+            }
+        }
+        defer { receive.cancel() }
+        let prefix = "Visible reply.\n"
+        let block = "<fusion-task-handoff>\nSynthetic internal detail\n</fusion-task-handoff>\n"
+        let firstPart = prefix + block.prefix(12)
+        try await f.runtime.injectReply(.delta(firstPart))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while received.isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(received.joined(), "Visible reply.", "A marker and its separator must stay private")
+        try await f.runtime.injectReply(.delta(String(block.dropFirst(12))))
+        let restoredText = "Back to the answer."
+        try await f.runtime.injectReply(.completed(text: prefix + block + restoredText, finishReason: "stop", usage: nil))
+        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while finish == nil && ContinuousClock.now < finishDeadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(finish, .complete)
+        XCTAssertEqual(received.joined(), prefix + restoredText)
+    }
+
     func testProjectlessPhoneReplyRefusesStaleBusyAndProjectThreads() async throws {
         let model = try await makeNamedChatModels([.init(id: "synthetic-phone", displayName: "Synthetic phone")])
         let f = try await makeNamedChats(models: model, allowsProjectless: true)
@@ -1022,6 +1057,17 @@ private actor LinkedPhoneWorkspaceRuntime: LegacyPreparedTestRuntime {
         continuation.yield(.accepted)
         pending = continuation
         publishReplyIfReady()
+    }
+
+    func injectReply(_ event: NativeRuntimeEvent) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while pending == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        guard let continuation = pending else { throw NativeRuntimeError.timedOut }
+        continuation.yield(event)
+        if case .completed = event {
+            pending = nil
+            continuation.finish()
+        }
     }
 
     func holdReplies() { replyReleased = false }

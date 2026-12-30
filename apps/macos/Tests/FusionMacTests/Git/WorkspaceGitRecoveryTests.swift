@@ -95,9 +95,25 @@ final class WorkspaceGitRecoveryTests: XCTestCase {
         })
         await store.waitForRecovery()
         XCTAssertEqual(store.recoverySnapshot?.entries.count, 0)
+        let inventory = try XCTUnwrap(store.recoverySnapshot)
+        let root = base.appendingPathComponent("recovery")
+        var located: [URL] = []
+        let request = NativeGitRecoveryOperation.Request.locateFolder(inventory)
+        XCTAssertTrue(store.recover(request: request, onFolderLocated: { located.append($0) }) {
+            NativeGitRecoveryOperation(rootURL: root, request: request, budget: budget)
+        })
+        await store.waitForRecovery()
+        XCTAssertEqual(located.map(\.path), [root.path])
         XCTAssertNil(store.recoveryMessage)
         XCTAssertFalse(store.isRecovering)
         XCTAssertFalse(store.capture().requiresDrain)
+        try FileManager.default.moveItem(at: root, to: base.appendingPathComponent("other-recovery"))
+        XCTAssertTrue(store.recover(request: request, onFolderLocated: { located.append($0) }) {
+            NativeGitRecoveryOperation(rootURL: root, request: request, budget: budget)
+        })
+        await store.waitForRecovery()
+        XCTAssertEqual(located.map(\.path), [root.path], "Do not reveal a replacement folder.")
+        XCTAssertNil(store.recoverySnapshot)
         XCTAssertEqual(budget.snapshot().count(.fileDescriptor), 0)
     }
 

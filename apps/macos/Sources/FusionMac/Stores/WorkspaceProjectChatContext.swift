@@ -60,12 +60,17 @@ extension WorkspaceStore {
     }
 
     var projectChatContextTarget: ProjectChatContextTarget? {
-        guard canUseChatLibrary, !hasPendingConfirmation else { return nil }
         let visible = layout.panes.filter { $0.kind == .chat && isPaneVisible($0.id) }
         guard visible.count == 1, let paneID = visible.first?.id,
-              let chat = chatStore(for: paneID), chat.state != .closed, !chat.isRunning,
+              let chat = chatStore(for: paneID) else { return nil }
+        return projectChatContextTarget(for: chat)
+    }
+
+    func projectChatContextTarget(for chat: NativeChatPaneStore) -> ProjectChatContextTarget? {
+        guard canUseChatLibrary, !hasPendingConfirmation, chatStore(for: chat.paneID) === chat,
+              isPaneVisible(chat.paneID), chat.state != .closed, !chat.isRunning,
               chat.unavailableComposerThreadID == nil else { return nil }
-        return .init(paneID: paneID, threadID: chat.selectedThreadID,
+        return .init(paneID: chat.paneID, threadID: chat.selectedThreadID,
                      generation: chat.selectionGeneration, identity: ObjectIdentifier(chat))
     }
 
@@ -198,9 +203,23 @@ extension WorkspaceStore {
         return chat.addProjectChatContext(item, selection: selection).refusal
     }
 
+    func addMentionToChat(_ entry: ProjectEntry, discovery: ProjectQuickOpenDiscovery, target: ProjectChatContextTarget) -> String? {
+        guard layout.focusedPaneID == target.paneID, let chat = chatStore(for: target.paneID),
+              target == projectChatContextTarget(for: chat), !isInputFrozen, !quickOpen.isPresented, nativeCloseIsProtected(),
+              nativeCompositionIsClear(), !terminals.hasMarkedText, let owner = projects, owner.canChooseFolder,
+              discovery.purpose == .composerReference, discovery.targetPaneID == target.paneID,
+              entry.fileIdentity != nil, owner.containsDiscoveredFile(entry, discovery: discovery),
+              chat.projectChatContextProfileID == discovery.selection.profileID,
+              chatProjectMatchesSelection(paneID: target.paneID) else {
+            return "This file is no longer available in the selected project."
+        }
+        let reference = NativeProjectChatContext.Item(path: entry.id.relativePath, symbol: nil, line: nil)
+        return chat.addProjectChatContext(reference, selection: discovery.selection).refusal
+    }
+
     func changeProjectChatContext(_ operation: (NativeChatPaneStore) -> String?, selection: ProjectSelectionContext,
                                   target: ProjectChatContextTarget?) -> String? {
-        guard let target, target == projectChatContextTarget, let chat = chatStore(for: target.paneID),
+        guard let target, let chat = chatStore(for: target.paneID), target == projectChatContextTarget(for: chat),
               chat.projectChatContext.selection == selection, projects?.selection == selection,
               projects?.phase == .idle, !quickOpen.isPresented, nativeCloseIsProtected(),
               nativeCompositionIsClear(), !terminals.hasMarkedText,

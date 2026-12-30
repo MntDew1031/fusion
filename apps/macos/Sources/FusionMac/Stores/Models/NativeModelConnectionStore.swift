@@ -527,7 +527,8 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             policy = nil
         }
         return .init(kind: record.runtimeKind, providerId: record.id.uuidString.lowercased(), modelId: model,
-                     baseUrl: endpoint, networkRoute: policy, namedAdapter: record.exactLegacyKind == nil ? record.type : nil)
+                     baseUrl: endpoint, networkRoute: policy, namedAdapter: record.exactLegacyKind == nil ? record.type : nil,
+                     namedReplyRoute: .init(record))
     }
 
     /// Loads only the draft address. An existing key is usable only for an

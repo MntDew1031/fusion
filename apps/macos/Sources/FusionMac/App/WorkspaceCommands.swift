@@ -245,10 +245,10 @@ struct WorkspaceCommands: Commands {
     }
 
     @MainActor private static func sideChatAction(for workspace: WorkspaceStore?) -> WorkspaceDeckAction {
-        let paneID = workspace?.layout.focusedPaneID
+        let paneID = workspace?.displayedSideChatSource
         let isEnabled = paneID.map { workspace?.canOpenSideChat(from: $0) == true } ?? false
         return .init(title: "Ask in Side Chat", shortcut: .sideChat, isEnabled: isEnabled) { [weak workspace] in
-            guard let workspace, let paneID, workspace.layout.focusedPaneID == paneID,
+            guard let workspace, let paneID, workspace.displayedSideChatSource == paneID,
                   workspace.canOpenSideChat(from: paneID) else { return }
             if workspace.isNewTabPagePresented { workspace.setNewTabPagePresented(false) }
             workspace.openSideChat(from: paneID)
@@ -355,6 +355,8 @@ struct WorkspaceCommands: Commands {
             Button(sideChat.title) { sideChat.run() }
                 .keyboardShortcut(WorkspaceShortcut.sideChat.binding)
                 .disabled(!sideChat.isEnabled)
+            Button("Reopen Side Chat") { workspace?.reopenLastSideChat() }
+                .disabled(workspace?.canReopenLastSideChat != true)
             Divider()
             Button("Send Message") { workspace?.sendFocusedChat() }
                 .keyboardShortcut(WorkspaceShortcut.send.binding)
@@ -377,8 +379,10 @@ struct WorkspaceCommands: Commands {
             }
             .disabled(workspace?.canShowArchivedChats != true)
             Divider()
-            Button("Rename Selected Chat…") { workspace?.requestFocusedChatRename() }
-                .disabled(workspace?.canManageFocusedChat != true)
+            if workspace?.isSelectingChats != true {
+                Button("Rename Selected Chat…") { workspace?.requestFocusedChatRename() }
+                    .disabled(workspace?.canManageFocusedChat != true)
+            }
             Button("Delete Selected Chat…") { workspace?.requestFocusedChatDelete() }
                 .disabled(workspace?.canManageFocusedChat != true)
             Divider()

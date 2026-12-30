@@ -548,7 +548,7 @@ final class BrowserFindTests: XCTestCase {
             if predicate() { return true }
             for _ in 0..<64 {
                 guard let event = NSApp.nextEvent(
-                    matching: .any, until: Date(), inMode: .default, dequeue: true
+                    matching: [.appKitDefined, .applicationDefined, .systemDefined], until: Date(), inMode: .default, dequeue: true
                 ) else { break }
                 NSApp.sendEvent(event)
             }

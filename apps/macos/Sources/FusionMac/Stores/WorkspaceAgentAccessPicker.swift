@@ -60,14 +60,18 @@ enum WorkspaceAgentAccessPicker {
         remembersAgentReading: Bool = false
     ) -> String {
         var parts = ["Fusion can search and read text in this folder and send relevant content to the selected model."]
-        if allowEditing || allowCommands {
-            parts.append("The agent can edit, create, move, or rename project files without per-action approval.")
+        if allowEditing {
+            parts.append(approvalMode == .askForApproval
+                ? "Fusion shows a review before applying each proposed file change, including moving a file or folder to Trash. Nothing moves before you apply it."
+                : "The agent can edit, create, move, or rename project files without per-action approval.")
         }
         if allowCommands {
             switch approvalMode {
             case .fullAccess:
                 parts.append("Supported offline commands can create, modify, or delete project files without per-command approval.")
-            case .askForApproval, .approveForMe:
+            case .askForApproval:
+                parts.append("Fusion first runs supported offline commands with the project read-only. Commands that only read run without a question. If one attempts a project write, Fusion stops it and asks before running that exact command once with write access.")
+            case .approveForMe:
                 parts.append("Supported offline commands can create, modify, or delete project files. Ordinary commands can run without per-command approval. Fusion asks before other commands run.")
             }
             switch approvalMode {

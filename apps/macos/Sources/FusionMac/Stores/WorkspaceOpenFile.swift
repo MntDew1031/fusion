@@ -97,7 +97,7 @@ extension WorkspaceStore {
         let sourceGeneration = buffer.sourceGeneration
         let current = { [weak self, weak owner, weak pane, weak buffer, weak session] in
             guard let self, let owner, let pane, let buffer, let session else { return false }
-            return isOriginCurrent() && !self.isClosed && !self.isInputFrozen && !self.hasPendingConfirmation &&
+            return isOriginCurrent() && !self.isClosed && !self.isInputFrozen && !self.hasConfirmationBlockingProjectRead &&
                 self.nativeCloseIsProtected() && self.nativeCompositionIsClear() && self.isPaneVisible(paneID) &&
                 self.layout.panes.contains(where: { $0.id == paneID && $0.kind == .code }) &&
                 self.projects === owner && owner.phase == .idle && owner.selection == selection &&
@@ -118,7 +118,7 @@ extension WorkspaceStore {
     /// Centralized admission predicate for opening a project file in an editor pane.
     func canAdmitOpenFile(paneID: UUID, entry: ProjectEntry,
                          discovery: ProjectQuickOpenDiscovery? = nil) -> Bool {
-        guard !isClosed, !isInputFrozen, !hasPendingConfirmation,
+        guard !isClosed, !isInputFrozen, !hasConfirmationBlockingProjectRead,
               nativeCloseIsProtected(), nativeCompositionIsClear(),
               isPaneVisible(paneID),
               layout.panes.contains(where: { $0.id == paneID && $0.kind == .code }),

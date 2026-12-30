@@ -13,7 +13,8 @@ final class NativeSkillSlashList {
     /// The list can open under a resting pointer. Only a pointer that moves highlights a row.
     @ObservationIgnored private var pointerAtOpening = NSPoint.zero
 
-    var isOpen: Bool { !matches.isEmpty }
+    var isOpen: Bool { query != nil }
+    var isFiltering: Bool { query?.isEmpty == false }
 
     /// Nil unless the draft is one slash and an unfinished name.
     nonisolated static func query(in draft: String) -> String? {
@@ -76,8 +77,46 @@ final class NativeSkillSlashList {
 struct NativeSkillSlashListView: View {
     let list: NativeSkillSlashList
     let pick: (NativeSkill) -> Void
+    var skillsAreReady: Bool = true
+    @Environment(\.openWindow) private var openWindow
+    @AppStorage(NativeSettingsTab.storageKey) private var settingsTab = NativeSettingsTab.models
 
     var body: some View {
+        Group {
+            if list.matches.isEmpty {
+                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                    Text(emptyReason)
+                        .foregroundStyle(Spectrum.secondary)
+                    Button("Open Skills settings") {
+                        settingsTab = .skills
+                        openWindow(id: FusionSettingsView.windowID)
+                    }
+                    .accessibilityIdentifier("chat.composer.skillList.settings")
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Spectrum.Space.md)
+            } else {
+                matchingRows
+            }
+        }
+        .background(Spectrum.menu, in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Spectrum.Radius.xxl, style: .continuous)
+                .strokeBorder(Spectrum.separator, lineWidth: 1).allowsHitTesting(false)
+        }
+        .shadow(color: Spectrum.shadow, radius: 12, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Skills")
+        .accessibilityIdentifier("chat.composer.skillList")
+    }
+
+    private var emptyReason: String {
+        if !skillsAreReady { return "Skills couldn’t be opened." }
+        return list.isFiltering ? "No skills match that name." : "No skills are available to pick."
+    }
+
+    private var matchingRows: some View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -89,15 +128,6 @@ struct NativeSkillSlashListView: View {
             .frame(height: min(CGFloat(list.matches.count), 5.5) * Spectrum.Metric.railControl + Spectrum.Space.sm)
             .onChange(of: list.highlighted) { _, id in if let id { scroll.scrollTo(id) } }
         }
-        .background(Spectrum.menu, in: RoundedRectangle(cornerRadius: Spectrum.Radius.xxl, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: Spectrum.Radius.xxl, style: .continuous)
-                .strokeBorder(Spectrum.separator, lineWidth: 1).allowsHitTesting(false)
-        }
-        .shadow(color: Spectrum.shadow, radius: 12, y: 4)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Skills")
-        .accessibilityIdentifier("chat.composer.skillList")
     }
 
     private func row(_ skill: NativeSkill) -> some View {
@@ -276,27 +306,34 @@ struct NativeSkillUseLine: View {
 struct NativeSkillListModifier: ViewModifier {
     let list: NativeSkillSlashList
     let chat: NativeChatPaneStore
+    var canPresent: Bool = true
     let pick: (NativeSkill) -> Void
 
     private struct Input: Equatable {
         let draft: String
         let revisions: [UInt64]
         let picks: [NativeSkillPick]
+        let skillsAreReady: Bool
         let isRunning: Bool
+        let isArchived: Bool
         let threadID: UUID?
     }
 
     func body(content: Content) -> some View {
         content
             .onChange(of: Input(draft: chat.draft, revisions: chat.extensions?.revisions ?? [], picks: chat.skillPicks,
-                                isRunning: chat.isRunning, threadID: chat.selectedThreadID), initial: true) { _, input in
+                                skillsAreReady: chat.extensions?.skillsAreReady == true,
+                                isRunning: chat.isRunning, isArchived: !canPresent,
+                                threadID: chat.selectedThreadID), initial: true) { _, input in
                 list.update(draft: input.draft, skills: chat.extensions?.pickableSkills.filter { skill in
                     !input.picks.contains { $0.id == skill.id }
-                } ?? [], canPick: chat.canPickSkill && !input.isRunning)
+                } ?? [], canPick: chat.canPickSkill && !input.isRunning && !input.isArchived)
             }
             .overlay(alignment: .top) {
                 // Sits above the message box without moving it.
-                FusionMotionPresence(isPresented: list.isOpen) { NativeSkillSlashListView(list: list, pick: pick) }
+                FusionMotionPresence(isPresented: canPresent && list.isOpen) {
+                    NativeSkillSlashListView(list: list, pick: pick, skillsAreReady: chat.extensions?.skillsAreReady == true)
+                }
                     .alignmentGuide(.top) { $0[.bottom] + Spectrum.Space.sm }
             }
             .confirmationDialog(missingTitle, isPresented: Binding(

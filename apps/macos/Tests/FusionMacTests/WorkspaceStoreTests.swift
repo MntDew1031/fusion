@@ -3,7 +3,7 @@ import XCTest
 @testable import FusionMac
 
 final class WorkspaceStoreTests: XCTestCase {
-    func testOpenProjectFromCatalogReturnsToInitiatingDuplicateCodePane() async {
+    func testCancellingProjectPickerFromCatalogKeepsTheDestinationPaneAndDraft() async {
         await MainActor.run {
             let store = WorkspaceStore()
             store.projects = NativeProjectServices(profileID: LocalProfileID()).makeWindow()
@@ -13,11 +13,20 @@ final class WorkspaceStoreTests: XCTestCase {
             let layout = store.layout, focus = store.keyboardFocusRequest
             store.select(.memory)
             store.openProject()
-            XCTAssertEqual(store.destination, .code)
+            XCTAssertEqual(store.destination, .memory)
             XCTAssertEqual(store.layout, layout)
             XCTAssertEqual(store.keyboardFocusRequest, focus)
             XCTAssertEqual(store.drafts[chat], "Keep this unsent draft")
             XCTAssertEqual(store.projects?.phase, .picking)
+            if let request = store.projects?.requestID {
+                store.projects?.pickerCancelled(request: request)
+            } else {
+                XCTFail("The owner picker must have a request")
+            }
+            XCTAssertEqual(store.destination, .memory)
+            XCTAssertEqual(store.layout, layout)
+            XCTAssertEqual(store.keyboardFocusRequest, focus)
+            XCTAssertEqual(store.drafts[chat], "Keep this unsent draft")
         }
     }
 

@@ -10,6 +10,10 @@ struct ChatModelPicker: View {
     var isResponding = false
     var hasProjectReadAccess = false
     var chatKey: NativeChatModelSelectionKey? = nil
+    var settingsRouter: NativeSettingsWorkspaceRouter? = nil
+    var settingsWorkspace: WorkspaceStore? = nil
+    var chooserPaneID: UUID? = nil
+    var chooserChat: NativeChatPaneStore? = nil
     var keyboardOpenRequest: WorkspaceStore.ChatModelChooserRequest? = nil
     var keyboardOpenAdmitted = false
     var retireKeyboardOpenRequest: (UUID) -> Void = { _ in }
@@ -90,6 +94,8 @@ struct ChatModelPicker: View {
         return result
     }
     @State private var showsChooser = false
+    @State private var chooserPresentationID: UUID?
+    @State private var focusTriggerOnDismiss = true
     @State private var keyboardOpenedRequestID: UUID?
     @State private var pendingChoice: ChatModelChoiceIntent?
     private var connection: NativeModelConnection? { selection.choice(for: chatKey)?.presentationConnection }
@@ -250,14 +256,15 @@ struct ChatModelPicker: View {
             ChatModelPickerButton(title: modelTitle, route: localRouteLabel,
                 detail: effort,
                 isPresented: showsChooser, isEnabled: !disabled && selection.isLoaded, focus: $triggerFocused) {
-                showsChooser.toggle()
+                if showsChooser { showsChooser = false }
+                else { presentChooser() }
             }
             .disabled(disabled || !selection.isLoaded)
             .accessibilityLabel("Model and connection for the next message")
             .accessibilityValue(Text(verbatim: modelDescription))
             .accessibilityIdentifier("chat.modelChooser")
             .help("\(chosen.isEmpty || modelTitle == chosen ? modelTitle : "\(modelTitle) (\(chosen))")\(effort.map { " · \($0)" } ?? "")\(localRouteLabel.map { " · \($0)" } ?? "") · \(connectionTitle) · \(presentation.destination). \(presentation.detail) Running responses keep their original model.")
-            .sheet(isPresented: $showsChooser) {
+            .popover(isPresented: $showsChooser, arrowEdge: .bottom) {
                 chooserSheet
             }
             if let replacementNotice {
@@ -326,7 +333,7 @@ struct ChatModelPicker: View {
                     }
                     if !routeAvailable && (provider.isSubscription || local.named == nil) {
                         if provider == .codex && usesUnifiedChatGPT {
-                            Button("Open ChatGPT settings", action: showSettings).padding(.horizontal, Spectrum.Space.lg)
+                            Button("Open ChatGPT settings", action: showConnectionSettings).padding(.horizontal, Spectrum.Space.lg)
                         } else {
                             Button("Use configured connection for this chat") { changeProvider(provider) }
                                 .disabled(!provider.isSubscription && !local.connections.contains { $0.kind == provider })
@@ -384,7 +391,7 @@ struct ChatModelPicker: View {
                     Button("Cancel", role: .cancel) { pendingChoice = nil }
                 }
         } message: {
-            Text("The manual limit belongs to the selected model. Choosing a different model restores automatic planning; you can set its limit in Context & request limits. Other chats are unchanged. Running responses are unchanged.")
+            Text("The manual limit belongs to the selected model. Choosing a different model restores automatic planning. Review model limits in Settings > Models. Other chats and running responses are unchanged.")
         }
     }
 
@@ -396,13 +403,16 @@ struct ChatModelPicker: View {
             choiceError = nil; replacementNotice = nil; replaceUnavailableModel()
         }
         .onChange(of: hasProjectReadAccess) { _, _ in replaceUnavailableModel() }
+        .onChange(of: chooserPresentationIsCurrent) { _, current in
+            if showsChooser && !current { showsChooser = false }
+        }
         .onChange(of: disabled) { _, disabled in if !disabled { replaceUnavailableModel() } }
         .onChange(of: isResponding) { _, responding in if !responding { replaceUnavailableModel() } }
         .onChange(of: keyboardOpenRequest?.requestID) { _, _ in openFromKeyboardRequest() }
         .onChange(of: keyboardOpenAdmitted) { _, admitted in
             if admitted { openFromKeyboardRequest() }
             else {
-                if keyboardOpenedRequestID != nil { showsChooser = false }
+                if keyboardOpenedRequestID != nil && !chooserPresentationIsCurrent { showsChooser = false }
                 if let requestID = keyboardOpenRequest?.requestID { retireKeyboardOpenRequest(requestID) }
             }
         }
@@ -410,7 +420,11 @@ struct ChatModelPicker: View {
         .onChange(of: showsChooser) { _, showing in
             if showing { resetContextDraft() }
             else {
+                if focusTriggerOnDismiss { triggerFocused = true }
+                focusTriggerOnDismiss = true
                 pendingChoice = nil
+                if let id = chooserPresentationID { settingsWorkspace?.retireChatModelChooserPresentation(id) }
+                chooserPresentationID = nil
                 if let requestID = keyboardOpenedRequestID {
                     keyboardOpenedRequestID = nil
                     retireKeyboardOpenRequest(requestID)
@@ -419,6 +433,8 @@ struct ChatModelPicker: View {
         }
         .onDisappear {
             pendingChoice = nil
+            if let id = chooserPresentationID { settingsWorkspace?.retireChatModelChooserPresentation(id) }
+            chooserPresentationID = nil
             if let requestID = keyboardOpenRequest?.requestID ?? keyboardOpenedRequestID {
                 retireKeyboardOpenRequest(requestID)
             }
@@ -508,8 +524,31 @@ struct ChatModelPicker: View {
     private func openFromKeyboardRequest() {
         guard let requestID = keyboardOpenRequest?.requestID, keyboardOpenAdmitted,
               !disabled, selection.isLoaded else { return }
+        guard !showsChooser, presentChooser() else {
+            retireKeyboardOpenRequest(requestID)
+            return
+        }
         keyboardOpenedRequestID = requestID
+    }
+
+    private var chooserPresentationIsCurrent: Bool {
+        guard let id = chooserPresentationID else { return false }
+        guard let settingsWorkspace else { return true }
+        guard let chooserPaneID, let chooserChat else { return false }
+        return settingsWorkspace.isChatModelChooserPresentationCurrent(id, paneID: chooserPaneID,
+            chat: chooserChat, modelKey: chatKey)
+    }
+
+    @discardableResult private func presentChooser() -> Bool {
+        let id = UUID()
+        if let settingsWorkspace {
+            guard let chooserPaneID, let chooserChat,
+                  settingsWorkspace.beginChatModelChooserPresentation(id, paneID: chooserPaneID,
+                      chat: chooserChat, modelKey: chatKey) else { return false }
+        }
+        chooserPresentationID = id
         showsChooser = true
+        return true
     }
 
     private func choose(_ id: String, manualEntry: Bool = false) {
@@ -599,7 +638,20 @@ struct ChatModelPicker: View {
         } catch { choiceError = "That reasoning level is unavailable for this model. Refresh the catalog." }
     }
     private func showSettings() {
+        openModelsSettings(forCurrentChat: true)
+    }
+    private func showConnectionSettings() {
+        openModelsSettings(forCurrentChat: false)
+    }
+    private func openModelsSettings(forCurrentChat: Bool) {
+        focusTriggerOnDismiss = false
         showsChooser = false
+        if forCurrentChat, let settingsWorkspace {
+            settingsRouter?.requestModelLimits(for: chatKey, workspace: settingsWorkspace)
+        } else {
+            settingsRouter?.clearModelLimitsRequest()
+        }
+        settingsRouter?.requestSettingsTab(.models)
         settingsTab = .models
         openWindow(id: FusionSettingsView.windowID)
     }

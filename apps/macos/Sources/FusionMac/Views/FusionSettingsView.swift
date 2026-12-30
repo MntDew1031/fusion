@@ -78,6 +78,7 @@ struct FusionSettingsView: View {
 
     var body: some View {
         settingsContent.background { SettingsWindowBackground(filter: $settingsFilter).frame(width: 0, height: 0) }
+            .onDisappear { workspaceRouter?.clearModelLimitsRequest() }
     }
 
     /// Projects that have a chat, and the open one.
@@ -134,7 +135,11 @@ struct FusionSettingsView: View {
                 settingsFilter = ""
                 reveal.clear()
                 selectedTab = tab
+                if tab == .models, workspaceRouter?.modelLimitsRequestID != nil { reveal.show(.chatLimits) }
             }
+        }
+        .onChange(of: workspaceRouter?.modelLimitsRequestID, initial: true) { _, requestID in
+            if requestID != nil { reveal.show(.chatLimits) }
         }
         .onChange(of: ravenVisibilityEnabled) { _, isEnabled in
             if !isEnabled, reveal.request?.setting.requiresVisibleRaven == true { reveal.clear() }
@@ -165,9 +170,9 @@ struct FusionSettingsView: View {
         switch visibleTab {
         case .models:
 #if FUSION_CUSTOM_CATALOG_QA_PROFILE
-            ModelsSettingsView(showsSubscriptionAccounts: false)
+            ModelsSettingsView(showsSubscriptionAccounts: false, modelUsage: modelUsage)
 #else
-            ModelsSettingsView()
+            ModelsSettingsView(modelUsage: modelUsage)
 #if !FUSION_QA_PROFILE
                 .task { await NativeVendorProgramSettings.shared.prepareOnce() }
 #endif
@@ -201,14 +206,23 @@ struct FusionSettingsView: View {
         case .folderAccess:
             Form {
                 Section("Folder access") {
-                    Button("Manage folder access…") { workspaceRouter?.requestFolderAccess() }
-                        .disabled(workspaceRouter?.canManageFolderAccess != true)
-                        .accessibilityLabel("Manage folder access")
-                        .help("Review or forget saved folder permissions in the active workspace window")
-                        .settingsAnchor(.folderAccess)
-                    if workspaceRouter?.canManageFolderAccess != true {
+                    if workspaceRouter?.folderRemovalWasCancelled == true {
+                        Text("Folder removal was canceled when you switched workspaces.")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.folderAccess.removalCancelled")
+                    }
+                    if let workspace = workspaceRouter?.folderAccessWorkspace {
+                        FolderAccessContent(workspace: workspace,
+                            addFolder: { _ = workspaceRouter?.addFolderFromSettings(for: workspace) },
+                            remove: { _ = workspaceRouter?.removeFolderFromSettings($0, for: workspace) },
+                            confirmRemove: { _ = workspaceRouter?.confirmFolderRemovalFromSettings($0, for: workspace) },
+                            cancelRemove: { workspaceRouter?.cancelFolderRemovalFromSettings($0, for: workspace) })
+                            .id(ObjectIdentifier(workspace))
+                            .settingsAnchor(.folderAccess)
+                    } else {
                         Text("Open a workspace window to review saved folder permissions.")
                             .foregroundStyle(.secondary)
+                            .settingsAnchor(.folderAccess)
                     }
                 }
             }
@@ -251,7 +265,7 @@ struct FusionSettingsView: View {
                     .accessibilityIdentifier("settings.general.showRaven")
                     .settingsAnchor(.showRaven)
                 } footer: {
-                    Text("Hides Raven and Home on this device. Your Raven keeps running and nothing is deleted.")
+                    Text("Shows Raven and Home on this Mac. Raven keeps running when they are hidden.")
                 }
                 if ravenVisibilityEnabled {
                     Section("Home") {
@@ -485,41 +499,72 @@ struct NativeUpdatesSettingsSection: View {
 private struct NativeNotificationsSettingsView: View {
     let readStatus: @MainActor () async -> UNAuthorizationStatus?
     let requestAuthorization: @MainActor () async -> Void
-    @AppStorage(NativeChatNotificationPreferences.repliesKey) private var completedReplies = true
-    @AppStorage(NativeChatNotificationPreferences.approvalsKey) private var pendingApprovals = true
+    @AppStorage(NativeChatNotificationPreferences.repliesKey) private var completedReplies: Bool?
+    @AppStorage(NativeChatNotificationPreferences.approvalsKey) private var pendingApprovals: Bool?
     @State private var loaded = false
     @State private var status: UNAuthorizationStatus?
+    @State private var isRequestingPermission = false
+    @State private var permissionRefreshID = 0
 
     var body: some View {
         Form {
             Section("Notification permission") {
                 Text(authorizationSummary).settingsAnchor(.notificationPermission)
-                if status == .notDetermined {
-                    Button("Allow Notifications") {
-                        Task {
-                            await requestAuthorization()
-                            status = await readStatus()
-                        }
-                    }
-                    .accessibilityIdentifier("settings.notifications.allow")
-                } else if status == .denied {
+                if status == .denied {
                     Text("Manage Fusion notifications in macOS System Settings → Notifications.")
                         .foregroundStyle(.secondary)
                 }
             }
             Section("Chat notifications") {
-                Toggle("Completed replies", isOn: $completedReplies)
+                Toggle("Completed replies", isOn: notificationBinding($completedReplies))
                     .accessibilityIdentifier("settings.notifications.completedReplies")
                     .settingsAnchor(.completedReplies)
-                Toggle("Pending approvals", isOn: $pendingApprovals)
+                Toggle("Pending approvals", isOn: notificationBinding($pendingApprovals))
                     .accessibilityIdentifier("settings.notifications.pendingApprovals")
                     .settingsAnchor(.pendingApprovals)
-                Text("Fusion notifies you while the app is inactive.")
-                    .foregroundStyle(.secondary)
+                if isAllowed {
+                    Text("Fusion notifies you while the app is inactive.")
+                        .foregroundStyle(.secondary)
+                }
             }
+            .disabled(isRequestingPermission || (!isAllowed && status != .notDetermined))
         }
         .formStyle(.grouped)
-        .task { status = await readStatus(); loaded = true }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permissionRefreshID &+= 1
+        }
+        .task(id: permissionRefreshID) {
+            guard !isRequestingPermission else { return }
+            let current = await readStatus()
+            guard !Task.isCancelled, !isRequestingPermission else { return }
+            status = current
+            loaded = true
+        }
+    }
+
+    private var isAllowed: Bool { status == .authorized || status == .provisional }
+
+    private func notificationBinding(_ choice: Binding<Bool?>) -> Binding<Bool> {
+        Binding(get: { isAllowed && (choice.wrappedValue ?? true) }, set: { enabled in
+            if isAllowed {
+                choice.wrappedValue = enabled
+                return
+            }
+            guard enabled, status == .notDetermined, !isRequestingPermission else { return }
+            isRequestingPermission = true
+            permissionRefreshID &+= 1
+            // The first OS grant applies to both categories. An absent
+            // preference should only turn on for the category requested here.
+            if completedReplies == nil { completedReplies = false }
+            if pendingApprovals == nil { pendingApprovals = false }
+            Task {
+                await requestAuthorization()
+                status = await readStatus()
+                loaded = true
+                if isAllowed { choice.wrappedValue = true }
+                isRequestingPermission = false
+            }
+        })
     }
 
     private var authorizationSummary: String {
@@ -551,10 +596,11 @@ private struct SettingsNavigation: View {
     }
 
     private static let groups = [
+        Group(title: "App preferences", tabs: [.general]),
         Group(title: "Model connections and usage", tabs: [.models, .usage]),
         Group(title: "Workspace and tools", tabs: [.agentAccess, .skills, .extensions, .folderAccess, .terminal, .connectedServers]),
         Group(title: "Account and sync", tabs: [.account]),
-        Group(title: "App preferences", tabs: [.general, .notifications, .diagnostics]),
+        Group(title: "Notifications and diagnostics", tabs: [.notifications, .diagnostics]),
     ]
 
     private var matchingGroups: [Group] {
@@ -573,6 +619,7 @@ private struct SettingsNavigation: View {
                 TextField("Search settings", text: $filter)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
+                    .defaultFocus($searchFocused, false)
                     .focusEffectDisabled()
                     .accessibilityLabel("Search settings")
                     .accessibilityIdentifier("settings.navigation.filter")

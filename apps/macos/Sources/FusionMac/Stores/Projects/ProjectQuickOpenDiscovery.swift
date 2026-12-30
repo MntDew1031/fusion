@@ -6,7 +6,7 @@ import FusionCore
 /// leases, cursors and retained-node budgets through their original cleanup.
 @MainActor
 final class ProjectQuickOpenDiscovery {
-    enum Purpose: Equatable { case quickOpen, explorer }
+    enum Purpose: Equatable { case quickOpen, explorer, composerReference }
     enum Status: Equatable {
         case searching
         case complete
