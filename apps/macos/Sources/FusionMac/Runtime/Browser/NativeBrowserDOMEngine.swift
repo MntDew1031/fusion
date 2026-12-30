@@ -41,6 +41,11 @@ struct NativeBrowserImage: Codable, Equatable, Sendable {
     let height: Int
 }
 
+struct NativeBrowserDOMHeading: Codable, Equatable, Sendable {
+    let level: Int
+    let text: String
+}
+
 struct NativeBrowserDOMSnapshot: Codable, Equatable, Sendable {
     let documentID: String
     let origin: String
@@ -48,11 +53,12 @@ struct NativeBrowserDOMSnapshot: Codable, Equatable, Sendable {
     let title: String
     let text: String
     let controls: [NativeBrowserDOMControl]
+    var headings: [NativeBrowserDOMHeading]? = nil
     var dialog: NativeBrowserDOMDialog? = nil
 
     private enum CodingKeys: String, CodingKey {
         case documentID = "documentId"
-        case origin, url, title, text, controls, dialog
+        case origin, url, title, text, controls, headings, dialog
     }
 }
 
@@ -250,6 +256,8 @@ private final class NativeBrowserActionAuthorization: NSObject, WKScriptMessageH
 @MainActor
 final class NativeBrowserDOMEngine {
     static let maximumTextBytes = 32 * 1_024
+    private static let maximumHeadings = 64
+    private static let maximumHeadingBytes = 256
     static let maximumTitleBytes = 1_024
     static let maximumURLBytes = 4 * 1_024
     static let maximumControls = 96
@@ -933,7 +941,11 @@ final class NativeBrowserDOMEngine {
               raw.url == context.url,
               raw.title.utf8.count <= Self.maximumTitleBytes,
               raw.text.utf8.count <= Self.maximumTextBytes,
-              raw.controls.count <= Self.maximumControls else {
+              raw.controls.count <= Self.maximumControls,
+              raw.headings.count <= Self.maximumHeadings,
+              raw.headings.allSatisfy({
+                  (1...6).contains($0.level) && !$0.text.isEmpty && $0.text.utf8.count <= Self.maximumHeadingBytes
+              }) else {
             throw NativeBrowserDOMEngineError.malformedRendererResult
         }
 
@@ -991,7 +1003,8 @@ final class NativeBrowserDOMEngine {
             url: context.url,
             title: raw.title,
             text: raw.text,
-            controls: acceptedControls
+            controls: acceptedControls,
+            headings: raw.headings
         )
         let encoder = JSONEncoder()
         while try encoder.encode(snapshot).count > Self.maximumSnapshotBytes,
@@ -1003,7 +1016,8 @@ final class NativeBrowserDOMEngine {
                 url: context.url,
                 title: raw.title,
                 text: raw.text,
-                controls: acceptedControls
+                controls: acceptedControls,
+                headings: raw.headings
             )
         }
         guard try encoder.encode(snapshot).count <= Self.maximumSnapshotBytes else {
@@ -1073,11 +1087,12 @@ final class NativeBrowserDOMEngine {
         let title: String
         let text: String
         let controls: [RawControl]
+        let headings: [NativeBrowserDOMHeading]
 
         private enum CodingKeys: String, CodingKey {
             case version
             case documentID = "documentId"
-            case origin, url, title, text, controls
+            case origin, url, title, text, controls, headings
         }
     }
 
@@ -1148,6 +1163,8 @@ final class NativeBrowserDOMEngine {
     const MAX_HREF_BYTES = 4096;
     const MAX_SNAPSHOT_BYTES = 65536;
     const MAX_CONTROLS = 96;
+    const MAX_HEADINGS = 64;
+    const MAX_HEADING_BYTES = 256;
     const MAX_OPTIONS_PER_SELECT = 128;
     const MAX_OPTIONS_PER_SNAPSHOT = 512;
     const MAX_OPTION_NAME_BYTES = 256;
@@ -1460,6 +1477,7 @@ final class NativeBrowserDOMEngine {
     if (needsUser()) return JSON.stringify({version:1,status:"needsUser"});
     const root = document.body || document.documentElement;
     const controls = [];
+    const headings = [];
     const records = new Map();
     const visibilityCache = new WeakMap();
     let text = "";
@@ -1471,7 +1489,8 @@ final class NativeBrowserDOMEngine {
       );
       let node = root;
       while (node && visited < MAX_VISITED_NODES &&
-             (byteLength(text) < MAX_TEXT_BYTES || controls.length < MAX_CONTROLS)) {
+             (byteLength(text) < MAX_TEXT_BYTES || controls.length < MAX_CONTROLS ||
+              headings.length < MAX_HEADINGS)) {
         visited += 1;
         if (node.nodeType === Node.TEXT_NODE) {
           const parent = node.parentElement;
@@ -1479,7 +1498,16 @@ final class NativeBrowserDOMEngine {
             const piece = cleanText(node.nodeValue, MAX_TEXT_BYTES);
             if (piece) text = cleanText(text ? text + " " + piece : piece, MAX_TEXT_BYTES);
           }
-        } else if (node.nodeType === Node.ELEMENT_NODE && controls.length < MAX_CONTROLS) {
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          const heading = headings.length < MAX_HEADINGS && /^H([1-6])$/u.exec(node.tagName);
+          if (heading && !isSensitiveContainer(node) && cssVisible(node, visibilityCache)) {
+            const headingText = boundedElementText(node, MAX_HEADING_BYTES, visibilityCache);
+            if (headingText) headings.push({ level: Number(heading[1]), text: headingText });
+          }
+          if (controls.length >= MAX_CONTROLS) {
+            node = walker.nextNode();
+            continue;
+          }
           const controlFingerprint = fingerprint(node, visibilityCache);
           if (controlFingerprint) {
             const structurePath = structurePathFor(node);
@@ -1545,7 +1573,8 @@ final class NativeBrowserDOMEngine {
       url: documentURL,
       title,
       text,
-      controls
+      controls,
+      headings
     };
     let json = JSON.stringify(result);
     while (byteLength(json) > MAX_SNAPSHOT_BYTES && controls.length) {

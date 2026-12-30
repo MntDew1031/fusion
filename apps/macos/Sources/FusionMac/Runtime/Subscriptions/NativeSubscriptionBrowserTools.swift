@@ -32,7 +32,7 @@ enum NativeSubscriptionBrowserTools {
             if !optional { required.append(key) }
         }
         switch name {
-        case "browser_snapshot": description += "Inspect the current page and obtain documentId and control references."
+        case "browser_snapshot": description += "Inspect visible page text and headings with levels, and obtain documentId and control references. If the snapshot answers the question, answer from it."
         case "browser_click", "browser_hover": add("ref", ref)
         case "browser_upload":
             add("ref", ref)

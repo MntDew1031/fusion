@@ -232,7 +232,7 @@ struct FusionMacApp: App {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
 #if !FUSION_QA_PROFILE
-                Task { await NativeVendorProgramSettings.shared.refresh() }
+                Task { await NativeVendorProgramSettings.shared.prepareOnce() }
 #endif
                 if chatGPTConnections == nil { subscriptions.refreshModelsIfStale() }
                 claudeSubscription.refreshSavedAccountIfNeeded()

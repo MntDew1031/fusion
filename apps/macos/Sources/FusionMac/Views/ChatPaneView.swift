@@ -1250,10 +1250,11 @@ struct ChatPaneView: View {
         let threadID = chat.selectedThreadID
         let generation = chat.selectionGeneration
         ForEach(ChatToolMutationResultPresentation.results(for: executionID, in: chat.transcriptItems)) { result in
-            if workspace.toolMutationFileReference(for: result.record, chatPaneID: paneID) == result.reference {
+            if let reference = result.reference,
+               workspace.toolMutationFileReference(for: result.record, chatPaneID: paneID) == reference {
                 Button {
                     guard let threadID else { return }
-                    workspace.openToolMutationFile(result.reference, record: result.record, chat: chat,
+                    workspace.openToolMutationFile(reference, record: result.record, chat: chat,
                         chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
                 } label: {
                     Label(result.label, systemImage: "doc.badge.checkmark")

@@ -313,15 +313,31 @@ struct NativeVendorPackage: Equatable, Sendable {
         var before = stat(), after = stat()
         guard fstat(source.value, &before) == 0, before.st_size == count,
               lseek(source.value, 0, SEEK_SET) == 0 else { throw NativeVendorPrograms.Failure.incompatible }
-        let input = FileHandle(fileDescriptor: source.value, closeOnDealloc: false)
-        let output = FileHandle(fileDescriptor: target.value, closeOnDealloc: false)
+        var buffer = [UInt8](repeating: 0, count: min(max(count, 1), 262_144))
         var remaining = count
         while remaining > 0 {
-            guard let bytes = try input.read(upToCount: min(remaining, 1_048_576)), !bytes.isEmpty else {
-                throw NativeVendorPrograms.Failure.incompatible
+            let want = min(remaining, buffer.count)
+            let got = buffer.withUnsafeMutableBytes { raw -> Int in
+                while true {
+                    let n = Darwin.read(source.value, raw.baseAddress, want)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
             }
-            try output.write(contentsOf: bytes)
-            remaining -= bytes.count
+            guard got > 0 else { throw NativeVendorPrograms.Failure.incompatible }
+            var written = 0
+            while written < got {
+                let n = buffer.withUnsafeBytes { raw -> Int in
+                    while true {
+                        let w = Darwin.write(target.value, raw.baseAddress?.advanced(by: written), got - written)
+                        if w < 0 && errno == EINTR { continue }
+                        return w
+                    }
+                }
+                guard n > 0 else { throw NativeVendorPrograms.Failure.incompatible }
+                written += n
+            }
+            remaining -= got
         }
         guard fstat(source.value, &after) == 0, Self.sameFile(before, after) else {
             throw NativeVendorPrograms.Failure.incompatible
@@ -364,7 +380,7 @@ struct NativeVendorPackage: Equatable, Sendable {
         }
         if pin.signed {
             do {
-                guard try signature(url, team) else { throw NativeVendorPrograms.VerificationReason.signatureRejected }
+                guard try autoreleasepool(invoking: { try signature(url, team) }) else { throw NativeVendorPrograms.VerificationReason.signatureRejected }
             } catch let reason as NativeVendorPrograms.VerificationReason {
                 throw Self.rejection(pin.path, reason)
             } catch {
@@ -510,15 +526,25 @@ struct NativeVendorPackage: Equatable, Sendable {
     }
 
     static func digest(of file: AgentWorkspaceDescriptor, count: Int) throws -> String {
-        let handle = FileHandle(fileDescriptor: file.value, closeOnDealloc: false)
         var hash = SHA256()
+        var buffer = [UInt8](repeating: 0, count: min(max(count, 1), 262_144))
+        var offset: Int64 = 0
         var remaining = count
         while remaining > 0 {
-            guard let bytes = try handle.read(upToCount: min(remaining, 1_048_576)), !bytes.isEmpty else {
-                throw NativeVendorPrograms.Failure.incompatible
+            let want = min(remaining, buffer.count)
+            let got = buffer.withUnsafeMutableBytes { raw -> Int in
+                while true {
+                    let n = pread(file.value, raw.baseAddress, want, offset)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
             }
-            hash.update(data: bytes)
-            remaining -= bytes.count
+            guard got > 0 else { throw NativeVendorPrograms.Failure.incompatible }
+            buffer.withUnsafeBytes { raw in
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: got))
+            }
+            offset += Int64(got)
+            remaining -= got
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }

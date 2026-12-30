@@ -505,9 +505,13 @@ final class NativeChatPaneStore {
     private(set) var archiveHistoryErrorMessage: String?
     private(set) var archiveHistoryRetryAvailable = true
     private(set) var hasEarlierArchiveHistory = false
+    @ObservationIgnored private var stoppedPreviewOwner: NativeChatRunOwner?
     private(set) var streamingResponse: String {
         get { rejoinedRun?.streamingResponse ?? ownedStreamingResponse }
-        set { ownedStreamingResponse = newValue }
+        set {
+            if newValue.isEmpty { stoppedPreviewOwner = nil }
+            ownedStreamingResponse = newValue
+        }
     }
     private var ownedStreamingResponse = "" {
         didSet {
@@ -4851,7 +4855,13 @@ final class NativeChatPaneStore {
         case .idle, .branching, .failed, .closed:
             return
         }
-        streamingResponse = ""
+        // Stop already froze the visible reply. Leave it on screen until
+        // recovery publishes a saved response for this exact turn.
+        if state == .cancelling(requestID: owner.requestID), hasDisplayedStreamingResponse {
+            stoppedPreviewOwner = owner
+        } else {
+            streamingResponse = ""
+        }
         state = .failed
         errorMessage = NativeChatLibraryServiceError.terminalPersistenceFailed.localizedDescription
         clearPrepared(owner)
@@ -5519,6 +5529,17 @@ final class NativeChatPaneStore {
                 newer: NativeChatTranscriptPresenter.items(for: thread, includingReplacedAttempts: true)
             )
         )
+        if let preview = stoppedPreviewOwner, preview.threadID == thread.id,
+           preview.selectionGeneration == selectionGeneration,
+           transcriptItems.contains(where: {
+               switch $0 {
+               case .unfinished(let id, _): id == .execution(preview.requestID)
+               case .message(_, let details): details?.executionID == preview.requestID
+               default: false
+               }
+           }) {
+            streamingResponse = ""
+        }
     }
 
     private func presentIfOwned(_ thread: NativeChatThreadRecord, owner: NativeChatRunOwner) {

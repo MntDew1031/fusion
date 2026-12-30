@@ -299,6 +299,7 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
     private let lifetime: NativeBrowserRunLifetime
     let chatHistoryBridge: NativeBrowserChatHistoryBridge?
     private let attachRendererHistory: @MainActor @Sendable (NativeBrowserChatHistoryBridge) -> Void
+    private let currentActivityOrigin: @MainActor @Sendable () -> String?
     private let executeBody: @MainActor @Sendable (NativeBrowserToolCall, NativeBrowserTransferReviewContext?) async throws -> NativeBrowserToolResult
     static func == (lhs: NativeBrowserRunBinding, rhs: NativeBrowserRunBinding) -> Bool { lhs === rhs }
 
@@ -313,6 +314,10 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
         if let navigationConsent { session.agentNavigationConsent = navigationConsent }
         configuration = config
         permit = runPermit
+        currentActivityOrigin = { [weak session] in
+            guard let session, session.browserAuthority.run == run else { return nil }
+            return Self.observedOrigin(in: session)
+        }
         lifetime = NativeBrowserRunLifetime(permit: runPermit) { [weak session] in
             session?.cancelBrowserAgentRun(run)
         }
@@ -334,7 +339,7 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                     // Wire IDs always belong to the native admission owner.
                     let snapshot = NativeBrowserDOMSnapshot(documentID: value.documentID.uuidString.lowercased(),
                         origin: value.page.origin, url: value.page.url, title: value.page.title,
-                        text: value.page.text, controls: value.page.controls, dialog: value.page.dialog)
+                        text: value.page.text, controls: value.page.controls, headings: value.page.headings, dialog: value.page.dialog)
                     let data = try JSONEncoder().encode(snapshot)
                     return NativeBrowserToolResult(success: true, output: String(decoding: data, as: UTF8.self), permit: value.publicationPermit)
                 }
@@ -451,6 +456,8 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                     } else {
                         message = "This field cannot be filled by the agent. Password, file, credential/payment, read-only and unsupported controls require manual interaction."
                     }
+                case WorkspaceLayoutError.paneLimitReached:
+                    message = "Close a pane to open another browser tab."
                 case NativeBrowserDOMEngineError.uploadToolRequired:
                     message = "File inputs require browser_upload. No file was selected."
                 case LocalPreviewSession.BrowserUploadFailure.notApproved:
@@ -517,19 +524,34 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                                 existing: NativeBrowserSendTarget?,
                                 consent: @MainActor (NativeBrowserPublicationPermit) -> NativeBrowserNavigationConsent,
                                 open: @escaping @MainActor @Sendable () throws -> LocalPreviewSession) throws {
-        let config = try NativeBrowserConfiguration(grantID: UUID().uuidString.lowercased(), origin: "https://duckduckgo.com",
+        // The wire shape requires an origin before the browser opens. This
+        // reserved value is not a document observation and is never displayed.
+        let config = try NativeBrowserConfiguration(grantID: UUID().uuidString.lowercased(), origin: "https://browser.invalid",
             tools: ["browser_open"] + NativeBrowserToolLimits.scopedTools, tabScoped: true)
         let runPermit = NativeBrowserPublicationPermit.opening()
         let deferred = NativeBrowserOpening(permit: runPermit, approvalOwner: transferApprovalOwner,
                                            existing: existing, consent: consent(runPermit), open: open)
         configuration = config
         permit = runPermit
+        currentActivityOrigin = { deferred.observedOrigin }
         lifetime = NativeBrowserRunLifetime(permit: runPermit) { deferred.cancel() }
         chatHistoryBridge = nil
         attachRendererHistory = { history in deferred.history = history }
         executeBody = { call, transferReview in
             try await deferred.execute(call, transferReview: transferReview)
         }
+    }
+
+    @MainActor func toolActivityPath(for toolName: String) -> String {
+        guard permit.authorize(), toolName != "browser_open", toolName != "browser_navigate" else { return "" }
+        return currentActivityOrigin() ?? ""
+    }
+
+    @MainActor fileprivate static func observedOrigin(in session: LocalPreviewSession) -> String? {
+        guard session.isBrowserAgentVisible(), session.browserAuthority.documentID != nil,
+              !session.webView.isLoading, let url = session.browserAuthority.documentURL,
+              session.webView.url == url else { return nil }
+        return NativeBrowserAuthority.origin(of: url)
     }
 
     func execute(_ call: NativeBrowserToolCall, transferReview: NativeBrowserTransferReviewContext? = nil) async throws -> NativeBrowserToolResult {
@@ -543,6 +565,7 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
         configuration = original.configuration; permit = original.permit; lifetime = original.lifetime
         executeBody = original.executeBody; chatHistoryBridge = history
         attachRendererHistory = original.attachRendererHistory
+        currentActivityOrigin = original.currentActivityOrigin
         attachRendererHistory(history)
     }
 
@@ -605,6 +628,11 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
         self.open = open
     }
 
+    var observedOrigin: String? {
+        if let session { return NativeBrowserRunBinding.observedOrigin(in: session) }
+        return binding?.toolActivityPath(for: "browser_snapshot")
+    }
+
     func execute(_ call: NativeBrowserToolCall, transferReview: NativeBrowserTransferReviewContext?) async throws -> NativeBrowserToolResult {
         guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
         if call.toolName == "browser_open" {
@@ -626,7 +654,18 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
             guard permit.authorize(), !Task.isCancelled, session == nil, binding == nil else {
                 throw NativeRuntimeError.cancelled
             }
-            let opened = try open()
+            let opened: LocalPreviewSession
+            do {
+                opened = try open()
+            } catch WorkspaceLayoutError.paneLimitReached {
+                return .init(success: false, output: "Close a pane to open the browser.", permit: permit)
+            } catch NativeBrowserAuthority.Failure.busy {
+                return .init(success: false, output: "Wait for the current browser action to finish.", permit: permit)
+            } catch NativeBrowserAuthority.Failure.userHasControl {
+                return .init(success: false, output: "Hand back browser control to open the page.", permit: permit)
+            } catch NativeBrowserAuthority.Failure.unavailable {
+                return .init(success: false, output: "The browser is unavailable right now.", permit: permit)
+            }
             opened.agentNavigationConsent = consent
             opened.navigate(to: url.absoluteString, asAgent: true)
             session = opened
@@ -657,10 +696,15 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                 return .init(success: false, output: "Call browser_open first.", permit: permit)
             }
         }
-        guard let binding else { throw NativeRuntimeError.cancelled }
-        let scoped = NativeBrowserToolCall(callID: call.callID, grantID: binding.configuration.grantId,
+        guard let activeBinding = binding else { throw NativeRuntimeError.cancelled }
+        let scoped = NativeBrowserToolCall(callID: call.callID, grantID: activeBinding.configuration.grantId,
                                            toolName: call.toolName, arguments: call.arguments)
-        return try await binding.execute(scoped, transferReview: transferReview)
+        let result = try await activeBinding.execute(scoped, transferReview: transferReview)
+        if session == nil, call.toolName == "browser_navigate", !result.success, result.outcomeStatus == .failed {
+            activeBinding.cancel()
+            binding = nil
+        }
+        return result
     }
 
     func cancel() {

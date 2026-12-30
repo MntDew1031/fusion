@@ -255,6 +255,7 @@ export const nativeBrowserSnapshotResultSchema = z.object({
   title: utf8String(1_024),
   text: utf8String(32_768),
   controls: z.array(snapshotControlSchema).max(96),
+  headings: z.array(z.object({ level: z.number().int().min(1).max(6), text: utf8String(256).min(1) }).strict()).max(64).optional(),
   dialog: snapshotDialogSchema.optional(),
 }).strict().superRefine((snapshot, context) => {
   const optionRefs = snapshot.controls.flatMap((control) => control.options?.map((option) => option.optionRef) ?? []);

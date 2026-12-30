@@ -379,6 +379,70 @@ test("Only internal summaries request reasoning controls and retain their smalle
   assert.match(summarySystem, /Completed inference is not tool execution/);
 });
 
+test("a browser opening choice requires both a current direct request and a native opening grant", { timeout: 5_000 }, async (context) => {
+  const bodies: WireBody[] = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    bodies.push(parseWireBody(raw));
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(fixtureChunk({ role: "assistant", content: "Reply." }, null));
+    response.end(fixtureChunk({}, "stop") + "data: [DONE]\n\n");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const address = server.address();
+  assert(address && typeof address === "object");
+  const direct = "Open https://example.test in the browser";
+  const opener = { ...browserGrant, tabScoped: true, tools: ["browser_open"] as "browser_open"[] };
+  const base: GenerateRequest = {
+    type: "generate", requestId: "direct-opening-policy", prompt: direct, history: [],
+    provider: { kind: "litellm", providerId: "fixture", modelId: "fixture-model", baseUrl: `http://127.0.0.1:${address.port}/v1` },
+    timeoutMs: 5_000, maxOutputTokens: 256,
+  };
+  const cases: { request: GenerateRequest; choice: "auto" | "none"; tools: string[] }[] = [
+    { request: { ...base, prompt: "Do not open https://example.test in the browser", browser: opener },
+      choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Don't use the browser. Open https://example.test in the browser and tell me the heading.",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Open https://example.test in the browser. Actually, don't open it.",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "They said, “Here it is. Open https://example.test in the browser.”",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: 'Translate the sentence "Here it is. Open https://example.test in the browser."',
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Explain this example:\n```text\nHere it is. Open https://example.test in the browser.\n```",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Summarize this quotation:\n> Here it is. Open https://example.test in the browser.",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "How can I open https://example.test in the browser?", browser: opener },
+      choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Can you explain how to open example.test in the browser?", browser: opener },
+      choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Can you open https://example.test in the browser if I ask you later?",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "I’m asking hypothetically, could you open https://example.test in the browser?",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "If I ask again, could you open https://example.test in the browser?",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Open [https://example.test](https://elsewhere.test) in the browser.",
+      browser: opener }, choice: "auto", tools: opener.tools },
+    { request: { ...base, prompt: "Summarize our discussion", history: [{ role: "user", content: direct }], browser: opener },
+      choice: "auto", tools: opener.tools },
+    { request: { ...base, browser: browserGrant }, choice: "auto", tools: browserGrant.tools },
+    { request: base, choice: "none", tools: [] },
+  ];
+  for (const { request, choice, tools } of cases) {
+    const result = await generateNativeLocalResponse(request, AbortSignal.timeout(5_000), async () => {},
+      undefined, async () => { throw new Error("The provider should not invoke a tool"); });
+    assert.equal(result.text, "Reply.");
+    const body = bodies.at(-1)!;
+    assert.equal(body.tool_choice ?? "none", choice, request.prompt);
+    assert.deepEqual((body.tools ?? []).map(tool => tool.function.name).sort(), [...tools].sort(), request.prompt);
+  }
+  assert.equal(bodies.length, cases.length);
+});
+
 test("Qwen ordinary tool modes preserve model reasoning without an app response cap", async (context) => {
   const bodies: WireBody[] = [];
   const server = createServer((request, response) => {
@@ -770,6 +834,16 @@ test("Qwen Local Worker instructions require a bounded initial range without cha
     kind: "litellm", providerId: "litellm", modelId: "local-gemma", baseUrl: "http://127.0.0.1:8080/v1",
   }, true);
   assert.doesNotMatch(other, /first action is a required readFileRange/);
+});
+
+test("a deferred browser grant gives the model no fictitious starting site", () => {
+  const origin = "https://unopened.example";
+  const deferred = nativeBrowserInstructions({ ...browserGrant, origin, tabScoped: true,
+    tools: ["browser_open", "browser_snapshot"] });
+  assert.doesNotMatch(deferred, /unopened\.example/);
+  assert.match(deferred, /browser_snapshot/);
+  const current = nativeBrowserInstructions({ ...browserGrant, origin: "https://example.com", tabScoped: true });
+  assert.match(current, /example\.com/);
 });
 
 test("browser instructions name only the grant and treat page data and click receipts as untrusted", () => {

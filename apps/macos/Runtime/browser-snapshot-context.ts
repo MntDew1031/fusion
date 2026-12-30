@@ -11,14 +11,14 @@ type Observation = { part: ToolPart; result: { success: boolean; output: string 
 // capacity estimate: unique page text is never shortened to meet a quota.
 const MINIMUM_REPEAT_BYTES = 1_024;
 
-function observation(part: ToolPart, origin: string): Observation | undefined {
+function observation(part: ToolPart, browser: NativeBrowser): Observation | undefined {
   if (part.toolName !== "browser_snapshot" || part.output.type !== "json"
     || !part.toolCallId || part.toolCallId.length > 256) return undefined;
   const result = nativeBrowserResultSchema.safeParse(part.output.value);
   if (!result.success || !result.data.success) return undefined;
   try {
     const snapshot = nativeBrowserSnapshotResultSchema.parse(JSON.parse(result.data.output));
-    if (snapshot.origin !== origin || new URL(snapshot.url).origin !== origin
+    if ((!browser.tabScoped && snapshot.origin !== browser.origin) || new URL(snapshot.url).origin !== snapshot.origin
       || Buffer.byteLength(snapshot.text, "utf8") < MINIMUM_REPEAT_BYTES) return undefined;
     return { part, result: result.data, snapshot };
   } catch { return undefined; }
@@ -41,15 +41,22 @@ export function deduplicateNativeBrowserSnapshotText(prompt: Prompt, browser: Na
       // unchanged so its existing protocol/provider validation can reject it.
       if (ids.has(part.toolCallId)) return prompt;
       ids.add(part.toolCallId);
-      const candidate = observation(part, browser.origin);
+      const candidate = observation(part, browser);
       if (candidate) occurrences.push(candidate);
     }
   }
-  const latestByText = new Map<string, Observation>();
-  for (const item of occurrences) latestByText.set(item.snapshot.text, item);
+  const latestByOrigin = new Map<string, Map<string, Observation>>();
+  for (const item of occurrences) {
+    let latestByText = latestByOrigin.get(item.snapshot.origin);
+    if (!latestByText) {
+      latestByText = new Map();
+      latestByOrigin.set(item.snapshot.origin, latestByText);
+    }
+    latestByText.set(item.snapshot.text, item);
+  }
   const replacements = new Map<ToolPart, ToolPart>();
   for (const item of occurrences) {
-    const latest = latestByText.get(item.snapshot.text)!;
+    const latest = latestByOrigin.get(item.snapshot.origin)!.get(item.snapshot.text)!;
     if (latest === item) continue;
     const snapshot = {
       ...item.snapshot,

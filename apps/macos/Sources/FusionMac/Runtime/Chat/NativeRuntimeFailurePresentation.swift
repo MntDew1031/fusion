@@ -70,6 +70,10 @@ enum NativeRuntimeFailurePresentation {
             "The secure connection to the model server failed. Check its certificate and HTTPS configuration."
         case "provider-response-invalid":
             "The model server sent an invalid response. Check OpenAI-compatible streaming and tool calling on the server."
+        case "browser-open-not-called":
+            "The model did not open the requested page. Try again or open it yourself in the browser."
+        case "provider-repeating-response":
+            "The model repeated its reply. Fusion stopped the turn and kept the response so far."
         case "provider-empty-reply":
             "The model stopped without an answer or tool call. Retry or check that the server returns OpenAI-compatible chat content."
         case "provider-reasoning-only":

@@ -12,6 +12,7 @@ struct LocalPreviewPaneView: View {
         if let session = workspace.browsers.session(for: paneID) {
             LocalPreviewActiveSessionView(workspace: workspace, paneID: paneID, session: session,
                                           onStopAgent: { workspace.browsers.stopAgentAccess() })
+                .id(session.browserAuthority.sessionID)
         } else {
             VStack {
                 Spacer()

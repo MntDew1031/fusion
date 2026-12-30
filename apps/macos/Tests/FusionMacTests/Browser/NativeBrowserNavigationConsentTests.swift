@@ -5,6 +5,21 @@ import XCTest
 
 @MainActor
 final class NativeBrowserNavigationConsentTests: XCTestCase {
+    @MainActor func testDeferredBindingUsesAGenericActivityLabelUntilAPageIsCommitted() throws {
+        let approval = NativeBrowserAuthority.TransferApprovalOwner(paneID: UUID(), mode: .askForApproval)
+        let target = NativeBrowserSendTarget(transferApprovalOwner: approval, existing: nil, consent: { _ in
+            NativeBrowserNavigationConsent(mode: .askForApproval, userMessage: "Read the page", projectAddresses: [],
+                                           review: NativeBrowserNavigationReview(), isCurrent: { true })
+        }, open: {
+            XCTFail("An activity label must not open the browser")
+            throw NativeRuntimeError.cancelled
+        })
+        let binding = try target.bind()
+        defer { binding.cancel() }
+        let host = URL(string: binding.toolActivityPath(for: "browser_snapshot"))?.host
+        XCTAssertEqual(ChatToolDisplayText.activity("browser_snapshot", webHost: host), "Reading a web page")
+    }
+
     func testPrivateBrowserAcceptsAPersonsLinkAfterStopWithoutTrustingAutomaticNavigation() throws {
         let privateTab = LocalPreviewSession(paneID: UUID(), isAgentOwned: true)
         defer { privateTab.tearDown() }

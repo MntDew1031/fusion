@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import FusionCore
 import Observation
+import SwiftUI
 import XCTest
 @testable import FusionMac
 
@@ -119,6 +120,342 @@ final class NativeChatPaneStoreTests: XCTestCase {
 
     func testExplicitBrowseRequestOpensWithoutReplacingOccupiedSplit() async throws {
         try await exerciseOpeningWithConstrainedWorkPanel(coveringNewTabPage: false)
+    }
+
+    func test531BrowserOpenReusesTheSameChatsPrivateTabOnTheNextTurn() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        defer { _ = fixture.workspace.finishNativeClose() }
+        let server = try await AdmissionLoopbackServer(body: "Nearby fixture", contentType: "text/plain")
+        let first = "http://127.0.0.1:\(server.port)/first"
+        let firstResult = try await open531Browser(first, in: fixture)
+        XCTAssertTrue(firstResult.success)
+        let firstTab = try XCTUnwrap(fixture.workspace.layout.panes.first(where: { $0.kind == .browser }))
+        let firstSession = try XCTUnwrap(fixture.workspace.browsers.session(for: firstTab.id))
+        let second = "http://127.0.0.1:\(server.port)/second"
+        let secondResult = try await open531Browser(second, in: fixture)
+        XCTAssertTrue(secondResult.success)
+        XCTAssertEqual(fixture.workspace.layout.panes.filter { $0.kind == .browser }, [firstTab])
+        XCTAssertTrue(fixture.workspace.browsers.session(for: firstTab.id) === firstSession)
+        XCTAssertEqual(firstSession.addressInput, second)
+    }
+
+    func test531BrowserOpenReusesAnEmptyBrowserPaneBeforeAddingOne() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        defer { _ = fixture.workspace.finishNativeClose() }
+        fixture.workspace.add(.browser)
+        let blank = try XCTUnwrap(fixture.workspace.layout.panes.first(where: { $0.kind == .browser }))
+        // A reopened layout has pane identities without browser session state or ownership.
+        fixture.workspace.browsers.associate(blank.id, with: nil)
+        fixture.workspace.focus(fixture.chat.paneID)
+        let server = try await AdmissionLoopbackServer(body: "Blank tab fixture", contentType: "text/plain")
+        let url = "http://127.0.0.1:\(server.port)/empty"
+        let result = try await open531Browser(url, in: fixture)
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(fixture.workspace.layout.panes.filter { $0.kind == .browser }, [blank])
+        let reused = try XCTUnwrap(fixture.workspace.browsers.session(for: blank.id))
+        XCTAssertTrue(reused.isAgentOwned)
+        XCTAssertFalse(reused.webView.configuration.websiteDataStore.isPersistent)
+        XCTAssertEqual(reused.addressInput, url)
+    }
+
+    func test531BrowserAtCapacityReusesOldestBrowserEvenAfterMovingTabs() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        defer { _ = workspace.finishNativeClose() }
+        let server = try await AdmissionLoopbackServer(body: "Full workspace fixture", contentType: "text/plain")
+        workspace.add(.browser)
+        let oldest = workspace.layout.focusedPaneID
+        workspace.add(.browser)
+        let newer = workspace.layout.focusedPaneID
+        let otherChat = WorkspaceBrowserStore.ChatOwner(paneID: UUID(), threadID: UUID(), selection: 0)
+        for id in [oldest, newer] {
+            workspace.browsers.associate(id, with: otherChat)
+            let session = try XCTUnwrap(workspace.browsers.session(for: id))
+            session.addressInput = "http://127.0.0.1:\(server.port)/other-chat"
+        }
+        let oldSession = try XCTUnwrap(workspace.browsers.session(for: oldest))
+        let retainedSession = try XCTUnwrap(workspace.browsers.session(for: newer))
+        workspace.add(.code)
+        workspace.add(.code)
+        workspace.move(newer, by: -1)
+        XCTAssertTrue(workspace.layout.panes.first(where: { $0.kind == .browser })?.id == newer)
+        XCTAssertEqual(workspace.layout.panes.count, WorkspaceLayout.maximumPaneCount)
+        let panes = workspace.layout.panes
+        workspace.focus(fixture.chat.paneID)
+        let url = "http://127.0.0.1:\(server.port)/new-chat"
+        let result = try await open531Browser(url, in: fixture)
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(workspace.layout.panes, panes)
+        let reused = try XCTUnwrap(workspace.browsers.session(for: oldest))
+        XCTAssertFalse(reused === oldSession, "The new chat must not inherit the old chat’s browser data")
+        XCTAssertTrue(reused.isAgentOwned)
+        XCTAssertEqual(reused.addressInput, url)
+        XCTAssertTrue(workspace.browsers.session(for: newer) === retainedSession)
+        XCTAssertNil(workspace.errorMessage)
+    }
+
+    func test531BrowserAtCapacityWithoutABrowserReturnsOneNonfatalSentence() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        defer { _ = workspace.finishNativeClose() }
+        for _ in 1..<WorkspaceLayout.maximumPaneCount { workspace.add(.code) }
+        workspace.focus(fixture.chat.paneID)
+        let originalLayout = workspace.layout
+        let server = try await AdmissionLoopbackServer(body: "Must stay unopened", contentType: "text/plain")
+        let result = try await open531Browser("http://127.0.0.1:\(server.port)/no-room", in: fixture)
+        XCTAssertFalse(result.success)
+        XCTAssertEqual(result.output, "Close a pane to open the browser.")
+        XCTAssertEqual(workspace.layout, originalLayout)
+        XCTAssertNil(workspace.errorMessage)
+        XCTAssertNil(fixture.chat.errorMessage)
+        XCTAssertTrue(fixture.chat.messages.contains { $0.content == "The chat can continue." })
+        XCTAssertEqual(server.requestCount, 0)
+    }
+
+    func test531BrowserGrantFromAReopenedCompactWorkspaceWithAnEmptyTab() async throws {
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let chatPane = PaneInstance(kind: .chat)
+        let oldBrowser = PaneInstance(kind: .browser)
+        let scene = try WorkspaceScenePresentation(sceneID: UUID(), revision: 1,
+            layout: WorkspaceLayout(panes: [chatPane, oldBrowser], focusedPaneID: chatPane.id),
+            chatSelections: [.init(paneID: chatPane.id, threadID: thread.id)])
+        let saved = try WorkspacePresentationDocument(profileID: owner, revision: 1,
+            preferredSceneID: scene.sceneID, scenes: [scene])
+        let restored = try WorkspacePresentationDocument.decode(saved.encoded())
+        let coordinator = WorkspacePresentationCoordinator(ownerID: owner,
+            storage: WorkspacePresentationMemoryStorage(restored))
+        await coordinator.load()
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime },
+            presentationSession: coordinator.claim(sceneID: scene.sceneID))
+        defer { _ = workspace.finishNativeClose() }
+        workspace.bindChatLibrary(library)
+        workspace.setWorkPanelCompactMode(true)
+        let chat = try XCTUnwrap(workspace.chatStore(for: chatPane.id))
+        let browser = try XCTUnwrap(workspace.browsers.session(for: oldBrowser.id))
+        XCTAssertEqual(chat.selectedThreadID, thread.id)
+        XCTAssertTrue(browser.addressInput.isEmpty)
+        XCTAssertTrue(workspace.isPaneVisible(chatPane.id))
+        XCTAssertFalse(workspace.isPaneVisible(oldBrowser.id))
+        try await check531OpeningGrantFromComposer(in: (workspace, chat, runtime))
+    }
+
+    func test531BrowserGrantWithAnotherChatsTabInFront() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        defer { _ = workspace.finishNativeClose() }
+        workspace.add(.browser)
+        let otherBrowser = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser }))
+        workspace.browsers.associate(otherBrowser.id, with: .init(paneID: UUID(), threadID: UUID(), selection: 0))
+        XCTAssertEqual(workspace.layout.workPanel.selectedTabID, otherBrowser.id)
+        XCTAssertTrue(workspace.isPaneVisible(otherBrowser.id))
+        XCTAssertTrue(workspace.isPaneVisible(fixture.chat.paneID))
+        try await check531OpeningGrantFromComposer(in: fixture)
+    }
+
+    func test531HostedBrowserReadsTheHeadingTwiceAtFivePanesAndInCompactMode() async throws {
+        _ = NSApplication.shared
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        let chat = fixture.chat
+        let heading = "Registry Services Fixture"
+        let server = try await AdmissionLoopbackServer(
+            body: "<html><head><title>Registry fixture</title></head><body><h1>\(heading)</h1></body></html>",
+            contentType: "text/html")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 3
+        let fixtureClient = URLSession(configuration: configuration)
+        defer { fixtureClient.invalidateAndCancel() }
+        workspace.add(.browser)
+        for _ in workspace.layout.panes.count..<WorkspaceLayout.maximumPaneCount { workspace.add(.code) }
+        workspace.focus(chat.paneID)
+        XCTAssertEqual(workspace.layout.panes.count, WorkspaceLayout.maximumPaneCount)
+        let browserPane = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .browser })
+
+        let library = try XCTUnwrap(workspace.chatLibrary)
+        let suite = "Fusion531BrowserWindow-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let models = NativeModelConnectionStore(preferences: AdmissionPreferences(), vault: AdmissionVault(), catalog: AdmissionCatalog())
+        await models.load()
+        let choice = NativeChatModelSelectionStore(defaults: defaults)
+        choice.load(local: models)
+        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let host = NSHostingView(rootView: WorkspaceCanvasView(workspace: workspace)
+            .environment(library).environment(models).environment(choice).environment(codex).environment(claude)
+            .defaultAppStorage(defaults).environment(\.fusionMotionDisabled, true))
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1180, height: 520),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.close(); _ = workspace.finishNativeClose() }
+        func workspaceContainer(in view: NSView) -> NativePaneScrollView.PaneScrollContainer? {
+            if let container = view as? NativePaneScrollView.PaneScrollContainer { return container }
+            return view.subviews.lazy.compactMap { workspaceContainer(in: $0) }.first
+        }
+        try await eventually {
+            host.layoutSubtreeIfNeeded()
+            return workspaceContainer(in: host)?.visiblePaneIDs.contains(chat.paneID) == true
+        }
+        let container = try XCTUnwrap(workspaceContainer(in: host))
+        XCTAssertFalse(workspace.workPanelCompactMode)
+
+        let prompt = "Open [https://www.iana.org](https://www.iana.org) in the browser and tell me the heading."
+        var firstBrowser: LocalPreviewSession?
+        var priorRequestID: String?
+        for turn in 1...2 {
+            if turn == 2 {
+                window.setContentSize(NSSize(width: 550, height: 520))
+                try await eventually {
+                    host.layoutSubtreeIfNeeded()
+                    return workspace.workPanelCompactMode && container.visiblePaneIDs.contains(chat.paneID)
+                }
+            }
+            chat.draft = prompt
+            try await eventually { workspace.canActivateChatSend(from: chat.paneID) }
+            workspace.activateChatSend(from: chat.paneID, expectedChat: chat)
+            let request = try await fixture.runtime.nextRequest(after: priorRequestID)
+            priorRequestID = request.requestID
+            XCTAssertEqual(request.prompt, prompt)
+            let binding = try XCTUnwrap(request.browserBinding)
+            XCTAssertTrue(binding.configuration.tools.contains("browser_open"))
+            await fixture.runtime.emit(.accepted, requestID: request.requestID)
+            chat.draft = "Keep this draft"
+            // The synthetic model maps the public destination to an isolated test page.
+            let url = "http://127.0.0.1:\(server.port)/registry-\(turn)"
+            let opening = Task {
+                try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+                    grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
+            }
+            defer { opening.cancel() }
+            try await eventually { chat.browserNavigationReview.pending != nil }
+            let localReview = try XCTUnwrap(chat.browserNavigationReview.pending)
+            XCTAssertEqual(localReview.text, "Open 127.0.0.1 on your local network?")
+            chat.browserNavigationReview.resolve(localReview.id, allow: true)
+            let opened = try await opening.value
+            XCTAssertTrue(opened.success, opened.output)
+            let tabs = workspace.layout.panes.filter { $0.kind == .browser }
+            XCTAssertEqual(tabs, [browserPane])
+            let tab = try XCTUnwrap(tabs.first)
+            let session = try XCTUnwrap(workspace.browsers.session(for: tab.id))
+            if let firstBrowser {
+                XCTAssertTrue(session === firstBrowser)
+            } else {
+                firstBrowser = session
+            }
+            try await eventually {
+                host.layoutSubtreeIfNeeded()
+                return container.visiblePaneIDs.contains(tab.id) && session.webView.window === window
+            }
+            try await eventually(timeout: .seconds(4)) {
+                session.navigationIssue != nil || session.canAllowBrowserAgent
+            }
+            if session.webView.url?.absoluteString != url || !session.canAllowBrowserAgent {
+                // The sandbox can block WebKit's network process. Fetch the same
+                // bytes through the test process, then exercise the real DOM and snapshot.
+                let fixtureURL = try XCTUnwrap(URL(string: url))
+                let (bytes, response) = try await fixtureClient.data(from: fixtureURL)
+                XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+                print("Turn \(turn) loaded the loopback fixture into the mounted renderer.")
+                session.webView.loadHTMLString(String(decoding: bytes, as: UTF8.self), baseURL: fixtureURL)
+            }
+            do {
+                try await eventually(timeout: .seconds(12)) {
+                    host.layoutSubtreeIfNeeded()
+                    return container.visiblePaneIDs.contains(tab.id) && session.webView.window === window
+                        && session.webView.url?.absoluteString == url && session.canAllowBrowserAgent
+                }
+            } catch {
+                let mounted = session.webView.window === window
+                let visible = container.visiblePaneIDs.contains(tab.id)
+                XCTFail("Turn \(turn): Browser ready timeout. Pane visible: \(visible), renderer mounted: \(mounted), " +
+                    "HTTP requests: \(server.requestCount), URL: \(session.webView.url?.absoluteString ?? "none"), " +
+                    "navigation issue: \(session.navigationIssue ?? "none").")
+                return
+            }
+            XCTAssertEqual(session.addressInput, url)
+            XCTAssertEqual(container.visiblePaneIDs.contains(chat.paneID), turn == 1)
+            let snapshot = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+                grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
+            XCTAssertTrue(snapshot.success, snapshot.output)
+            XCTAssertTrue(snapshot.output.contains(heading))
+            let page = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(snapshot.output.utf8)) as? [String: Any])
+            XCTAssertEqual(page["url"] as? String, url)
+            await fixture.runtime.emit(.completed(text: heading, finishReason: "stop", usage: nil),
+                                       requestID: request.requestID)
+            try await eventually { !chat.isRunning }
+            XCTAssertEqual(chat.draft, "Keep this draft")
+            if turn == 2 {
+                XCTAssertTrue(workspace.canReturnToChat(fromAgentBrowser: tab.id))
+                workspace.returnToChat(fromAgentBrowser: tab.id)
+                try await eventually {
+                    host.layoutSubtreeIfNeeded()
+                    return container.visiblePaneIDs.contains(chat.paneID)
+                }
+                XCTAssertTrue(workspace.canActivateChatSend(from: chat.paneID))
+            }
+        }
+        XCTAssertGreaterThanOrEqual(server.requestCount, 2)
+        XCTAssertEqual(chat.messages.filter { $0.content == heading }.count, 2)
+    }
+
+    private func check531OpeningGrantFromComposer(in fixture: Browser531Fixture) async throws {
+        let prompt = "Open [https://www.iana.org](https://www.iana.org) in the browser and tell me the heading."
+        fixture.chat.draft = prompt
+        try await eventually { fixture.workspace.canActivateChatSend(from: fixture.chat.paneID) }
+        fixture.workspace.activateChatSend(from: fixture.chat.paneID, expectedChat: fixture.chat)
+        let request = try await fixture.runtime.nextRequest()
+        XCTAssertEqual(request.prompt, prompt)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: NativeRuntimeWireCodec.generate(request)) as? [String: Any])
+        let grant = try XCTUnwrap(envelope["browser"] as? [String: Any])
+        let tools = try XCTUnwrap(grant["tools"] as? [String])
+        XCTAssertTrue(tools.contains("browser_open"))
+        let binding = try XCTUnwrap(request.browserBinding)
+        await fixture.runtime.emit(.accepted, requestID: request.requestID)
+        let snapshot = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
+        XCTAssertFalse(snapshot.success, "The grant must not expose a tab that belongs to another chat")
+        XCTAssertEqual(snapshot.output, "Call browser_open first.")
+        await fixture.runtime.emit(.completed(text: "Fixture reply", finishReason: "stop", usage: nil),
+                                   requestID: request.requestID)
+        try await eventually { !fixture.chat.isRunning }
+    }
+
+    private typealias Browser531Fixture = (workspace: WorkspaceStore, chat: NativeChatPaneStore,
+                                           runtime: NativeChatRuntimeStub)
+
+    private func make531BrowserWorkspace() async throws -> Browser531Fixture {
+        let runtime = NativeChatRuntimeStub(admitsBrowserFixture: true)
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: ChatCleanupTestProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        return (workspace, try XCTUnwrap(workspace.chatStore(for: workspace.layout.focusedPaneID)), runtime)
+    }
+
+    private func open531Browser(_ url: String, in fixture: Browser531Fixture) async throws -> NativeBrowserToolResult {
+        let prior = (await fixture.runtime.receivedRequests()).last?.requestID
+        fixture.chat.draft = "Open \(url) in the browser."
+        XCTAssertTrue(fixture.chat.send())
+        let request = try await fixture.runtime.nextRequest(after: prior)
+        let binding = try XCTUnwrap(request.browserBinding)
+        await fixture.runtime.emit(.accepted, requestID: request.requestID)
+        let result = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
+        await fixture.runtime.emit(.completed(text: "The chat can continue.", finishReason: "stop", usage: nil),
+                                   requestID: request.requestID)
+        try await eventually { !fixture.chat.isRunning }
+        return result
     }
 
     private func exerciseOpeningWithConstrainedWorkPanel(coveringNewTabPage: Bool) async throws {
@@ -1922,7 +2259,10 @@ final class NativeChatPaneStoreTests: XCTestCase {
         pane.select(threadID: thread.id)
         pane.draft = "Stop must finish durably"
         XCTAssertTrue(pane.send())
-        _ = try await runtime.nextRequest()
+        let request = try await runtime.nextRequest()
+        let partial = String(repeating: "The sample paragraph stays visible after Stop. ", count: 80) + "Last visible sentence."
+        await runtime.emit(.delta(partial), requestID: request.requestID)
+        try await eventually { pane.displayedStreamingResponse == partial }
         await storage.failEvery(.terminalExecution, with: .unavailable)
 
         pane.cancel()
@@ -1933,6 +2273,9 @@ final class NativeChatPaneStoreTests: XCTestCase {
             pane.errorMessage,
             NativeChatLibraryServiceError.terminalPersistenceFailed.localizedDescription
         )
+        pane.refreshFromLibrary()
+        XCTAssertTrue(pane.displayedStreamingResponse == partial,
+            "The stopped reply should stay visible while Fusion reports that its final save failed.")
         let durable = try XCTUnwrap(library.thread(id: thread.id))
         XCTAssertEqual(durable.messages.map(\.role), [.user])
         XCTAssertEqual(durable.executions.map(\.status), [.running])

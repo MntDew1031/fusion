@@ -6,20 +6,31 @@ import Foundation
 /// Edit/move content verification belongs to that writer: their full source bytes
 /// are deliberately absent from the model call and cannot be reconstructed here.
 enum NativeSubscriptionMutationReceipt {
+    enum RecordedPathMutation {
+        case move(destination: String)
+        case trash
+    }
+
+    /// Saved review metadata can identify the approved destination. Older or
+    /// automatically approved results carry it only in the validated receipt.
+    static func recordedPathMutation(_ data: Data, toolName: String, path: String,
+                                     reviewedDestination: String?) throws -> RecordedPathMutation {
+        let (object, _) = try verifiedObject(data, path: path)
+        switch toolName {
+        case "movePath":
+            guard let destination = object["destination"] as? String else { throw NativeSubscriptionToolError.invalidResult }
+            try validatePathChange(object, moving: true, destination: reviewedDestination ?? destination)
+            return .move(destination: destination)
+        case "trashPath":
+            try validateTrash(object)
+            return .trash
+        default: throw NativeSubscriptionToolError.unsupported
+        }
+    }
+
     static func validate(_ data: Data, call: NativeWorkspaceToolCall,
                          selected: NativeAgentSelectedMutationReceipt? = nil) throws {
-        try NativeSubscriptionStrictJSON.validate(data, maximumBytes: NativeWorkspaceToolLimits.maximumResultBytes)
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              exact(object["path"], call.arguments.path),
-              let recovery = object["recoveryPath"] as? String,
-              recovery.hasPrefix(".fusion-agent-recovery-") else { throw NativeSubscriptionToolError.invalidResult }
-        let archivePrefix = AgentWorkspaceRoot.recoveryArchiveName + "/"
-        let journal = recovery.hasPrefix(archivePrefix) ? String(recovery.dropFirst(archivePrefix.count)) : recovery
-        guard journal.hasPrefix(".fusion-agent-recovery-") else { throw NativeSubscriptionToolError.invalidResult }
-        let identifier = String(journal.dropFirst(".fusion-agent-recovery-".count))
-        guard let uuid = UUID(uuidString: identifier), identifier == uuid.uuidString.lowercased() else {
-            throw NativeSubscriptionToolError.invalidResult
-        }
+        let (object, uuid) = try verifiedObject(data, path: call.arguments.path)
         switch call.toolName {
         case "createFile", "replaceFile", "editFile":
             let standard: Set<String> = ["path", "byteCount", "sha256", "recoveryPath", "status"]
@@ -41,30 +52,53 @@ enum NativeSubscriptionMutationReceipt {
             }
         case "createDirectory", "movePath":
             guard selected == nil else { throw NativeSubscriptionToolError.invalidResult }
-            let moving = call.toolName == "movePath"
-            let keys: Set<String> = moving
-                ? ["operation", "path", "destination", "byteCount", "sha256", "identity", "recoveryPath", "status"]
-                : ["operation", "path", "identity", "recoveryPath", "status"]
-            guard Set(object.keys) == keys, exact(object["status"], "verified"),
-                  exact(object["operation"], moving ? "moveFile" : "createDirectory") else { throw NativeSubscriptionToolError.invalidResult }
-            if moving {
-                guard let destination = call.arguments.destination, exact(object["destination"], destination) else { throw NativeSubscriptionToolError.invalidResult }
-                _ = try integer(object["byteCount"], maximum: UInt64(NativeWorkspaceToolLimits.maximumTextBytes))
-                _ = try sha256(object["sha256"])
-            }
-            try identity(object["identity"], directory: !moving)
+            try validatePathChange(object, moving: call.toolName == "movePath", destination: call.arguments.destination)
         case "trashPath":
-            guard selected == nil,
-                  Set(object.keys) == ["operation", "path", "fileCount", "directoryCount", "byteCount", "recoveryPath", "status"],
-                  exact(object["operation"], "trashPath"), exact(object["status"], "verified") else {
-                throw NativeSubscriptionToolError.invalidResult
-            }
-            let files = try integer(object["fileCount"], maximum: 128)
-            let folders = try integer(object["directoryCount"], maximum: 128)
-            _ = try integer(object["byteCount"], maximum: 4_194_304)
-            guard (1...128).contains(files + folders) else { throw NativeSubscriptionToolError.invalidResult }
+            guard selected == nil else { throw NativeSubscriptionToolError.invalidResult }
+            try validateTrash(object)
         default: throw NativeSubscriptionToolError.unsupported
         }
+    }
+
+    private static func verifiedObject(_ data: Data, path: String) throws -> ([String: Any], UUID) {
+        try NativeSubscriptionStrictJSON.validate(data, maximumBytes: NativeWorkspaceToolLimits.maximumResultBytes)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              exact(object["path"], path),
+              let recovery = object["recoveryPath"] as? String,
+              recovery.hasPrefix(".fusion-agent-recovery-") else { throw NativeSubscriptionToolError.invalidResult }
+        let archivePrefix = AgentWorkspaceRoot.recoveryArchiveName + "/"
+        let journal = recovery.hasPrefix(archivePrefix) ? String(recovery.dropFirst(archivePrefix.count)) : recovery
+        guard journal.hasPrefix(".fusion-agent-recovery-") else { throw NativeSubscriptionToolError.invalidResult }
+        let identifier = String(journal.dropFirst(".fusion-agent-recovery-".count))
+        guard let uuid = UUID(uuidString: identifier), identifier == uuid.uuidString.lowercased() else {
+            throw NativeSubscriptionToolError.invalidResult
+        }
+        return (object, uuid)
+    }
+
+    private static func validatePathChange(_ object: [String: Any], moving: Bool, destination: String?) throws {
+        let keys: Set<String> = moving
+            ? ["operation", "path", "destination", "byteCount", "sha256", "identity", "recoveryPath", "status"]
+            : ["operation", "path", "identity", "recoveryPath", "status"]
+        guard Set(object.keys) == keys, exact(object["status"], "verified"),
+              exact(object["operation"], moving ? "moveFile" : "createDirectory") else { throw NativeSubscriptionToolError.invalidResult }
+        if moving {
+            guard let destination, exact(object["destination"], destination) else { throw NativeSubscriptionToolError.invalidResult }
+            _ = try integer(object["byteCount"], maximum: UInt64(NativeWorkspaceToolLimits.maximumTextBytes))
+            _ = try sha256(object["sha256"])
+        }
+        try identity(object["identity"], directory: !moving)
+    }
+
+    private static func validateTrash(_ object: [String: Any]) throws {
+        guard Set(object.keys) == ["operation", "path", "fileCount", "directoryCount", "byteCount", "recoveryPath", "status"],
+              exact(object["operation"], "trashPath"), exact(object["status"], "verified") else {
+            throw NativeSubscriptionToolError.invalidResult
+        }
+        let files = try integer(object["fileCount"], maximum: 128)
+        let folders = try integer(object["directoryCount"], maximum: 128)
+        _ = try integer(object["byteCount"], maximum: 4_194_304)
+        guard (1...128).contains(files + folders) else { throw NativeSubscriptionToolError.invalidResult }
     }
 
     private static func identity(_ value: Any?, directory: Bool) throws {

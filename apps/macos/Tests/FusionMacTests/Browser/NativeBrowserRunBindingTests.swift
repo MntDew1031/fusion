@@ -788,6 +788,53 @@ final class NativeBrowserRunBindingTests: XCTestCase {
         )
     }
 
+    func testRefusedNavigateReleasesExistingBindingForBrowserOpen() async throws {
+        let existingSession = LocalPreviewSession(paneID: UUID())
+        defer { existingSession.tearDown() }
+        try await load("<html><body><h1>Existing</h1></body></html>", in: existingSession)
+        try existingSession.allowBrowserAgentOnCurrentSite(tabScoped: true)
+        let existingTarget = try existingSession.captureBrowserAgentTarget()
+
+        let reopenedSession = LocalPreviewSession(paneID: UUID(), isAgentOwned: true)
+        defer { reopenedSession.tearDown() }
+        var openCount = 0
+        let approval = NativeBrowserAuthority.TransferApprovalOwner(paneID: UUID(), mode: .approveForMe)
+        let target = NativeBrowserSendTarget(transferApprovalOwner: approval, existing: existingTarget, consent: { _ in
+            NativeBrowserNavigationConsent(mode: .approveForMe,
+                                           userMessage: "Open https://www.iana.org/domains in the browser",
+                                           projectAddresses: [],
+                                           review: NativeBrowserNavigationReview(),
+                                           isCurrent: { true })
+        }, open: {
+            openCount += 1
+            return reopenedSession
+        })
+        let binding = try target.bind()
+        defer { binding.cancel() }
+
+        let staleNavigate = NativeBrowserToolCall(
+            callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId,
+            toolName: "browser_navigate",
+            arguments: NativeBrowserToolArguments(documentId: UUID().uuidString.lowercased(), url: "https://www.iana.org/domains")
+        )
+        let refused = try await binding.execute(staleNavigate)
+        XCTAssertFalse(refused.success)
+        XCTAssertEqual(refused.outcomeStatus, .failed)
+        XCTAssertTrue(refused.output.contains("Stale page"), refused.output)
+
+        let openCall = NativeBrowserToolCall(
+            callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId,
+            toolName: "browser_open",
+            arguments: NativeBrowserToolArguments(url: "https://www.iana.org/domains")
+        )
+        let opened = try await binding.execute(openCall)
+        XCTAssertTrue(opened.success, opened.output)
+        XCTAssertFalse(opened.output.contains("already open"), opened.output)
+        XCTAssertEqual(openCount, 1)
+    }
+
     private func waitCall(
         for binding: NativeBrowserRunBinding,
         documentID: String,

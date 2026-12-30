@@ -63,14 +63,61 @@ final class ChatToolMutationFileReferenceTests: XCTestCase {
         }
     }
 
+    func testVerifiedMoveNamesBothPathsAndOpensTheExactDestination() throws {
+        let destination = "archive/100%2E Cafe\u{301}.txt"
+        let record = try makeRecord(tool: "movePath", path: "notes.txt",
+            output: encoded(moveReceipt(path: "notes.txt", destination: destination)))
+        let result = try XCTUnwrap(ChatToolMutationResultPresentation(row: .init(record: record, executionStatus: .complete)))
+        XCTAssertEqual(result.label, "notes.txt moved to \(destination)")
+        let reference = try XCTUnwrap(ChatToolMutationFileReference.parse(record))
+        XCTAssertEqual(reference.internalURL.absoluteString, "fusion-project-file://reference/archive/100%252E%20Cafe%CC%81.txt")
+    }
+
+    func testMoveAndTrashRequireCompleteMatchingNativeEvidence() throws {
+        let valid = moveReceipt(path: "src/file.swift", destination: "src/notes.swift")
+        let validOutput = try encoded(valid)
+        let duplicateStatus = "{\"status\":\"verified\"," + String(validOutput.dropFirst())
+        let invalid = [
+            try makeRecord(tool: "movePath", output: encoded(moveReceipt(path: "src/other.swift", destination: "src/notes.swift"))),
+            try makeRecord(tool: "movePath", output: encoded(moveReceipt(path: "src/file.swift", destination: "../notes.swift"))),
+            try makeRecord(tool: "movePath", output: encoded(moveReceipt(path: "src/file.swift", destination: ".git/config"))),
+            try makeRecord(tool: "movePath", output: encoded(moveReceipt(path: "src/file.swift", destination: "/tmp/notes.swift"))),
+            try makeRecord(tool: "movePath", output: duplicateStatus),
+            try makeRecord(tool: "movePath", status: .unknown, output: validOutput),
+            try makeRecord(tool: "movePath", output: validOutput, sourceTruncated: true),
+            try makeRecord(tool: "trashPath", output: validOutput),
+            try makeRecord(tool: "trashPath", output: encoded([
+                "operation": "trashPath", "path": "src/file.swift", "status": "verified", "fileCount": 0,
+                "directoryCount": 0, "byteCount": 0, "recoveryPath": recoveryPath,
+            ])),
+        ]
+        for record in invalid {
+            XCTAssertNil(ChatToolMutationResultPresentation(row: .init(record: record, executionStatus: .complete)))
+            XCTAssertNil(ChatToolMutationFileReference.parse(record))
+        }
+    }
+
+    private let recoveryPath = ".fusion-agent-recovery-00000000-0000-0000-0000-000000000000"
+
     private func receipt(path: String) throws -> String {
-        let object: [String: Any] = [
+        try encoded([
             "path": path,
             "byteCount": 0,
             "sha256": String(repeating: "0", count: 64),
-            "recoveryPath": ".fusion-agent-recovery-00000000-0000-0000-0000-000000000000",
+            "recoveryPath": recoveryPath,
             "status": "written-and-verified",
+        ])
+    }
+
+    private func moveReceipt(path: String, destination: String) -> [String: Any] {
+        [
+            "operation": "moveFile", "path": path, "destination": destination, "byteCount": 0,
+            "sha256": String(repeating: "0", count: 64), "recoveryPath": recoveryPath, "status": "verified",
+            "identity": ["device": "1", "inode": "2", "kind": "file", "mode": 0o100644, "owner": 501, "group": 20],
         ]
+    }
+
+    private func encoded(_ object: [String: Any]) throws -> String {
         return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
 

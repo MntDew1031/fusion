@@ -5076,7 +5076,8 @@ final class WorkspaceStore {
         guard let route = agentBrowserReturns[paneID], layout.focusedPaneID != route.owner.paneID ||
                 !isPaneVisible(route.owner.paneID) || route.sideChatID != nil,
               !isInputFrozen, !quickOpen.isPresented, isPaneVisible(paneID), canInteractWithWorkPanel,
-              browserOwner(for: route.owner.paneID, requiresVisibleChat: false) == route.owner
+              browserOwner(for: route.owner.paneID, requiresVisibleChat: false,
+                           sideChatID: route.sideChatID) == route.owner
         else { return false }
         return route.sideChatID == nil || sideChat?.pane.paneID == route.sideChatID
     }
@@ -5104,9 +5105,12 @@ final class WorkspaceStore {
         }
     }
 
-    private func browserOwner(for paneID: UUID, requiresVisibleChat: Bool = true) -> WorkspaceBrowserStore.ChatOwner? {
+    private func browserOwner(for paneID: UUID, requiresVisibleChat: Bool = true,
+                              sideChatID: UUID? = nil) -> WorkspaceBrowserStore.ChatOwner? {
         guard let chat = chatStoreStorage[paneID], !requiresVisibleChat || isPaneVisible(paneID) else { return nil }
-        return .init(paneID: paneID, threadID: chat.selectedThreadID, selection: chat.selectionGeneration)
+        if let sideChatID, sideChat?.pane.paneID != sideChatID { return nil }
+        return .init(paneID: paneID, threadID: chat.selectedThreadID, selection: chat.selectionGeneration,
+                     sideChatID: sideChatID)
     }
 
     private func addPane(_ kind: PaneKind, browserOwner: WorkspaceBrowserStore.ChatOwner? = nil,
@@ -5742,7 +5746,7 @@ final class WorkspaceStore {
         let owner = browsers.owner(of: sourceID)
         let inheritsPrivateStorage = browsers.session(for: sourceID)?.isAgentOwned == true
         let opened = initiatedByAgent
-            ? addAgentBrowser(owner: owner, privateBrowser: inheritsPrivateStorage)
+            ? try? addAgentBrowser(owner: owner, privateBrowser: inheritsPrivateStorage)
             : addPane(.browser, browserOwner: owner, privateBrowser: inheritsPrivateStorage)
         guard let paneID = opened, let session = browsers.session(for: paneID) else { return }
         if let url { session.navigate(to: url.absoluteString) }
@@ -5775,6 +5779,9 @@ final class WorkspaceStore {
         guard ["new", "select", "close"].contains(action),
               action == "new" || tabID.map({ id in layout.panes.contains { $0.kind == .browser && $0.id == id } }) == true,
               action != "close" || tabID == sourceID else { throw NativeBrowserAuthority.Failure.accessRequired }
+        if action == "new", layout.panes.count == WorkspaceLayout.maximumPaneCount {
+            throw WorkspaceLayoutError.paneLimitReached
+        }
         return NativeBrowserTabAction(output: "", afterDelivery: { [weak self, weak session] in
             guard let self, let session, !self.isClosed, !self.isInputFrozen,
                   self.browsers.session(for: sourceID) === session, self.isPaneVisible(sourceID),
@@ -5814,7 +5821,7 @@ final class WorkspaceStore {
     private func ensureBrowserPanes() {
         configureBrowserCallbacks()
         guard !isClosed else { return }
-        let retainedIDs = Set(layout.panes.filter { $0.kind == .browser }.map(\.id))
+        let retainedIDs = layout.panes.filter { $0.kind == .browser }.map(\.id)
         let removedIDs = Set(browsers.sessions.keys).subtracting(retainedIDs)
         for id in removedIDs { agentBrowserReturns[id] = nil }
         browsers.retire(paneIDs: removedIDs)
@@ -5839,8 +5846,9 @@ final class WorkspaceStore {
                           self.browsers.session(for: id) === session, self.isPaneVisible(id),
                           let window = session.webView.window else { return false }
                     if let owner = self.browsers.owner(of: id) {
-                        guard let current = self.browserOwner(for: owner.paneID, requiresVisibleChat: !session.isAgentOwned),
-                              (owner.threadID == nil ? owner.selection == current.selection : owner.threadID == current.threadID)
+                        guard let current = self.browserOwner(for: owner.paneID, requiresVisibleChat: !session.isAgentOwned,
+                                                              sideChatID: owner.sideChatID),
+                              owner.matches(current)
                         else { return false }
                     }
                     return window.isVisible && !window.isMiniaturized
@@ -5864,38 +5872,69 @@ final class WorkspaceStore {
     }
 
     private func addAgentBrowser(owner: WorkspaceBrowserStore.ChatOwner?, privateBrowser: Bool,
-                                 sideChatID: UUID? = nil) -> UUID? {
+                                 reusing reusablePaneID: UUID? = nil) throws -> UUID {
         let focused = layout.focusedPaneID
         let canKeepFocus = !workPanelCompactMode && !isNewTabPagePresented && !isPanelGalaxyPresented &&
             !isPanelSideChatPresented && !isRavenSelected && destination.paneKind != nil &&
             (focused == layout.workPanel.primaryPaneID || focused == layout.splitPaneID || layout.splitPaneID == nil)
         let route = owner.map {
             AgentBrowserReturn(owner: $0, priorWorkTab: layout.workPanel.selectedTabID,
-                               panelWasCollapsed: layout.workPanel.isPanelCollapsed, sideChatID: sideChatID)
+                               panelWasCollapsed: layout.workPanel.isPanelCollapsed, sideChatID: $0.sideChatID)
         }
-        guard let paneID = addPane(.browser, browserOwner: owner, privateBrowser: privateBrowser,
-                                   preserveCurrentFocus: canKeepFocus) else { return nil }
-        if !canKeepFocus {
-            // With only one visible pane, show the browser using the ordinary
-            // tab path and retain all preexisting panes and their drafts.
+        let paneID: UUID
+        if let reusablePaneID, let owner {
+            guard admitWorkPanelChange() else { throw NativeBrowserAuthority.Failure.unavailable }
+            var next = layout
+            if canKeepFocus, reusablePaneID != next.workPanel.primaryPaneID {
+                if focused == next.workPanel.primaryPaneID || focused == next.splitPaneID {
+                    if reusablePaneID != next.splitPaneID { try next.selectWorkTab(reusablePaneID) }
+                    else if next.workPanel.isPanelCollapsed { try next.setWorkPanelCollapsed(false) }
+                } else if reusablePaneID != next.splitPaneID {
+                    try next.setSplitPane(reusablePaneID)
+                }
+                try next.focus(focused)
+            }
+            try browsers.reuseForAgentOpening(reusablePaneID, owner: owner)
+            paneID = reusablePaneID
+            layout = next
+            ensureBrowserPanes()
+        } else {
+            guard layout.panes.count < WorkspaceLayout.maximumPaneCount else {
+                throw WorkspaceLayoutError.paneLimitReached
+            }
+            guard let added = addPane(.browser, browserOwner: owner, privateBrowser: privateBrowser,
+                                      preserveCurrentFocus: canKeepFocus) else {
+                throw NativeBrowserAuthority.Failure.unavailable
+            }
+            paneID = added
+        }
+        if canKeepFocus {
+            maximizedPaneID = nil
+            agentBrowserReturns[paneID] = nil
+        } else {
+            // Keep the original panes and their drafts when only one fits.
             isRavenSelected = false
+            setNewTabPagePresented(false)
+            setPanelGalaxyPresented(false)
             setPanelSideChatPresented(false)
             agentBrowserReturns[paneID] = route
+            if reusablePaneID != nil { focus(paneID) }
         }
         return paneID
     }
 
     private func browserOpening(from chat: NativeChatPaneStore, parent id: UUID, text: String,
                                 existing: NativeBrowserSendTarget?) -> NativeBrowserSendTarget? {
-        guard !isClosed, !isInputFrozen, let owner = browserOwner(for: id),
+        let sideChatID = sideChat?.pane === chat ? chat.paneID : nil
+        guard !isClosed, !isInputFrozen, let owner = browserOwner(for: id, sideChatID: sideChatID),
               let scope = browserOpeningScope(from: chat, parent: id) else { return nil }
         let review = chat.browserNavigationReview
-        let sideChatID = sideChat?.pane === chat ? chat.paneID : nil
         let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak chat] in
             guard let self, let chat, chat.isRunning, !self.isClosed, !self.isInputFrozen,
                   self.browserOpeningScope(from: chat, parent: id) == scope,
-                  let current = self.browserOwner(for: id, requiresVisibleChat: false) else { return false }
-            return owner.threadID == nil ? owner.selection == current.selection : owner.threadID == current.threadID
+                  let current = self.browserOwner(for: id, requiresVisibleChat: false,
+                                                  sideChatID: sideChatID) else { return false }
+            return owner.matches(current)
         }
         return NativeBrowserSendTarget(transferApprovalOwner: .init(paneID: id, mode: scope.mode), existing: existing,
             consent: { permit in
@@ -5904,17 +5943,19 @@ final class WorkspaceStore {
                         permit.authorize() && isCurrent()
                     }
             }) { [weak self] in
-                guard let self, isCurrent(), let current = self.browserOwner(for: id) else {
-                    throw NativeBrowserAuthority.Failure.unavailable
+                guard let self, isCurrent(), let current = self.browserOwner(for: id, sideChatID: sideChatID) else {
+                    throw NativeRuntimeError.cancelled
                 }
                 self.openingBrowserFor = current
                 defer { self.openingBrowserFor = nil }
-                guard let paneID = self.addAgentBrowser(owner: current, privateBrowser: true,
-                                                       sideChatID: sideChatID),
-                      let tab = self.browsers.session(for: paneID) else {
+                let reuse = self.browsers.reusableTab(for: current, preferred: self.layout.workPanel.selectedTabID,
+                    atCapacity: self.layout.panes.count == WorkspaceLayout.maximumPaneCount)
+                if reuse == nil { try self.browsers.requireAgentOpeningAvailable() }
+                let paneID = try self.addAgentBrowser(owner: current, privateBrowser: true, reusing: reuse)
+                guard let tab = self.browsers.session(for: paneID) else {
                     throw NativeBrowserAuthority.Failure.unavailable
                 }
-                try self.browsers.reserveAgentPane(paneID)
+                if reuse == nil { try self.browsers.reserveAgentPane(paneID) }
                 return tab
             }
     }

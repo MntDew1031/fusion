@@ -615,6 +615,76 @@ final class NativeChatLiveResponsePaneTests: XCTestCase {
         await pane.retire().value
     }
 
+    func testStoppedLongReplyRemainsInSelectedTranscriptWithEarlierTurns() async throws {
+        let (pane, library, root, runtime, threadID) = try await makeFixture(historyPairs: 12)
+        XCTAssertTrue(pane.send())
+        let request = try await runtime.nextRequest()
+        let text = "Opening sentence.\n\n" +
+            String(repeating: "The sample text remains visible when the running answer is stopped. ", count: 60) +
+            "\n\nLast visible sentence."
+        let beforeStop = pane.transcriptItems
+        XCTAssertGreaterThan(beforeStop.count, 12)
+        await runtime.emit(.delta(text), id: request.requestID)
+        try await settle { pane.streamingResponse == text }
+        await runtime.holdCancellation()
+        pane.cancel()
+        try await runtime.waitForCancellation(id: request.requestID)
+        try await settle { pane.state == .idle && pane.runtimeCleanupPresentation?.state == .pending }
+        let items = pane.transcriptItems
+        XCTAssertEqual(items.prefix(beforeStop.count).map(\.id), beforeStop.map(\.id))
+        XCTAssertTrue(items.contains {
+            if case .unfinished(let id, let reply) = $0 {
+                return id == .execution(request.requestID) && reply.content == text
+            }
+            return false
+        })
+        await runtime.releaseCancellation()
+        await pane.drain().value
+        try await waitForDrain(library, threadID: threadID)
+        let disk = NativeChatFolderStore(rootURL: root, ownerID: library.ownerID)
+        let reopened = try await disk.snapshot(threadID: threadID)
+        XCTAssertEqual(reopened.page.records.flatMap(\.responseStates).last?.content, text)
+        XCTAssertEqual(pane.transcriptItems.map(\.id), items.map(\.id))
+        await pane.retire().value
+    }
+
+    func testStoppedPreviewStaysVisibleUntilItsSavedReplyIsPublished() async throws {
+        let fault = LiveResponsePaneWriteFault()
+        let (pane, library, root, runtime, threadID) = try await makeFixture(appendCheckpoint: { phase, transaction in
+            if phase == .logSynced, transaction.executions.contains(where: { $0.status == .cancelled }) {
+                try fault.check()
+            }
+        })
+        XCTAssertTrue(pane.send())
+        let request = try await runtime.nextRequest()
+        let partial = "The visible text stays until this exact reply reappears in the saved transcript."
+        await runtime.emit(.delta(partial), id: request.requestID)
+        try await settle { pane.displayedStreamingResponse == partial &&
+            library.thread(id: threadID)?.responseStates.last?.content == partial }
+        fault.enable()
+        pane.cancel()
+        try await settle { library.isWriteRecoveryRequired && pane.state == .failed }
+        pane.refreshFromLibrary()
+        XCTAssertEqual(pane.displayedStreamingResponse, partial)
+        XCTAssertFalse(pane.canSend)
+
+        fault.disable()
+        await library.retryRecovery()
+        try await waitForDrain(library, threadID: threadID)
+        pane.refreshFromLibrary()
+        XCTAssertEqual(pane.displayedStreamingResponse, "")
+        XCTAssertTrue(pane.transcriptItems.contains {
+            if case .unfinished(let id, let reply) = $0 {
+                return id == .execution(request.requestID) && reply.content == partial
+            }
+            return false
+        })
+        let disk = NativeChatFolderStore(rootURL: root, ownerID: library.ownerID)
+        let reopened = try await disk.snapshot(threadID: threadID)
+        XCTAssertEqual(reopened.page.records.flatMap(\.responseStates).last?.content, partial)
+        await pane.retire().value
+    }
+
     func testCompletedCommandOutputStaysWithStoppedPartialReplyAcrossNextTurn() async throws {
         try await checkInterruptedOutput(stop: true)
     }
@@ -970,7 +1040,9 @@ final class NativeChatLiveResponsePaneTests: XCTestCase {
         await pane.retire().value
     }
 
-    private func makeFixture(historyPairs: Int = 0, routeThroughRelay: Bool = false) async throws -> (NativeChatPaneStore, NativeChatLibraryService,
+    private func makeFixture(historyPairs: Int = 0, routeThroughRelay: Bool = false,
+        appendCheckpoint: @escaping @Sendable (NativeChatFolderStore.Phase, NativeChatFolderTransaction) throws -> Void = { _, _ in }
+    ) async throws -> (NativeChatPaneStore, NativeChatLibraryService,
         URL, LiveResponsePaneRuntime, UUID) {
         let ownerID = LocalProfileID()
         let root = URL(fileURLWithPath: "/private/tmp/fusion-live-response-pane-\(UUID())", isDirectory: true)
@@ -989,7 +1061,7 @@ final class NativeChatLiveResponsePaneTests: XCTestCase {
                 initialRecords: records)
         }
         let library = NativeChatLibraryService(ownerID: ownerID, profile: ChatCleanupTestProfile(ownerID),
-            storage: NativeChatFolderThreadStorage(rootURL: root, owner: ownerID))
+            storage: NativeChatFolderThreadStorage(rootURL: root, owner: ownerID, appendCheckpoint: appendCheckpoint))
         await library.load()
         let thread: NativeChatThreadRecord
         if historyPairs > 0 { thread = try XCTUnwrap(library.thread(id: seededID)) }

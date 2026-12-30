@@ -1,3 +1,4 @@
+import Foundation
 import Observation
 
 @MainActor @Observable
@@ -26,7 +27,9 @@ final class NativeVendorProgramSettings {
         isChecking = true
         let lookup = statusLookup
         let statuses = await Task.detached(priority: .utility) {
-            (lookup(.codex), lookup(.claude))
+            let codex = autoreleasepool { lookup(.codex) }
+            let claude = autoreleasepool { lookup(.claude) }
+            return (codex, claude)
         }.value
         codexStatus = statuses.0
         claudeStatus = statuses.1

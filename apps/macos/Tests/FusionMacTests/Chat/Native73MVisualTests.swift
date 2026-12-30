@@ -3,6 +3,7 @@ import ApplicationServices
 import FusionCore
 import Observation
 import SwiftUI
+import Vision
 import XCTest
 @testable import FusionMac
 
@@ -109,6 +110,133 @@ import XCTest
             XCTAssertEqual(AXUIElementCopyAttributeValue(action, kAXIdentifierAttribute as CFString, &identifier), .success)
             XCTAssertEqual(identifier as? String, "workspace.stopAllAgentRuns")
             XCTAssertNotEqual(identifier as? String, "chat.stopAllAgentRuns")
+        }
+    }
+
+    func testHostedReplyShowsVerifiedRenameAndTrashBelowTheAnswer() async throws {
+        _ = NSApplication.shared
+        let fixture = try DisposableTestRoot()
+        let owner = LocalProfileID()
+        let reply = "I finished the requested project changes."
+        let user = try NativeChatMessageRecord(id: UUID(), role: .user,
+            content: "Please make the three reviewed file changes.", createdAtMilliseconds: 1)
+        let assistant = try NativeChatMessageRecord(id: UUID(), role: .assistant,
+            content: reply, createdAtMilliseconds: 3)
+        let execution = try NativeChatExecutionRecord(executionID: "synthetic-reply-receipts",
+            userMessageID: user.id, assistantMessageID: assistant.id, startedAtMilliseconds: 1,
+            completedAtMilliseconds: 3, providerKind: "litellm", providerID: "synthetic",
+            modelID: "fixture-model", status: .complete, finishReason: "stop")
+        let records = try verifiedFileReceipts(executionID: execution.executionID)
+        let thread = try NativeChatThreadRecord(id: UUID(), revision: 1, title: "Reviewed file changes",
+            titleIsUserDefined: true, createdAtMilliseconds: 1, updatedAtMilliseconds: 3,
+            messages: [user, assistant], executions: [execution], toolHistory: .init(records: records))
+        let folder = NativeChatFolderStore(rootURL: fixture.url, ownerID: owner)
+        _ = try await folder.create(metadata: .init(ownerID: owner, thread: thread),
+            initialRecords: [.init(messages: thread.messages, executions: thread.executions,
+                toolRecords: records, updatedAtMilliseconds: 3)])
+        let library = NativeChatLibraryService(ownerID: owner, profile: Visual73MProfile(owner),
+            storage: NativeChatFolderThreadStorage(rootURL: fixture.url, owner: owner))
+        await library.load()
+
+        let suite = "Fusion531ReplyVisual-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = WorkspaceStore(makeChatRuntime: { Visual73MRuntime() },
+            agentApprovalSettings: NativeAgentApprovalSettings(defaults: defaults))
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        addTeardownBlock { @MainActor in
+            if let drain = workspace.finishNativeClose() { _ = await drain.value }
+            await workspace.finishClosedWindowCleanup()
+            try fixture.remove()
+        }
+        let paneID = workspace.layout.focusedPaneID
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while chat.transcriptItems.count < 3, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(chat.transcriptItems.count, 3, "Saved reply and its tool history loaded")
+
+        let local = NativeModelConnectionStore(preferences: Visual73MPreferences(),
+            vault: Visual73MVault(), catalog: Visual73MCatalog())
+        await local.load()
+        let selection = NativeChatModelSelectionStore(defaults: defaults)
+        selection.load(local: local)
+        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false })
+        let view = Visual73MChatPane(workspace: workspace, paneID: paneID)
+            .environment(library).environment(local).environment(selection).environment(codex).environment(claude)
+            .defaultAppStorage(defaults).environment(\.colorScheme, .light).environment(\.fusionMotionDisabled, true)
+            .frame(width: 950, height: 700).background(Spectrum.surface)
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: .init(x: -2000, y: -2000, width: 950, height: 700),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.close() }
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        if let path = ProcessInfo.processInfo.environment["FUSION_531_REPLY_CAPTURES"] {
+            guard DisposableTestRoot.isCapturePath(path, prefix: "fusion-531-reply-") else {
+                return XCTFail("Capture destination must be a dedicated disposable reply fixture")
+            }
+            let image = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try image.write(to: URL(fileURLWithPath: path).appendingPathComponent("verified-file-results.png"),
+                options: .withoutOverwriting)
+        }
+
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLevel = .accurate
+        recognition.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([recognition])
+        let lines = (recognition.results ?? []).compactMap { observation in
+            observation.topCandidates(1).first.map { (text: $0.string, box: observation.boundingBox) }
+        }
+        func compact(_ text: String) -> String { text.lowercased().filter { !$0.isWhitespace } }
+        let details = lines.map { $0.text }.joined(separator: " | ")
+        let expected = [reply, "new.txt created", "from.txt renamed to to.txt", "original.txt moved to Trash"]
+        let boxes = try expected.map { text in
+            try XCTUnwrap(lines.first { compact($0.text).contains(compact(text)) }?.box,
+                "Expected the hosted pane to render '\(text)'. Visible lines: \(details)")
+        }
+        for (above, below) in zip(boxes, boxes.dropFirst()) {
+            XCTAssertGreaterThan(above.midY, below.midY, "The verified file lines must appear below the answer in review order")
+        }
+    }
+
+    private func verifiedFileReceipts(executionID: String) throws -> [NativeChatToolRecord] {
+        let recovery = ".fusion-agent-recovery-00000000-0000-0000-0000-000000000000"
+        let emptyDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let actions: [(String, NativeWorkspaceToolArguments, [String: Any])] = [
+            ("createFile", .init(path: "new.txt", text: ""), [
+                "path": "new.txt", "byteCount": 0, "sha256": emptyDigest,
+                "recoveryPath": recovery, "status": "written-and-verified",
+            ]),
+            ("movePath", .init(path: "from.txt", destination: "to.txt"), [
+                "operation": "moveFile", "path": "from.txt", "destination": "to.txt", "byteCount": 0,
+                "sha256": emptyDigest, "recoveryPath": recovery, "status": "verified",
+                "identity": ["device": "1", "inode": "2", "kind": "file", "mode": 0o100644, "owner": 501, "group": 20],
+            ]),
+            ("trashPath", .init(path: "original.txt"), [
+                "operation": "trashPath", "path": "original.txt", "fileCount": 1, "directoryCount": 0,
+                "byteCount": 0, "recoveryPath": recovery, "status": "verified",
+            ]),
+        ]
+        return try actions.enumerated().map { index, action in
+            let (tool, arguments, receipt) = action
+            let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: UUID().uuidString.lowercased(),
+                toolName: tool, arguments: arguments)
+            let output = String(decoding: try JSONSerialization.data(withJSONObject: receipt), as: UTF8.self)
+            let outcome = try NativeChatToolHistoryCapture.validatedOutcome(call: call,
+                result: .init(success: true, output: output), commandExecuted: false, observedAtMilliseconds: 2)
+            return try NativeChatToolRecord(executionID: executionID, callID: call.callID, sequence: index + 1,
+                toolName: tool, relativePath: arguments.path, requestedAtMilliseconds: 1, outcome: outcome, delivery: .delivered)
         }
     }
 

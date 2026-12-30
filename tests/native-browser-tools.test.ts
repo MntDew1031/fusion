@@ -80,6 +80,31 @@ test("browser grant accepts only canonical origins and strict inputs", () => {
   ]) assert.equal(nativeBrowserInputSchemas.browser_wait.safeParse(input).success, false);
 });
 
+test("native snapshots validate optional bounded visible heading levels", () => {
+  const call = { callId: documentId, grantId: grant.grantId, toolName: "browser_snapshot" as const, arguments: {} };
+  const valid = JSON.parse(snapshotOutput);
+  const result = (headings: unknown) => ({
+    success: true,
+    output: JSON.stringify({ ...valid, headings }),
+  });
+  assert.equal(validateNativeBrowserResult(grant, call, result([
+    { level: 2, text: "Earlier section" },
+    { level: 1, text: "Visible page heading" },
+    { level: 6, text: "é".repeat(128) },
+  ])).success, true);
+  assert.equal(validateNativeBrowserResult(grant, call, { success: true, output: snapshotOutput }).success, true);
+  for (const headings of [
+    [{ level: 0, text: "Out of range" }],
+    [{ level: 7, text: "Out of range" }],
+    [{ level: 1.5, text: "Fractional level" }],
+    [{ level: 1, text: "é".repeat(129) }],
+    [{ level: 1, text: "Heading", ref }],
+    Array.from({ length: 65 }, () => ({ level: 2, text: "Heading" })),
+  ]) {
+    assert.throws(() => validateNativeBrowserResult(grant, call, result(headings)));
+  }
+});
+
 test("snapshot and click receipts are bound to the grant and supplied control", () => {
   const snapshotCall = { callId: documentId, grantId: grant.grantId, toolName: "browser_snapshot" as const, arguments: {} };
   assert.equal(validateNativeBrowserResult(grant, snapshotCall, { success: true, output: snapshotOutput }).success, true);

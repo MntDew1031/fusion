@@ -37,7 +37,7 @@ export function contextSummaryPolicy(policy: ContextBudgetPolicy): ContextBudget
 
 // Equivalent exact-text projection after selecting originals. Every reference
 // points into this projected request, never to a discarded original cycle.
-function deduplicate(messages: readonly OriginalMessage[], origin?: string): readonly OriginalMessage[] {
+function deduplicate(messages: readonly OriginalMessage[], origin: string | undefined, tabScoped: boolean): readonly OriginalMessage[] {
   if (!origin) return messages;
   const toolNames = new Map<string, string>();
   const observations: { index: number; id: string; outer: { success: boolean; output: string };
@@ -53,15 +53,23 @@ function deduplicate(messages: readonly OriginalMessage[], origin?: string): rea
       const outer = nativeBrowserResultSchema.parse(JSON.parse(message.content));
       if (!outer.success) continue;
       const snapshot = nativeBrowserSnapshotResultSchema.parse(JSON.parse(outer.output));
-      if (snapshot.origin !== origin || new URL(snapshot.url).origin !== origin
+      if ((!tabScoped && snapshot.origin !== origin) || new URL(snapshot.url).origin !== snapshot.origin
         || Buffer.byteLength(snapshot.text, "utf8") < 1024) continue;
       observations.push({ index, id: message.tool_call_id, outer, snapshot });
     } catch { /* Unrecognized results stay intact. */ }
   }
-  const latest = new Map(observations.map(item => [item.snapshot.text, item]));
+  const latest = new Map<string, Map<string, typeof observations[number]>>();
+  for (const item of observations) {
+    let latestByText = latest.get(item.snapshot.origin);
+    if (!latestByText) {
+      latestByText = new Map();
+      latest.set(item.snapshot.origin, latestByText);
+    }
+    latestByText.set(item.snapshot.text, item);
+  }
   const replacements = new Map<number, OriginalMessage>();
   for (const item of observations) {
-    const target = latest.get(item.snapshot.text)!;
+    const target = latest.get(item.snapshot.origin)!.get(item.snapshot.text)!;
     if (target === item) continue;
     replacements.set(item.index, Object.freeze({ ...messages[item.index], content: JSON.stringify({
       ...item.outer, output: JSON.stringify({ ...item.snapshot,
@@ -87,6 +95,7 @@ export class NativeContextCoordinator {
   readonly #summarize: ContextSummarize;
   readonly #progress?: (value: ContextProgress) => Promise<void>;
   readonly #origin?: string;
+  readonly #tabScoped: boolean;
   readonly #allowObservationProjection: boolean;
   readonly #historicalMessages: readonly NativeHistoricalMessage[];
   readonly #protectedHistoricalText?: string;
@@ -105,7 +114,7 @@ export class NativeContextCoordinator {
   #originalJSON = "[]";
   readonly #isRejectedToolCall?: import("./native-context-cycles").RejectedNativeToolCall;
   constructor(options: { policy: ContextBudgetPolicy; signal: AbortSignal; summarize: ContextSummarize;
-    progress?: (value: ContextProgress) => Promise<void>; browserOrigin?: string;
+    progress?: (value: ContextProgress) => Promise<void>; browserOrigin?: string; browserTabScoped?: boolean;
     allowObservationProjection?: boolean; historicalMessages?: readonly NativeHistoricalMessage[];
     protectedHistoricalText?: string;
     newestUserInput?: { prompt: string; attachmentCount: number };
@@ -119,6 +128,7 @@ export class NativeContextCoordinator {
     this.#summarize = options.summarize;
     this.#progress = options.progress;
     this.#origin = options.browserOrigin;
+    this.#tabScoped = options.browserTabScoped === true;
     this.#allowObservationProjection = options.allowObservationProjection === true;
     this.#historicalMessages = Object.freeze((options.historicalMessages ?? []).map(message => Object.freeze({ ...message })));
     this.#protectedHistoricalText = options.protectedHistoricalText;
@@ -175,7 +185,7 @@ export class NativeContextCoordinator {
     const projectedMemory = () => this.#omittedObservationText
       ? `${omittedObservationNotice}\nEarlier derived memory (may omit later observations):\n${this.#summary}` : this.#summary;
     const project = (coverage?: OriginalCoverage, summary = projectedMemory()) => deduplicate(
-      historyProject(coverage ? projectOriginalContext(originals, coverage, summary) : originals.messages), this.#origin);
+      historyProject(coverage ? projectOriginalContext(originals, coverage, summary) : originals.messages), this.#origin, this.#tabScoped);
     const measure = (messages: readonly OriginalMessage[]) => accountSerializedProviderBody(
       JSON.stringify({ ...envelope, messages }), this.policy, this.bytesPerTokenEstimate);
     const reduceObservations = (messages: readonly OriginalMessage[]) => {

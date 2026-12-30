@@ -257,6 +257,45 @@ final class NativeAskBeforeProjectWritesTests: XCTestCase {
         }
     }
 
+    func testReplyNamesVerifiedCreateRenameAndTrashThatMatchGit() async throws {
+        for approves in [false, true] {
+            let fixture = try await Fixture()
+            defer { fixture.close() }
+            let executionID = "reviewed-file-results"
+            var rows: [ChatToolRowPresentation] = []
+            let actions: [(String, NativeWorkspaceToolArguments, Set<String>)] = [
+                ("createFile", .init(path: "new.txt", text: "new bytes\n"), ["?? new.txt"]),
+                ("movePath", .init(path: "from.txt", destination: "to.txt"), [" D from.txt", "?? new.txt", "?? to.txt"]),
+                ("trashPath", .init(path: "original.txt"), [" D from.txt", " D original.txt", "?? new.txt", "?? to.txt"]),
+            ]
+            for (tool, arguments, expected) in actions {
+                let before = try fixture.git("status", "--short")
+                let (call, result) = try await fixture.sendReviewedMutation(tool, arguments: arguments, approval: approves) {
+                    XCTAssertEqual(try fixture.git("status", "--short"), before, "\(tool) changed files before review")
+                }
+                XCTAssertEqual(result.success, approves, result.output)
+                let status = try fixture.git("status", "--short").split(separator: "\n").map(String.init)
+                XCTAssertEqual(Set(status), approves ? expected : [], tool)
+                let outcome = try NativeChatToolHistoryCapture.validatedOutcome(call: call, result: result,
+                    commandExecuted: false, observedAtMilliseconds: 2)
+                let record = try NativeChatToolRecord(executionID: executionID, callID: call.callID,
+                    sequence: rows.count + 1, toolName: tool, relativePath: arguments.path,
+                    requestedAtMilliseconds: 1, outcome: outcome, delivery: .delivered)
+                rows.append(.init(record: record, executionStatus: .complete))
+            }
+            let results = ChatToolMutationResultPresentation.results(for: executionID,
+                in: [.toolHistory(id: executionID, rows: rows)])
+            XCTAssertEqual(results.map(\.label), approves
+                ? ["new.txt created", "from.txt renamed to to.txt", "original.txt moved to Trash"] : [])
+            if approves {
+                XCTAssertEqual(try fixture.read("to.txt"), "from\n")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("original.txt").path))
+                XCTAssertEqual(ChatToolMutationFileReference.parse(rows[1].record)?.relativeComponents, ["to.txt"])
+                XCTAssertNil(ChatToolMutationFileReference.parse(rows[2].record), "A trashed path offers no Editor action")
+            }
+        }
+    }
+
     @MainActor
     private final class Fixture {
         enum Resolution { case approve, decline, stop }
@@ -364,18 +403,23 @@ final class NativeAskBeforeProjectWritesTests: XCTestCase {
         func sendShell(_ command: String, expectingReview: Bool, resolution: Resolution = .decline,
                       beforeDecision: () throws -> Void = {}) async throws -> NativeWorkspaceToolResult {
             try await send("runCommand", arguments: .init(path: ".", command: command),
-                    expectingReview: expectingReview, resolution: resolution, beforeDecision: beforeDecision)
+                    expectingReview: expectingReview, resolution: resolution, beforeDecision: beforeDecision).result
         }
 
         func sendMutation(_ tool: String, arguments: NativeWorkspaceToolArguments, approval: Bool,
                           beforeDecision: () throws -> Void = {}) async throws -> NativeWorkspaceToolResult {
+            try await sendReviewedMutation(tool, arguments: arguments, approval: approval, beforeDecision: beforeDecision).result
+        }
+
+        func sendReviewedMutation(_ tool: String, arguments: NativeWorkspaceToolArguments, approval: Bool,
+                                  beforeDecision: () throws -> Void) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
             try await send(tool, arguments: arguments, expectingReview: true, resolution: approval ? .approve : .decline,
                            beforeDecision: beforeDecision)
         }
 
         private func send(_ tool: String, arguments: NativeWorkspaceToolArguments,
                           expectingReview: Bool, resolution: Resolution,
-                          beforeDecision: () throws -> Void = {}) async throws -> NativeWorkspaceToolResult {
+                          beforeDecision: () throws -> Void = {}) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
             let binding = try XCTUnwrap(store.binding(selection: selection, isCurrent: { true }))
             let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
                                                toolName: tool, arguments: arguments)
@@ -406,7 +450,7 @@ final class NativeAskBeforeProjectWritesTests: XCTestCase {
                 }
             }
             while result == nil, .now < deadline { try await Task.sleep(for: .milliseconds(15)) }
-            return try XCTUnwrap(result, arguments.command ?? tool)
+            return (call, try XCTUnwrap(result, arguments.command ?? tool))
         }
     }
 }

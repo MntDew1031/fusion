@@ -23,6 +23,8 @@ export const NATIVE_FAILURE_MESSAGES = Object.freeze({
   "provider-secure-connection": "The secure connection to the model server failed. Check its certificate and HTTPS configuration.",
   "provider-response-invalid": "The model server returned an unsupported or invalid response. Check OpenAI-compatible streaming and tool calling on the server.",
   "provider-error-envelope": "The model server returned an error instead of a response stream. Check the model server and try again.",
+  "browser-open-not-called": "The model did not open the requested page. Try again or open it yourself in the browser.",
+  "provider-repeating-response": "The model repeated its reply. Fusion stopped the turn and kept the response so far.",
   "provider-empty-reply": "The model stopped without an answer or tool call. Retry or check that the server returns OpenAI-compatible chat content.",
   "provider-reasoning-only": "The model sent reasoning but no answer. Retry with a larger output limit or adjust the model's thinking settings.",
   "provider-output-incomplete": "The reply hit the length limit. Any answer received so far is kept.",

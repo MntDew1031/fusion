@@ -67,13 +67,52 @@ extension WorkspaceStore {
 }
 
 enum ChatToolMutationFileReference {
+    enum Receipt {
+        case created(ChatFileReference)
+        case updated(ChatFileReference)
+        case moved(source: ChatFileReference, destination: ChatFileReference)
+        case trashed(ChatFileReference)
+
+        var fileReference: ChatFileReference? {
+            switch self {
+            case .created(let file), .updated(let file), .moved(_, let file): file
+            case .trashed: nil
+            }
+        }
+    }
+
     static func parse(_ record: NativeChatToolRecord) -> ChatFileReference? {
-        guard ["createFile", "replaceFile", "editFile"].contains(record.toolName),
-              let path = record.relativePath,
+        receipt(for: record)?.fileReference
+    }
+
+    static func receipt(for record: NativeChatToolRecord) -> Receipt? {
+        guard let path = record.relativePath,
               record.outcome?.status == .completed,
-              let output = record.outcome?.output, !output.isTruncated, !output.sourceTruncated,
-              let data = output.excerpt.data(using: .utf8),
-              let receipt = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let output = record.outcome?.output, !output.isTruncated, !output.sourceTruncated else { return nil }
+        let data = Data(output.excerpt.utf8)
+        switch record.toolName {
+        case "createFile", "replaceFile", "editFile":
+            guard let reference = writtenFileReference(data, path: path) else { return nil }
+            return record.toolName == "createFile" ? .created(reference) : .updated(reference)
+        case "movePath", "trashPath":
+            guard record.review.map({ $0.disposition == .acceptedForThisAttempt }) ?? true,
+                  let source = ChatFileReference.fromGitPath(Data(path.utf8)),
+                  let mutation = try? NativeSubscriptionMutationReceipt.recordedPathMutation(data,
+                    toolName: record.toolName, path: path, reviewedDestination: record.review?.action.destination) else { return nil }
+            switch mutation {
+            case .move(let destination):
+                guard NativeWorkspaceToolLimits.validPath(destination),
+                      let file = ChatFileReference.fromGitPath(Data(destination.utf8)), file != source else { return nil }
+                return .moved(source: source, destination: file)
+            case .trash:
+                return .trashed(source)
+            }
+        default: return nil
+        }
+    }
+
+    private static func writtenFileReference(_ data: Data, path: String) -> ChatFileReference? {
+        guard let receipt = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               receipt["status"] as? String == "written-and-verified",
               let receiptPath = receipt["path"] as? String,
               receiptPath.utf8.elementsEqual(path.utf8) else { return nil }

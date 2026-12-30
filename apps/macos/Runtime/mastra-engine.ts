@@ -1,3 +1,4 @@
+import { NativeProseRepetition, userRequestedProseRepetition } from "./native-prose-repetition";
 import { nativeLiteLLMQwenFamily } from "../../../src/mastra/native-qwen-model-family";
 import { NativeTurnOutputBudget } from "../../../src/mastra/native-turn-output-budget";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "../../../src/mastra/native-critical-state-witness";
@@ -24,7 +25,7 @@ import { nativeLocalChatAgent } from "../../../src/mastra/agents/native-local-ch
 import { nativeProviderConfigSchema, type NativeProviderConfig } from "../../../src/mastra/native-provider-config";
 import { nativeContextSummaryAgent } from "../../../src/mastra/agents/native-context-summary-agent";
 import { NATIVE_FILE_TEXT_BYTES, NATIVE_FILE_TOOL_NAME, nativeFileAssistanceSchema, nativeFileProposalSchema, nativeFileToolInputSchema, nativeFileInputSchemaForMode, validateNativeFileToolResult, hasValidUnicode, type NativeFileAssistance, type NativeFileProposal } from "../../../src/mastra/tools/native-file-proposal-schema";
-import { BrowserResultBudget, nativeBrowserCallSchema, nativeBrowserInputSchemas, nativeBrowserResultSchema, nativeBrowserSchema, NATIVE_BROWSER_MAX_CALLS, validateNativeBrowserCall, validateNativeBrowserResult, type NativeBrowser, type NativeBrowserExecute, type NativeBrowserToolName } from "../../../src/mastra/tools/native-browser-tool-schema";
+import { BrowserResultBudget, nativeBrowserCallSchema, nativeBrowserInputSchemas, nativeBrowserResultSchema, nativeBrowserSchema, nativeBrowserURLSchema, NATIVE_BROWSER_MAX_CALLS, validateNativeBrowserCall, validateNativeBrowserResult, type NativeBrowser, type NativeBrowserExecute, type NativeBrowserToolName } from "../../../src/mastra/tools/native-browser-tool-schema";
 import type {
   GenerateRequest,
   NativeGenerateResult,
@@ -121,6 +122,52 @@ export class NativeWorkspaceToolProtocolError extends Error {
 }
 
 const reviewedFileTools = new Set<unknown>(["createFile", "replaceFile", "editFile"]);
+const browserOpeningClause = new RegExp(
+  String.raw`(?:^|[.!?;][\t ]+)[\t ]*` +
+  String.raw`(?:(?<lead>(?:first|next|then|now|also|hi|hello|hey),?|for[\t ]+[\p{L}\p{N} \t-]{1,64},` +
+  String.raw`|(?:I(?:['’]m|[\t ]+am)|we(?:['’]re|[\t ]+are))[\t ]+[^,.!?;\r\n]{1,64},)[\t ]+)?` +
+  String.raw`(?:please[\t ]+)?(?:(?:can|could|would|will)[\t ]+you[\t ]+(?:please[\t ]+)?)?` +
+  String.raw`open[\t ]+(?<address>\S+)[\t ]+in[\t ]+(?:a|the)[\t ]+browser\b`, "gimu",
+);
+
+function normalizeBrowserOpeningURL(url: string): string | undefined {
+  try { return new URL(url).href; } catch { return undefined; }
+}
+
+function requestedBrowserOpeningURLs(prompt: string): Set<string> {
+  const requested = new Set<string>();
+  // Mask quoted prose and code so punctuation inside them cannot start a command.
+  const prose = prompt
+    .replace(/(`+|~{3,})[\s\S]*?(?:\1|$)/g, "\0")
+    .replace(/^[\t ]*>[^\r\n]*(?:\r?\n[\t ]*\S[^\r\n]*)*/gm, "\0")
+    .replace(/"[^"]*(?:"|$)|“[^”]*(?:”|$)|‘[\s\S]*?(?:’(?![\p{L}\p{N}])|$)|(?<![\p{L}\p{N}])'[\s\S]*?(?:'(?![\p{L}\p{N}])|$)/gu, "\0");
+  const negated = /\b(?:do\s+not|don['’]t|never|without|avoid)\s+(?:(?:ever|actually)\s+)?(?:brows(?:e|ing)\b|(?:open(?:ing)?|us(?:e|ing)|visit(?:ing)?)\s+(?:(?:a|the|any|this|that|my|your)\s+)?(?:browser\b|it\b|website\b|site\b|page\b|address\b|url\b|\[?https?:\/\/|[\w-]+\.[\w-]+))/i;
+  if (negated.test(prose)) return requested;
+
+  for (const match of prose.matchAll(browserOpeningClause)) {
+    const remainder = prose.slice(match.index + match[0].length);
+    if (/\b(?:hypothetical(?:ly)?|if|pretend(?:ing)?|imagin(?:e|ing))\b/i.test(match.groups?.lead ?? "")
+        || /^[\t ,]*(?:only[\t ]+)?(?:if|unless|when|once)\b/i.test(remainder)
+        || !/^[\t ]*(?:$|[.!?,;:\r\n]|(?:and|then)\b)/i.test(remainder)) continue;
+
+    const address = match.groups?.address;
+    if (!address) continue;
+    const link = /^\[([^\]\s]+)\]\((https?:\/\/\S+)\)$/i.exec(address);
+    if (link && link[1] !== link[2]) continue;
+    const url = link?.[2] ?? address;
+    const absolute = /^https?:\/\//i.test(url) ? url
+      : /^(?:[a-z\d-]+\.)+[a-z]{2,63}(?::\d+)?(?:[/?#]|$)/i.test(url) ? `https://${url}` : undefined;
+    if (absolute && nativeBrowserURLSchema.safeParse(absolute).success) {
+      const normalized = normalizeBrowserOpeningURL(absolute);
+      if (normalized) requested.add(normalized);
+    }
+  }
+  return requested;
+}
+
+function isPreActionBrowserNavigateRefusal(output: string): boolean {
+  return output.startsWith("Stale page:") || output === "Call browser_open first.";
+}
 
 type RejectedToolCall = { name: string; args: string; reason: NativeInvalidToolCallDiagnostic["reason"] };
 const toolCorrections: Record<RejectedToolCall["reason"], string> = {
@@ -602,6 +649,9 @@ export async function generateNativeLocalResponse(
   const provider = Object.freeze(nativeProviderConfigSchema.parse(request.provider));
   let responseEndedAtLength = false;
   let emptyLengthContinuations = 0;
+  let browserOpenInvoked = false;
+  let refusedInitialNavigate = false;
+  let blockedInitialRetry = false;
   const requestContext = new RequestContext<NativeRuntimeContext>();
   requestContext.set("provider-config", provider);
   if (ordinaryChat) {
@@ -662,7 +712,24 @@ export async function generateNativeLocalResponse(
     requestContext.set("native-browser-execute", async call => {
       resultBudget.reserveCall();
       const validatedCall = validateNativeBrowserCall(browser, call);
-      return resultBudget.accept(browser, validatedCall, await executeBrowser(validatedCall));
+      if (validatedCall.toolName === "browser_open") browserOpenInvoked = true;
+      const result = await executeBrowser(validatedCall);
+      if (initialBrowserOpening && !browserOpenInvoked) {
+        if (validatedCall.toolName === "browser_navigate") {
+          const normalized = normalizeBrowserOpeningURL(validatedCall.arguments.url);
+          if (result.success) {
+            if (normalized && initialBrowserOpeningURLs.has(normalized)) browserOpenInvoked = true;
+            else blockedInitialRetry = true;
+          } else if (isPreActionBrowserNavigateRefusal(result.output)) {
+            refusedInitialNavigate = true;
+          } else {
+            blockedInitialRetry = true;
+          }
+        } else {
+          blockedInitialRetry = true;
+        }
+      }
+      return resultBudget.accept(browser, validatedCall, result);
     });
   }
   if (memory) {
@@ -681,7 +748,7 @@ export async function generateNativeLocalResponse(
       summaryEstimates.push(Math.ceil(Buffer.byteLength(input, "utf8") / 4));
       return summarize(input, signal, report);
     },
-    progress: onContextProgress, browserOrigin: browser?.origin,
+    progress: onContextProgress, browserOrigin: browser?.origin, browserTabScoped: browser?.tabScoped,
     allowObservationProjection: ordinaryChat,
     ...(ordinaryChat ? { historicalMessages: request.history,
       newestUserInput: { prompt: request.prompt, attachmentCount: request.attachments?.length ?? 0 },
@@ -716,6 +783,11 @@ ${JSON.stringify({
       : "Native file assistance: propose a new file with a single safe filename suggestion and complete text. This proposal will be reviewed before opening an editor draft." }] : []),
   ];
   const isContextSummary = request.inferenceProfile === "context-summary";
+  // An explicit opening command takes a browser step before prose. Match the
+  // current prompt only, and let the native host review the actual tool call.
+  const initialBrowserOpeningURLs = ordinaryChat && browser?.tools.includes("browser_open")
+    ? requestedBrowserOpeningURLs(request.prompt) : new Set<string>();
+  const initialBrowserOpening = initialBrowserOpeningURLs.size > 0;
   // Some OpenAI-compatible Qwen routes otherwise complete the first Local
   // Worker turn as prose despite receiving an explicit workspace grant. Ask
   // only this exact local-worker route to make its first bounded step a range
@@ -779,9 +851,9 @@ ${JSON.stringify({
       });
     });
   }
-  const output = await agent.stream(messages, {
+  const start = (retryOpening = false) => agent.stream(messages, {
     requestContext,
-    runId: request.requestId,
+    runId: retryOpening ? `${request.requestId}-browser-open` : request.requestId,
     abortSignal: combinedSignal,
     ...(extensionGuidance ? { instructions: `${baseInstructions}${extensionGuidance}` } : {}),
     ...(extensionNames.length ? { toolsets: { nativeExtensions: extensionTools } } : {}),
@@ -798,9 +870,10 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     ...((allowEditSteps || recovery) ? { outputProcessors: [
       ...(allowEditSteps ? [serialEditStep(workspace)] : []), ...(recovery ? [recovery] : []),
     ] } : {}),
-    ...(ordinaryChat ? { onIterationComplete: ({ finishReason }: { finishReason: string }) => {
+    ...(ordinaryChat ? { onIterationComplete: ({ finishReason }) => {
       const length = responseEndedAtLength || finishReason === "length";
       responseEndedAtLength = false;
+      if (initialBrowserOpening && !browserOpenInvoked) return { continue: false };
       return length && !combinedSignal.aborted ? { continue: true } : undefined;
     } } : {}),
     ...(browser && !coordinator ? { inputProcessors: [nativeBrowserSnapshotContextProcessor(browser)] } : {}),
@@ -812,6 +885,17 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
         ? { tools: initialQwenStepTools, toolChoice: "required" as const, activeTools: [initialQwenWorkspaceTool] }
         : { tools: normalStepTools, toolChoice: "auto" as const,
           activeTools: [...activeWorkspaceTools, ...(browser?.tools ?? [])] },
+    } : initialBrowserOpening ? {
+      prepareStep: ({ stepNumber }: { stepNumber: number }) => {
+        if (stepNumber === 0) {
+          return retryOpening
+            ? { tools: { browser_open: nativeBrowserTools.browser_open },
+              activeTools: ["browser_open"], toolChoice: "required" as const }
+            : { toolChoice: { type: "tool" as const, toolName: "browser_open" } };
+        }
+        if (retryOpening) return { tools: normalStepTools, toolChoice: "auto" as const,
+          activeTools: [...activeWorkspaceTools, ...(browser?.tools ?? []), ...extensionNames] };
+      },
     } : {}),
     disableBackgroundTasks: true,
     ...(summaryProfile ?? {
@@ -836,52 +920,82 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     return error;
   };
   const collector = assistance ? new NativeFileProposalCollector(assistance) : undefined;
-  try {
-    for await (const chunk of output.fullStream) {
-      if (combinedSignal.aborted) throw new Error("Generation cancelled.");
-      if (chunk.type === "error") throw chunk.payload.error;
-      // Mark provider activity before validation; malformed tool frames still
-      // make this an attempted response, never a zero-output retry.
-      if (["tool-call", "tool-result", "tool-call-input-streaming-start", "tool-call-delta", "tool-call-input-streaming-end"].includes(chunk.type)) {
-        await onModelProgress?.();
-      }
-      if (!collector && !grantedToolCollector && chunk.type === "tool-call") {
-        throw new NativeDiagnosticError("tool-call-arguments-invalid");
-      }
-      try {
-        collector?.receive(chunk);
-        if (!recovery) grantedToolCollector?.receive(chunk);
-      } catch (error) {
-        throw error instanceof NativeWorkspaceToolProtocolError
-          ? new NativeDiagnosticError(error.code)
-          : new NativeDiagnosticError("tool-call-invalid");
-      }
-      if (chunk.type === "tool-call-delta" && typeof chunk.payload.argsTextDelta === "string" && chunk.payload.argsTextDelta.length > 0) {
+  const watchForRepetition = ordinaryChat && !userRequestedProseRepetition(request.prompt);
+  const readAttempt = async (output: Awaited<ReturnType<typeof start>>) => {
+    let repetition = watchForRepetition ? new NativeProseRepetition() : undefined;
+    try {
+      for await (const chunk of output.fullStream) {
+        if (combinedSignal.aborted) throw new Error("Generation cancelled.");
+        if (chunk.type === "error") throw chunk.payload.error;
+        // Mark provider activity before validation; malformed tool frames still
+        // make this an attempted response, never a zero-output retry.
+        if (["tool-call", "tool-result", "tool-call-input-streaming-start", "tool-call-delta", "tool-call-input-streaming-end"].includes(chunk.type)) {
+          await onModelProgress?.();
+        }
+        if (repetition && chunk.type === "tool-call") repetition = new NativeProseRepetition();
+        if (!collector && !grantedToolCollector && chunk.type === "tool-call") {
+          throw new NativeDiagnosticError("tool-call-arguments-invalid");
+        }
+        try {
+          collector?.receive(chunk);
+          if (!recovery) grantedToolCollector?.receive(chunk);
+        } catch (error) {
+          throw error instanceof NativeWorkspaceToolProtocolError
+            ? new NativeDiagnosticError(error.code)
+            : new NativeDiagnosticError("tool-call-invalid");
+        }
+        if (chunk.type === "tool-call-delta" && typeof chunk.payload.argsTextDelta === "string" && chunk.payload.argsTextDelta.length > 0) {
+          sawProviderTokens = true;
+        }
+        if ((chunk.type !== "text-delta" && chunk.type !== "reasoning-delta") || !chunk.payload.text) continue;
+        const delta = chunk.payload.text;
         sawProviderTokens = true;
+        await onModelProgress?.();
+        if (!hasValidUnicode(delta) || (collector && Buffer.byteLength(text, "utf8") + Buffer.byteLength(delta, "utf8") > NATIVE_FILE_TEXT_BYTES)) throw new Error("Response text exceeds the limit or is invalid.");
+        const repeatedAt = chunk.type === "text-delta" ? repetition?.consume(delta) : undefined;
+        if (!initialBrowserOpening || browserOpenInvoked) {
+          const visible = repeatedAt === undefined ? delta : delta.slice(0, repeatedAt);
+          await onTextDelta(visible, chunk.type === "reasoning-delta" ? "reasoning" : undefined);
+          if (chunk.type === "text-delta") text += visible;
+          else reasoningBytes += Buffer.byteLength(visible, "utf8");
+        }
+        if (repeatedAt !== undefined) throw new NativeDiagnosticError("provider-repeating-response");
       }
-      if ((chunk.type !== "text-delta" && chunk.type !== "reasoning-delta") || !chunk.payload.text) continue;
-      const delta = chunk.payload.text;
-      sawProviderTokens = true;
-      await onModelProgress?.();
-      if (!hasValidUnicode(delta) || (collector && Buffer.byteLength(text, "utf8") + Buffer.byteLength(delta, "utf8") > NATIVE_FILE_TEXT_BYTES)) throw new Error("Response text exceeds the limit or is invalid.");
-      await onTextDelta(delta, chunk.type === "reasoning-delta" ? "reasoning" : undefined);
-      if (chunk.type === "text-delta") text += delta;
-      else reasoningBytes += Buffer.byteLength(delta, "utf8");
+    } catch (error) {
+      localCancellation.abort();
+      turnBudget?.assertWithinAllowance();
+      throw classifyStreamError(error);
     }
-  } catch (error) {
-    localCancellation.abort();
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Native model generation was aborted.");
+    }
     turnBudget?.assertWithinAllowance();
-    throw classifyStreamError(error);
-  }
-  if (signal.aborted) {
-    throw signal.reason instanceof Error
-      ? signal.reason
-      : new Error("Native model generation was aborted.");
-  }
-  turnBudget?.assertWithinAllowance();
-  if (output.error) throw classifyStreamError(output.error);
+    if (output.error) throw classifyStreamError(output.error);
+    const [finishReason, steps] = await Promise.all([output.finishReason, output.steps]);
+    return { finishReason, steps };
+  };
 
-  const [finishReason, steps] = await Promise.all([output.finishReason, output.steps]);
+  let { finishReason, steps } = await readAttempt(await start());
+  if (initialBrowserOpening && !browserOpenInvoked) {
+    // An OpenAI-compatible endpoint can ignore a named choice and return prose,
+    // or call browser_navigate with a stale documentId before opening. Retry
+    // once from the original input only when nothing was performed, never after
+    // an unknown outcome, user refusal, or cancellation.
+    const canRetryOpening = !combinedSignal.aborted && !blockedInitialRetry && (
+      steps.every(step => step.toolCalls.length === 0)
+      || (refusedInitialNavigate
+        && steps.every(step => step.toolCalls.every(call => { const r = usageRecord(call); const p = usageRecord(r?.payload); return (r?.toolName ?? p?.toolName) === "browser_navigate"; })))
+    );
+    if (canRetryOpening) {
+      emptyLengthContinuations = 0;
+      const retry = await readAttempt(await start(true));
+      finishReason = retry.finishReason;
+      steps = [...steps, ...retry.steps];
+    }
+    if (!browserOpenInvoked) throw new NativeDiagnosticError("browser-open-not-called");
+  }
   // Each field needs raw evidence from every step. SDK aggregates can silently
   // replace missing counters with zero or sum only the reporting invocations.
   const reportedUsage = combineReportedTokenUsage(steps.map(step => reportedNativeTokenUsage(step.usage.raw)));

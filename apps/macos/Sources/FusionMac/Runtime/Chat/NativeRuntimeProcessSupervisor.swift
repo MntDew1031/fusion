@@ -808,20 +808,20 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         guard generationProgress(run) else { return }
         run.pendingBrowserCall = call
         run.pendingReplyToolBoundary = true
-        yield(.toolActivity(toolName: toolName, path: binding.configuration.origin), run: run)
-        guard active === run, !run.terminal else { return }
         let previousHistoryDelivery = run.historyDelivery
         let task = Task { [weak self] in
+            let path = await binding.toolActivityPath(for: toolName)
+            guard let self, await self.publishBrowserActivity(path: path, run: run, call: call) else { return }
             do {
                 // Both tool families wait for the previous durable handoff.
                 try await previousHistoryDelivery?.value
-                guard let self, await self.mayDispatchBrowser(run: run, call: call) else { return }
+                guard await self.mayDispatchBrowser(run: run, call: call) else { return }
                 try await binding.chatHistoryBridge?.begin(call)
             } catch {
-                await self?.toolHistoryAdmissionFailed(run: run)
+                await self.toolHistoryAdmissionFailed(run: run)
                 return
             }
-            guard let self, await self.mayDispatchBrowser(run: run, call: call) else { return }
+            guard await self.mayDispatchBrowser(run: run, call: call) else { return }
             do {
                 let result = try await binding.execute(call)
                 await self.completeBrowserCall(run: run, call: call, result: result)
@@ -980,6 +980,12 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             run.submittedAt = .now
             run.submitted = true
         } catch { finish(run, error: (error as? NativeRuntimeError) ?? .writeFailed) }
+    }
+
+    private func publishBrowserActivity(path: String, run: Run, call: NativeBrowserToolCall) -> Bool {
+        guard mayDispatchBrowser(run: run, call: call) else { return false }
+        yield(.toolActivity(toolName: call.toolName, path: path), run: run)
+        return mayDispatchBrowser(run: run, call: call)
     }
 
     private func mayDispatchBrowser(run: Run, call: NativeBrowserToolCall) -> Bool {

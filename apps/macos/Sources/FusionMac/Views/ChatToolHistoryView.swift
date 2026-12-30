@@ -3,7 +3,7 @@ import FusionCore
 import SwiftUI
 
 enum ChatToolDisplayText {
-    static func activity(_ tool: String, path: String? = nil, webHost: String? = nil) -> String {
+    static func activity(_ tool: String, path: String? = nil, destination: String? = nil, webHost: String? = nil) -> String {
         let target = path.flatMap { $0.isEmpty || $0 == "." ? nil : sanitized($0) }
         switch tool {
         case "browser_snapshot": return webHost.map { "Reading \($0)" } ?? "Reading a web page"
@@ -19,6 +19,12 @@ enum ChatToolDisplayText {
         case "createFile", "create_file": return target.map { "Creating \($0)" } ?? "Creating a file"
         case "trashPath": return target.map { "Moving \($0) to Trash" } ?? "Moving an item to Trash"
         case "deleteFile", "delete_file": return target.map { "Deleting \($0)" } ?? "Deleting a file"
+        case "movePath":
+            if let target, let destination, !destination.isEmpty,
+               (target as NSString).deletingLastPathComponent != (sanitized(destination) as NSString).deletingLastPathComponent {
+                return "Moving \(target)"
+            }
+            return target.map { "Renaming \($0)" } ?? "Renaming a file"
         case "moveFile", "move_file": return target.map { "Moving \($0)" } ?? "Moving a file"
         case "runCommand", "run_command": return target.map { "Running a command in \($0)" } ?? "Running a command"
         default: return tool.hasPrefix("browser_") ? "Using the browser" : "Using a tool"
@@ -51,7 +57,7 @@ struct ChatToolRowPresentation: Identifiable, Equatable, Sendable {
         if let file = ChatToolMutationResultPresentation(row: self) { return file.expandedLabel }
         let browserSource = ChatAssistantExecutionPresentation.observedBrowserSources(executionID: record.executionID,
             records: [record]).first
-        return ChatToolDisplayText.activity(record.toolName, path: record.relativePath, webHost: browserSource?.destination.host)
+        return ChatToolDisplayText.activity(record.toolName, path: record.relativePath, destination: record.review?.action.destination, webHost: browserSource?.destination.host)
     }
 
     /// The record validates local relative paths. Keep that data available even
@@ -70,9 +76,9 @@ struct ChatToolRowPresentation: Identifiable, Equatable, Sendable {
         guard let output else { return nil }
         return ChatToolDisplayText.sanitized(output.excerpt)
     }
-    var outputWasSanitized: Bool {
-        guard let output, let displayedOutput else { return false }
-        return !displayedOutput.utf8.elementsEqual(output.excerpt.utf8)
+    func outputWasSanitized(_ displayed: String) -> Bool {
+        guard let output else { return false }
+        return !displayed.utf8.elementsEqual(output.excerpt.utf8)
     }
     var displayedDetail: String? {
         record.isBrowserRendererTermination ? nil : record.outcome?.detail.map(ChatToolDisplayText.sanitized)
@@ -178,24 +184,43 @@ enum ChatToolReviewPresentation {
     }
 }
 
-/// A verified saved file write. This display value grants no file access; the
+/// A verified saved file change. This display value grants no file access; the
 /// workspace rechecks the selected chat, project and receipt when it is opened.
 struct ChatToolMutationResultPresentation: Identifiable {
     let record: NativeChatToolRecord
-    let reference: ChatFileReference
+    let reference: ChatFileReference?
     let label: String
     let expandedLabel: String
 
     var id: String { record.id }
 
     init?(row: ChatToolRowPresentation) {
-        guard let reference = ChatToolMutationFileReference.parse(row.record) else { return nil }
+        guard let receipt = ChatToolMutationFileReference.receipt(for: row.record) else { return nil }
         record = row.record
-        self.reference = reference
-        let path = GitStatusPath.escaped(Data(reference.relativeComponents.joined(separator: "/").utf8))
-        let created = row.record.toolName == "createFile"
-        label = "\(path) \(created ? "created" : "updated")"
-        expandedLabel = "File \(created ? "created" : "updated"): \(path)"
+        reference = receipt.fileReference
+        switch receipt {
+        case .created(let file):
+            label = "\(Self.displayPath(file)) created"
+            expandedLabel = "File created: \(Self.displayPath(file))"
+        case .updated(let file):
+            label = "\(Self.displayPath(file)) updated"
+            expandedLabel = "File updated: \(Self.displayPath(file))"
+        case .moved(let source, let destination):
+            let sourceFolder = Data(source.relativeComponents.dropLast().joined(separator: "/").utf8)
+            let destinationFolder = Data(destination.relativeComponents.dropLast().joined(separator: "/").utf8)
+            let action = sourceFolder == destinationFolder ? "renamed" : "moved"
+            let from = Self.displayPath(source)
+            let to = Self.displayPath(destination)
+            label = "\(from) \(action) to \(to)"
+            expandedLabel = "File \(action): \(from) → \(to)"
+        case .trashed(let file):
+            label = "\(Self.displayPath(file)) moved to Trash"
+            expandedLabel = "Moved to Trash: \(Self.displayPath(file))"
+        }
+    }
+
+    private static func displayPath(_ reference: ChatFileReference) -> String {
+        GitStatusPath.escaped(Data(reference.relativeComponents.joined(separator: "/").utf8))
     }
 
     static func results(for executionID: String, in items: [NativeChatTranscriptItem]) -> [Self] {
@@ -314,77 +339,10 @@ private struct ChatToolHistoryRowView: View {
 
     private var receiptDetails: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                if !presentation.detailIsTechnical, let detail = presentation.displayedDetail, !detail.isEmpty {
-                    Text(detail)
-                        .textSelection(.enabled)
-                }
-                if let output = presentation.output {
-                    if presentation.outputIsIncomplete {
-                        Text(presentation.outputDescription ?? "")
-                            .foregroundStyle(Spectrum.warning)
-                    }
-                    if presentation.outputWasSanitized {
-                        Text("Control and direction-format characters are hidden. The digest describes the original observed bytes; copying uses the displayed text.")
-                            .foregroundStyle(Spectrum.secondary)
-                    }
-                    if let displayed = presentation.displayedOutput, !displayed.isEmpty {
-                        NativeAgentReviewText(
-                            text: displayed,
-                            accessibilityTitle: output.isTruncated ? "Stored tool output excerpt" : "Stored tool output"
-                        )
-                        .frame(height: ChatOutputCardHeight.height(for: displayed))
-                        if openSource != nil, !locations.isEmpty {
-                            Text("Open current source at the reported line. It may have changed since this command.")
-                                .foregroundStyle(Spectrum.secondary)
-                        }
-                        HStack {
-                            Spacer(minLength: 0)
-                            Button {
-                                copySucceeded = ChatUnfinishedResponseView.copy(displayed)
-                            } label: {
-                                Label(copySucceeded == true ? "Copied" :
-                                      (output.isTruncated ? "Copy displayed excerpt" : "Copy displayed output"),
-                                      systemImage: copySucceeded == true ? "checkmark" : "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .controlSize(.small)
-                            .accessibilityLabel(output.isTruncated ? "Copy displayed output excerpt" : "Copy displayed output")
-                        }
-                        if copySucceeded == false {
-                            Text("Could not copy the stored output. Try again.")
-                                .foregroundStyle(Spectrum.warning)
-                        }
-                    } else {
-                        Text("The stored output has no displayable text.")
-                            .foregroundStyle(Spectrum.secondary)
-                    }
-                } else {
-                    Text("No output was captured.")
-                        .foregroundStyle(Spectrum.secondary)
-                }
-                if presentation.output != nil || (presentation.detailIsTechnical && presentation.displayedDetail?.isEmpty == false) {
-                    DisclosureGroup("Technical details") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if presentation.detailIsTechnical, let detail = presentation.displayedDetail, !detail.isEmpty {
-                                Text(detail).textSelection(.enabled)
-                            }
-                            if let description = presentation.outputDescription {
-                                Text(description)
-                            }
-                            if let digest = presentation.outputDigest {
-                                Text("Observed output SHA-256: \(digest)")
-                                    .font(.caption2.monospaced())
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .foregroundStyle(Spectrum.secondary)
-                    }
-                    .accessibilityIdentifier("chat.savedToolTechnicalDetails")
-                }
+            // SwiftUI may evaluate disclosure content while the row is closed.
+            if isExpanded {
+                receiptOutput
             }
-            .font(.caption)
-            .padding(.top, 4)
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
@@ -414,6 +372,80 @@ private struct ChatToolHistoryRowView: View {
             }
             .font(.caption)
         }
+    }
+
+    private var receiptOutput: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !presentation.detailIsTechnical, let detail = presentation.displayedDetail, !detail.isEmpty {
+                Text(detail)
+                    .textSelection(.enabled)
+            }
+            if let output = presentation.output, let displayed = presentation.displayedOutput {
+                if presentation.outputIsIncomplete {
+                    Text(presentation.outputDescription ?? "")
+                        .foregroundStyle(Spectrum.warning)
+                }
+                if presentation.outputWasSanitized(displayed) {
+                    Text("Control and direction-format characters are hidden. The digest describes the original observed bytes; copying uses the displayed text.")
+                        .foregroundStyle(Spectrum.secondary)
+                }
+                if !displayed.isEmpty {
+                    NativeAgentReviewText(
+                        text: displayed,
+                        accessibilityTitle: output.isTruncated ? "Stored tool output excerpt" : "Stored tool output"
+                    )
+                    .frame(height: ChatOutputCardHeight.height(for: displayed))
+                    if openSource != nil, !locations.isEmpty {
+                        Text("Open current source at the reported line. It may have changed since this command.")
+                            .foregroundStyle(Spectrum.secondary)
+                    }
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            copySucceeded = ChatUnfinishedResponseView.copy(displayed)
+                        } label: {
+                            Label(copySucceeded == true ? "Copied" :
+                                  (output.isTruncated ? "Copy displayed excerpt" : "Copy displayed output"),
+                                  systemImage: copySucceeded == true ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .accessibilityLabel(output.isTruncated ? "Copy displayed output excerpt" : "Copy displayed output")
+                    }
+                    if copySucceeded == false {
+                        Text("Could not copy the stored output. Try again.")
+                            .foregroundStyle(Spectrum.warning)
+                    }
+                } else {
+                    Text("The stored output has no displayable text.")
+                        .foregroundStyle(Spectrum.secondary)
+                }
+            } else {
+                Text("No output was captured.")
+                    .foregroundStyle(Spectrum.secondary)
+            }
+            if presentation.output != nil || (presentation.detailIsTechnical && presentation.displayedDetail?.isEmpty == false) {
+                DisclosureGroup("Technical details") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if presentation.detailIsTechnical, let detail = presentation.displayedDetail, !detail.isEmpty {
+                            Text(detail).textSelection(.enabled)
+                        }
+                        if let description = presentation.outputDescription {
+                            Text(description)
+                        }
+                        if let digest = presentation.outputDigest {
+                            Text("Observed output SHA-256: \(digest)")
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .foregroundStyle(Spectrum.secondary)
+                }
+                .accessibilityIdentifier("chat.savedToolTechnicalDetails")
+            }
+        }
+        .font(.caption)
+        .padding(.top, 4)
     }
 
     @ViewBuilder private var sourceActions: some View {

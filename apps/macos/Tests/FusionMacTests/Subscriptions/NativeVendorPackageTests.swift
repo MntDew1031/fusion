@@ -1,3 +1,4 @@
+import os
 import CryptoKit
 import Darwin
 import Foundation
@@ -560,6 +561,91 @@ final class NativeVendorPackageTests: XCTestCase {
                                                 attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.trashItem(at: home, resultingItemURL: nil) }
         try check(home)
+    }
+
+    func testLargePackageVerificationKeepsMemoryPeakBoundedAndStillRefusesTamper() async throws {
+        let fileBytes = 350 * 1024 * 1024
+        let parent = URL(fileURLWithPath: "/private/tmp/fusion-vendor-mem-" + UUID().uuidString, isDirectory: true)
+        let source = parent.appendingPathComponent("source", isDirectory: true)
+        let bin = source.appendingPathComponent("bin", isDirectory: true)
+        let root = parent.appendingPathComponent("private", isDirectory: true)
+        for dir in [parent, source, bin, root] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let executable = bin.appendingPathComponent("tool")
+        let fd = open(executable.path, O_CREAT | O_EXCL | O_RDWR, 0o700)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var hash = SHA256()
+        var chunk = [UInt8](repeating: 0x5A, count: 1_048_576)
+        var written = 0
+        while written < fileBytes {
+            let count = min(chunk.count, fileBytes - written)
+            chunk[0] = UInt8(truncatingIfNeeded: written >> 20)
+            let n = chunk.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, count) }
+            XCTAssertEqual(n, count)
+            chunk.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(start: $0.baseAddress, count: count)) }
+            written += count
+        }
+        Darwin.close(fd)
+        let expectedDigest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let pins = NativeVendorPackage(name: "Tool", version: "1.2.3", team: "SYNTHETIC0",
+                                       executable: "bin/tool", installCommand: "install tool 1.2.3",
+                                       singleFileSource: false, files: [
+                                           .init(path: "bin/tool", byteCount: fileBytes, digest: expectedDigest, signed: true)
+                                       ])
+
+        func physFootprintBytes() -> UInt64 {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+            let kr = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return kr == KERN_SUCCESS ? info.phys_footprint : 0
+        }
+
+        let startBytes = physFootprintBytes()
+        let result = try await Task.detached(priority: .utility) { () -> (UInt64, URL) in
+            var peak = startBytes
+            let prepared = try pins.prepare(from: source, under: root, signature: { _, team in team == "SYNTHETIC0" })
+            peak = max(peak, physFootprintBytes())
+            return (peak, prepared)
+        }.value
+        let deltaMB = Double(result.0 > startBytes ? result.0 - startBytes : 0) / (1024.0 * 1024.0)
+        print(String(format: "VENDOR_MEM_PEAK start=%.1fMB peak=%.1fMB delta=%.1fMB",
+                     Double(startBytes) / (1024.0 * 1024.0), Double(result.0) / (1024.0 * 1024.0), deltaMB))
+        XCTAssertLessThan(deltaMB, 300.0, "Memory peak during vendor check exceeded 300 MB: \(deltaMB) MB")
+
+        // Strictness check: flipping 1 byte in the source must still be refused.
+        let tamperFD = open(executable.path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(tamperFD, 0)
+        var flipped: UInt8 = 0xAA
+        XCTAssertEqual(pwrite(tamperFD, &flipped, 1, 1024), 1)
+        Darwin.close(tamperFD)
+        let root2 = parent.appendingPathComponent("private2", isDirectory: true)
+        try FileManager.default.createDirectory(at: root2, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        XCTAssertThrowsError(try pins.prepare(from: source, under: root2, signature: { _, team in team == "SYNTHETIC0" }))
+    }
+
+    @MainActor func testOpeningChatFiveTimesStartsNoNewVendorCheck() async {
+        let counter = OSAllocatedUnfairLock(initialState: 0)
+        let settings = NativeVendorProgramSettings(statusLookup: { vendor in
+            counter.withLock { $0 += 1 }
+            return NativeVendorProgramStatus(installedVersion: nil, state: .unavailable, reason: "missing")
+        })
+        await settings.prepareOnce()
+        XCTAssertEqual(counter.withLock { $0 }, 2, "Initial check inspects both vendors once")
+        for _ in 0..<5 {
+            await settings.prepareOnce()
+        }
+        XCTAssertEqual(counter.withLock { $0 }, 2, "Opening a chat 5 times must start no new check")
+        await settings.refresh()
+        XCTAssertEqual(counter.withLock { $0 }, 4, "Explicit Settings refresh still re-checks both vendors")
     }
 
     private func accept(_ url: URL, _ team: String) -> Bool { team == "SYNTHETIC0" }

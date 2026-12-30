@@ -253,7 +253,7 @@ final class ChatToolHistoryPresentationTests: XCTestCase {
             executionStatus: .complete
         )
         XCTAssertEqual(row.displayedOutput, "before[31mafter\n\tend")
-        XCTAssertTrue(row.outputWasSanitized)
+        XCTAssertTrue(row.outputWasSanitized(try XCTUnwrap(row.displayedOutput)))
         XCTAssertEqual(row.output?.excerpt, observed, "The digest still describes original observed bytes")
         XCTAssertEqual(row.outputDescription, "Stored output: all \(observed.utf8.count) observed UTF-8 bytes.")
         XCTAssertFalse(row.outputIsIncomplete)
@@ -276,6 +276,59 @@ final class ChatToolHistoryPresentationTests: XCTestCase {
         XCTAssertEqual(row.displayedDetail, "timeout while running")
         XCTAssertEqual(row.outcomeLabel, "Failed")
         XCTAssertEqual(row.deliveryLabel, "Runtime delivery uncertain")
+    }
+
+    func testMovePathActivityLabelDistinguishesRenameFromMove() throws {
+        XCTAssertEqual(ChatToolDisplayText.activity("movePath", path: "snacks.md"), "Renaming snacks.md")
+        XCTAssertEqual(ChatToolDisplayText.activity("movePath", path: "snacks.md", destination: "treats.md"), "Renaming snacks.md")
+        XCTAssertEqual(ChatToolDisplayText.activity("movePath", path: "notes/snacks.md", destination: "notes/treats.md"), "Renaming notes/snacks.md")
+        XCTAssertEqual(ChatToolDisplayText.activity("movePath", path: "snacks.md", destination: "archive/snacks.md"), "Moving snacks.md")
+        XCTAssertEqual(ChatToolDisplayText.activity("movePath"), "Renaming a file")
+
+        let binding = try NativeChatToolReviewBinding(
+            profileID: LocalProfileID(), libraryIdentity: .archive(incarnation: UUID()), threadID: UUID(),
+            paneID: UUID(), selectionGeneration: 1, windowID: UUID(), projectGrantID: ProjectGrantID(),
+            projectGrantRevision: 1, rootIdentitySHA256: Data(repeating: 1, count: 32),
+            hostGrantID: "host-grant", sessionEpoch: UUID()
+        )
+        let contents = try NativeChatToolContentFingerprint(observedUTF8: "old")
+        let identity = Data(repeating: 1, count: 32)
+
+        let renameAction = try NativeChatToolReviewAction(
+            toolName: "movePath", relativePath: "snacks.md", destination: "treats.md",
+            sourceIdentitySHA256: identity, oldContent: contents
+        )
+        let renameReview = try NativeChatToolReview(
+            id: UUID(), executionID: "run", callID: "rename", binding: binding, action: renameAction,
+            approvalMode: "askForApproval", reason: .approvalMode, preparedAtMilliseconds: 10, expiresAtMilliseconds: 10_000
+        )
+        let renameRow = ChatToolRowPresentation(
+            record: try NativeChatToolRecord(
+                executionID: "run", callID: "rename", sequence: 1,
+                toolName: "movePath", relativePath: "snacks.md",
+                requestedAtMilliseconds: 10, review: renameReview
+            ),
+            executionStatus: .running
+        )
+        XCTAssertEqual(renameRow.toolLabel, "Renaming snacks.md")
+
+        let moveAction = try NativeChatToolReviewAction(
+            toolName: "movePath", relativePath: "snacks.md", destination: "archive/snacks.md",
+            sourceIdentitySHA256: identity, oldContent: contents
+        )
+        let moveReview = try NativeChatToolReview(
+            id: UUID(), executionID: "run", callID: "move", binding: binding, action: moveAction,
+            approvalMode: "askForApproval", reason: .approvalMode, preparedAtMilliseconds: 11, expiresAtMilliseconds: 10_000
+        )
+        let moveRow = ChatToolRowPresentation(
+            record: try NativeChatToolRecord(
+                executionID: "run", callID: "move", sequence: 2,
+                toolName: "movePath", relativePath: "snacks.md",
+                requestedAtMilliseconds: 11, review: moveReview
+            ),
+            executionStatus: .running
+        )
+        XCTAssertEqual(moveRow.toolLabel, "Moving snacks.md")
     }
 
     private func tool(

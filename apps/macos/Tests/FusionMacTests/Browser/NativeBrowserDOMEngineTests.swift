@@ -320,6 +320,37 @@ final class NativeBrowserDOMEngineTests: XCTestCase {
         )
     }
 
+    func testSnapshotIncludesBoundedVisibleHeadingsInDocumentOrder() async throws {
+        let long = String(repeating: "é", count: 170)
+        let more = (0..<65).map { "<h4>Extra heading \($0)</h4>" }.joined()
+        let (webView, url) = try await load(html: """
+            <!doctype html><html><head><title>Different document title</title></head><body>
+            <h2>Earlier section</h2>
+            <h1>Visible <span>page</span> <span hidden>HIDDEN_CHILD</span> heading</h1>
+            <h3 style="display:none">HIDDEN_HEADING</h3>
+            <div aria-hidden="true"><h4>HIDDEN_SECTION</h4></div>
+            <h5><span contenteditable="true">EDITABLE_TEXT</span> \(long)</h5>
+            \(more)
+            </body></html>
+            """)
+        let snapshot = try await NativeBrowserDOMEngine(webView: webView).snapshot(expectedURL: url)
+        let data = try JSONEncoder().encode(snapshot)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let headings = try XCTUnwrap(json["headings"] as? [[String: Any]])
+        XCTAssertEqual(snapshot.title, "Different document title")
+        XCTAssertEqual(headings.prefix(3).compactMap { $0["level"] as? Int }, [2, 1, 5])
+        XCTAssertEqual(headings.prefix(2).compactMap { $0["text"] as? String },
+                       ["Earlier section", "Visible page heading"])
+        let clippedHeading = try XCTUnwrap(headings[2]["text"] as? String)
+        XCTAssertTrue(long.hasPrefix(clippedHeading))
+        XCTAssertGreaterThan(clippedHeading.utf8.count, 250)
+        XCTAssertLessThanOrEqual(clippedHeading.utf8.count, 256)
+        XCTAssertEqual(headings.count, 64)
+        XCTAssertEqual(headings.last?["text"] as? String, "Extra heading 60")
+        XCTAssertFalse(headings.contains { $0["ref"] != nil || $0["actions"] != nil })
+        XCTAssertLessThanOrEqual(data.count, NativeBrowserDOMEngine.maximumSnapshotBytes)
+    }
+
     func testClickUsesDirectElementIdentityAndNeverRetargetsReplacement() async throws {
         let html = """
         <!doctype html><html><head><title>Identity</title></head><body>
