@@ -1,4 +1,4 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import CryptoKit
 import Foundation
 
@@ -14,7 +14,7 @@ import Foundation
         case received
     }
 
-    private let socket: NativeMacPeerLoopbackSocket
+    private let socket: NativeMacPeerSocket
     private let material: NativeDeviceLinkMaterial
     private let consentContext: Data
     private let localHello: Data
@@ -23,7 +23,7 @@ import Foundation
 
     var isOpen: Bool { socket.isOpen }
 
-    private init(socket: NativeMacPeerLoopbackSocket, material: NativeDeviceLinkMaterial,
+    private init(socket: NativeMacPeerSocket, material: NativeDeviceLinkMaterial,
                  consentContext: Data, localHello: Data, peerHello: Data) {
         self.socket = socket
         self.material = material
@@ -34,26 +34,52 @@ import Foundation
 
     deinit { Task { @MainActor [socket] in socket.close() } }
 
-    static func authenticate(_ socket: NativeMacPeerLoopbackSocket, material: NativeDeviceLinkMaterial,
+    static func authenticate(_ socket: NativeMacPeerSocket, material: NativeDeviceLinkMaterial,
                              nextSend: UInt64, nextReceive: UInt64,
                              consentContext: Data) async throws -> NativeMacPeerDirectRoute {
+        let handshake = try await provePeer(socket, material: material, nextSend: nextSend,
+                                            nextReceive: nextReceive, context: consentContext)
+        return NativeMacPeerDirectRoute(socket: socket, material: material, consentContext: consentContext,
+                                        localHello: handshake.local, peerHello: handshake.remote)
+    }
+
+    /// The saved-pair transport proves both directions before exposing even
+    /// the local relay's resume metadata on a freshly discovered socket.
+    static func authenticateBootstrap(_ socket: NativeMacPeerSocket, material: NativeDeviceLinkMaterial,
+                                      advertisement: UUID) async throws -> NativeMacPeerBootstrapChannel {
+        let context = NativeDeviceLinkCrypto.framed([
+            NativeDeviceLinkCrypto.utf8("mac-peer-local-bootstrap"),
+            NativeDeviceLinkCrypto.utf8(advertisement.uuidString.lowercased()),
+        ])
+        let proof = try await provePeer(socket, material: material, nextSend: 0, nextReceive: 0, context: context)
+        return NativeMacPeerBootstrapChannel(material: material, context: context, local: proof.local, remote: proof.remote)
+    }
+
+    private static func provePeer(_ socket: NativeMacPeerSocket, material: NativeDeviceLinkMaterial,
+                                  nextSend: UInt64, nextReceive: UInt64, context: Data) async throws
+        -> (local: Data, remote: Data) {
         let timeout = deadline(for: socket)
         defer { timeout.cancel() }
         let send = withUnsafeBytes(of: nextSend.bigEndian) { Data($0) }
         let receive = withUnsafeBytes(of: nextReceive.bigEndian) { Data($0) }
         let hello = try NativeDeviceLinkCrypto.randomBytes(count: 32) + send + receive
-        try await socket.send(hello)
-        // Both owners must have drained the relay before switching routes.
-        guard let peer = try await socket.receive(), peer.count == 48,
-              peer.dropFirst(32).elementsEqual(receive + send) else { throw Failure.unconfirmed }
-        let route = NativeMacPeerDirectRoute(socket: socket, material: material, consentContext: consentContext,
-                                             localHello: hello, peerHello: peer)
-        let role = "mac-peer-direct-consent-v1"
-        try await socket.send(route.proof(role: role))
-        guard let proof = try await socket.receive(), route.verifies(proof, role: role) else {
-            throw Failure.unconfirmed
+        do {
+            try await socket.send(hello)
+            guard let peer = try await socket.receive(), peer.count == 48,
+                  peer.dropFirst(32).elementsEqual(receive + send) else { throw Failure.unconfirmed }
+            let role = "mac-peer-direct-consent-v1"
+            try await socket.send(NativeDeviceLinkCrypto.proof(root: SymmetricKey(data: material.sendKey),
+                transcript: NativeDeviceLinkCrypto.framed([context, hello, peer, Data()]), role: role))
+            guard let proof = try await socket.receive(), proof.count == 32,
+                  NativeDeviceLinkCrypto.verify(proof, root: SymmetricKey(data: material.receiveKey),
+                      transcript: NativeDeviceLinkCrypto.framed([context, peer, hello, Data()]), role: role) else {
+                throw Failure.unconfirmed
+            }
+            return (hello, peer)
+        } catch {
+            socket.close()
+            throw error
         }
-        return route
     }
 
     func start(deliver: @escaping @MainActor (String) throws -> Void, closed: @escaping @MainActor () -> Void) {
@@ -149,7 +175,7 @@ import Foundation
             transcript: NativeDeviceLinkCrypto.framed([consentContext, peerHello, localHello, digest]), role: role)
     }
 
-    private static func deadline(for socket: NativeMacPeerLoopbackSocket) -> Task<Void, Never> {
+    private static func deadline(for socket: NativeMacPeerSocket) -> Task<Void, Never> {
         Task {
             do { try await Task.sleep(for: .seconds(3)) }
             catch { return }

@@ -55,12 +55,8 @@ struct NativeSideChatView: View {
                         ChatMessageContentView(source: chat.streamingResponse, isStreaming: true)
                             .font(.system(size: proseSize))
                     }
-                    if chat.isRunning, let waiting = chat.connectionQueueMessage {
-                        HStack(spacing: Spectrum.Space.sm) {
-                            ProgressView().controlSize(.small)
-                            Text(waiting).foregroundStyle(Spectrum.secondary)
-                        }
-                        .accessibilityElement(children: .combine)
+                    if chat.isRunning && (chat.streamingResponse.isEmpty || chat.connectionQueueMessage != nil) {
+                        ChatReplyWaitingView(connectionMessage: chat.connectionQueueMessage)
                     }
                     if let error = chat.errorMessage {
                         Text(error).foregroundStyle(Spectrum.secondary)

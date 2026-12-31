@@ -1,3 +1,4 @@
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import CryptoKit
 import Foundation
 
@@ -15,12 +16,12 @@ enum NativeMacPeerSessionWire {
 
     enum Kind: String, Codable {
         case hello, ready, data
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         case direct
         #endif
     }
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     private static let directTag = Data([2, 0, 0])
 
     static func isDirectSignal(_ raw: String) -> Bool {
@@ -38,7 +39,7 @@ enum NativeMacPeerSessionWire {
         func encode() throws -> String {
             guard kind == .data else {
                 let bytes = try JSONEncoder().encode(self)
-                #if DEBUG && !FUSION_RELEASE_BUILD
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 if kind == .direct { return NativeDeviceLinkCrypto.base64url(directTag + bytes) }
                 #endif
                 return NativeDeviceLinkCrypto.base64url(bytes)
@@ -54,7 +55,7 @@ enum NativeMacPeerSessionWire {
 
     static func decode(_ raw: String) throws -> Frame {
         let bytes = try NativeDeviceLinkCrypto.decodeBase64url(raw)
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if bytes.starts(with: directTag) {
             guard bytes.count <= 1_024 else { throw NativeMacPeerRecoveryFailure.damaged }
             let frame = try JSONDecoder().decode(Frame.self, from: Data(bytes.dropFirst(directTag.count)))
@@ -130,3 +131,4 @@ enum NativeMacPeerSessionWire {
         ].map(NativeDeviceLinkCrypto.utf8))
     }
 }
+#endif

@@ -22,12 +22,22 @@ struct NativeAgentMutationReview: Identifiable, Equatable, Sendable {
     /// Compatibility for file review clients. Path operations have no proposed
     /// contents; their UI must use `operation` and `destination` instead.
     let newText: String
-    let selectedHunkCount: Int?
+    struct HunkSelection: Equatable, Sendable {
+        let count: Int
+        let total: Int
+
+        var message: String {
+            "Applied \(count) of \(total) changes. The remaining changes were intentionally left out. Do not propose them again unless the user asks."
+        }
+    }
+
+    let selectedHunks: HunkSelection?
+    var selectedHunkCount: Int? { selectedHunks?.count }
     let deleteReview: NativeAgentDeleteReview?
     var affectedPaths: [String] { deleteReview?.entries.map(\.path) ?? (destination.map { [path, $0] } ?? [path]) }
 
     init(call: NativeWorkspaceToolCall, oldText: String?, sourceIdentity: ProjectFileIdentity?,
-         proposedText: String?, selectedHunkCount: Int? = nil, deleteReview: NativeAgentDeleteReview? = nil) throws {
+         proposedText: String?, selectedHunks: HunkSelection? = nil, deleteReview: NativeAgentDeleteReview? = nil) throws {
         switch call.toolName {
         case "createFile": operation = .createFile
         case "replaceFile", "editFile": operation = .replaceFile
@@ -50,7 +60,7 @@ struct NativeAgentMutationReview: Identifiable, Equatable, Sendable {
         id = UUID(); callID = call.callID; grantID = call.grantID
         path = call.arguments.path; toolName = call.toolName
         self.sourceIdentity = sourceIdentity; self.oldText = oldText
-        self.selectedHunkCount = selectedHunkCount
+        self.selectedHunks = selectedHunks
         self.deleteReview = deleteReview
     }
 }
@@ -63,11 +73,13 @@ struct NativeAgentSelectedMutationReceipt: Equatable, Sendable {
     let path: String
     let byteCount: Int
     let sha256: String
-    let count: Int
+    let selection: NativeAgentMutationReview.HunkSelection
+    var count: Int { selection.count }
 
-    init(review: NativeAgentMutationReview, byteCount: Int, sha256: String, count: Int) {
+    init(review: NativeAgentMutationReview, byteCount: Int, sha256: String,
+         selection: NativeAgentMutationReview.HunkSelection) {
         reviewID = review.id; callID = review.callID; grantID = review.grantID; path = review.path
-        self.byteCount = byteCount; self.sha256 = sha256; self.count = count
+        self.byteCount = byteCount; self.sha256 = sha256; self.selection = selection
     }
 }
 
@@ -143,7 +155,7 @@ struct NativeAgentPreparedMutation {
         let selected = try plan.selectedText(hunkIDs: hunkIDs)
         if hunkIDs.count == plan.hunks.count { return self }
         let revised = try NativeAgentMutationReview(call: call, oldText: original, sourceIdentity: review.sourceIdentity,
-            proposedText: selected, selectedHunkCount: hunkIDs.count)
+            proposedText: selected, selectedHunks: .init(count: hunkIDs.count, total: plan.hunks.count))
         return .init(review: revised, parentPath: parentPath, leaf: leaf, parentChain: parentChain,
             originalIdentity: originalIdentity, provenance: provenance, destination: destination)
     }
@@ -350,6 +362,7 @@ extension AgentWorkspaceRoot {
             struct Receipt: Encodable {
                 let path: String; let byteCount: Int; let sha256: String; let recoveryPath: String
                 let selectedHunkCount: Int?
+                let message: String?
                 let status = "written-and-verified"
             }
             var rootStat = stat(), committedStat = stat()
@@ -369,12 +382,12 @@ extension AgentWorkspaceRoot {
             try authenticateMutationFile(parent: parent.value, leaf: pending.leaf, expected: stageIdentity, bytes: newBytes)
             try verify(path: pending.parentPath, directory: true, chain: pending.parentChain)
             let sha256 = mutationHash(newBytes)
-            let partial = pending.review.selectedHunkCount.map {
-                NativeAgentSelectedMutationReceipt(review: pending.review, byteCount: newBytes.count, sha256: sha256, count: $0)
+            let partial = pending.review.selectedHunks.map {
+                NativeAgentSelectedMutationReceipt(review: pending.review, byteCount: newBytes.count, sha256: sha256, selection: $0)
             }
             return .init(toolResult: .init(success: true, output: try encode(Receipt(path: pending.review.path,
                 byteCount: newBytes.count, sha256: sha256, recoveryPath: recoveryPath!,
-                selectedHunkCount: partial?.count)), selectedMutation: partial), disposition: .verified(verified))
+                selectedHunkCount: partial?.count, message: partial?.selection.message)), selectedMutation: partial), disposition: .verified(verified))
         } catch {
             let location = recoveryPath.map { " Recovery files are retained at \($0)." } ?? ""
             if committed {

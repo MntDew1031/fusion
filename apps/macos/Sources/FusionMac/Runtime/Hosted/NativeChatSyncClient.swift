@@ -93,8 +93,10 @@ struct NativeChatSyncPrepared: Codable, Sendable {
     let operationId: String
     let bytes: Data
 
+    static let maximumChanges = 100
+
     init(_ changes: [NativeChatSyncWrite], now: Date = .now) throws {
-        guard (1...100).contains(changes.count) else { throw NativeChatSyncError.limit }
+        guard (1...Self.maximumChanges).contains(changes.count) else { throw NativeChatSyncError.limit }
         let millis = Int64(now.timeIntervalSince1970 * 1_000)
         operationId = "\(millis):\(UUID().uuidString.lowercased())"
         let encoder = JSONEncoder()

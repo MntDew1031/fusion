@@ -1,10 +1,21 @@
 import Darwin
 import Foundation
 
-/// An offline probe never has project write permission. A matching kernel
-/// report explains why that probe was stopped. It does not grant access.
+enum NativeAgentCommandWriteProbe: Equatable, Sendable {
+    case allWrites, deletion
+
+    var deniedOperation: String {
+        switch self {
+        case .allWrites: "file-write*"
+        case .deletion: "file-write-unlink"
+        }
+    }
+}
+
+/// A private kernel report identifies the blocked action. It never grants access.
 final class NativeAgentCommandWriteMonitor {
     private let scratch: URL
+    private let probe: NativeAgentCommandWriteProbe
     private let log = Process()
     private let output = Pipe()
     private let commandMarker = "fusion-command-write-" + UUID().uuidString
@@ -15,8 +26,9 @@ final class NativeAgentCommandWriteMonitor {
     private(set) var deniedProjectWrite = false
     private(set) var canObserve = true
 
-    init(scratch: URL) throws {
+    init(scratch: URL, probe: NativeAgentCommandWriteProbe) throws {
         self.scratch = scratch
+        self.probe = probe
         log.executableURL = URL(fileURLWithPath: "/usr/bin/log")
         log.currentDirectoryURL = scratch
         log.environment = environment
@@ -46,7 +58,7 @@ final class NativeAgentCommandWriteMonitor {
 
     var denialRule: String {
         """
-        (deny file-write* (subpath (param "WORKSPACE")) (with message "\(commandMarker)"))
+        (deny \(probe.deniedOperation) (subpath (param "WORKSPACE")) (with message "\(commandMarker)"))
         """
     }
 
@@ -79,7 +91,7 @@ final class NativeAgentCommandWriteMonitor {
         defer { try? FileManager.default.removeItem(at: check) }
         let policy = NativeAgentCommandSandbox.profile + """
 
-        (deny file-write* (literal (param "WITNESS")) (with message "\(marker)"))
+        (deny \(probe.deniedOperation) (literal (param "WITNESS")) (with message "\(marker)"))
         """
         let witness = Process()
         witness.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")

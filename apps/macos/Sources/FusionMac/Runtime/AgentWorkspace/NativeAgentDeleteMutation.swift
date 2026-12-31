@@ -4,6 +4,40 @@ import Darwin
 import Foundation
 import FusionCore
 
+/// A literal, single-target rm may use the native reviewed Trash writer.
+struct NativeAgentSimpleRemove {
+    let call: NativeWorkspaceToolCall
+    let recursively: Bool
+
+    static func parse(_ commandCall: NativeWorkspaceToolCall) -> Self? {
+        guard commandCall.toolName == "runCommand", commandCall.arguments.requestsNetwork != true,
+              commandCall.arguments.commandID == nil, let command = commandCall.arguments.command,
+              let match = syntax.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)) else {
+            return nil
+        }
+        func group(_ index: Int) -> String {
+            Range(match.range(at: index), in: command).map { String(command[$0]) } ?? ""
+        }
+        let options = group(1)
+        let raw = group(3).isEmpty ? group(4) : group(3)
+        let operand = raw.hasPrefix("./") ? String(raw.dropFirst(2)) : raw
+        guard !raw.hasPrefix("-") || !group(2).isEmpty,
+              NativeWorkspaceToolLimits.validPath(operand),
+              NativeWorkspaceToolLimits.validPath(commandCall.arguments.path, allowRoot: true) else { return nil }
+        let directory = commandCall.arguments.path
+        let path = directory == "." ? operand : directory + "/" + operand
+        guard NativeWorkspaceToolLimits.validPath(path) else { return nil }
+        return .init(call: .init(callID: commandCall.callID, grantID: commandCall.grantID,
+            toolName: "trashPath", arguments: .init(path: path)),
+            recursively: options.contains("r") || options.contains("R"))
+    }
+
+    // No expansion, redirects, multiple targets, command lists, or shell
+    // escapes. Single quotes admit literal spaces.
+    private static let syntax = try! NSRegularExpression(
+        pattern: #"\A[ \t]*(?:/bin/)?rm[ \t]+(-[frR]+[ \t]+)?(--[ \t]+)?(?:'([^'\r\n]+)'|([a-zA-Z0-9_./-]+))[ \t]*\z"#)
+}
+
 struct NativeAgentDeleteReview: Equatable, Sendable {
     enum ContentEncoding: String, Equatable, Sendable { case utf8, base64 }
     struct Entry: Equatable, Sendable {

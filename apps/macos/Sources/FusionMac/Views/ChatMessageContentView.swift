@@ -180,7 +180,7 @@ struct ChatMessageContentView: View {
                 }
             } else if document == nil || parsedSource.map({ source.utf8.elementsEqual($0.utf8) }) != true ||
                         parsedAllowsProjectFiles != (onOpenProjectFile != nil) || parsedMemoryCitation != visibleMemoryCitation {
-                if isRavenReply || visibleMemoryCitation != nil || source.contains("](") || (source.contains("][") && source.contains("]:")) {
+                if isRavenReply || visibleMemoryCitation != nil || !browserSources.isEmpty || source.contains("](") || (source.contains("][") && source.contains("]:")) {
                     finishedView(finishedDocument())
                 } else {
                     Text(source)
@@ -284,9 +284,10 @@ struct ChatMessageContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func sourceLabel(_ item: ChatMarkdownDocument.Source, number: Int) -> String {
+    static func sourceLabel(_ item: ChatMarkdownDocument.Source, number: Int) -> String {
         let label = "[\(number)] \(item.title)"
-        guard isRavenReply, let host = inlineDestinationHost(item.destination) else { return label }
+        guard let host = inlineDestinationHost(item.destination) else { return label }
+        if item.title.lowercased().hasSuffix("(\(host.lowercased()))") { return label }
         return label + " (\(host))"
     }
 
@@ -294,23 +295,27 @@ struct ChatMessageContentView: View {
     private func sourcesView(_ sources: [ChatMarkdownDocument.Source]) -> some View {
         let memoryPaths = visibleMemoryCitation?.paths ?? []
         let webSources = (sources + browserSources).filter { ChatMarkdownParser.isAllowedWebLink($0.destination) }
+        let webEnabled = onOpenWebLink != nil
+        let memoryEnabled = !isStreaming && openMemoryCitation != nil
         if !webSources.isEmpty || !memoryPaths.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Sources").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(Array(webSources.enumerated()), id: \.offset) { index, item in
-                    Button(sourceLabel(item, number: index + 1)) { onOpenWebLink?(item.destination) }
-                        .buttonStyle(.link)
-                        .disabled(onOpenWebLink == nil)
-                        .help(item.destination.absoluteString)
+                    ChatSourceLinkButton(
+                        label: Self.sourceLabel(item, number: index + 1),
+                        isEnabled: webEnabled,
+                        help: item.destination.absoluteString
+                    ) { onOpenWebLink?(item.destination) }
                 }
                 ForEach(Array(memoryPaths.enumerated()), id: \.offset) { index, path in
-                    Button("[\(webSources.count + index + 1)] \(path)") {
+                    ChatSourceLinkButton(
+                        label: "[\(webSources.count + index + 1)] \(path)",
+                        isEnabled: memoryEnabled,
+                        help: path
+                    ) {
                         guard let memoryCitation = visibleMemoryCitation, memoryCitation.permits(path, vaultID: memoryCitation.vaultID) else { return }
                         openMemoryCitation?(.init(path: path, receipt: memoryCitation))
                     }
-                    .buttonStyle(.link)
-                    .disabled(openMemoryCitation == nil)
-                    .help(path)
                 }
             }
             .accessibilityElement(children: .contain)
@@ -332,23 +337,64 @@ struct ChatMessageContentView: View {
             if !before.isEmpty {
                 streamingProse(before)
             }
-            if ChatMarkdownParser.isLikelyTextualToolCall(source) {
-                ChatInertToolCallView(source: source)
-            } else {
-                Text(source)
-                    .font(.system(size: Spectrum.TypeSize.small, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Spectrum.Space.md)
-                    .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.lg))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: Spectrum.Radius.lg).strokeBorder(Spectrum.subtleSeparator)
-                    }
-                    .accessibilityLabel("Code in progress: \(source)")
-            }
+            Text(source)
+                .font(.system(size: Spectrum.TypeSize.small, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Spectrum.Space.md)
+                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.lg))
+                .overlay {
+                    RoundedRectangle(cornerRadius: Spectrum.Radius.lg).strokeBorder(Spectrum.subtleSeparator)
+                }
+                .accessibilityLabel("Code in progress: \(source)")
         case .table(let document, let remainder):
             ChatMarkdownDocumentView(document: document)
             if !remainder.isEmpty {
                 streamingProse(remainder)
+            }
+        }
+    }
+}
+
+
+private struct ChatSourceLinkButton: View {
+    let label: String
+    let isEnabled: Bool
+    let help: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @State private var pushedCursor = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(label)
+                .underline(isEnabled && isHovered)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(isEnabled ? Spectrum.accent : Spectrum.secondary)
+                .opacity(isEnabled ? 1 : 0.6)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isLink)
+        .disabled(!isEnabled)
+        .help(help)
+        .onHover { hovering in
+            isHovered = hovering
+            if hovering && isEnabled {
+                if !pushedCursor {
+                    NSCursor.pointingHand.push()
+                    pushedCursor = true
+                }
+            } else if pushedCursor {
+                NSCursor.pop()
+                pushedCursor = false
+            }
+        }
+        .onDisappear {
+            isHovered = false
+            if pushedCursor {
+                NSCursor.pop()
+                pushedCursor = false
             }
         }
     }
@@ -444,14 +490,22 @@ private struct ChatMarkdownDocumentView: View {
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(item.marker)
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 18, alignment: .trailing)
+                        Group {
+                            if let complete = item.taskComplete {
+                                Image(systemName: complete ? "checkmark.square" : "square")
+                                    .accessibilityLabel(complete ? "Complete" : "Incomplete")
+                            } else {
+                                Text(item.marker)
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 18, alignment: .trailing)
                         Text(inlineLinkPresentation(item.content))
                             .lineSpacing(ChatMessageContentView.proseLineSpacing)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .padding(.leading, CGFloat(item.indentation) * 6)
                 }
             }
         case .blockQuote(let quote):
@@ -538,32 +592,94 @@ private struct ChatMarkdownBlockQuoteView: View {
     }
 }
 
+/// Propagate the text height at the width the cell actually uses.
+private struct ChatMarkdownCellWidth: Layout {
+    let maximum: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let text = subviews.first else { return .zero }
+        let ideal = text.sizeThatFits(.unspecified)
+        return ideal.width <= maximum ? ideal : text.sizeThatFits(.init(width: maximum, height: nil))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
+    }
+}
+
+private struct ChatMarkdownTableLayout: Layout {
+    let columnCount: Int
+
+    struct Cache {
+        var widths: [CGFloat]
+        var heights: [CGFloat]
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        guard columnCount > 0 else { return .init(widths: [], heights: []) }
+        var widths = [CGFloat](repeating: 0, count: columnCount)
+        var heights = [CGFloat](repeating: 0, count: (subviews.count + columnCount - 1) / columnCount)
+        for (index, cell) in subviews.enumerated() {
+            let column = index % columnCount
+            widths[column] = max(widths[column], cell.sizeThatFits(.unspecified).width)
+        }
+        for (index, cell) in subviews.enumerated() {
+            let row = index / columnCount
+            let width = widths[index % columnCount]
+            heights[row] = max(heights[row], cell.sizeThatFits(.init(width: width, height: nil)).height)
+        }
+        return .init(widths: widths, heights: heights)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        CGSize(width: cache.widths.reduce(0, +), height: cache.heights.reduce(0, +))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard columnCount > 0 else { return }
+        var position = bounds.origin
+        for (index, cell) in subviews.enumerated() {
+            let column = index % columnCount
+            let height = cache.heights[index / columnCount]
+            let width = cache.widths[column]
+            cell.place(at: position, anchor: .topLeading, proposal: .init(width: width, height: height))
+            if column == columnCount - 1 {
+                position.x = bounds.minX
+                position.y += height
+            } else {
+                position.x += width
+            }
+        }
+    }
+}
+
 private struct ChatMarkdownTableView: View {
     let table: ChatMarkdownDocument.Table
+    @State private var contentWidth: CGFloat = 0
+    @State private var viewportWidth: CGFloat = 0
 
     var body: some View {
-        ScrollView(.horizontal) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollView(.horizontal) {
+                ChatMarkdownTableLayout(columnCount: table.headers.count) {
                     ForEach(table.headers.indices, id: \.self) { index in
-                        cell(
-                            table.headers[index],
-                            alignment: table.alignments[index],
-                            isHeader: true
-                        )
-                        .gridColumnAlignment(gridAlignment(table.alignments[index]))
+                        cell(table.headers[index], alignment: table.alignments[index], isHeader: true)
                     }
-                }
-                ForEach(table.rows.indices, id: \.self) { rowIndex in
-                    GridRow {
-                        ForEach(table.headers.indices, id: \.self) { columnIndex in
-                            let content = table.rows[rowIndex][columnIndex]
-                            cell(content, alignment: table.alignments[columnIndex], isHeader: false)
+                    ForEach(table.rows.indices, id: \.self) { rowIndex in
+                        ForEach(table.headers.indices, id: \.self) { column in
+                            cell(table.rows[rowIndex][column], alignment: table.alignments[column], isHeader: false)
                         }
                     }
                 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewportWidth = $0 }
+
+            if viewportWidth > 0, contentWidth > viewportWidth + 1 {
+                Label("Scroll sideways for more columns", systemImage: "arrow.left.and.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(8)
         .background(Spectrum.raised.opacity(0.55))
@@ -578,27 +694,20 @@ private struct ChatMarkdownTableView: View {
         alignment: ChatMarkdownDocument.Table.Alignment,
         isHeader: Bool
     ) -> some View {
-        Text(inlineLinkPresentation(content))
-            .font(isHeader ? .callout.weight(.semibold) : .body)
-            .foregroundStyle(isHeader ? Spectrum.text : Spectrum.body)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minWidth: 96, maxWidth: 360, alignment: frameAlignment(alignment))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(isHeader ? Spectrum.interactive.opacity(0.75) : .clear)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(Spectrum.edge.opacity(0.4)).frame(width: 1)
-            }
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Spectrum.edge.opacity(0.4)).frame(height: 1)
-            }
-    }
-
-    private func gridAlignment(_ alignment: ChatMarkdownDocument.Table.Alignment) -> HorizontalAlignment {
-        switch alignment {
-        case .leading: .leading
-        case .center: .center
-        case .trailing: .trailing
+        ChatMarkdownCellWidth(maximum: 360) {
+            Text(inlineLinkPresentation(content))
+                .font(isHeader ? .callout.weight(.semibold) : .body)
+                .foregroundStyle(isHeader ? Spectrum.text : Spectrum.body)
+        }
+        .frame(minWidth: 96, maxWidth: 360, maxHeight: .infinity, alignment: frameAlignment(alignment))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(isHeader ? Spectrum.interactive.opacity(0.75) : .clear)
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(Spectrum.edge.opacity(0.4)).frame(width: 1)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Spectrum.edge.opacity(0.4)).frame(height: 1)
         }
     }
 

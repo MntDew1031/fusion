@@ -1,14 +1,14 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import Foundation
 import Network
 
-/// Disposable localhost transport. The peer session above this layer checks
-/// identity and mutual consent before exchanging application frames.
+/// Delivers bounded packets on one TCP connection. The peer session above
+/// this layer checks identity and mutual consent before application frames.
 @MainActor
-final class NativeMacPeerLoopbackSocket {
+final class NativeMacPeerSocket {
     private static let maximumPacketBytes = 100 * 1024
     private let connection: NWConnection
-    private let queue = DispatchQueue(label: "fusion.mac-peer.loopback.connection")
+    private let queue = DispatchQueue(label: "fusion.mac-peer.connection")
     private var ready: CheckedContinuation<Void, Error>?
     private var pending: [UUID: () -> Void] = [:]
     private var closed = false
@@ -22,17 +22,32 @@ final class NativeMacPeerLoopbackSocket {
 
     var isOpen: Bool { !closed }
 
-    static func connect(port: UInt16) async throws -> NativeMacPeerLoopbackSocket {
+#if DEBUG && !FUSION_RELEASE_BUILD
+    static func connect(port: UInt16) async throws -> NativeMacPeerSocket {
         guard let port = NWEndpoint.Port(rawValue: port), port.rawValue != 0 else {
-            throw NativeMacPeerLoopbackError.invalidPort
+            throw NativeMacPeerSocketError.invalidPort
         }
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let socket = NativeMacPeerLoopbackSocket(
-            connection: NWConnection(host: "127.0.0.1", port: port, using: parameters)
-        )
-        try await socket.start()
-        return socket
+        return try await connect(to: .hostPort(host: "127.0.0.1", port: port), using: .loopback)
+    }
+
+#endif
+    static func connect(to endpoint: NWEndpoint, using binding: NativeMacPeerSocketBinding,
+                        nearbyService: String = NativeMacPeerNearbyDiscovery.serviceType) async throws -> NativeMacPeerSocket {
+        guard binding.canDial(endpoint, nearbyService: nearbyService) else { throw NativeMacPeerSocketError.invalidEndpoint }
+        let socket = NativeMacPeerSocket(connection: NWConnection(to: endpoint, using: try binding.parameters()))
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(4)) }
+            catch { return }
+            socket.close()
+        }
+        defer { deadline.cancel() }
+        do {
+            try await socket.start()
+            return socket
+        } catch {
+            socket.close()
+            throw error
+        }
     }
 
     fileprivate func start() async throws {
@@ -40,7 +55,7 @@ final class NativeMacPeerLoopbackSocket {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 guard !closed else {
-                    continuation.resume(throwing: NativeMacPeerLoopbackError.closed)
+                    continuation.resume(throwing: NativeMacPeerSocketError.closed)
                     return
                 }
                 ready = continuation
@@ -75,7 +90,7 @@ final class NativeMacPeerLoopbackSocket {
     /// One NW send carries the entire frame; concurrent calls keep send order.
     func send(_ packet: Data) async throws {
         guard packet.count <= Self.maximumPacketBytes else {
-            throw NativeMacPeerLoopbackError.packetTooLarge
+            throw NativeMacPeerSocketError.packetTooLarge
         }
         try Task.checkCancellation()
         var length = UInt32(packet.count).bigEndian
@@ -86,11 +101,11 @@ final class NativeMacPeerLoopbackSocket {
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     guard !closed else {
-                        continuation.resume(throwing: NativeMacPeerLoopbackError.closed)
+                        continuation.resume(throwing: NativeMacPeerSocketError.closed)
                         return
                     }
                     let id = UUID()
-                    pending[id] = { continuation.resume(throwing: NativeMacPeerLoopbackError.closed) }
+                    pending[id] = { continuation.resume(throwing: NativeMacPeerSocketError.closed) }
                     connection.send(content: serializedFrame, completion: .contentProcessed { [weak self] error in
                         Task { @MainActor [weak self] in
                             self?.finish(id, continuation: continuation, result: error.map { .failure($0) } ?? .success(()))
@@ -109,7 +124,7 @@ final class NativeMacPeerLoopbackSocket {
 
     /// A clean EOF between frames returns nil. Partial frames fail closed.
     func receive() async throws -> Data? {
-        guard !reading else { throw NativeMacPeerLoopbackError.concurrentReceive }
+        guard !reading else { throw NativeMacPeerSocketError.concurrentReceive }
         try Task.checkCancellation()
         reading = true
         defer { reading = false }
@@ -120,7 +135,7 @@ final class NativeMacPeerLoopbackSocket {
             }
             let length = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
             guard length <= Self.maximumPacketBytes else {
-                throw NativeMacPeerLoopbackError.packetTooLarge
+                throw NativeMacPeerSocketError.packetTooLarge
             }
             let body = try await readExactly(Int(length), allowEOF: false)
             try Task.checkCancellation()
@@ -139,9 +154,9 @@ final class NativeMacPeerLoopbackSocket {
             accumulated.append(chunk)
             if complete {
                 if allowEOF && accumulated.isEmpty { return nil }
-                if accumulated.count < count { throw NativeMacPeerLoopbackError.truncatedFrame }
+                if accumulated.count < count { throw NativeMacPeerSocketError.truncatedFrame }
             }
-            if chunk.isEmpty && !complete { throw NativeMacPeerLoopbackError.emptyRead }
+            if chunk.isEmpty && !complete { throw NativeMacPeerSocketError.emptyRead }
         }
         return accumulated
     }
@@ -151,11 +166,11 @@ final class NativeMacPeerLoopbackSocket {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, Bool), Error>) in
                 guard !closed else {
-                    continuation.resume(throwing: NativeMacPeerLoopbackError.closed)
+                    continuation.resume(throwing: NativeMacPeerSocketError.closed)
                     return
                 }
                 let id = UUID()
-                pending[id] = { continuation.resume(throwing: NativeMacPeerLoopbackError.closed) }
+                pending[id] = { continuation.resume(throwing: NativeMacPeerSocketError.closed) }
                 connection.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) { [weak self] bytes, _, complete, error in
                     Task { @MainActor [weak self] in
                         let result: Result<(Data, Bool), Error> = error.map { .failure($0) } ?? .success((bytes ?? Data(), complete))
@@ -181,7 +196,7 @@ final class NativeMacPeerLoopbackSocket {
         guard !closed else { return }
         closed = true
         connection.cancel()
-        ready?.resume(throwing: NativeMacPeerLoopbackError.closed)
+        ready?.resume(throwing: NativeMacPeerSocketError.closed)
         ready = nil
         let waiting = Array(pending.values)
         pending.removeAll()
@@ -190,35 +205,48 @@ final class NativeMacPeerLoopbackSocket {
 }
 
 @MainActor
-final class NativeMacPeerLoopbackListener {
+final class NativeMacPeerListener {
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "fusion.mac-peer.loopback.listener")
+    private let binding: NativeMacPeerSocketBinding
+    private let queue = DispatchQueue(label: "fusion.mac-peer.listener")
     private var ready: CheckedContinuation<Void, Error>?
     private var waiting: CheckedContinuation<NWConnection, Error>?
     private var buffered: NWConnection?
-    private var pendingSocket: NativeMacPeerLoopbackSocket?
+    private var pendingSocket: NativeMacPeerSocket?
     private var closed = false
     private var accepting = false
     private(set) var port: UInt16 = 0
 
-    private init(listener: NWListener) { self.listener = listener }
+    private init(listener: NWListener, binding: NativeMacPeerSocketBinding) {
+        self.listener = listener
+        self.binding = binding
+    }
     deinit { listener.cancel() }
 
-    static func start() async throws -> NativeMacPeerLoopbackListener {
+#if DEBUG && !FUSION_RELEASE_BUILD
+    static func start() async throws -> NativeMacPeerListener { try await start(using: .loopback) }
+#endif
+
+    static func start(using binding: NativeMacPeerSocketBinding,
+                      advertising service: NWListener.Service? = nil) async throws -> NativeMacPeerListener {
         try Task.checkCancellation()
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: parameters)
-        let result = NativeMacPeerLoopbackListener(listener: listener)
-        try await result.start()
-        return result
+        let listener = try NWListener(using: binding.parameters())
+        listener.service = service
+        let result = NativeMacPeerListener(listener: listener, binding: binding)
+        do {
+            try await result.start()
+            return result
+        } catch {
+            result.close()
+            throw error
+        }
     }
 
     private func start() async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 guard !closed else {
-                    continuation.resume(throwing: NativeMacPeerLoopbackError.closed)
+                    continuation.resume(throwing: NativeMacPeerSocketError.closed)
                     return
                 }
                 ready = continuation
@@ -241,7 +269,7 @@ final class NativeMacPeerLoopbackListener {
         switch state {
         case .ready:
             guard let boundPort = listener.port?.rawValue, boundPort != 0 else {
-                ready?.resume(throwing: NativeMacPeerLoopbackError.invalidEndpoint)
+                ready?.resume(throwing: NativeMacPeerSocketError.invalidEndpoint)
                 ready = nil
                 close()
                 return
@@ -265,7 +293,7 @@ final class NativeMacPeerLoopbackListener {
             connection.cancel()
             return
         }
-        guard case .hostPort(let host, _) = connection.endpoint, host == "127.0.0.1" else {
+        guard binding.accepts(connection.endpoint) else {
             connection.cancel()
             return
         }
@@ -279,15 +307,15 @@ final class NativeMacPeerLoopbackListener {
         }
     }
 
-    func accept() async throws -> NativeMacPeerLoopbackSocket {
-        guard !accepting else { throw NativeMacPeerLoopbackError.concurrentAccept }
+    func accept() async throws -> NativeMacPeerSocket {
+        guard !accepting else { throw NativeMacPeerSocketError.concurrentAccept }
         try Task.checkCancellation()
         accepting = true
         defer { accepting = false }
         return try await withTaskCancellationHandler {
             let connection = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NWConnection, Error>) in
                 guard !closed, waiting == nil else {
-                    continuation.resume(throwing: NativeMacPeerLoopbackError.closed)
+                    continuation.resume(throwing: NativeMacPeerSocketError.closed)
                     return
                 }
                 if let buffered {
@@ -297,17 +325,17 @@ final class NativeMacPeerLoopbackListener {
                     waiting = continuation
                 }
             }
-            let socket = NativeMacPeerLoopbackSocket(connection: connection)
+            let socket = NativeMacPeerSocket(connection: connection)
             guard !closed else {
                 socket.close()
-                throw NativeMacPeerLoopbackError.closed
+                throw NativeMacPeerSocketError.closed
             }
             pendingSocket = socket
             defer { pendingSocket = nil }
             try await socket.start()
             guard !closed else {
                 socket.close()
-                throw NativeMacPeerLoopbackError.closed
+                throw NativeMacPeerSocketError.closed
             }
             return socket
         } onCancel: {
@@ -323,14 +351,20 @@ final class NativeMacPeerLoopbackListener {
         buffered = nil
         pendingSocket?.close()
         pendingSocket = nil
-        ready?.resume(throwing: NativeMacPeerLoopbackError.closed)
+        ready?.resume(throwing: NativeMacPeerSocketError.closed)
         ready = nil
-        waiting?.resume(throwing: NativeMacPeerLoopbackError.closed)
+        waiting?.resume(throwing: NativeMacPeerSocketError.closed)
         waiting = nil
     }
 }
 
-private enum NativeMacPeerLoopbackError: Error {
+#if DEBUG && !FUSION_RELEASE_BUILD
+// Keep the in-process pairing fixtures on the literal loopback entry points.
+typealias NativeMacPeerLoopbackSocket = NativeMacPeerSocket
+typealias NativeMacPeerLoopbackListener = NativeMacPeerListener
+#endif
+
+enum NativeMacPeerSocketError: Error {
     case closed
     case invalidPort
     case invalidEndpoint

@@ -3,7 +3,7 @@ import FusionCore
 
 enum NativeBrowserToolLimits {
     static let names = NativeChatBrowserToolHistory.toolNames
-    static let scopedTools = names.filter { $0 != "browser_tabs" && $0 != "browser_open" }
+    static let scopedTools = names.filter { $0 != "browser_open" }
     static let siteTools = names.filter { $0 != "browser_open" }
     static let maximumCalls = 48
     static let maximumResultBytes = NativeChatBrowserToolHistory.maximumOutputBytes
@@ -64,20 +64,21 @@ struct NativeBrowserToolArguments: Decodable, Equatable, Sendable {
     let tabId: String?
     let dialogId: String?
     let accept: Bool?
+    let newTab: Bool?
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case documentId, ref, text, optionRef, url, deltaX, deltaY, timeoutMs
-        case targetRef, fields, key, submit, mode, width, height, action, tabId, dialogId, accept
+        case targetRef, fields, key, submit, mode, width, height, action, tabId, dialogId, accept, newTab
     }
     init(documentId: String? = nil, ref: String? = nil, text: String? = nil, optionRef: String? = nil,
          url: String? = nil, deltaX: Int? = nil, deltaY: Int? = nil, timeoutMs: Int? = nil,
          targetRef: String? = nil, fields: [NativeBrowserFormField]? = nil, key: String? = nil,
          submit: Bool? = nil, mode: String? = nil, width: Int? = nil, height: Int? = nil, action: String? = nil,
-         tabId: String? = nil, dialogId: String? = nil, accept: Bool? = nil) {
+         tabId: String? = nil, dialogId: String? = nil, accept: Bool? = nil, newTab: Bool? = nil) {
         self.documentId = documentId; self.ref = ref; self.text = text; self.optionRef = optionRef
         self.url = url; self.deltaX = deltaX; self.deltaY = deltaY; self.timeoutMs = timeoutMs
         self.targetRef = targetRef; self.fields = fields; self.key = key; self.submit = submit; self.mode = mode
         self.width = width; self.height = height; self.action = action; self.tabId = tabId
-        self.dialogId = dialogId; self.accept = accept
+        self.dialogId = dialogId; self.accept = accept; self.newTab = newTab
     }
     init(from decoder: Decoder) throws {
         let raw = try decoder.container(keyedBy: BrowserCodingKey.self)
@@ -103,13 +104,14 @@ struct NativeBrowserToolArguments: Decodable, Equatable, Sendable {
         tabId = try v.decodeIfPresent(String.self, forKey: .tabId)
         dialogId = try v.decodeIfPresent(String.self, forKey: .dialogId)
         accept = try v.decodeIfPresent(Bool.self, forKey: .accept)
+        newTab = try v.decodeIfPresent(Bool.self, forKey: .newTab)
     }
     private var present: Set<String> {
         let values: [(String, Bool)] = [("documentId",documentId != nil),("ref",ref != nil),("text",text != nil),
             ("optionRef",optionRef != nil),("url",url != nil),("deltaX",deltaX != nil),("deltaY",deltaY != nil),
             ("timeoutMs",timeoutMs != nil),("targetRef",targetRef != nil),("fields",fields != nil),
             ("key",key != nil),("submit",submit != nil),("mode",mode != nil),("width",width != nil),("height",height != nil),
-            ("action",action != nil),("tabId",tabId != nil),("dialogId",dialogId != nil),("accept",accept != nil)]
+            ("action",action != nil),("tabId",tabId != nil),("dialogId",dialogId != nil),("accept",accept != nil),("newTab",newTab != nil)]
         return Set(values.filter(\.1).map(\.0))
     }
     static func validRef(_ value: String) -> Bool {
@@ -133,10 +135,15 @@ struct NativeBrowserToolArguments: Decodable, Equatable, Sendable {
                 Self.validText(value, limit: 256) && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                     !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format }
             } ?? false
-            try require(present == ["url"] && url.map(Self.validURL) == true || present == ["text"] && validQuery)
+            let base = present.subtracting(["newTab"])
+            try require(base == ["url"] && url.map(Self.validURL) == true || base == ["text"] && validQuery)
             return
         }
-        try require(documentId.map(NativeWorkspaceToolLimits.validID) == true)
+        if tool == "browser_tabs" {
+            try require(documentId.map(NativeWorkspaceToolLimits.validID) ?? true)
+        } else {
+            try require(documentId.map(NativeWorkspaceToolLimits.validID) == true)
+        }
         let p = present.subtracting(["documentId"])
         switch tool {
         case "browser_navigate_back", "browser_navigate_forward", "browser_reload", "browser_take_screenshot":
@@ -197,6 +204,9 @@ struct NativeBrowserToolCall: Equatable, Sendable {
         guard NativeWorkspaceToolLimits.validID(callID), grantID == configuration.grantId,
               configuration.tools.contains(toolName) else { throw NativeRuntimeError.unsafeCapabilities }
         try arguments.validate(tool: toolName)
+        if toolName == "browser_tabs", configuration.tabScoped != true, arguments.documentId == nil {
+            throw NativeRuntimeError.malformedResponse
+        }
     }
 }
 
@@ -277,11 +287,12 @@ final class NativeBrowserSendTarget {
 
     init(transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner, existing: NativeBrowserSendTarget?,
          consent: @escaping @MainActor (NativeBrowserPublicationPermit) -> NativeBrowserNavigationConsent,
+         tabs: NativeBrowserAgentTabController? = nil,
          open: @escaping @MainActor @Sendable () throws -> LocalPreviewSession) {
         opensBrowserOnDemand = existing == nil
         bindBody = { _, _ in
             try NativeBrowserRunBinding(transferApprovalOwner: transferApprovalOwner, existing: existing,
-                                        consent: consent, open: open)
+                                        consent: consent, tabs: tabs, open: open)
         }
     }
 
@@ -456,6 +467,8 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                     } else {
                         message = "This field cannot be filled by the agent. Password, file, credential/payment, read-only and unsupported controls require manual interaction."
                     }
+                case NativeBrowserAgentTabError.tabLimitReached:
+                    message = NativeBrowserAgentTabError.limitMessage
                 case WorkspaceLayoutError.paneLimitReached:
                     message = "Close a pane to open another browser tab."
                 case NativeBrowserDOMEngineError.uploadToolRequired:
@@ -523,6 +536,7 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
     @MainActor fileprivate init(transferApprovalOwner: NativeBrowserAuthority.TransferApprovalOwner,
                                 existing: NativeBrowserSendTarget?,
                                 consent: @MainActor (NativeBrowserPublicationPermit) -> NativeBrowserNavigationConsent,
+                                tabs: NativeBrowserAgentTabController? = nil,
                                 open: @escaping @MainActor @Sendable () throws -> LocalPreviewSession) throws {
         // The wire shape requires an origin before the browser opens. This
         // reserved value is not a document observation and is never displayed.
@@ -530,7 +544,7 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
             tools: ["browser_open"] + NativeBrowserToolLimits.scopedTools, tabScoped: true)
         let runPermit = NativeBrowserPublicationPermit.opening()
         let deferred = NativeBrowserOpening(permit: runPermit, approvalOwner: transferApprovalOwner,
-                                           existing: existing, consent: consent(runPermit), open: open)
+                                           existing: existing, consent: consent(runPermit), tabs: tabs, open: open)
         configuration = config
         permit = runPermit
         currentActivityOrigin = { deferred.observedOrigin }
@@ -606,13 +620,38 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
     }
 }
 
-/// The agent may ask to open a browser without an existing pane. Once opened,
-/// every later action uses the same native tab, run, and document fences.
+enum NativeBrowserAgentTabError: Error, Equatable, Sendable {
+    case tabLimitReached
+    case foreignTab
+    case closedTab
+
+    static let limitMessage = "Four agent tabs are open. Close one of your tabs or navigate in one."
+}
+
+struct NativeBrowserAgentTabEntry: Equatable, Sendable {
+    let tabID: UUID
+    let title: String
+    let url: String?
+    let isCurrent: Bool
+    let isPersonOwned: Bool
+}
+
+@MainActor struct NativeBrowserAgentTabController {
+    let openTab: @MainActor @Sendable (_ newTab: Bool) throws -> LocalPreviewSession
+    let listTabs: @MainActor @Sendable () -> [NativeBrowserAgentTabEntry]
+    let selectTab: @MainActor @Sendable (_ tabID: UUID) throws -> LocalPreviewSession
+    let closeTab: @MainActor @Sendable (_ tabID: UUID) throws -> LocalPreviewSession?
+    let isTabOpen: @MainActor @Sendable (_ tabID: UUID) -> Bool
+}
+
+/// The agent may open pages in its current tab or in a new tab (up to 4 agent
+/// tabs per chat) and list, switch between, or close only its own tabs.
 @MainActor private final class NativeBrowserOpening {
     private let permit: NativeBrowserPublicationPermit
     private let approvalOwner: NativeBrowserAuthority.TransferApprovalOwner
     private let existing: NativeBrowserSendTarget?
     private let consent: NativeBrowserNavigationConsent
+    private let tabs: NativeBrowserAgentTabController?
     private let open: @MainActor @Sendable () throws -> LocalPreviewSession
     private var session: LocalPreviewSession?
     private var binding: NativeBrowserRunBinding?
@@ -620,11 +659,13 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
 
     init(permit: NativeBrowserPublicationPermit, approvalOwner: NativeBrowserAuthority.TransferApprovalOwner,
          existing: NativeBrowserSendTarget?, consent: NativeBrowserNavigationConsent,
+         tabs: NativeBrowserAgentTabController? = nil,
          open: @escaping @MainActor @Sendable () throws -> LocalPreviewSession) {
         self.permit = permit
         self.approvalOwner = approvalOwner
         self.existing = existing
         self.consent = consent
+        self.tabs = tabs
         self.open = open
     }
 
@@ -633,12 +674,67 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
         return binding?.toolActivityPath(for: "browser_snapshot")
     }
 
+    private func mapOpenError(_ error: Error) throws -> NativeBrowserToolResult {
+        switch error {
+        case NativeBrowserAgentTabError.tabLimitReached:
+            return .init(success: false, output: NativeBrowserAgentTabError.limitMessage, permit: permit)
+        case NativeBrowserAgentTabError.closedTab:
+            return .init(success: false, output: "That browser tab was closed and is no longer open.", permit: permit)
+        case NativeBrowserAgentTabError.foreignTab:
+            return .init(success: false, output: "That tab is not an agent tab for this chat.", permit: permit)
+        case WorkspaceLayoutError.paneLimitReached:
+            return .init(success: false, output: "Close a pane to open the browser.", permit: permit)
+        case NativeBrowserAuthority.Failure.busy:
+            return .init(success: false, output: "Wait for the current browser action to finish.", permit: permit)
+        case NativeBrowserAuthority.Failure.userHasControl:
+            return .init(success: false, output: "Hand back browser control to open the page.", permit: permit)
+        case NativeBrowserAuthority.Failure.unavailable:
+            return .init(success: false, output: "The browser is unavailable right now.", permit: permit)
+        default:
+            throw error
+        }
+    }
+
+    private func encodeJSON(_ object: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func openOrReuse(url: URL, search: String?, newTab: Bool, inspectAgain: Bool) async throws -> NativeBrowserToolResult {
+        guard case .success = LocalPreviewURLPolicy.validate(url),
+              await consent.authorize(url, opening: true, search: search) else {
+            return .init(success: false, output: "The browser was not opened.", permit: permit)
+        }
+        guard permit.authorize(), !Task.isCancelled else {
+            throw NativeRuntimeError.cancelled
+        }
+        binding?.cancel()
+        binding = nil
+        let opened: LocalPreviewSession
+        do {
+            if let tabs {
+                opened = try tabs.openTab(newTab)
+            } else {
+                opened = try open()
+            }
+        } catch {
+            return try mapOpenError(error)
+        }
+        guard permit.authorize(), !Task.isCancelled else {
+            throw NativeRuntimeError.cancelled
+        }
+        opened.agentNavigationConsent = consent
+        opened.navigate(to: url.absoluteString, asAgent: true)
+        session = opened
+        var receipt: [String: Any] = ["status": "opened", "tabId": opened.paneID.uuidString.lowercased()]
+        if inspectAgain { receipt["inspectAgain"] = true }
+        return .init(success: true, output: try encodeJSON(receipt), permit: permit)
+    }
+
     func execute(_ call: NativeBrowserToolCall, transferReview: NativeBrowserTransferReviewContext?) async throws -> NativeBrowserToolResult {
         guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+
         if call.toolName == "browser_open" {
-            guard session == nil, binding == nil else {
-                return .init(success: false, output: "The browser for this message is already open.", permit: permit)
-            }
             let url: URL
             if let address = call.arguments.url, let parsed = URL(string: address) {
                 url = parsed
@@ -647,29 +743,90 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
             } else {
                 throw NativeRuntimeError.malformedResponse
             }
-            guard case .success = LocalPreviewURLPolicy.validate(url),
-                  await consent.authorize(url, opening: true, search: call.arguments.text) else {
-                return .init(success: false, output: "The browser was not opened.", permit: permit)
+            return try await openOrReuse(url: url, search: call.arguments.text, newTab: call.arguments.newTab == true, inspectAgain: false)
+        }
+
+        if call.toolName == "browser_tabs" {
+            guard let tabs, let action = call.arguments.action else {
+                return .init(success: false, output: "Browser tab management is unavailable right now.", permit: permit)
             }
-            guard permit.authorize(), !Task.isCancelled, session == nil, binding == nil else {
-                throw NativeRuntimeError.cancelled
+            switch action {
+            case "list":
+                let entries = tabs.listTabs().map { entry -> [String: Any] in
+                    var dict: [String: Any] = [
+                        "tabId": entry.tabID.uuidString.lowercased(),
+                        "title": entry.title.utf8.count <= 1_024 ? entry.title : "Browser tab",
+                        "current": entry.isCurrent,
+                        "owner": entry.isPersonOwned ? "person" : "agent",
+                    ]
+                    if let url = entry.url { dict["url"] = url }
+                    return dict
+                }
+                var payload: [String: Any] = ["status": "listed", "tabs": entries]
+                if let docID = call.arguments.documentId { payload["documentId"] = docID }
+                return .init(success: true, output: try encodeJSON(payload), permit: permit)
+            case "new":
+                guard let raw = call.arguments.url, let url = URL(string: raw) else {
+                    throw NativeRuntimeError.malformedResponse
+                }
+                return try await openOrReuse(url: url, search: nil, newTab: true, inspectAgain: true)
+            case "select":
+                guard let rawID = call.arguments.tabId, let targetID = UUID(uuidString: rawID) else {
+                    throw NativeRuntimeError.malformedResponse
+                }
+                guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                let selected: LocalPreviewSession
+                do {
+                    selected = try tabs.selectTab(targetID)
+                } catch {
+                    return try mapOpenError(error)
+                }
+                guard permit.authorize(), !Task.isCancelled else {
+                    binding?.cancel()
+                    binding = nil
+                    throw NativeRuntimeError.cancelled
+                }
+                binding?.cancel()
+                binding = nil
+                session = selected
+                selected.agentNavigationConsent = consent
+                return .init(success: true, output: try encodeJSON([
+                    "status": "selected",
+                    "tabId": selected.paneID.uuidString.lowercased(),
+                    "inspectAgain": true,
+                ]), permit: permit)
+            case "close":
+                guard let rawID = call.arguments.tabId, let targetID = UUID(uuidString: rawID) else {
+                    throw NativeRuntimeError.malformedResponse
+                }
+                guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                let remaining: LocalPreviewSession?
+                do {
+                    remaining = try tabs.closeTab(targetID)
+                } catch {
+                    return try mapOpenError(error)
+                }
+                guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                binding?.cancel()
+                binding = nil
+                session = remaining
+                var receipt: [String: Any] = [
+                    "status": "closed",
+                    "tabId": targetID.uuidString.lowercased(),
+                    "inspectAgain": true,
+                ]
+                if let remaining { receipt["activeTabId"] = remaining.paneID.uuidString.lowercased() }
+                return .init(success: true, output: try encodeJSON(receipt), permit: permit)
+            default:
+                throw NativeRuntimeError.malformedResponse
             }
-            let opened: LocalPreviewSession
-            do {
-                opened = try open()
-            } catch WorkspaceLayoutError.paneLimitReached {
-                return .init(success: false, output: "Close a pane to open the browser.", permit: permit)
-            } catch NativeBrowserAuthority.Failure.busy {
-                return .init(success: false, output: "Wait for the current browser action to finish.", permit: permit)
-            } catch NativeBrowserAuthority.Failure.userHasControl {
-                return .init(success: false, output: "Hand back browser control to open the page.", permit: permit)
-            } catch NativeBrowserAuthority.Failure.unavailable {
-                return .init(success: false, output: "The browser is unavailable right now.", permit: permit)
-            }
-            opened.agentNavigationConsent = consent
-            opened.navigate(to: url.absoluteString, asAgent: true)
-            session = opened
-            return .init(success: true, output: #"{"status":"opened"}"#, permit: permit)
+        }
+
+        if let activeSession = session, let tabs, !tabs.isTabOpen(activeSession.paneID) {
+            binding?.cancel()
+            binding = nil
+            session = nil
+            return .init(success: false, output: "The active browser tab was closed. Open a page or switch to another open tab.", permit: permit)
         }
 
         if binding == nil {
@@ -680,6 +837,10 @@ final class NativeBrowserRunBinding: @unchecked Sendable, Equatable {
                     try await Task.sleep(for: .milliseconds(40))
                 }
                 guard permit.authorize(), !Task.isCancelled else { throw NativeRuntimeError.cancelled }
+                if let tabs, !tabs.isTabOpen(session.paneID) {
+                    self.session = nil
+                    return .init(success: false, output: "The active browser tab was closed. Open a page or switch to another open tab.", permit: permit)
+                }
                 guard session.isBrowserAgentVisible(), session.canAllowBrowserAgent else {
                     return .init(success: false, output: "The browser page is still loading or is no longer visible.", permit: permit)
                 }

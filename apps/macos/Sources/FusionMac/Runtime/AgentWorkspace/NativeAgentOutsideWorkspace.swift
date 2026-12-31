@@ -25,7 +25,7 @@ struct NativeAgentPreparedOutsideMutation {
         let selected = try plan.selectedText(hunkIDs: hunkIDs)
         if hunkIDs.count == plan.hunks.count { return self }
         let revised = try NativeAgentMutationReview(call: call, oldText: original, sourceIdentity: review.sourceIdentity,
-            proposedText: selected, selectedHunkCount: hunkIDs.count)
+            proposedText: selected, selectedHunks: .init(count: hunkIDs.count, total: plan.hunks.count))
         return .init(review: revised, rawURL: rawURL, canonicalURL: canonicalURL, canonicalParentURL: canonicalParentURL,
                      leaf: leaf, originalIdentity: originalIdentity, provenance: provenance,
                      destinationCanonicalURL: destinationCanonicalURL, destinationParentURL: destinationParentURL,
@@ -250,12 +250,13 @@ enum NativeAgentOutsideWorkspace {
             struct Receipt: Encodable {
                 let path: String; let byteCount: Int; let sha256: String; let recoveryPath: String
                 let selectedHunkCount: Int?
+                let message: String?
                 let status = "written-and-verified"
             }
             let recoveryPath = ".fusion-agent-recovery-\(pending.review.id.uuidString.lowercased())"
             let sha256 = root.mutationHash(newBytes)
-            let partial = pending.review.selectedHunkCount.map {
-                NativeAgentSelectedMutationReceipt(review: pending.review, byteCount: newBytes.count, sha256: sha256, count: $0)
+            let partial = pending.review.selectedHunks.map {
+                NativeAgentSelectedMutationReceipt(review: pending.review, byteCount: newBytes.count, sha256: sha256, selection: $0)
             }
             return .init(
                 toolResult: .init(
@@ -265,7 +266,7 @@ enum NativeAgentOutsideWorkspace {
                         byteCount: newBytes.count,
                         sha256: sha256,
                         recoveryPath: recoveryPath,
-                        selectedHunkCount: partial?.count
+                        selectedHunkCount: partial?.count, message: partial?.selection.message
                     )),
                     selectedMutation: partial
                 ),

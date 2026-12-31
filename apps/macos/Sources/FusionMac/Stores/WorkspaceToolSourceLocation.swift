@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import FusionCore
 
 @MainActor
@@ -53,6 +54,79 @@ extension WorkspaceStore {
         openChatFileReference(reference, chat: chat, chatPaneID: chatPaneID,
                               threadID: threadID, selectionGeneration: selectionGeneration,
                               isOriginCurrent: isCurrent)
+    }
+
+    /// The transcript identifies a call. Only the local checkpoint supplies a path or bytes.
+    struct ChatDeletion: Equatable {
+        let id: UUID
+        let path: ProjectRelativePath
+        let isDirectory: Bool
+        let isVerified: Bool
+    }
+
+    func chatDeletion(for record: NativeChatToolRecord, chat: NativeChatPaneStore, paneID: UUID,
+                      threadID: UUID, generation: UInt64, selection: ProjectSelectionContext) async throws -> ChatDeletion? {
+        guard record.toolName == "trashPath" || record.toolName == "runCommand",
+              chatAgentProject(for: paneID)?.selection == selection,
+              toolRecordIsCurrent(record, chat: chat, chatPaneID: paneID, threadID: threadID,
+                                  selectionGeneration: generation) else { return nil }
+        let key = NativeProjectCheckpointStore.ProjectKey(profileID: selection.profileID, rootIdentity: selection.rootIdentity)
+        guard let saved = try await projectCheckpoints.lookupDeletion(project: key, chatID: threadID.uuidString,
+            turnID: record.executionID, callID: record.callID),
+              saved.files.count == 1, let entry = saved.files.first, entry.before.data != nil,
+              !Task.isCancelled, chatAgentProject(for: paneID)?.selection == selection,
+              toolRecordIsCurrent(record, chat: chat, chatPaneID: paneID, threadID: threadID,
+                                  selectionGeneration: generation) else { return nil }
+        return ChatDeletion(id: saved.id, path: entry.before.path, isDirectory: entry.before.isDirectory,
+                            isVerified: saved.isVerified)
+    }
+
+    func undoChatDeletion(_ deletion: ChatDeletion, record: NativeChatToolRecord, chat: NativeChatPaneStore,
+                          paneID: UUID, threadID: UUID, generation: UInt64, selection: ProjectSelectionContext,
+                          services: NativeProjectServices) async throws {
+        guard let owner = chatAgentProject(for: paneID) else { throw ProjectAccessError.staleSelection }
+        func current() -> Bool {
+            !Task.isCancelled && !isClosed && !isInputFrozen && !hasPendingConfirmation && !chat.isRunning &&
+                isPaneVisible(paneID) && chatAgentProject(for: paneID) === owner && owner.selection == selection &&
+                toolRecordIsCurrent(record, chat: chat, chatPaneID: paneID, threadID: threadID,
+                                    selectionGeneration: generation)
+        }
+        guard current(), try await chatDeletion(for: record, chat: chat, paneID: paneID, threadID: threadID,
+            generation: generation, selection: selection) == deletion, current() else {
+            throw ProjectAccessError.staleSelection
+        }
+        let url = try await owner.reviewedFileWriteURL(for: selection)
+        guard current() else { throw ProjectAccessError.staleSelection }
+        let session = try NativeProjectCheckpointSession(url: url, selection: selection, store: projectCheckpoints)
+        defer { session.fence.revoke() }
+        // Directory recovery also affects descendants, beyond an exact-path editor hold.
+        let lease = try deletion.isDirectory
+            ? services.acquireAgentCommand(selection: selection)
+            : services.acquireReviewedFileWrite(selection: selection, paths: [deletion.path])
+        defer { lease.release() }
+        let admitted = withObservationTracking {
+            current()
+        } onChange: { [fence = session.fence] in
+            fence.revoke()
+        }
+        guard admitted else {
+            lease.settle(.noCommit)
+            throw ProjectAccessError.staleSelection
+        }
+        do {
+            try await session.undoDeletion(id: deletion.id, chatID: threadID.uuidString,
+                                           turnID: record.executionID, callID: record.callID)
+        } catch {
+            if case NativeProjectCheckpointFiles.Failure.publicationUnknown = error {
+                lease.settle(.mayHaveChanged)
+                NativeGitSession.workingTreeChanged(root: selection.rootIdentity)
+            } else {
+                lease.settle(.noCommit)
+            }
+            throw error
+        }
+        lease.settle(.mayHaveChanged)
+        NativeGitSession.workingTreeChanged(root: selection.rootIdentity)
     }
 
     private func toolRecordIsCurrent(_ record: NativeChatToolRecord, chat: NativeChatPaneStore,

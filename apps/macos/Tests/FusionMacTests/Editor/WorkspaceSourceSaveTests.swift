@@ -24,6 +24,29 @@ final class WorkspaceSourceSaveTests: XCTestCase {
         _ = await workspace.finishNativeClose()?.value
     }
 
+    func testOpeningDiskVersionAfterConflictKeepsTheDraftInItsOwnTab() async throws {
+        let (workspace, f) = try await makeWorkspace()
+        defer { f.files.remove() }
+        let pane = try XCTUnwrap(f.owner.editors.pane(paneID: f.paneID))
+        try f.buffer.session.replaceText("Unsaved garden notes")
+        try Data("Garden notes from disk".utf8).write(to: f.files.source, options: .atomic)
+        workspace.saveFocusedSource()
+        await f.controller.drain()
+        XCTAssertEqual(f.controller.state, .conflict)
+        workspace.openDiskVersion(of: f.buffer, paneID: f.paneID)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while pane.selectedBuffer === f.buffer && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(pane.selectedBuffer?.document.text, "Garden notes from disk")
+        XCTAssertFalse(pane.selectedBuffer === f.buffer)
+        XCTAssertTrue(pane.buffers.contains { $0 === f.buffer })
+        XCTAssertEqual(f.buffer.document.text, "Unsaved garden notes")
+        XCTAssertTrue(f.buffer.isModified)
+        XCTAssertEqual(try Data(contentsOf: f.files.source), Data("Garden notes from disk".utf8))
+        _ = await workspace.finishNativeClose()?.value
+    }
+
     func testTabAndPaneLossJoinSaveBeforeShowingDiscardOrDisposing() async throws {
         for closePane in [false, true] {
             let gate = SourceSaveApprovedSelectionGate()

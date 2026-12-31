@@ -1,13 +1,14 @@
 import CryptoKit
 import Foundation
 import FusionCore
+import OSLog
 
 enum NativeChatListFlag { case pinned, archived }
 
 enum NativeChatSyncLocalChat: Sendable {
     case absent
     case active(NativeChatSyncSnapshot)
-    case removed(NativeChatSyncTombstone)
+    case removed(NativeChatSyncTombstone, NativeChatSyncSnapshot)
     case unreadable(String)
 
     var snapshot: NativeChatSyncSnapshot? {
@@ -19,6 +20,7 @@ enum NativeChatSyncLocalChat: Sendable {
 /// Adapts the bounded UI tail to the folder writer. Only the folder store
 /// persists history. The in-memory library view has no on-disk encoding.
 actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
+    private static let readLog = Logger(subsystem: "com.obsidian-raven.fusion.mac.app", category: "ChatFolderRead")
     nonisolated let syncRootURL: URL
     nonisolated let owner: LocalProfileID
     private let store: NativeChatFolderStore
@@ -50,12 +52,12 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     }
 
     func mergeSyncSnapshot(_ snapshot: NativeChatSyncSnapshot, expectedLocalRevision: UInt64?,
-                           preferRemoteMetadata: Bool = false, refreshPresentation: Bool = true,
-                           authorize: @escaping @Sendable () throws -> Void = {},
+                           preferRemoteMetadata: Bool = false, replaceSummary: Bool = false,
+                           refreshPresentation: Bool = true, authorize: @escaping @Sendable () throws -> Void = {},
                            publication: NativeMemoryVault.ImportPublication? = nil) async throws -> NativeChatSyncMergeResult {
         let result = try await store.mergeSyncSnapshot(snapshot,
             expectedLocalRevision: expectedLocalRevision, preferRemoteMetadata: preferRemoteMetadata,
-            authorize: authorize, publication: publication)
+            replaceSummary: replaceSummary, authorize: authorize, publication: publication)
         if refreshPresentation { _ = try await load(ownerID: owner) }
         return result
     }
@@ -117,25 +119,39 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     func load(ownerID: LocalProfileID, excludingUnreadable: Set<UUID>) async throws -> NativeChatLibraryDocument {
         guard owner == ownerID else { throw NativeChatLibraryError.wrongOwner }
         let start = generation
-        try await store.acquireSession()
-        try await store.prepare()
-        let (heads, unreadable) = try await store.presentationHeads(excluding: excludingUnreadable)
+        let hydratedRevisions = Dictionary(uniqueKeysWithValues: hydration.keys.compactMap { id in
+            metadata[id].map { (id, $0.revision) }
+        })
+        let listing: (heads: [NativeChatFolderMetadata], unreadable: Set<UUID>, tails: [UUID: NativeChatFolderPage])
+        do {
+            try await store.acquireSession()
+            try await store.prepare()
+            listing = try await store.presentationHeads(excluding: excludingUnreadable, hydratedRevisions: hydratedRevisions)
+        } catch NativeChatLibraryError.unavailable {
+            Self.readLog.error("Chat storage unavailable while refreshing folder heads and hydrated tails")
+            throw NativeChatLibraryError.unavailable
+        }
         guard start == generation else { return presentation }
+        let unreadable = listing.unreadable
         var metadata = self.metadata.filter { unreadable.contains($0.key) }
         var updated = threads.filter { unreadable.contains($0.key) }
-        for head in heads {
+        var hydrated = hydration
+        for head in listing.heads {
             metadata[head.id] = head
             if let existing = threads[head.id], existing.revision == head.revision {
                 updated[head.id] = existing
+            } else if let tail = listing.tails[head.id] {
+                updated[head.id] = try Self.project(head, tail.records)
+                hydrated.updateValue(tail.nextBefore, forKey: head.id)
             } else {
                 updated[head.id] = try Self.project(head, [])
-                hydration.removeValue(forKey: head.id)
+                hydrated.removeValue(forKey: head.id)
             }
         }
         if self.metadata != metadata { try advanceGeneration() }
         self.metadata = metadata
         threads = updated
-        hydration = hydration.filter { updated[$0.key] != nil }
+        hydration = hydrated.filter { updated[$0.key] != nil }
         return presentation
     }
 
@@ -159,9 +175,17 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
 
     private func hydrateOne(_ threadID: UUID) async throws {
         guard let head = metadata[threadID] else { throw NativeChatLibraryError.threadNotFound }
-        let saved = try await store.presentationSnapshot(threadID: threadID, expected: head)
+        let saved: NativeChatFolderSnapshot
+        do {
+            // Sync can commit a new head while the selected row is still cold.
+            saved = try await store.presentationSnapshot(threadID: threadID, expected: head, acceptingNewerHead: true)
+        } catch NativeChatLibraryError.unavailable {
+            Self.readLog.error("Chat storage unavailable while opening a transcript tail")
+            throw NativeChatLibraryError.unavailable
+        }
         guard let current = metadata[threadID] else { throw NativeChatLibraryError.threadNotFound }
-        guard current == head else { throw NativeChatLibraryError.staleThread }
+        guard current == head || current == saved.metadata else { throw NativeChatLibraryError.staleThread }
+        if current == saved.metadata, hydration.keys.contains(threadID) { return }
         let projected = try Self.project(saved.metadata, saved.page.records)
         // Startup leaves unopened threads cold. Reconcile an interrupted run
         // when the user next opens its owning thread, before accepting a Send.
@@ -171,19 +195,19 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
         hydration.updateValue(saved.page.nextBefore, forKey: threadID)
         if let abandoned = projected.executions.last(where: { $0.status == .running }) {
             do {
-                let end = max(head.updatedAtMilliseconds, abandoned.startedAtMilliseconds,
+                let end = max(saved.metadata.updatedAtMilliseconds, abandoned.startedAtMilliseconds,
                               try NativeChatMessageRecord.milliseconds(Date()))
                 let interrupted = try abandoned.transitioning(status: .interrupted,
                     completedAtMilliseconds: end, failureCode: .appRestart)
                 let mutation = NativeChatStorageMutation.interruptExecution(threadID: threadID,
-                    expectedThreadRevision: head.revision, expectedRunning: abandoned,
+                    expectedThreadRevision: saved.metadata.revision, expectedRunning: abandoned,
                     interruptedExecution: interrupted, updatedAt: Date(timeIntervalSince1970: Double(end) / 1_000),
                     expectedGeneration: generation)
                 let state = projected.responseStates.first { $0.executionID == abandoned.executionID }
                 let snapshot = try state.map { try NativeChatResponseSnapshot(sequence: $0.sequence,
                     content: $0.content, isTruncated: $0.isTruncated) }
                 _ = try await mutateRun(owner: owner,
-                    mutationID: NativeChatMutationID(sequence: head.revision, nonce: UUID()),
+                    mutationID: NativeChatMutationID(sequence: saved.metadata.revision, nonce: UUID()),
                     draft: .terminal(mutation: mutation, snapshot: snapshot), fence: nil)
             } catch {
                 hydration.removeValue(forKey: threadID)
@@ -199,8 +223,15 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
            let thread = threads[threadID] {
             return (thread, cached)
         }
-        let page = try await store.page(threadID: threadID, before: before)
-        let after = try await store.metadata(threadID: threadID)
+        let page: NativeChatFolderPage
+        let after: NativeChatFolderMetadata
+        do {
+            page = try await store.page(threadID: threadID, before: before)
+            after = try await store.metadata(threadID: threadID)
+        } catch NativeChatLibraryError.unavailable {
+            Self.readLog.error("Chat storage unavailable while reading a transcript page")
+            throw NativeChatLibraryError.unavailable
+        }
         guard metadata[threadID]?.revision == head.revision, after.revision == head.revision else {
             throw NativeChatLibraryError.staleThread
         }
@@ -419,9 +450,10 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
             try advanceGeneration()
             metadata[threadID] = head
             threads[threadID] = renamed
-        case .delete(_, let revision, _, _):
+        case .delete(_, let revision, _, _, let requestedByPerson):
             _ = try current(threadID, revision: revision, requiresTail: false)
-            try await store.delete(threadID: threadID, expectedRevision: revision, operationID: mutationID.nonce)
+            try await store.delete(threadID: threadID, expectedRevision: revision, operationID: mutationID.nonce,
+                                   requestedByPerson: requestedByPerson)
             try advanceGeneration()
             metadata.removeValue(forKey: threadID)
             threads.removeValue(forKey: threadID)
@@ -586,7 +618,10 @@ actor NativeChatFolderThreadStorage: NativeChatThreadStoring {
     private func current(_ id: UUID, revision: UInt64, requiresTail: Bool = true) throws -> NativeChatThreadRecord {
         guard let thread = threads[id] else { throw NativeChatLibraryError.threadNotFound }
         guard thread.revision == revision else { throw NativeChatLibraryError.staleThread }
-        guard !requiresTail || hydration.keys.contains(id) else { throw NativeChatLibraryError.unavailable }
+        guard !requiresTail || hydration.keys.contains(id) else {
+            Self.readLog.error("Chat storage unavailable at mutation admission: hydrated tail missing")
+            throw NativeChatLibraryError.unavailable
+        }
         return thread
     }
 

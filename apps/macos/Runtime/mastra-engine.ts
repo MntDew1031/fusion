@@ -712,7 +712,7 @@ export async function generateNativeLocalResponse(
     requestContext.set("native-browser-execute", async call => {
       resultBudget.reserveCall();
       const validatedCall = validateNativeBrowserCall(browser, call);
-      if (validatedCall.toolName === "browser_open") browserOpenInvoked = true;
+      if (validatedCall.toolName === "browser_open" || (validatedCall.toolName === "browser_tabs" && validatedCall.arguments.action === "new")) browserOpenInvoked = true;
       const result = await executeBrowser(validatedCall);
       if (initialBrowserOpening && !browserOpenInvoked) {
         if (validatedCall.toolName === "browser_navigate") {

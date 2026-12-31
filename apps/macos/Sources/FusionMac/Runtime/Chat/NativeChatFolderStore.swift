@@ -346,10 +346,27 @@ actor NativeChatFolderStore {
         try withRoot { root in try list(root, excluding: [], keepUnreadable: false).heads }
     }
 
-    func presentationHeads(excluding excluded: Set<UUID>) throws
-        -> (heads: [NativeChatFolderMetadata], unreadable: Set<UUID>) {
+    func presentationHeads(excluding excluded: Set<UUID>, hydratedRevisions: [UUID: UInt64]) throws
+        -> (heads: [NativeChatFolderMetadata], unreadable: Set<UUID>, tails: [UUID: NativeChatFolderPage]) {
         try withRoot { root in
-            try list(root, excluding: excluded, keepUnreadable: syncEnrolled(root))
+            let keepUnreadable = try syncEnrolled(root)
+            var (heads, unreadable) = try list(root, excluding: excluded, keepUnreadable: keepUnreadable)
+            var tails: [UUID: NativeChatFolderPage] = [:]
+            // Read changed, already-open tails under the same folder lock as their heads.
+            // Cold rows stay cheap, and a live execution is never mistaken for an abandoned one.
+            for head in heads {
+                guard let revision = hydratedRevisions[head.id], revision != head.revision else { continue }
+                do {
+                    tails[head.id] = try withChat(root, head.id) { chat in
+                        let log = try IO.file(chat, "messages.jsonl"); defer { Darwin.close(log) }
+                        return try snapshot(log, head).page
+                    }
+                } catch where keepUnreadable && Self.isUnreadableChat(error) {
+                    unreadable.insert(head.id)
+                }
+            }
+            heads.removeAll { unreadable.contains($0.id) }
+            return (heads, unreadable, tails)
         }
     }
 
@@ -934,7 +951,7 @@ actor NativeChatFolderStore {
         }
     }
 
-    func delete(threadID: UUID, expectedRevision: UInt64, operationID: UUID? = nil) throws {
+    func delete(threadID: UUID, expectedRevision: UInt64, operationID: UUID? = nil, requestedByPerson: Bool = false) throws {
         try withRoot { root in
             let localOnly = try !syncEnrolled(root)
             let trashName = localOnly ? ".local-trash" : ".sync-trash"
@@ -957,7 +974,8 @@ actor NativeChatFolderStore {
                     let tombstone = NativeChatSyncTombstone(chatId: threadID,
                         revision: current.revision + 1,
                         deletedAt: try NativeChatMessageRecord.milliseconds(Date()),
-                        localOnly: localOnly ? true : nil)
+                        localOnly: localOnly ? true : nil,
+                        requestedByPerson: !localOnly && requestedByPerson ? true : nil)
                     try IO.atomic(chat, name: "tombstone.json", data: encode(tombstone))
                     try IO.matches(chat, root, threadID.uuidString)
                     guard renameatx_np(root, threadID.uuidString, trash, threadID.uuidString,
@@ -1134,8 +1152,7 @@ actor NativeChatFolderStore {
                 guard hasTombstone else { throw NativeChatLibraryError.corrupt }
                 let tombstone = try readTombstone(chat, id, localOnly: removed ? false : nil)
                 if tombstone.localOnly == true { return .absent }
-                _ = try syncSnapshot(chat: chat, metadata: head)
-                return .removed(tombstone)
+                return .removed(tombstone, try syncSnapshot(chat: chat, metadata: head))
             }
             return .active(try syncSnapshot(chat: chat, metadata: head))
         } catch where Self.isUnreadableChat(error) {
@@ -1177,7 +1194,7 @@ actor NativeChatFolderStore {
 
     func mergeSyncSnapshot(_ incoming: NativeChatSyncSnapshot,
                            expectedLocalRevision: UInt64?, preferRemoteMetadata: Bool = false,
-                           authorize: @escaping @Sendable () throws -> Void = {},
+                           replaceSummary: Bool = false, authorize: @escaping @Sendable () throws -> Void = {},
                            publication: NativeMemoryVault.ImportPublication? = nil) throws -> NativeChatSyncMergeResult {
         try incoming.validate()
         guard try encode(incoming).count <= Self.maximumSyncSnapshotBytes else {
@@ -1207,12 +1224,13 @@ actor NativeChatFolderStore {
                 let localByID = Dictionary(uniqueKeysWithValues: local.messages.map { ($0.messageId, $0) })
                 let incomingByID = Dictionary(uniqueKeysWithValues: incoming.messages.map { ($0.messageId, $0) })
                 let latestLocalMessageAt = local.messages.map(\.createdAt).max() ?? 0
-                let divergent = incoming.messages.contains { remote in
+                let differentIdentity = local.chat.createdAt != incoming.chat.createdAt
+                let divergent = differentIdentity || incoming.messages.contains { remote in
                     guard let saved = localByID[remote.messageId] else {
                         return remote.createdAt < latestLocalMessageAt
                     }
                     return saved.role != remote.role || saved.createdAt != remote.createdAt ||
-                        Data(saved.text.utf8) != Data(remote.text.utf8) ||
+                        !saved.hostedText.utf8.elementsEqual(remote.hostedText.utf8) ||
                         Data((saved.reasoningSummary ?? "").utf8) != Data((remote.reasoningSummary ?? "").utf8) ||
                         (saved.citations != nil && remote.citations != nil && saved.citations != remote.citations) ||
                         (saved.toolSummaries != nil && remote.toolSummaries != nil && saved.toolSummaries != remote.toolSummaries) ||
@@ -1224,7 +1242,8 @@ actor NativeChatFolderStore {
                          saved.attachmentDetailsUnavailable != remote.attachmentDetailsUnavailable)
                 }
                 if divergent {
-                    let copyID = try conflictCopyID(localID: head.id, incoming: incoming)
+                    let copyID = try conflictCopyID(localID: head.id, incoming: incoming,
+                                                    differentIdentity: differentIdentity)
                     let title = NativeChatThreadRecord.derivedTitle(from: "Conflicted copy of \(incoming.chat.title)")
                     let copy = NativeChatSyncSnapshot(chat: .init(chatId: copyID, revision: 1,
                         title: title, createdAt: incoming.chat.createdAt, updatedAt: incoming.chat.updatedAt,
@@ -1243,9 +1262,7 @@ actor NativeChatFolderStore {
                         if case .unreadable(let savedTitle) = saved {
                             return .unreadableConflictCopy(copyID, savedTitle)
                         }
-                        guard let prior = saved.snapshot, prior.chat.title == copy.chat.title,
-                              prior.chat.createdAt == copy.chat.createdAt,
-                              prior.chat.updatedAt == copy.chat.updatedAt,
+                        guard let prior = saved.snapshot, prior.chat.createdAt == copy.chat.createdAt,
                               prior.messages == copy.messages else { throw NativeChatLibraryError.staleThread }
                         return .conflictedCopy(copyID)
                     }
@@ -1272,16 +1289,22 @@ actor NativeChatFolderStore {
                         status: remote.status ?? saved.status,
                         attachmentDetailsUnavailable: remote.attachmentDetailsUnavailable ?? saved.attachmentDetailsUnavailable)
                 } + newMessages
+                let replacesLocalSummary = preferRemote && replaceSummary
+                var suppressedThrough = local.localSummarySuppressedThrough
+                if replacesLocalSummary, let previous = local.chat.summary {
+                    suppressedThrough = max(suppressedThrough ?? 0, previous.createdAt)
+                }
+                let summary = replacesLocalSummary ? incoming.chat.summary
+                    : (preferRemote ? incoming.chat.summary ?? local.chat.summary : local.chat.summary ?? incoming.chat.summary)
                 let proposed = NativeChatSyncSnapshot(chat: .init(chatId: head.id, revision: head.revision,
                     title: preferRemote ? incoming.chat.title : local.chat.title,
                     createdAt: head.createdAtMilliseconds,
                     updatedAt: max(head.updatedAtMilliseconds, incoming.chat.updatedAt),
                     pinned: preferRemote ? incoming.chat.pinned : local.chat.pinned,
                     archived: preferRemote ? incoming.chat.archived : local.chat.archived,
-                    summary: preferRemote ? (incoming.chat.summary ?? local.chat.summary) :
-                        (local.chat.summary ?? incoming.chat.summary)), messages: combined)
+                    summary: summary), messages: combined, localSummarySuppressedThrough: suppressedThrough)
                 try proposed.validate()
-                guard proposed.chat != local.chat || proposed.messages != local.messages else { return .unchanged }
+                guard proposed != local else { return .unchanged }
                 try stageSyncMerge(root: root, chat: chat, metadata: head, snapshot: proposed,
                     newMessages: newMessages, authorize: authorize, publication: publication)
                 return .applied(head.id)
@@ -1300,10 +1323,12 @@ actor NativeChatFolderStore {
         return transactions
     }
 
-    private func conflictCopyID(localID: UUID, incoming: NativeChatSyncSnapshot) throws -> UUID {
+    private func conflictCopyID(localID: UUID, incoming: NativeChatSyncSnapshot,
+                                differentIdentity: Bool) throws -> UUID {
         var source = Data("fusion.sync-conflict.v1\0".utf8)
         source.append(Data(localID.uuidString.utf8))
         source.append(Data(incoming.chat.chatId.uuidString.utf8))
+        if differentIdentity { source.append(Data("\0\(incoming.chat.createdAt)\0".utf8)) }
         source.append(try encode(incoming.messages))
         var digest = Array(SHA256.hash(data: source).prefix(16))
         digest[6] = (digest[6] & 0x0f) | 0x50
@@ -1361,7 +1386,8 @@ actor NativeChatFolderStore {
         let revised = NativeChatSyncSnapshot(chat: .init(chatId: head.id, revision: next.revision,
             title: next.title, createdAt: next.createdAtMilliseconds,
             updatedAt: next.updatedAtMilliseconds, pinned: next.pinned,
-            archived: next.archived, summary: snapshot.chat.summary), messages: snapshot.messages)
+            archived: next.archived, summary: snapshot.chat.summary), messages: snapshot.messages,
+            localSummarySuppressedThrough: snapshot.localSummarySuppressedThrough)
         let portableBytes = try encode(revised)
         guard next.committedBytes <= Self.maximumSyncSnapshotBytes,
               portableBytes.count <= Self.maximumSyncSnapshotBytes else {
@@ -1480,7 +1506,8 @@ actor NativeChatFolderStore {
         }
         let rolling = try contextFile(chat, log: log, metadata: head, forSync: true)?.rolling
         let rollingSummary: NativeChatSyncSummary?
-        if let rolling, messages.contains(where: { $0.messageId == rolling.throughMessageID }) {
+        if let rolling, rolling.createdAtMilliseconds > (sidecar?.localSummarySuppressedThrough ?? -1),
+           messages.contains(where: { $0.messageId == rolling.throughMessageID }) {
             rollingSummary = .init(text: rolling.summary, throughMessageId: rolling.throughMessageID,
                 createdAt: rolling.createdAtMilliseconds)
         } else { rollingSummary = nil }
@@ -1489,7 +1516,8 @@ actor NativeChatFolderStore {
             ? sidecarSummary : rollingSummary
         let snapshot = NativeChatSyncSnapshot(chat: .init(chatId: head.id, revision: head.revision,
             title: head.title, createdAt: head.createdAtMilliseconds, updatedAt: head.updatedAtMilliseconds,
-            pinned: head.pinned, archived: head.archived, summary: summary), messages: messages)
+            pinned: head.pinned, archived: head.archived, summary: summary), messages: messages,
+            localSummarySuppressedThrough: sidecar?.localSummarySuppressedThrough)
         try snapshot.validate()
         return snapshot
     }
@@ -2466,7 +2494,8 @@ actor NativeChatFolderStore {
 extension NativeChatFolderStore {
     /// Check older kept Side Chats on first open, before handing any changed
     /// journal offsets to the presentation cache.
-    func presentationSnapshot(threadID: UUID, expected: NativeChatFolderMetadata) throws -> NativeChatFolderSnapshot {
+    func presentationSnapshot(threadID: UUID, expected: NativeChatFolderMetadata,
+                              acceptingNewerHead: Bool = false) throws -> NativeChatFolderSnapshot {
         try withRoot { root in
             try withChat(root, threadID) { chat in
                 let saved = try readMetadata(chat, threadID)
@@ -2485,7 +2514,11 @@ extension NativeChatFolderStore {
                 }
                 let lineage = possibleLegacySideChat(saved)
                 let current = try state(chat, threadID, inspectOnly: lineage != nil, savedMetadata: saved).metadata
-                guard current == expected else { throw NativeChatLibraryError.staleThread }
+                guard current == expected || (acceptingNewerHead && current.revision > expected.revision &&
+                    current.ownerID == expected.ownerID && current.id == expected.id &&
+                    current.createdAtMilliseconds == expected.createdAtMilliseconds) else {
+                    throw NativeChatLibraryError.staleThread
+                }
                 if let lineage, let reviews = try legacySideChatReviews(log, metadata: current, lineage: lineage) {
                     return try repairLegacySideChat(root: root, chat: chat, original: log,
                         metadata: current, reviews: reviews)

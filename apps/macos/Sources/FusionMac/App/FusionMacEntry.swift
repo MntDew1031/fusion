@@ -23,6 +23,15 @@ enum FusionMacEntry {
         let arguments = Array(CommandLine.arguments.dropFirst())
 #if DEBUG && !FUSION_RELEASE_BUILD
 #if FUSION_QA_PROFILE
+        if arguments == ["--mac-peer-first-pair"] {
+            let configuration = NativeQAProfile.configuration
+            guard let installation = UUID(uuidString: configuration.candidateID),
+                  let firstPair = try? NativeMacPeerFirstPairQA.prepare(profileRoot: configuration.root, installation: installation)
+            else { Darwin.exit(EX_CONFIG) }
+            NativeMacLinkedDevices.firstPairFixture = firstPair
+            FusionMacApp.main()
+            return
+        }
         // An absolute argument interferes with SwiftUI's normal workspace launch.
         let fixtureRole = ProcessInfo.processInfo.environment["FUSION_MAC_LINK_WORKSPACE_ROLE"]
         let fixtureRoot = ProcessInfo.processInfo.environment["FUSION_MAC_LINK_WORKSPACE_ROOT"]

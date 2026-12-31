@@ -51,6 +51,7 @@ enum NativeDeviceLinkRelayError: Error, Equatable, LocalizedError, Sendable {
         case accessDenied = "access_denied"
         case disabled = "device_link_disabled"
         case unavailable = "device_link_unavailable"
+        case macFallbackUnavailable = "mac_fallback_unavailable"
         case streamRequired = "device_link_stream_required"
         case streamActive = "device_link_stream_active"
         case revoked = "device_link_revoked"
@@ -88,7 +89,7 @@ protocol NativeDeviceLinkRelaying: Sendable {
     func receive(_ event: @escaping @Sendable (NativeDeviceLinkEvent) async throws -> Void) async throws
     func offer() async throws -> NativeDeviceLinkOffer
     func offers() async throws -> [NativeDeviceLinkOffer]
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     func offerMacPeer() async throws -> NativeDeviceLinkOffer
     func macPeerOffers() async throws -> [NativeDeviceLinkOffer]
 #endif
@@ -105,7 +106,7 @@ protocol NativeDeviceLinkRelaying: Sendable {
 
 extension NativeDeviceLinkRelaying {
     var supportsMacPeers: Bool { false }
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     func offerMacPeer() async throws -> NativeDeviceLinkOffer {
         throw NativeDeviceLinkRelayError.http(status: 426, code: .protocolUnsupported)
     }

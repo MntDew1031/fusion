@@ -29,6 +29,38 @@ extension WorkspaceStore {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    func openDiskVersion(of buffer: EditorBufferStore, paneID: UUID) {
+        guard let owner = projects, let selection = owner.selection,
+              let pane = owner.editors.pane(paneID: paneID), pane.selectedBuffer === buffer,
+              let saves = owner.sourceSaves, saves.state == .conflict, saves.bufferID == buffer.id,
+              let source = buffer.document.source,
+              canChangeCodeCanvas(paneID: paneID),
+              owner.isSourceSaveEligible(bufferID: buffer.id, paneID: paneID) else { return }
+        guard let discovery = owner.makeQuickOpenDiscovery(paneID: paneID) else {
+            errorMessage = "The file search is busy. Try opening the disk version again."
+            return
+        }
+        let generation = buffer.sourceGeneration
+        let originIsCurrent = { [weak self, weak owner, weak pane, weak buffer, weak saves] in
+            guard let self, let owner, let pane, let buffer, let saves else { return false }
+            return self.projects === owner && owner.selection == selection &&
+                owner.editors.pane(paneID: paneID) === pane && pane.buffers.contains { $0 === buffer } &&
+                buffer.sourceGeneration == generation && saves.state == .conflict &&
+                saves.bufferID == buffer.id && self.canChangeCodeCanvas(paneID: paneID)
+        }
+        discovery.start { [weak self, weak discovery] entries, status in
+            guard let self, let discovery else { return }
+            guard originIsCurrent() else { discovery.retire(); return }
+            if let entry = entries.first(where: { $0.id.relativePath == source.relativePath }),
+               self.openProjectFile(entry, paneID: paneID, discovery: discovery, isOriginCurrent: originIsCurrent) {
+                discovery.retire()
+            } else if status != .searching {
+                discovery.retire()
+                self.errorMessage = "Couldn’t open the disk version. Your draft is still open."
+            }
+        }
+    }
+
     /// The Explorer / Quick Open activation is the exact native file intent. Completion
     /// transfers only the verified bounded snapshot through the source registry.
     @discardableResult

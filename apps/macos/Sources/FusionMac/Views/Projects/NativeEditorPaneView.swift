@@ -201,8 +201,13 @@ struct NativeEditorPaneView: View {
                     Text("Enable project editing to save this file. Your unsaved edits are retained.")
                         .foregroundStyle(Spectrum.warning)
                 case .conflict:
-                    Text("The source changed. Reopen the file to compare before saving; your edits are retained.")
-                        .foregroundStyle(Spectrum.warning)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("File changed on disk. Your draft is still open.")
+                            .foregroundStyle(Spectrum.warning)
+                        Button("Open Disk Version") { workspace.openDiskVersion(of: buffer, paneID: pane.paneID) }
+                            .help("Open the current file in a new tab to compare it with your draft.")
+                            .accessibilityIdentifier("editor.sourceSave.openDiskVersion")
+                    }
                 case .failed:
                     Text("Save did not complete. The source or access may have changed. Reopen the file to compare.")
                         .foregroundStyle(Spectrum.warning)

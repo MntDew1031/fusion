@@ -9,6 +9,251 @@ import XCTest
 @MainActor
 final class NativeChatPaneStoreTests: XCTestCase {
 
+    func testM60FirstSyncKeepsOpenProjectTranscriptAndAllowsSecondReply() async throws {
+        try await withM60ProjectChat { fixture in
+            let first = try await finishM60Reply("First project question", with: "First project answer", in: fixture)
+            let before = try await fixture.disk()
+            XCTAssertEqual(before.messages.map(\.text), ["First project question", "First project answer"])
+
+            let cloud = fixture.cloud
+            await cloud.afterNextWrite {
+                guard await cloud.renameFromAnotherDevice("Cloud project title") else {
+                    throw NativeChatSyncError.invalidResponse
+                }
+            }
+            _ = try await fixture.sync() // Upload the first completed turn.
+            _ = try await fixture.sync() // Consume the server reply without leaving the chat.
+            let after = try await fixture.disk()
+            XCTAssertGreaterThan(after.chat.revision, before.chat.revision, "The first upload must have a metadata change")
+            XCTAssertEqual(after.messages.map(\.messageId), before.messages.map(\.messageId))
+            XCTAssertEqual(fixture.library.thread(id: fixture.id)?.title, "Cloud project title")
+            assertM60Transcript(["First project question", "First project answer"], in: fixture)
+
+            _ = try await finishM60Reply("Second project question", with: "Second project answer", in: fixture, after: first)
+            let secondTurn = try await fixture.disk()
+            _ = try await fixture.sync()
+            let echoed = try await fixture.disk()
+            XCTAssertEqual(echoed.chat.revision, secondTurn.chat.revision, "An unchanged upload echo must not write a revision")
+            assertM60Transcript(["First project question", "First project answer",
+                                 "Second project question", "Second project answer"], in: fixture)
+        }
+    }
+
+    func testM60FirstUploadWithOnlyANewerCloudTimestampKeepsItsRevision() async throws {
+        try await withM60ProjectChat { fixture in
+            _ = try await finishM60Reply("Question on this Mac", with: "Answer on this Mac", in: fixture)
+            let before = try await fixture.disk()
+            let cloud = fixture.cloud
+            await cloud.afterNextWrite { await cloud.advanceTimestampWithoutChangingMetadata() }
+            _ = try await fixture.sync()
+            _ = try await fixture.sync()
+
+            let after = try await fixture.disk()
+            XCTAssertEqual(after.chat.revision, before.chat.revision)
+            XCTAssertEqual(after.messages, before.messages)
+            assertM60Transcript(["Question on this Mac", "Answer on this Mac"], in: fixture)
+        }
+    }
+
+    func testM60RemoteRenameDoesNotInterruptAnOpenReply() async throws {
+        try await withM60ProjectChat { fixture in
+            let first = try await finishM60Reply("An earlier question", with: "An earlier answer", in: fixture)
+            _ = try await fixture.sync()
+
+            let active = try await startM60Reply("A new question", in: fixture, after: first)
+            await fixture.runtime.emit(.delta("Live answer"), requestID: active.requestID)
+            try await eventually { fixture.pane.streamingResponse == "Live answer" }
+            let renamed = await fixture.cloud.renameFromAnotherDevice("Renamed with a live reply")
+            XCTAssertTrue(renamed)
+            _ = try await fixture.sync()
+
+            XCTAssertEqual(fixture.library.thread(id: fixture.id)?.title, "Renamed with a live reply")
+            XCTAssertTrue(fixture.pane.isRunning)
+            XCTAssertEqual(fixture.pane.streamingResponse, "Live answer")
+            XCTAssertTrue(fixture.pane.messages.contains { $0.content == "An earlier answer" })
+            await fixture.runtime.emit(.completed(text: "Live answer", finishReason: "stop", usage: nil),
+                                       requestID: active.requestID)
+            try await eventually { !fixture.pane.isRunning }
+            assertM60Transcript(["An earlier question", "An earlier answer", "A new question", "Live answer"], in: fixture)
+            let persisted = try await fixture.disk()
+            XCTAssertEqual(persisted.messages.map(\.text), ["An earlier question", "An earlier answer", "A new question", "Live answer"])
+        }
+    }
+
+    func testM60LegacyConflictHealsWithoutCoolingTheOpenTranscript() async throws {
+        try await withM60ProjectChat { fixture in
+            let first = try await finishM60Reply("Saved question", with: "Saved answer", in: fixture)
+            _ = try await fixture.sync()
+            let path = fixture.root.appendingPathComponent("chat-sync-v1.json")
+            var journal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+            var threads = try XCTUnwrap(journal["threads"] as? [String: [String: Any]])
+            let key = fixture.id.uuidString.lowercased()
+            var thread = try XCTUnwrap(threads[key])
+            thread["conflict"] = true
+            threads[key] = thread
+            journal["threads"] = threads
+            try JSONSerialization.data(withJSONObject: journal).write(to: path, options: .atomic)
+            let restarted = NativeChatSyncCoordinator(storage: fixture.storage)
+            let before = try await restarted.status(for: fixture.binding)
+            XCTAssertEqual(before.conflicts, 1)
+            let renamed = await fixture.cloud.renameFromAnotherDevice("Recovered project title")
+            XCTAssertTrue(renamed)
+            let after = try await fixture.sync(using: restarted)
+
+            assertM60Transcript(["Saved question", "Saved answer"], in: fixture)
+            XCTAssertEqual(after.conflicts, 0)
+            XCTAssertEqual(fixture.library.thread(id: fixture.id)?.title, "Recovered project title")
+            _ = try await finishM60Reply("After recovery", with: "Recovered answer", in: fixture, after: first)
+            assertM60Transcript(["Saved question", "Saved answer", "After recovery", "Recovered answer"], in: fixture)
+        }
+    }
+
+    func testM60OpeningAColdChatBetweenSyncMergeAndRefreshUsesTheNewHead() async throws {
+        let files = try ChatTransferFolderFixture()
+        defer { files.remove() }
+        let id = UUID()
+        let before = NativeChatSyncChat(chatId: id, revision: 1, title: "Saved title",
+            createdAt: 1_000, updatedAt: 2_000, pinned: false, archived: false)
+        let messages = [
+            NativeChatSyncMessage(chatId: id, messageId: UUID(), createdAt: 1_000, role: .user, text: "Saved question"),
+            NativeChatSyncMessage(chatId: id, messageId: UUID(), createdAt: 2_000, role: .assistant, text: "Saved answer")
+        ]
+        _ = try await files.storage.mergeSyncSnapshot(.init(chat: before, messages: messages),
+            expectedLocalRevision: nil, refreshPresentation: false)
+        let library = files.service()
+        await library.load()
+        XCTAssertTrue(library.thread(id: id)?.messages.isEmpty == true, "The saved chat still has a cold tail")
+        let oldRevision = try XCTUnwrap(library.thread(id: id)?.revision)
+        let changed = NativeChatSyncChat(chatId: id, revision: before.revision, title: "Title from sync",
+            createdAt: 1_000, updatedAt: 3_000, pinned: false, archived: false)
+        _ = try await files.storage.mergeSyncSnapshot(.init(chat: changed, messages: messages),
+            expectedLocalRevision: oldRevision, preferRemoteMetadata: true, refreshPresentation: false)
+
+        let pane = NativeChatPaneStore(paneID: UUID(), runtime: NativeChatRuntimeStub(), provider: .developerDefault,
+                                      library: library)
+        pane.select(threadID: id)
+        await pane.waitForFolderHydration()
+        XCTAssertEqual(pane.messages.map(\.content), ["Saved question", "Saved answer"])
+        XCTAssertEqual(library.thread(id: id)?.title, "Title from sync")
+        XCTAssertNil(pane.errorMessage)
+        pane.draft = "A follow-up"
+        XCTAssertTrue(pane.canSend)
+    }
+
+    private struct M60ProjectChat {
+        let root: URL
+        let id: UUID
+        let library: NativeChatLibraryService
+        let storage: NativeChatFolderThreadStorage
+        let pane: NativeChatPaneStore
+        let runtime: NativeChatRuntimeStub
+        let coordinator: NativeChatSyncCoordinator
+        let binding: NativeChatSyncCoordinator.Binding
+        let client: NativeChatSyncClient
+        let cloud: DeleteSyncCloud
+
+        func disk() async throws -> NativeChatSyncSnapshot {
+            try await storage.syncSnapshot(threadID: id)
+        }
+
+        @MainActor func sync(using worker: NativeChatSyncCoordinator? = nil) async throws -> NativeChatSyncCoordinator.Status {
+            let result = try await (worker ?? coordinator).synchronize(binding: binding, client: client)
+            try await library.refreshAfterChatSync(excludingUnreadable: Set(result.skipped.keys))
+            return result
+        }
+    }
+
+    private func withM60ProjectChat(_ body: (M60ProjectChat) async throws -> Void) async throws {
+        let files = try ChatTransferFolderFixture()
+        let library = files.service()
+        let runtime = NativeChatRuntimeStub(admitsWorkspaceFixture: true)
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime },
+            agentApprovalSettings: NativeAgentApprovalSettings(defaults: nil),
+            chatApprovalPreferences: NativeChatApprovalPreferences(defaults: nil))
+        workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
+        do {
+            await library.load()
+            workspace.bindChatLibrary(library)
+            let budget = ProjectResourceBudget()
+            let grants = ProjectGrantStorage(rootURL: files.root.appendingPathComponent("project-grants"), budget: budget)
+            let access = ProjectAccessService(storage: grants, bookmarks: WriteAccessBookmarks(),
+                                              budget: budget, profileID: files.owner)
+            let projectWindow = ProjectWindowStore(access: access, reader: LocalDirectoryReader(budget: budget), budget: budget)
+            workspace.projects = projectWindow
+            let folder = files.root.appendingPathComponent("Sample Project", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let picker = try XCTUnwrap(projectWindow.chooseFolder())
+            projectWindow.pickerCompleted(.success([folder]), request: picker)
+            projectWindow.rememberAccess = false
+            projectWindow.confirmConsent()
+            await projectWindow.waitForOpening()
+            let project = try XCTUnwrap(workspace.selectedChatProject, projectWindow.errorMessage ?? "Project did not open")
+            let thread = try await library.createThread(project: project)
+            workspace.selectChat(threadID: thread.id)
+            let paneID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .chat })?.id)
+            let pane = try XCTUnwrap(workspace.chatStore(for: paneID))
+            await pane.waitForFolderHydration()
+            XCTAssertEqual(pane.selectedThreadID, thread.id)
+            XCTAssertEqual(pane.threadProject, project)
+            workspace.chooseChatApprovalMode(.askForApproval, paneID: paneID, threadID: thread.id,
+                                             selectionGeneration: pane.selectionGeneration)
+            XCTAssertEqual(workspace.chatApprovalMode(for: paneID), .askForApproval)
+
+            let account = try NativeAccount(ownerId: "sync-fixture", displayName: "Synthetic Account",
+                                            email: "sync@example.invalid", organizationId: nil)
+            let session = try NativeSession(issuer: NativeIssuer("https://sync.example.invalid"), sessionId: UUID(),
+                                            account: account, expiresAt: .now + 600, capabilities: NativeCapability.allCases,
+                                            consentScopes: [.chatSync])
+            let cloud = DeleteSyncCloud(id: thread.id, seedChat: false)
+            let client = NativeChatSyncClient(grant: .init(session: session,
+                accessToken: try NativeAccessToken("fna1_" + String(repeating: "q", count: 43))),
+                transport: cloud, authorize: {}, now: { .now })
+            let binding = NativeChatSyncCoordinator.Binding(key: session.key, profile: files.owner)
+            let coordinator = NativeChatSyncCoordinator(storage: files.storage)
+            _ = try await coordinator.setEnabled(true, binding: binding, authorize: {})
+            try await body(.init(root: files.root, id: thread.id, library: library, storage: files.storage, pane: pane,
+                                 runtime: runtime, coordinator: coordinator, binding: binding, client: client, cloud: cloud))
+        } catch {
+            await workspace.finishNativeClose()?.value
+            files.remove()
+            throw error
+        }
+        await workspace.finishNativeClose()?.value
+        files.remove()
+    }
+
+    private func startM60Reply(_ prompt: String, in fixture: M60ProjectChat,
+                               after previous: NativeRuntimeGenerateRequest? = nil) async throws -> NativeRuntimeGenerateRequest {
+        fixture.pane.draft = prompt
+        try await eventually { fixture.pane.canSend }
+        XCTAssertTrue(fixture.pane.send(), fixture.pane.errorMessage ?? "Send refused the selected chat")
+        do {
+            return try await fixture.runtime.nextRequest(after: previous?.requestID)
+        } catch {
+            XCTFail(fixture.pane.errorMessage ?? "The second Send did not reach the runtime")
+            throw error
+        }
+    }
+
+    private func finishM60Reply(_ prompt: String, with answer: String, in fixture: M60ProjectChat,
+                                after previous: NativeRuntimeGenerateRequest? = nil) async throws -> NativeRuntimeGenerateRequest {
+        let request = try await startM60Reply(prompt, in: fixture, after: previous)
+        await fixture.runtime.emit(.delta(answer), requestID: request.requestID)
+        try await eventually { fixture.pane.streamingResponse == answer }
+        await fixture.runtime.emit(.completed(text: answer, finishReason: "stop", usage: nil), requestID: request.requestID)
+        try await eventually { !fixture.pane.isRunning }
+        return request
+    }
+
+    private func assertM60Transcript(_ contents: [String], in fixture: M60ProjectChat,
+                                     file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(fixture.pane.selectedThreadID, fixture.id, file: file, line: line)
+        XCTAssertEqual(fixture.pane.messages.map(\.content), contents, file: file, line: line)
+        XCTAssertFalse(fixture.pane.showsArchiveHistoryPaging, file: file, line: line)
+        XCTAssertNil(fixture.pane.errorMessage, file: file, line: line)
+    }
+
     func testLocalTurnReadsUserOpenedLoopbackPageAndStopRemovesBrowserTools() async throws {
         try await exerciseUserOwnedBrowser(usingInlinePage: false)
     }
@@ -81,6 +326,23 @@ final class NativeChatPaneStoreTests: XCTestCase {
             grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
         XCTAssertTrue(result.success)
         XCTAssertTrue(result.output.contains("Distance is 12 km"))
+        if usingInlinePage {
+            let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any])
+            let documentID = try XCTUnwrap(snapshot["documentId"] as? String)
+            let listed = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+                grantID: binding.configuration.grantId, toolName: "browser_tabs", arguments: .init(documentId: documentID, action: "list")))
+            XCTAssertTrue(listed.success, listed.output)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(listed.output.utf8)) as? [String: Any])
+            let tabs = try XCTUnwrap(body["tabs"] as? [[String: Any]])
+            let selected = try XCTUnwrap(tabs.first { $0["current"] as? Bool == true })
+            XCTAssertEqual(selected["tabId"] as? String, browserID.uuidString.lowercased())
+            XCTAssertEqual(selected["owner"] as? String, "person")
+            let refused = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+                grantID: binding.configuration.grantId, toolName: "browser_tabs",
+                arguments: .init(documentId: documentID, action: "close", tabId: browserID.uuidString.lowercased())))
+            XCTAssertFalse(refused.success)
+            XCTAssertTrue(workspace.browsers.session(for: browserID) === session)
+        }
         await runtime.emit(.accepted, requestID: first.requestID)
         await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: first.requestID)
         try await eventually { !pane.isRunning }
@@ -158,58 +420,143 @@ final class NativeChatPaneStoreTests: XCTestCase {
         XCTAssertEqual(reused.addressInput, url)
     }
 
-    func test531BrowserAtCapacityReusesOldestBrowserEvenAfterMovingTabs() async throws {
+    func test531BrowserCanUseThePersonsEmptyPaneButCannotCloseIt() async throws {
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        defer { _ = workspace.finishNativeClose() }
+        let server = try await AdmissionLoopbackServer(body: "Empty pane fixture", contentType: "text/plain")
+        workspace.add(.browser)
+        let blank = workspace.layout.focusedPaneID
+        workspace.focus(fixture.chat.paneID)
+        let url = "http://127.0.0.1:\(server.port)/first"
+        fixture.chat.draft = "Open \(url) in the browser."
+        XCTAssertTrue(fixture.chat.send())
+        let request = try await fixture.runtime.nextRequest()
+        let binding = try XCTUnwrap(request.browserBinding)
+        await fixture.runtime.emit(.accepted, requestID: request.requestID)
+
+        let opened = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
+        XCTAssertTrue(opened.success, opened.output)
+        XCTAssertEqual(workspace.layout.panes.filter { $0.kind == .browser }.map(\.id), [blank])
+        let session = try XCTUnwrap(workspace.browsers.session(for: blank))
+        XCTAssertEqual(session.addressInput, url)
+        let closed = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_tabs",
+            arguments: .init(action: "close", tabId: blank.uuidString.lowercased())))
+        XCTAssertFalse(closed.success)
+        XCTAssertTrue(workspace.browsers.session(for: blank) === session)
+
+        await fixture.runtime.emit(.completed(text: "Done", finishReason: "stop", usage: nil),
+                                   requestID: request.requestID)
+        try await eventually { !fixture.chat.isRunning }
+    }
+
+    func testAgentOpeningAtCapacityReusesItsOwnTabEvenAfterMovingTabs() async throws {
         let fixture = try await make531BrowserWorkspace()
         let workspace = fixture.workspace
         defer { _ = workspace.finishNativeClose() }
         let server = try await AdmissionLoopbackServer(body: "Full workspace fixture", contentType: "text/plain")
+        let first = "http://127.0.0.1:\(server.port)/first"
+        let firstResult = try await open531Browser(first, in: fixture)
+        XCTAssertTrue(firstResult.success)
+        let agentTab = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser })?.id)
+        let agentSession = try XCTUnwrap(workspace.browsers.session(for: agentTab))
         workspace.add(.browser)
-        let oldest = workspace.layout.focusedPaneID
-        workspace.add(.browser)
-        let newer = workspace.layout.focusedPaneID
-        let otherChat = WorkspaceBrowserStore.ChatOwner(paneID: UUID(), threadID: UUID(), selection: 0)
-        for id in [oldest, newer] {
-            workspace.browsers.associate(id, with: otherChat)
-            let session = try XCTUnwrap(workspace.browsers.session(for: id))
-            session.addressInput = "http://127.0.0.1:\(server.port)/other-chat"
-        }
-        let oldSession = try XCTUnwrap(workspace.browsers.session(for: oldest))
-        let retainedSession = try XCTUnwrap(workspace.browsers.session(for: newer))
+        let person = workspace.layout.focusedPaneID
+        let retainedSession = try XCTUnwrap(workspace.browsers.session(for: person))
         workspace.add(.code)
         workspace.add(.code)
-        workspace.move(newer, by: -1)
-        XCTAssertTrue(workspace.layout.panes.first(where: { $0.kind == .browser })?.id == newer)
+        workspace.move(person, by: -1)
+        XCTAssertEqual(workspace.layout.panes.first(where: { $0.kind == .browser })?.id, person)
         XCTAssertEqual(workspace.layout.panes.count, WorkspaceLayout.maximumPaneCount)
         let panes = workspace.layout.panes
         workspace.focus(fixture.chat.paneID)
-        let url = "http://127.0.0.1:\(server.port)/new-chat"
+        let url = "http://127.0.0.1:\(server.port)/again"
         let result = try await open531Browser(url, in: fixture)
         XCTAssertTrue(result.success)
         XCTAssertEqual(workspace.layout.panes, panes)
-        let reused = try XCTUnwrap(workspace.browsers.session(for: oldest))
-        XCTAssertFalse(reused === oldSession, "The new chat must not inherit the old chat’s browser data")
-        XCTAssertTrue(reused.isAgentOwned)
-        XCTAssertEqual(reused.addressInput, url)
-        XCTAssertTrue(workspace.browsers.session(for: newer) === retainedSession)
+        XCTAssertTrue(workspace.browsers.session(for: agentTab) === agentSession)
+        XCTAssertEqual(agentSession.addressInput, url)
+        XCTAssertTrue(workspace.browsers.session(for: person) === retainedSession)
         XCTAssertNil(workspace.errorMessage)
     }
 
-    func test531BrowserAtCapacityWithoutABrowserReturnsOneNonfatalSentence() async throws {
+    func testAgentOpeningLeavesThePersonsTabInTheSameChatAlone() async throws {
+        try await checkAgentOpeningPreservesPersonTab(atCapacity: false)
+    }
+
+    func testAgentOpeningAtCapacityLeavesThePersonsTabAlone() async throws {
+        try await checkAgentOpeningPreservesPersonTab(atCapacity: true)
+    }
+
+    private func checkAgentOpeningPreservesPersonTab(atCapacity: Bool) async throws {
+        let fixture = try await make531BrowserWorkspace()
+        let workspace = fixture.workspace
+        defer { _ = workspace.finishNativeClose() }
+        let server = try await AdmissionLoopbackServer(body: "A page", contentType: "text/plain")
+        let personalURL = "http://127.0.0.1:\(server.port)/personal"
+        let requestedURL = "http://127.0.0.1:\(server.port)/requested"
+        workspace.add(.browser)
+        let personTab = workspace.layout.focusedPaneID
+        let person = try XCTUnwrap(workspace.browsers.session(for: personTab))
+        workspace.focus(fixture.chat.paneID)
+        person.navigate(to: personalURL)
+        let originalOwner = try XCTUnwrap(workspace.browsers.owner(of: personTab))
+        XCTAssertEqual(originalOwner.threadID, fixture.chat.selectedThreadID)
+        if atCapacity {
+            while workspace.layout.panes.count < WorkspaceLayout.maximumPaneCount { workspace.add(.code) }
+            // The person moved to a different chat before asking the agent to open a page.
+            let library = try XCTUnwrap(workspace.chatLibrary)
+            let otherChat = try await library.createThread()
+            workspace.selectChat(threadID: otherChat.id)
+        }
+        workspace.focus(fixture.chat.paneID)
+
+        fixture.chat.draft = "Open \(requestedURL) in the browser."
+        XCTAssertTrue(fixture.chat.send())
+        let request = try await fixture.runtime.nextRequest()
+        let binding = try XCTUnwrap(request.browserBinding)
+        await fixture.runtime.emit(.accepted, requestID: request.requestID)
+        let result = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: requestedURL)))
+
+        XCTAssertTrue(result.success, result.output)
+        XCTAssertEqual(workspace.layout.panes.filter { $0.kind == .browser }.count, 2)
+        let listed = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_tabs", arguments: .init(action: "list")))
+        XCTAssertTrue(listed.success, listed.output)
+        XCTAssertFalse(listed.output.contains(personTab.uuidString.lowercased()))
+        let close = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
+            grantID: binding.configuration.grantId, toolName: "browser_tabs",
+            arguments: .init(action: "close", tabId: personTab.uuidString.lowercased())))
+        XCTAssertFalse(close.success)
+        XCTAssertTrue(workspace.browsers.session(for: personTab) === person)
+        XCTAssertFalse(person.isTornDown)
+        XCTAssertEqual(person.addressInput, personalURL)
+        XCTAssertEqual(workspace.browsers.owner(of: personTab), originalOwner)
+
+        await fixture.runtime.emit(.completed(text: "Done", finishReason: "stop", usage: nil),
+                                   requestID: request.requestID)
+        try await eventually { !fixture.chat.isRunning }
+    }
+
+    func testM64FullPersonalLayoutStillOpensAnAgentBrowser() async throws {
         let fixture = try await make531BrowserWorkspace()
         let workspace = fixture.workspace
         defer { _ = workspace.finishNativeClose() }
         for _ in 1..<WorkspaceLayout.maximumPaneCount { workspace.add(.code) }
         workspace.focus(fixture.chat.paneID)
         let originalLayout = workspace.layout
-        let server = try await AdmissionLoopbackServer(body: "Must stay unopened", contentType: "text/plain")
-        let result = try await open531Browser("http://127.0.0.1:\(server.port)/no-room", in: fixture)
-        XCTAssertFalse(result.success)
-        XCTAssertEqual(result.output, "Close a pane to open the browser.")
-        XCTAssertEqual(workspace.layout, originalLayout)
+        let server = try await AdmissionLoopbackServer(body: "Agent browser fixture", contentType: "text/plain")
+        let result = try await open531Browser("http://127.0.0.1:\(server.port)/extra", in: fixture)
+        XCTAssertTrue(result.success, result.output)
+        XCTAssertEqual(Array(workspace.layout.panes.prefix(originalLayout.panes.count)), originalLayout.panes)
+        XCTAssertEqual(workspace.layout.panes.count, originalLayout.panes.count + 1)
+        XCTAssertFalse(workspace.canAddPane)
         XCTAssertNil(workspace.errorMessage)
         XCTAssertNil(fixture.chat.errorMessage)
         XCTAssertTrue(fixture.chat.messages.contains { $0.content == "The chat can continue." })
-        XCTAssertEqual(server.requestCount, 0)
     }
 
     func test531BrowserGrantFromAReopenedCompactWorkspaceWithAnEmptyTab() async throws {
@@ -505,8 +852,8 @@ final class NativeChatPaneStoreTests: XCTestCase {
         let open = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
             grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
         XCTAssertTrue(open.success, open.output)
-        XCTAssertEqual(open.output, #"{"status":"opened"}"#)
         let browserID = try XCTUnwrap(workspace.layout.panes.last(where: { $0.kind == .browser })?.id)
+        XCTAssertEqual(open.output, #"{"status":"opened","tabId":"\#(browserID.uuidString.lowercased())"}"#)
         XCTAssertTrue(workspace.isPaneVisible(browserID), "The agent-opened page must be shown")
         XCTAssertEqual(workspace.layout.splitPaneID, oldSplitID, "Opening must keep the person's split pane")
         if coveringNewTabPage {
@@ -554,8 +901,8 @@ final class NativeChatPaneStoreTests: XCTestCase {
         let open = try await binding.execute(.init(callID: UUID().uuidString.lowercased(),
             grantID: binding.configuration.grantId, toolName: "browser_open", arguments: .init(url: url)))
         XCTAssertTrue(open.success, open.output)
-        XCTAssertEqual(open.output, #"{"status":"opened"}"#)
         let browserID = try XCTUnwrap(workspace.layout.panes.first(where: { $0.kind == .browser })?.id)
+        XCTAssertEqual(open.output, #"{"status":"opened","tabId":"\#(browserID.uuidString.lowercased())"}"#)
         XCTAssertTrue(workspace.isPaneVisible(browserID))
         XCTAssertEqual(pane.draft, "Keep this draft")
         if compact {
@@ -603,8 +950,8 @@ final class NativeChatPaneStoreTests: XCTestCase {
             grantID: binding.configuration.grantId, toolName: "browser_snapshot", arguments: .init()))
         XCTAssertTrue(read.success)
         XCTAssertTrue(read.output.contains("Cedar Cafe"))
-        XCTAssertFalse(binding.configuration.tools.contains("browser_tabs"),
-            "An agent-opened browser must keep its existing tab scope")
+        XCTAssertTrue(binding.configuration.tools.contains("browser_tabs"),
+            "An agent-opened browser grants own-tab management scoped to this chat")
         await runtime.emit(.completed(text: "Fixture read", finishReason: "stop", usage: nil), requestID: request.requestID)
         try await eventually { !pane.isRunning }
         if compact {
@@ -4127,22 +4474,33 @@ private actor NativeChatRuntimeStub: LegacyPreparedTestRuntime {
     private let cancellationGate: ChatPaneAsyncGate?
     private let finishesOnCancel: Bool
     private let admitsBrowserFixture: Bool
+    private let admitsWorkspaceFixture: Bool
 
     nonisolated func supportsBrowserOpening(for provider: NativeLocalProviderKind) -> Bool { admitsBrowserFixture }
 
     init(beforeCancellationRecord: ChatPaneAsyncGate? = nil, cancellationGate: ChatPaneAsyncGate? = nil,
-         finishesOnCancel: Bool = true, admitsBrowserFixture: Bool = false,
+         finishesOnCancel: Bool = true, admitsBrowserFixture: Bool = false, admitsWorkspaceFixture: Bool = false,
          requestArrivals: [XCTestExpectation] = []) {
         self.requestArrivals = requestArrivals
         self.beforeCancellationRecord = beforeCancellationRecord
         self.cancellationGate = cancellationGate
         self.finishesOnCancel = finishesOnCancel
         self.admitsBrowserFixture = admitsBrowserFixture
+        self.admitsWorkspaceFixture = admitsWorkspaceFixture
+    }
+
+    nonisolated func events(for request: NativeRuntimeGenerateRequest, toolHandler: NativeWorkspaceToolHandler?,
+                            subscriptionBinding: NativeSubscriptionRunBinding?,
+                            workspaceBinding: NativeWorkspaceRunBinding?) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
+        guard subscriptionBinding == nil, workspaceBinding == nil || admitsWorkspaceFixture else {
+            return AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.unsafeCapabilities) }
+        }
+        return events(for: request, toolHandler: toolHandler)
     }
 
     nonisolated func events(for request: NativeRuntimeGenerateRequest,
                             toolHandler: NativeWorkspaceToolHandler?) -> AsyncThrowingStream<NativeRuntimeEvent, Error> {
-        guard request.workspace == nil, request.browser == nil || admitsBrowserFixture else {
+        guard request.workspace == nil || admitsWorkspaceFixture, request.browser == nil || admitsBrowserFixture else {
             return AsyncThrowingStream { $0.finish(throwing: NativeRuntimeError.invalidRequest("Agent access is unavailable.")) }
         }
         return events(for: request)

@@ -41,6 +41,189 @@ final class NativeAgentReviewTextTests: XCTestCase {
             label: "Choose parts", role: kAXButtonRole))
     }
 
+#if DEBUG && !FUSION_RELEASE_BUILD
+    func testChoosePartsFitsBothChangesInTheInlineReview() async throws {
+        _ = NSApplication.shared
+        let original = "First line\nKeep this line\nLast line\n"
+        let proposal = "New first line\nKeep this line\nNew last line\n"
+        let plan = try NativeAgentMutationHunkPlan(originalText: original, proposedText: proposal)
+        XCTAssertEqual(plan.hunks.count, 2)
+        let call = NativeWorkspaceToolCall(callID: "fixture-review", grantID: "fixture",
+            toolName: "replaceFile", arguments: .init(path: "notes.txt", text: proposal, expectedHash: "fixture"))
+        let review = try NativeAgentMutationReview(call: call, oldText: original,
+                                                  sourceIdentity: nil, proposedText: proposal)
+        let captures = ProcessInfo.processInfo.environment["FUSION_REVIEW_534_CAPTURES"]
+        for dark in captures == nil ? [false] : [false, true] {
+            var applied: Set<Int>?
+            let host = NSHostingView(rootView:
+                VStack(spacing: 0) {
+                    Spacer()
+                    NativeAgentMutationReviewView(review: review, decide: { _ in }, stop: {},
+                        hunkPlan: plan, onApplyHunks: { applied = $0 }, isInline: true)
+                        .frame(maxWidth: 720, maxHeight: 450)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.background)
+                .environment(\.measuresAgentReviewControls, true)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .environment(\.appearsActive, true))
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1457, height: 812),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+
+            let choose = try await reviewControl("agentReview.chooseParts", in: host)
+            try clickReviewControl(choose, in: window)
+            let first = try await reviewControl("agentReview.hunk.0", in: host)
+            let second = try await reviewControl("agentReview.hunk.1", in: host)
+            XCTAssertNil(reviewMarker("agentReview.unifiedDiff", in: host),
+                         "Selecting changes must use the same preview area")
+            XCTAssertTrue(first.visibleRect.contains(NSPoint(x: first.bounds.midX, y: first.bounds.midY)))
+            XCTAssertTrue(second.visibleRect.contains(NSPoint(x: second.bounds.midX, y: second.bounds.midY)),
+                          "Both choices must be visible without scrolling")
+
+            if let captures {
+                let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: image)
+                let bytes = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                let output = URL(fileURLWithPath: captures, isDirectory: true)
+                try bytes.write(to: output.appendingPathComponent(dark ? "choose-parts-dark.png" : "choose-parts-light.png"))
+            }
+
+            try clickReviewControl(second, in: window)
+            let apply = try await reviewControl("agentReview.applyChange", in: host)
+            try clickReviewControl(apply, in: window)
+            XCTAssertEqual(applied, [0], "Clicking the second checkbox leaves only the first change")
+        }
+    }
+
+    func testInlineFileReviewGivesThePreviewRoomAndSeparatesStopFromApply() async throws {
+        let original = (1...22).map { "Keep line \($0)" }.joined(separator: "\n") + "\n"
+        let revised = original.replacingOccurrences(of: "Keep line 12", with: "New line 12")
+        let plan = try NativeAgentMutationHunkPlan(originalText: original, proposedText: revised)
+        let call = NativeWorkspaceToolCall(callID: "fixture-review", grantID: "fixture",
+            toolName: "replaceFile", arguments: .init(path: "garden.txt", text: revised, expectedHash: "fixture"))
+        let review = try NativeAgentMutationReview(call: call, oldText: original, sourceIdentity: nil,
+                                                  proposedText: revised)
+        let captures = ProcessInfo.processInfo.environment["FUSION_REVIEW_534_CAPTURES"]
+        for dark in captures == nil ? [false] : [false, true] {
+            var decisions: [Bool] = []
+            let host = NSHostingView(rootView: VStack {
+                Spacer()
+                NativeAgentMutationReviewView(review: review, decide: { decisions.append($0) },
+                    stop: { XCTFail("Apply should not stop the response") }, hunkPlan: plan, isInline: true)
+                    .frame(maxHeight: 450)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.background)
+            .environment(\.measuresAgentReviewControls, true)
+            .environment(\.colorScheme, dark ? .dark : .light)
+            .environment(\.appearsActive, true))
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1457, height: 812),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+            let stop = try await reviewControl("agentReview.stopResponse", in: host)
+            let apply = try await reviewControl("agentReview.applyChange", in: host)
+            let preview = try await reviewControl("agentReview.unifiedDiff", in: host)
+            let diff = preview.convert(preview.bounds, to: host)
+            XCTAssertEqual(stop.convert(stop.bounds, to: host).minX, diff.minX, accuracy: 4)
+            XCTAssertEqual(apply.convert(apply.bounds, to: host).maxX, diff.maxX, accuracy: 4)
+            XCTAssertGreaterThanOrEqual(diff.height, 190)
+            XCTAssertGreaterThanOrEqual(diff.width, 560)
+            XCTAssertLessThanOrEqual(diff.width, Spectrum.Metric.threadWidth)
+            if let captures {
+                let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: image)
+                let bytes = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                let output = URL(fileURLWithPath: captures, isDirectory: true)
+                try bytes.write(to: output.appendingPathComponent(dark ? "review-dark.png" : "review-light.png"))
+            }
+            try clickReviewControl(apply, in: window)
+            XCTAssertEqual(decisions, [true])
+        }
+    }
+
+    func testReviewDiffUsesLineColumnsInsteadOfPatchHeaders() throws {
+        let diff = try XCTUnwrap(NativeAgentReviewDiff(original: "Old line\n", proposed: "New line\n"))
+        XCTAssertFalse(diff.text.contains("@@"))
+        XCTAssertTrue(diff.text.contains("1\t\t- Old line"))
+        XCTAssertTrue(diff.text.contains("\t1\t+ New line"))
+        XCTAssertEqual(diff.highlights.count, 2)
+    }
+
+    func testNewFileReviewShowsOnlyTheProposedContents() async throws {
+        let proposal = "Garden notes\nA second line\n"
+        let call = NativeWorkspaceToolCall(callID: "fixture-create", grantID: "fixture",
+            toolName: "createFile", arguments: .init(path: "garden.txt", text: proposal))
+        let review = try NativeAgentMutationReview(call: call, oldText: nil, sourceIdentity: nil,
+                                                  proposedText: proposal)
+        let host = NSHostingView(rootView: NativeAgentMutationReviewView(review: review,
+            decide: { _ in }, stop: {}, isInline: true)
+            .environment(\.measuresAgentReviewControls, true)
+            .frame(width: 640, height: 450))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 450),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+        _ = try await reviewControl("agentReview.applyChange", in: host)
+        XCTAssertNil(reviewMarker("agentReview.fullFiles", in: host))
+        XCTAssertNil(reviewMarker("agentReview.unifiedDiff", in: host))
+        func textViews(_ view: NSView) -> [NSTextView] {
+            if let scroll = view as? NSScrollView, let textView = scroll.documentView as? NSTextView {
+                return [textView]
+            }
+            return view.subviews.flatMap(textViews)
+        }
+        XCTAssertEqual(textViews(host).map(\.string), [proposal])
+    }
+
+    private func reviewMarker(_ id: String, in view: NSView) -> NativeAgentReviewMarker? {
+        if let marker = view as? NativeAgentReviewMarker, marker.controlID == id { return marker }
+        for child in view.subviews {
+            if let match = reviewMarker(id, in: child) { return match }
+        }
+        return nil
+    }
+
+    private func reviewControl(_ id: String, in host: NSView) async throws -> NativeAgentReviewMarker {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if let marker = reviewMarker(id, in: host), !marker.bounds.isEmpty {
+                return marker
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < deadline
+        return try XCTUnwrap(reviewMarker(id, in: host), "Could not find \(id) in the fixture")
+    }
+
+    private func clickReviewControl(_ marker: NativeAgentReviewMarker, in window: NSWindow) throws {
+        XCTAssertTrue(marker.window === window)
+        let point = marker.convert(NSPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        window.postEvent(try event(.leftMouseUp), atStart: true)
+        window.sendEvent(try event(.leftMouseDown))
+        if let release = NSApp.nextEvent(matching: [.leftMouseUp], until: .distantPast,
+                                         inMode: .default, dequeue: true),
+           release.windowNumber == window.windowNumber {
+            window.sendEvent(release)
+        }
+    }
+#endif
+
     func testShortCommandOutputFitsAboveLegacyHorizontalScrollbar() throws {
         for lineCount in 1...3 {
             let text = Array(repeating: String(repeating: "output ", count: 20), count: lineCount).joined(separator: "\n")

@@ -683,7 +683,11 @@ final class ProjectFileWriteOperation: @unchecked Sendable,
         } catch {
             executionFailed = true
             postCommitFailure = error as? ProjectFileWritePostCommitFailure
-            knownSourceConflict = error as? ProjectFileWriteObservationError == .sourceChanged
+            knownSourceConflict = error as? ProjectFileWriteObservationError == .sourceChanged ||
+                error as? ProjectFileWriteAccessError == .sourceChanged
+            if !knownSourceConflict, !(error is CancellationError) {
+                ProjectSourceSaveDiagnostics.record(error, stage: "coordinated write")
+            }
         }
 
         if let borrow { await borrow.close() }

@@ -229,11 +229,11 @@ import XCTest
         _ = focus
     }
 
-    /// A new local Send supersedes the scroll position from before that Send.
-    /// A later manual departure still wins over incoming model output.
-    func testReturnFromEarlierHistoryShowsTheDurablePromptAndFollowsOnlyUntilTheNextGesture() async throws {
-        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
-        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+    /// Windowless coverage of the production Send callback and follow controller.
+    /// The separate hosted case owns native scrolling and composer key delivery.
+    /// A durable local Send resumes follow. A later user gesture keeps control
+    /// even when another reply delta arrives.
+    func testWindowlessDurableSendFromHistoryFollowsUntilNextUserScroll() async throws {
         let fixture = try ChatTransferFolderFixture()
         defer { fixture.remove() }
         let rows = try (0..<36).map { index in
@@ -241,7 +241,7 @@ import XCTest
                 content: "Saved turn \(index). " + String(repeating: "Earlier conversation. ", count: 4),
                 createdAt: Date(timeIntervalSince1970: Double(index + 1) / 1_000))
         }
-        let thread = try NativeChatThreadRecord(id: UUID(), revision: 2, title: "Send follow fixture",
+        let thread = try NativeChatThreadRecord(id: UUID(), revision: 2, title: "Windowless send follow",
             titleIsUserDefined: true, createdAtMilliseconds: 0, updatedAtMilliseconds: 100,
             messages: rows)
         var metadata = NativeChatFolderMetadata(ownerID: fixture.owner, thread: thread)
@@ -252,147 +252,100 @@ import XCTest
         }
         _ = try await NativeChatFolderStore(rootURL: fixture.root, ownerID: fixture.owner).create(
             metadata: metadata, initialRecords: records)
-        let library = NativeChatLibraryService(ownerID: fixture.owner, profile: fixture.profile,
-            storage: fixture.storage)
+        let library = fixture.service()
         await library.load()
         try await library.hydrateFolderThread(thread.id)
-        let suite = "FusionSendFollow-" + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let models = NativeModelConnectionStore(preferences: Native73SPreferences(),
-            vault: Native73SVault(), catalog: Native73SCatalog())
-        await models.load()
-        let selection = NativeChatModelSelectionStore(defaults: defaults, synchronize: { true })
-        selection.load(local: models)
-        try selection.initializeLibrary(library)
-        let codex = NativeCodexSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
-            openBrowser: { _ in false })
-        let claude = NativeClaudeSubscriptionStore(factory: { throw NativeModelConnectionError.notConfigured },
-            openBrowser: { _ in false })
+
         let runtime = Native73SHeldRuntime()
         let workspace = WorkspaceStore(makeChatRuntime: { runtime })
         workspace.nativeCloseIsProtected = { true }
+        workspace.nativeCompositionIsClear = { true }
         workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let paneID = workspace.layout.focusedPaneID
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
         addTeardownBlock { @MainActor in
+            chat.cancel()
             if let drain = workspace.finishNativeClose() { _ = await drain.value }
         }
-        let paneID = try XCTUnwrap(workspace.layout.panes.first { $0.kind == .chat }?.id)
-        workspace.selectChat(threadID: thread.id)
-        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
-        let view = Native73SChatPane(workspace: workspace, paneID: paneID)
-            .environment(library).environment(models).environment(selection)
-            .environment(codex).environment(claude).defaultAppStorage(defaults)
-            .frame(width: 700, height: 560)
-        let host = NSHostingView(rootView: view)
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 700, height: 560),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.title = "Send follow \(UUID())"
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        window.makeKeyAndOrderFront(nil)
-        defer { window.orderOut(nil); window.close() }
+        let selectionDeadline = ContinuousClock.now + .seconds(4)
+        while (!chat.folderThreadIsHydrated || chat.messages.count != 36) &&
+              ContinuousClock.now < selectionDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(chat.folderThreadIsHydrated)
+        XCTAssertEqual(chat.messages.count, 36)
 
-        func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap(descendants)
+        let scroll = ChatTranscriptScrollState()
+        let oldSignal = ChatTranscriptScrollSignal(transcriptRevision: chat.transcriptRevision,
+            streamingRevision: chat.streamingMessage.revision, hasError: false)
+        let historyGesture = ChatScrollInputClassifier.keyboard(keyCode: 116) // Page Up
+        XCTAssertEqual(historyGesture, .awayFromLatest)
+        XCTAssertTrue(ChatScrollInputClassifier.shouldBegin(historyGesture, isNearLatest: true))
+        scroll.update { controller in
+            controller.beginUserScroll(bottomPosition: 500, viewportHeight: 500)
+            _ = controller.observeGeometry(bottomPosition: 1_100, viewportHeight: 500, signal: oldSignal)
+            controller.endUserScroll()
         }
-        func settle() async throws {
-            host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(80))
-            host.layoutSubtreeIfNeeded()
-        }
-        func until(_ condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(4)
-            while !condition() && ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
-                host.layoutSubtreeIfNeeded()
-            }
-            XCTAssertTrue(condition(), "The hosted control did not settle")
-        }
-        try await until { chat.selectedThreadID == thread.id && chat.folderThreadIsHydrated }
-        try await settle()
-        let transcript = try XCTUnwrap(descendants(host).compactMap { $0 as? NSScrollView }
-            .filter(\.hasVerticalScroller).max {
-                $0.contentView.bounds.width * $0.contentView.bounds.height <
-                    $1.contentView.bounds.width * $1.contentView.bounds.height
-            })
-        transcript.scrollerStyle = .legacy
-        transcript.autohidesScrollers = false
-        try await settle()
-        let document = try XCTUnwrap(transcript.documentView)
-        XCTAssertGreaterThan(document.frame.height, transcript.contentView.bounds.height + 200,
-            "The fixture must have enough saved rows to measure scroll position")
-        func nearLatest() -> Bool {
-            guard let scroller = transcript.verticalScroller,
-                  let document = transcript.documentView else { return false }
-            return ChatScrollPositionMetrics.isNearLatest(
-                verticalScrollerValue: Double(scroller.floatValue),
-                documentHeight: document.frame.height,
-                viewportHeight: transcript.contentView.bounds.height)
-        }
-        func returnButton() throws -> AXUIElement? {
-            try sidebarCleanupFindAX(window: window,
-                label: "Return to latest chat message", role: kAXButtonRole)
-        }
-        func pageUpFromLatest() async throws {
-            XCTAssertTrue(window.makeFirstResponder(transcript))
-            let pageUp = String(UnicodeScalar(0xF72C)!)
-            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
-                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, characters: pageUp,
-                charactersIgnoringModifiers: pageUp, isARepeat: false, keyCode: 116))
-            NSApp.sendEvent(event)
-            // Some hosted SwiftUI scroll views leave the AppKit command to
-            // their responder chain. Exercise that same command if needed.
-            try await settle()
-            if nearLatest() { transcript.scrollPageUp(nil) }
-            try await until { !nearLatest() && (try? returnButton()) != nil }
-            XCTAssertFalse(nearLatest(), "Page Up must visibly move into history")
-            XCTAssertNotNil(try returnButton(), "The gesture was not admitted as user scroll intent")
-        }
-        let bottom = max(0, document.frame.height - transcript.contentView.bounds.height)
-        transcript.contentView.scroll(to: NSPoint(x: 0, y: bottom))
-        transcript.reflectScrolledClipView(transcript.contentView)
-        try await settle()
-        XCTAssertTrue(nearLatest(), "Idle measurement must first prove the control reaches latest")
-        try await pageUpFromLatest()
+        XCTAssertFalse(scroll.isFollowing)
+        // ChatPaneView installs this exact callback on the same pane store.
+        chat.localSendAccepted = { scroll.followLocalSend() }
 
-        let composer = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextView }.first { $0.isEditable })
-        let marker = try XCTUnwrap(descendants(host).compactMap { $0 as? ChatComposerReturnMonitor.MarkerView }.first)
-        workspace.focus(paneID)
-        XCTAssertTrue(window.makeFirstResponder(composer))
         let prompt = "New local prompt after earlier-history reading."
-        composer.insertText(prompt, replacementRange: NSRange(location: 0, length: (composer.string as NSString).length))
-        try await until { chat.draft == prompt }
+        chat.draft = prompt
         XCTAssertTrue(workspace.canSubmitChat(from: paneID))
-        let priorRevision = chat.transcriptRevision
-        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
-            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, characters: "\r",
-            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-        XCTAssertNil(marker.handle(enter), "Return should use the actual composer Send path")
-        try await until {
-            chat.transcriptRevision > priorRevision && chat.messages.contains { $0.role == .user && $0.content == prompt }
-        }
-        try await until { nearLatest() }
-        XCTAssertNil(try returnButton(), "A fresh local Send should supersede the earlier scroll-up")
+        workspace.sendChat(from: paneID)
+        let sendFollow = try XCTUnwrap(scroll.localSendRequest)
+        XCTAssertTrue(scroll.isFollowing, "The accepted local Send supersedes the earlier position")
+        XCTAssertTrue(scroll.update { $0.consume(sendFollow) })
         let observedRequestID = await runtime.waitForRequestID()
         let requestID = try XCTUnwrap(observedRequestID)
-        let beforeReplyHeight = document.frame.height
-        let reply = Array(repeating: "First synthetic reply.", count: 14).joined(separator: "\n\n")
-        await runtime.emitDelta(reply, requestID: requestID)
-        try await until { chat.streamingResponse.contains("First synthetic reply.") }
-        try await until { document.frame.height > beforeReplyHeight + 80 }
-        try await until { nearLatest() }
+        let deadline = ContinuousClock.now + .seconds(4)
+        var persisted = try await fixture.persistedThread(thread.id)
+        while persisted.messages.last?.content != prompt && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            persisted = try await fixture.persistedThread(thread.id)
+        }
+        XCTAssertEqual(persisted.messages.last?.role, .user)
+        XCTAssertEqual(persisted.messages.last?.content, prompt)
+        XCTAssertEqual(persisted.messages.filter { $0.content == prompt }.count, 1)
 
-        try await pageUpFromLatest()
-        let pinnedY = transcript.contentView.bounds.origin.y
+        await runtime.emitDelta("First synthetic reply.", requestID: requestID)
+        let firstDeltaDeadline = ContinuousClock.now + .seconds(4)
+        while !chat.streamingResponse.contains("First synthetic reply.") &&
+              ContinuousClock.now < firstDeltaDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(chat.streamingResponse.contains("First synthetic reply."))
+        let firstDelta = ChatTranscriptScrollSignal(transcriptRevision: chat.transcriptRevision,
+            streamingRevision: chat.streamingMessage.revision, hasError: chat.errorMessage != nil)
+        let queuedDelta = try XCTUnwrap(scroll.update { $0.observeContent(firstDelta) })
+        XCTAssertTrue(scroll.isFollowing)
+
+        let nextGesture = ChatScrollInputClassifier.keyboard(keyCode: 116) // A second Page Up
+        XCTAssertEqual(nextGesture, .awayFromLatest)
+        XCTAssertTrue(ChatScrollInputClassifier.shouldBegin(nextGesture, isNearLatest: true))
+        scroll.update { $0.beginUserScroll(bottomPosition: 500, viewportHeight: 500) }
+        XCTAssertFalse(scroll.update { $0.consume(queuedDelta) },
+            "The user's next gesture invalidates the queued follow request")
+        scroll.update { controller in
+            _ = controller.observeGeometry(bottomPosition: 1_100, viewportHeight: 500, signal: firstDelta)
+            controller.endUserScroll()
+        }
+        XCTAssertFalse(scroll.isFollowing)
+
         await runtime.emitDelta(" Second synthetic reply.", requestID: requestID)
-        try await until { chat.streamingResponse.contains("Second synthetic reply.") }
-        try await settle()
-        XCTAssertFalse(nearLatest(), "A manual scroll after Send must suppress later deltas")
-        XCTAssertEqual(transcript.contentView.bounds.origin.y, pinnedY, accuracy: 2)
-        XCTAssertNotNil(try returnButton())
-        chat.cancel()
+        let secondDeltaDeadline = ContinuousClock.now + .seconds(4)
+        while !chat.streamingResponse.contains("Second synthetic reply.") &&
+              ContinuousClock.now < secondDeltaDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(chat.streamingResponse.contains("Second synthetic reply."))
+        let secondDelta = ChatTranscriptScrollSignal(transcriptRevision: chat.transcriptRevision,
+            streamingRevision: chat.streamingMessage.revision, hasError: chat.errorMessage != nil)
+        XCTAssertNil(scroll.update { $0.observeContent(secondDelta) },
+            "Continuing output cannot resume follow after admitted user input")
+        XCTAssertFalse(scroll.isFollowing)
     }
 
     func testSixHostedChatPaneCapturesAtPointOneScale() async throws {

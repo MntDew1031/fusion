@@ -66,9 +66,6 @@ struct NativeAgentReviewDiff {
                     context(oldCursor..<hunk.originalLines.lowerBound, newStart: newCursor)
                 }
             }
-            let oldStart = hunk.originalLines.isEmpty ? hunk.originalLines.lowerBound : hunk.originalLines.lowerBound + 1
-            let newStart = hunk.proposedLines.isEmpty ? hunk.proposedLines.lowerBound : hunk.proposedLines.lowerBound + 1
-            appendText("@@ -\(oldStart),\(hunk.originalLines.count) +\(newStart),\(hunk.proposedLines.count) @@\n")
             for old in hunk.originalLines where old < before.count { append(old, nil, "-", before[old]) }
             for new in hunk.proposedLines where new < after.count { append(nil, new, "+", after[new]) }
             oldCursor = hunk.originalLines.upperBound

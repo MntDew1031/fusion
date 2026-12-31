@@ -1,10 +1,60 @@
+import AppKit
 import Foundation
+import SwiftUI
+import Vision
 import FusionCore
 import XCTest
 @testable import FusionMac
 
 @MainActor
 final class WorkspaceSideChatCloseRetentionTests: XCTestCase {
+    func testSideChatShowsWaitingBeforeReplyAndRemovesItWhenTextArrives() async throws {
+        let f = try await fixture(held: true)
+        defer { f.runtime.settle() }
+        await f.workspace.openSideChat(from: f.parent)?.value
+        let side = try XCTUnwrap(f.workspace.sideChat)
+        let pane = side.pane
+        let host = NSHostingView(rootView: NativeSideChatView(workspace: f.workspace, chat: pane,
+            modelKey: side.modelKey)
+            .frame(width: 400, height: 620)
+            .environment(\.colorScheme, .light)
+            .environment(\.fusionMotionDisabled, true))
+        let window = NSWindow(contentRect: CGRect(x: -2000, y: -2000, width: 400, height: 620),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        func visible() async throws -> String {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let request = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([request])
+            return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        }
+
+        pane.draft = "What grows in the orchard?"
+        XCTAssertTrue(pane.send())
+        try await eventually { f.runtime.didStart }
+        XCTAssertNil(pane.connectionQueueMessage, "The test needs a running model that isn't queued")
+        let waiting = try await visible()
+        XCTAssertTrue(waiting.contains("Side Chat"), waiting)
+        XCTAssertTrue(waiting.localizedCaseInsensitiveContains("Waiting for the model"), waiting)
+
+        f.runtime.emit(.delta("A pear tree grows in the orchard."))
+        try await eventually { pane.displayedStreamingResponse == "A pear tree grows in the orchard." }
+        let streaming = try await visible()
+        XCTAssertTrue(streaming.localizedCaseInsensitiveContains("A pear tree grows in the orchard"), streaming)
+        XCTAssertFalse(streaming.localizedCaseInsensitiveContains("Waiting for the model"), streaming)
+        f.runtime.settle()
+        await f.workspace.closeSideChat()?.value
+    }
+
     func testCloseAfterParentRenameRetainsExactAnswerDraftAndRoute() async throws {
         let f = try await fixture()
         await f.workspace.openSideChat(from: f.parent)?.value

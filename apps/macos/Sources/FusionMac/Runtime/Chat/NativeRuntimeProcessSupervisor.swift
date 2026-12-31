@@ -1212,7 +1212,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
         do {
             let bytes = result.output.utf8.count
             let commandExecuted = commandWasExecuted(run: run, token: commandToken, call: call)
-            guard call.toolName != "runCommand" || !result.success || commandExecuted else { throw NativeRuntimeError.unsafeCapabilities }
+            guard call.toolName != "runCommand" || !result.success || commandExecuted || result.nativeRemovalPath != nil else { throw NativeRuntimeError.unsafeCapabilities }
             try result.validateResult(for: call, commandExecuted: commandExecuted)
             let readBytes: Int
             do { readBytes = try result.readContextBytes(for: call) }
@@ -1328,7 +1328,7 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
               !result.output.contains("\0") else { return }
         let commandExecuted = commandWasExecuted(run: run, token: commandToken, call: call)
         do {
-            guard call.toolName != "runCommand" || !result.success || commandExecuted else { return }
+            guard call.toolName != "runCommand" || !result.success || commandExecuted || result.nativeRemovalPath != nil else { return }
             try result.validateResult(for: call, commandExecuted: commandExecuted)
             if let bridge {
                 let reference = try await bridge.commit(call, result, commandExecuted)

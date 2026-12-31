@@ -24,6 +24,8 @@ struct ChatMarkdownDocument: Equatable {
     struct ListItem: Equatable {
         let marker: String
         let content: AttributedString
+        let indentation: Int
+        let taskComplete: Bool?
     }
 
     struct Table: Equatable {
@@ -72,7 +74,9 @@ struct ChatMarkdownDocument: Equatable {
             case .heading(_, let content), .paragraph(let content):
                 String(content.characters)
             case .list(let items):
-                items.map { "\($0.marker) \(String($0.content.characters))" }.joined(separator: "\n")
+                items.map { item in
+                    String(repeating: " ", count: item.indentation) + "\(item.marker) \(String(item.content.characters))"
+                }.joined(separator: "\n")
             case .blockQuote(let quote):
                 quote.visibleText
             case .table(let table):
@@ -249,15 +253,11 @@ enum ChatMarkdownParser {
                 }
                 let content = closing > index + 1 ?
                     String(source[sourceLines[index + 1].startIndex..<sourceLines[closing - 1].endIndex]) : ""
-                if isLikelyTextualToolCall(content) {
-                    blocks.append(.inertToolCall(content))
-                } else {
-                    let (language, path) = ChatReviewedCodeBlock.fence(opening.language)
-                    if language != NativeSkill.draftLanguage, let path = path ?? ChatReviewedCodeBlock.precedingPath(index > 0 ? lines[index - 1] : nil) {
-                        codePaths[blocks.count] = path
-                    }
-                    blocks.append(.code(language: language, content: content))
+                let (language, path) = ChatReviewedCodeBlock.fence(opening.language)
+                if language != NativeSkill.draftLanguage, let path = path ?? ChatReviewedCodeBlock.precedingPath(index > 0 ? lines[index - 1] : nil) {
+                    codePaths[blocks.count] = path
                 }
+                blocks.append(.code(language: language, content: content))
                 index = closing + 1
                 continue
             }
@@ -291,7 +291,8 @@ enum ChatMarkdownParser {
                 let start = index
                 var items: [ChatMarkdownDocument.ListItem] = []
                 while index < lines.count, let item = listItem(lines[index]) {
-                    items.append(.init(marker: item.marker, content: inline(item.content, links: links)))
+                    items.append(.init(marker: item.marker, content: inline(item.content, links: links),
+                                       indentation: item.indentation, taskComplete: item.taskComplete))
                     index += 1
                 }
                 let content = String(source[sourceLines[start].startIndex..<sourceLines[index - 1].endIndex])
@@ -331,8 +332,6 @@ enum ChatMarkdownParser {
         let lower = source.lowercased()
         if lower.contains("<tool_call") || lower.contains("<function_call") ||
             lower.contains("tool_call:") || lower.contains("function_call:") { return true }
-        if lower.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") &&
-            lower.contains("\"name\"") { return true }
         return lower.contains("\"name\"") && lower.contains("\"arguments\"") &&
             (lower.contains("{") || lower.contains("["))
     }
@@ -705,12 +704,21 @@ enum ChatMarkdownParser {
         return (level, String(trimmed.dropFirst(level + 1)))
     }
 
-    private static func listItem(_ line: String) -> (marker: String, content: String)? {
+    private static func listItem(_ line: String)
+        -> (marker: String, content: String, indentation: Int, taskComplete: Bool?)? {
+        let indentation = min(24, line.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { column, character in
+            character == "\t" ? (column / 4 + 1) * 4 : column + 1
+        })
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         if let first = trimmed.first, ["-", "*", "+"].contains(first) {
             let remainder = trimmed.dropFirst()
             guard remainder.first == " " else { return nil }
-            return ("•", String(remainder.dropFirst()))
+            let content = remainder.dropFirst()
+            switch content.prefix(4).lowercased() {
+            case "[x] ": return ("☑", String(content.dropFirst(4)), indentation, true)
+            case "[ ] ": return ("☐", String(content.dropFirst(4)), indentation, false)
+            default: return ("•", String(content), indentation, nil)
+            }
         }
 
         let digits = trimmed.prefix(while: { $0.isNumber })
@@ -718,7 +726,7 @@ enum ChatMarkdownParser {
         let suffix = trimmed.dropFirst(digits.count)
         guard let punctuation = suffix.first, punctuation == "." || punctuation == ")",
               suffix.dropFirst().first == " " else { return nil }
-        return ("\(digits)\(punctuation)", String(suffix.dropFirst(2)))
+        return ("\(digits)\(punctuation)", String(suffix.dropFirst(2)), indentation, nil)
     }
 
     // MARK: Raven replies still arriving

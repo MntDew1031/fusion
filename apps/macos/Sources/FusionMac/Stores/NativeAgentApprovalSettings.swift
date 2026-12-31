@@ -41,7 +41,7 @@ enum NativeAgentApprovalMode: String, CaseIterable, Codable, Identifiable, Senda
         case .askForApproval:
             "Review file changes and project-writing commands; read-only commands run without a question"
         case .approveForMe:
-            "Only ask for actions detected as potentially unsafe"
+            "Project files can change or be deleted without asking. Undo a saved deletion from the chat. Fusion asks when it can’t save an undo copy."
         case .fullAccess:
             "Full computer access (elevated risk)"
         }

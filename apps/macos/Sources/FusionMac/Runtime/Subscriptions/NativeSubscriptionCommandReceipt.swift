@@ -13,6 +13,11 @@ enum NativeSubscriptionCommandReceipt {
         } else {
             try call.arguments.validate(tool: call.toolName)
         }
+        if result.nativeRemovalPath != nil {
+            guard declaredCommandID == nil else { throw NativeSubscriptionToolError.invalidResult }
+            try result.validateNativeRemoval(for: call, commandExecuted: commandExecuted)
+            return
+        }
         let source = Data(result.output.utf8)
         let first = result.output.first { !$0.isWhitespace }
         let structured = first == "{" || first == "["

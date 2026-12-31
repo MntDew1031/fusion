@@ -23,7 +23,7 @@ struct WorkspaceRootView: View {
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
     @Environment(NativeConnectionStore.self) private var ravenConnection: NativeConnectionStore?
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
     @State private var macDestination: NativeMacWorkspaceDestination?
 #endif
@@ -111,11 +111,12 @@ struct WorkspaceRootView: View {
 
     var body: some View {
         observeDailyBrief(in: workspaceContent)
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             .onChange(of: macLinks?.generation) { _, _ in macDestination = nil }
             .onChange(of: macLinks?.client == nil) { _, missing in
                 if missing { macDestination = nil }
             }
+#if DEBUG && !FUSION_RELEASE_BUILD
             .onChange(of: macLinks?.fixturePresentation) { _, presentation in
                 guard let presentation else { return }
                 switch presentation.destination {
@@ -133,6 +134,7 @@ struct WorkspaceRootView: View {
                 }
             }
 #endif
+#endif
     }
 
     private var sidebar: SidebarView {
@@ -141,7 +143,7 @@ struct WorkspaceRootView: View {
             ravenDestination: ravenDestination, showsDailyBrief: showsHomeBrief,
             openDailyBrief: canOpenHomeBrief ? openHomeBrief : nil,
             closeDailyBrief: closeRavenOverlay)
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         view.macDestination = $macDestination
 #endif
         return view
@@ -747,7 +749,7 @@ struct WorkspaceRootView: View {
     }
 
     @ViewBuilder private var linkedMacDetail: some View {
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let macDestination, let client = macLinks?.client {
             macDetail(client: client, destination: macDestination)
                 .id(macLinks?.generation)
@@ -756,14 +758,14 @@ struct WorkspaceRootView: View {
     }
 
     private var showsMacDestination: Bool {
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macDestination != nil && macLinks?.client != nil
 #else
         false
 #endif
     }
 
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     @ViewBuilder private func macDetail(client: NativeMacLinkedChatClient,
                                          destination: NativeMacWorkspaceDestination) -> some View {
         switch destination {
@@ -772,6 +774,9 @@ struct WorkspaceRootView: View {
                 onBack: { macDestination = nil })
         case .newChat(let projectID):
             NativeMacLinkedChatView(client: client, threadID: nil, newProjectID: projectID,
+                onBack: { macDestination = nil })
+        case .newProjectlessChat:
+            NativeMacLinkedChatView(client: client, threadID: nil, newProjectID: nil, isNewProjectless: true,
                 onBack: { macDestination = nil })
         }
     }
@@ -805,7 +810,7 @@ struct WorkspaceRootView: View {
 
     private func openHomeBrief() {
         guard canOpenHomeBrief, !homeBriefPresented else { return }
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macDestination = nil
 #endif
         homeRavenScrollAnchor.capture()
@@ -856,7 +861,7 @@ struct WorkspaceRootView: View {
 
     private func openRavenLink(_ url: URL) {
         guard let link = NativeRavenDestinationLink(url: url) else { return }
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macDestination = nil
 #endif
         guard ravenVisibilityEnabled else {

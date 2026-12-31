@@ -102,7 +102,7 @@ struct SidebarView: View {
     @Environment(NativeSettingsWorkspaceRouter.self) private var settingsRouter: NativeSettingsWorkspaceRouter?
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
     @Environment(NativeAccountRavenController.self) private var accountRavenController: NativeAccountRavenController?
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
     var macDestination: Binding<NativeMacWorkspaceDestination?>? = nil
 #endif
@@ -151,14 +151,14 @@ struct SidebarView: View {
             workspace.chatStore(for: workspace.layout.workPanel.primaryPaneID)?.selectedThreadID
     }
     private var isViewingMac: Bool {
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macDestination?.wrappedValue != nil && macLinks?.client != nil
 #else
         false
 #endif
     }
     private func leaveMac() {
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macDestination?.wrappedValue = nil
 #endif
     }
@@ -1017,7 +1017,7 @@ struct SidebarView: View {
                         .sidebarReorderFrame(.project(group.id), in: reorder)
                     }
                 }
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 if !rows.showsArchivedChats, let client = macLinks?.client, let macDestination {
                     NativeMacLinkedSidebarSection(client: client,
                         selection: Binding(get: {
@@ -1031,13 +1031,19 @@ struct SidebarView: View {
                             macDestination.wrappedValue = .chat(id)
                         },
                         onNewChat: { projectID in
+                            guard client.actions.contains(.newChat) else { return }
                             closeDailyBrief()
                             macDestination.wrappedValue = .newChat(projectID)
                         },
                         selectedNewProjectID: {
+                            guard client.actions.contains(.newChat) else { return nil }
                             if case .newChat(let id)? = macDestination.wrappedValue { return id }
                             return nil
-                        }(), peerName: macLinks?.peerName)
+                        }(), peerName: macLinks?.peerName, onNewProjectlessChat: {
+                            guard client.canStartProjectlessChat else { return }
+                            closeDailyBrief()
+                            macDestination.wrappedValue = .newProjectlessChat
+                        })
                         .padding(.top, Spectrum.Space.sm)
                 }
 #endif

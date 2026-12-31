@@ -221,6 +221,60 @@ import XCTest
         try await owner.send(.listProjects(requestId: "usual-after-incomplete-direct"))
     }
 
+    func testAutomaticDirectBackoffResetsOnWakeAndNetworkChange() async throws {
+        let session = try await NativeMacPeerConsentPreview.prepare()
+        defer { session.close() }
+        let initiator = session.cedar.owner.initiatesAutomaticDirect ? session.cedar.owner : session.juniper.owner
+        XCTAssertTrue(initiator.initiatesAutomaticDirect)
+
+        let wakeCenter = NotificationCenter()
+        var triggerNetworkChange: (@MainActor () -> Void)?
+        var stoppedNetworkMonitor = false
+        let consent = NativeMacPeerDirectConsent(
+            owner: initiator, localName: "Left", peerName: "Right", approvedByPairing: true,
+            wakeNotificationCenter: wakeCenter,
+            startNetworkMonitor: { onChange in
+                triggerNetworkChange = onChange
+                return { stoppedNetworkMonitor = true }
+            }
+        )
+        defer { consent.turnOff() }
+        consent.setEnabled(true)
+
+        // 1. First automatic attempt runs immediately and builds backoff (next wait >= 16 s).
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .asking)
+
+        // Fail the attempt via interrupt() (nearby lifecycle invalidation) -> backoff resets.
+        consent.interrupt()
+        XCTAssertEqual(consent.state, .fallback)
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .asking, "Backoff must reset on nearbyLifecycle interrupt")
+
+        // 2. Cancel to .ready (does not reset backoff) -> blocked by backoff until wake notification arrives.
+        consent.cancel()
+        XCTAssertEqual(consent.state, .ready)
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .ready, "Backoff must still hold before wake or network change")
+
+        wakeCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .asking, "Backoff must reset on NSWorkspace.didWakeNotification")
+
+        // 3. Cancel to .ready again -> blocked by backoff until network change arrives.
+        consent.cancel()
+        XCTAssertEqual(consent.state, .ready)
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .ready, "Backoff must still hold before network change")
+
+        triggerNetworkChange?()
+        consent.connectAutomaticallyIfReady()
+        XCTAssertEqual(consent.state, .asking, "Backoff must reset on network path change")
+
+        consent.turnOff()
+        XCTAssertTrue(stoppedNetworkMonitor, "turnOff must stop the network path monitor")
+    }
+
     private func wait(_ predicate: () async -> Bool) async throws {
         let limit = ContinuousClock.now + .seconds(3)
         while !(await predicate()) {

@@ -37,6 +37,11 @@ struct NativeAgentCommandReviewView: View {
                         NativeAgentReviewText(text: request.destination, accessibilityTitle: "Complete network destination")
                             .frame(height: 52)
                         Text(request.riskReason).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if review.projectDeletionDeniedBeforeApproval {
+                        Label("Review a command that deletes files", systemImage: "terminal")
+                            .font(.title2.weight(.semibold))
+                        Text("Fusion stopped this command when it tried to remove a file. It may have made other changes before that. Fusion couldn’t save an undo copy for the deletion. Review the exact command before running it again.")
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     } else if showsProjectWriteRetry {
                         Label("Run command with project write access", systemImage: "terminal")
                             .font(.title2.weight(.semibold))

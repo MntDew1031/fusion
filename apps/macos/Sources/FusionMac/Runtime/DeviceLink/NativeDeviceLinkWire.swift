@@ -71,7 +71,7 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
     /// A start that continues a chat of this computer from the library list.
     case startInChat(runId: String, chatId: String, projectId: String, threadId: String, mode: NativeDeviceLinkMode,
                      prompt: String, modelId: String? = nil)
-    case startProjectless(runId: String, chatId: String, threadId: String, mode: NativeDeviceLinkMode,
+    case startProjectless(runId: String, chatId: String, threadId: String?, mode: NativeDeviceLinkMode,
                           prompt: String, modelId: String? = nil)
     case started(runId: String)
     case reply(runId: String, text: String)
@@ -170,9 +170,15 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
                       try text("prompt", prompt, 16_384)]
             if let modelId { fields.append(try id("modelId", modelId)) }
         case .startProjectless(let runId, let chatId, let threadId, let mode, let prompt, let modelId):
-            try Wire.requireUUID(threadId)
-            fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId),
-                      try id("threadId", threadId), string("mode", mode.rawValue), try text("prompt", prompt, 16_384)]
+            #if (!DEBUG || FUSION_RELEASE_BUILD) && !FUSION_LINKED_MACS_BETA
+            guard threadId != nil else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            #endif
+            fields = [string("type", "start"), try id("runId", runId), try id("chatId", chatId)]
+            if let threadId {
+                try Wire.requireUUID(threadId)
+                fields.append(try id("threadId", threadId))
+            }
+            fields += [string("mode", mode.rawValue), try text("prompt", prompt, 16_384)]
             if let modelId { fields.append(try id("modelId", modelId)) }
         case .started(let runId):
             fields = [string("type", "started"), try id("runId", runId)]
@@ -259,7 +265,9 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
             let hasThread = fields["threadId"] != nil
             let hasProject = fields["projectId"] != nil
             let base: Set<String> = ["runId", "chatId", "mode", "prompt"]
+            #if (!DEBUG || FUSION_RELEASE_BUILD) && !FUSION_LINKED_MACS_BETA
             guard hasProject || hasThread else { throw NativeDeviceLinkWireError.invalidEnvelope }
+            #endif
             try keys(base.union(hasModel ? ["modelId"] : []).union(hasThread ? ["threadId"] : [])
                 .union(hasProject ? ["projectId"] : []))
             guard let raw = fields["mode"] as? String, let mode = NativeDeviceLinkMode(rawValue: raw) else {
@@ -275,6 +283,13 @@ enum NativeDeviceLinkBody: Equatable, Sendable {
                 return try .startInChat(runId: id("runId"), chatId: id("chatId"), projectId: id("projectId"), threadId: threadID,
                                         mode: mode, prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
             }
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+            if !hasProject {
+                guard mode == .askForApproval else { throw NativeDeviceLinkWireError.invalidEnvelope }
+                return try .startProjectless(runId: id("runId"), chatId: id("chatId"), threadId: nil, mode: mode,
+                    prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
+            }
+            #endif
             return try .start(runId: id("runId"), chatId: id("chatId"), projectId: id("projectId"),
                               mode: mode, prompt: text("prompt", 16_384), modelId: hasModel ? id("modelId") : nil)
         case "started":
@@ -327,6 +342,9 @@ enum NativeDeviceLinkWire {
 
     static let projectlessProbe = "projectless-v1_"
     static let projectlessFeature = "projectless-reply-v1"
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    static let newProjectlessChatFeature = "projectless-new-chat-v1"
+    #endif
 
     static func isHistoryRequest(_ id: String) -> Bool {
         isRequest(id, prefix: NativeLinkedHistoryMessage.discoveryPrefix) || isHistoryOriginRequest(id)

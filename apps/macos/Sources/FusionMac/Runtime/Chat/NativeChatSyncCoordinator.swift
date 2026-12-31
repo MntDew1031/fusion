@@ -38,11 +38,33 @@ actor NativeChatSyncCoordinator {
         }
     }
 
+    enum ConflictReason: String, Codable, Sendable {
+        case differingMessages, messageRefused, newerCloudMessages, deletionNeedsReview, writeRefused
+    }
+
+    struct ConflictReview: Identifiable, Sendable {
+        let id: UUID
+        let title: String
+        let reason: ConflictReason
+        let copyID: UUID?
+    }
+
     private struct ThreadState: Codable, Sendable {
         var chat: NativeHostedChatSyncChat?
         var tombstone: NativeHostedChatSyncTombstone?
         var messageIDs: Set<String> = []
         var conflict = false
+        var conflictReason: ConflictReason?
+        var reviewCopy: UUID?
+        var refusedMessageIDs: Set<String>?
+        var needsConflictSnapshot: Bool?
+        var waitingForLiveHeader: Bool?
+        var requiresExplicitDeletion: Bool?
+        var reconcilingDeletion: Bool?
+
+        var needsConflictReview: Bool {
+            deferredOnChat == nil && (needsConflictSnapshot == true || (conflict && conflictReason == nil))
+        }
         // Older known headers can still be in the feed after a write receipt advances the head.
         var supersededChatRevisions: Set<String>?
         // Persist with the feed cursor, so a skipped inbound change can be recovered.
@@ -70,6 +92,7 @@ actor NativeChatSyncCoordinator {
         let trashed: [NativeChatSyncTombstone]
         var skipped: [UUID: String] = [:]
         var skippedReasons: [UUID: SkipReason] = [:]
+        var conflictReviews: [ConflictReview] = []
     }
 
     private struct OperationBody: Decodable {
@@ -176,29 +199,81 @@ actor NativeChatSyncCoordinator {
             if case .unreadable = try await storage.inspectChatForSync(threadID: blockedID) { continue }
             repaired.insert(raw)
         }
-        if !repaired.isEmpty {
+        if !repaired.isEmpty || state.threads.values.contains(where: \.needsConflictReview) {
             try await captureSnapshot(state: &state, client: client, repaired: repaired)
-        } else if var cursor = state.cursor {
-            do {
-                repeat {
-                    let page = try await client.feed(cursor: cursor)
-                    try validate(page, after: cursor)
-                    try await apply(page.changes.map(\.entry), state: &state, client: client)
-                    state.cursor = page.cursor
-                    try save(state)
-                    cursor = page.cursor
-                    if !page.hasMore { break }
-                } while !Task.isCancelled
-            } catch NativeChatSyncError.fullResync {
-                try await captureSnapshot(state: &state, client: client)
-            }
         } else {
-            try await captureSnapshot(state: &state, client: client)
+            try await pullChanges(state: &state, client: client)
         }
         try await publishLocal(state: &state, client: client)
         try client.authorize()
         state.lastSync = .now
         try save(state)
+        return try await status(state)
+    }
+
+    private func pullChanges(state: inout Journal, client: NativeChatSyncClient) async throws {
+        guard var cursor = state.cursor else {
+            try await captureSnapshot(state: &state, client: client)
+            return
+        }
+        var wireIDs = try wireIDs(state)
+        var localHeaders: [String: NativeHostedChatSyncChat] = [:]
+        do {
+            repeat {
+                let page = try await client.feed(cursor: cursor)
+                try validate(page, after: cursor)
+                try await apply(page.changes.map(\.entry), state: &state, client: client,
+                    wireIDs: &wireIDs, localHeaders: &localHeaders)
+                state.cursor = page.cursor
+                try save(state)
+                cursor = page.cursor
+                if !page.hasMore { break }
+            } while !Task.isCancelled
+        } catch NativeChatSyncError.fullResync {
+            try await captureSnapshot(state: &state, client: client)
+        }
+    }
+
+    func deleteReviewed(_ tombstones: [NativeChatSyncTombstone], binding: Binding,
+                        client: NativeChatSyncClient) async throws -> Status {
+        guard binding.profile == storage.owner,
+              Binding(key: client.grant.session.key, profile: binding.profile) == binding else {
+            throw NativeChatSyncError.wrongAccount
+        }
+        guard !busy, var state = try read(binding), state.enabled, state.pending == nil else {
+            throw NativeChatSyncError.unavailable
+        }
+        busy = true; defer { busy = false }
+        try client.authorize()
+        try await storage.acquireSyncSession()
+        let chosenIDs = Set(tombstones.map(\.chatId))
+        guard !chosenIDs.isEmpty, chosenIDs.count == tombstones.count else { throw NativeChatLibraryError.staleThread }
+
+        let rawIDs = try wireIDs(state)
+        var selected: [UUID: NativeChatSyncTombstone] = [:]
+        for tombstone in tombstones {
+            guard let raw = rawIDs[tombstone.chatId], let review = state.threads[raw],
+                  review.conflict, review.conflictReason == .deletionNeedsReview, review.tombstone == nil,
+                  case .removed(let retained, _) = try await storage.inspectChatForSync(threadID: tombstone.chatId),
+                  retained == tombstone else { throw NativeChatLibraryError.staleThread }
+            selected[tombstone.chatId] = tombstone
+        }
+
+        // The explicit choice applies only to the selected retained records, without renewing their
+        // Trash dates or granting permission to other chats on a later background sync.
+        let headers = try await captureSnapshot(state: &state, client: client, checkingDeletions: selected)
+        var changes: [NativeChatSyncWrite] = []
+        for tombstone in tombstones {
+            guard let remote = headers[tombstone.chatId],
+                  case .removed(let retained, _) = try await storage.inspectChatForSync(threadID: tombstone.chatId),
+                  retained == tombstone else { continue }
+            changes.append(.init(kind: .delete, chatId: remote.chatId, expectedRevision: remote.revision))
+            if changes.count == NativeChatSyncPrepared.maximumChanges {
+                try await write(changes, state: &state, client: client)
+                changes.removeAll(keepingCapacity: true)
+            }
+        }
+        if !changes.isEmpty { try await write(changes, state: &state, client: client) }
         return try await status(state)
     }
 
@@ -210,7 +285,7 @@ actor NativeChatSyncCoordinator {
         guard !busy, let state = try read(binding), state.enabled else { throw NativeChatSyncError.unavailable }
         busy = true; defer { busy = false }
         try client.authorize()
-        guard case .removed(let original) = try await storage.inspectChatForSync(threadID: tombstone.chatId),
+        guard case .removed(let original, _) = try await storage.inspectChatForSync(threadID: tombstone.chatId),
               original == tombstone else { throw NativeChatLibraryError.staleThread }
         try await storage.syncRestore(threadID: tombstone.chatId,
             expectedTombstoneRevision: tombstone.revision, refreshPresentation: false,
@@ -218,15 +293,20 @@ actor NativeChatSyncCoordinator {
     }
 
     private func status(_ state: Journal) async throws -> Status {
-        let floor = Int64(Date.now.timeIntervalSince1970 * 1000) - 30 * 86400 * 1000
         let skipped = state.skipped ?? [:]
+        let reviews = state.threads.compactMap { raw, thread -> ConflictReview? in
+            guard thread.conflict else { return nil }
+            let id = state.binding.deviceID(for: raw, namespace: "chat")
+            return .init(id: id, title: thread.chat?.title ?? "Chat \(id.uuidString.lowercased())",
+                         reason: thread.conflictReason ?? .writeRefused, copyID: thread.reviewCopy)
+        }.sorted { ($0.title, $0.id.uuidString) < ($1.title, $1.id.uuidString) }
         return .init(enabled: state.enabled, lastSync: state.lastSync,
                      conflicts: state.threads.values.filter(\.conflict).count,
-                     trashed: try await storage.syncTombstones(excluding: Set(skipped.keys)).filter { $0.deletedAt >= floor },
+                     trashed: try await storage.syncTombstones(excluding: Set(skipped.keys)),
                      skipped: skipped,
                      skippedReasons: Dictionary(uniqueKeysWithValues: skipped.keys.map {
                          ($0, state.skippedReasons?[$0] ?? .legacyUnknown)
-                     }))
+                     }), conflictReviews: reviews)
     }
 
     private func withJournalRoot<T>(_ action: (Int32) throws -> T) throws -> T {
@@ -300,12 +380,15 @@ actor NativeChatSyncCoordinator {
         else { throw NativeChatSyncError.invalidResponse }
     }
 
+    @discardableResult
     private func captureSnapshot(state: inout Journal, client: NativeChatSyncClient,
-                                 repaired: Set<String> = []) async throws {
+                                 repaired: Set<String> = [],
+                                 checkingDeletions: [UUID: NativeChatSyncTombstone] = [:]) async throws -> [UUID: NativeHostedChatSyncChat] {
         let scoped = journalNames[state.binding.issuer] != Self.journalName
         let directoryName = scoped ? ".chat-sync-snapshot-\(state.binding.issuerStorageSuffix)" : ".chat-sync-snapshot"
         let staged = try NativeChatSyncSnapshotStaging(root: root, binding: state.binding, sourceCursor: state.cursor,
                                                      directoryName: directoryName)
+        if !checkingDeletions.isEmpty { try staged.reset() }
         var restarted = false
         while staged.cursor == nil {
             try Task.checkCancellation()
@@ -332,16 +415,63 @@ actor NativeChatSyncCoordinator {
             if Self.terminalSnapshotError(error) { try staged.reset() }
             throw error
         }
+        var confirmedForDeletion: [UUID: NativeHostedChatSyncChat] = [:]
         for raw in staged.rows.keys.sorted() {
             try Task.checkCancellation()
-            try await apply(staged.entries(for: raw), state: &state, client: client, wireIDs: &wireIDs,
-                            fromSnapshot: true)
+            let entries = try staged.entries(for: raw)
+            var localHeaders: [String: NativeHostedChatSyncChat] = [:]
+            try await apply(entries, state: &state, client: client, wireIDs: &wireIDs,
+                            localHeaders: &localHeaders, fromSnapshot: true)
+            let id = state.binding.deviceID(for: raw, namespace: "chat")
+            if let intent = checkingDeletions[id] {
+                switch try await deletionHeader(for: intent, entries: entries, binding: state.binding) {
+                case .confirmed(let header): confirmedForDeletion[id] = header
+                case .unknownMessages:
+                    state.threads[raw]?.conflict = true
+                    state.threads[raw]?.conflictReason = .newerCloudMessages
+                case .unavailable: break
+                }
+            }
         }
         try client.authorize()
         for raw in repaired where staged.rows[raw] == nil { state.threads[raw]?.deferredOnChat = nil }
+        for raw in Array(state.threads.keys) where state.threads[raw]?.needsConflictReview == true {
+            state.threads[raw]?.needsConflictSnapshot = nil
+            state.threads[raw]?.reconcilingDeletion = nil
+            if state.threads[raw]?.conflict == true, state.threads[raw]?.conflictReason == nil {
+                state.threads[raw]?.conflictReason = .writeRefused
+            }
+        }
         state.cursor = staged.cursor
         try save(state)
         try staged.reset()
+        return confirmedForDeletion
+    }
+
+    private enum DeletionHeader {
+        case confirmed(NativeHostedChatSyncChat), unknownMessages, unavailable
+    }
+
+    private func deletionHeader(for intent: NativeChatSyncTombstone, entries: [NativeChatSyncEntry],
+                                binding: Binding) async throws -> DeletionHeader {
+        guard case .removed(let original, let retained) = try await storage.inspectChatForSync(threadID: intent.chatId),
+              original == intent, let header = entries.first(where: { if case .chat = $0 { return true }; return false }),
+              case .chat(let cloud) = header, cloud.createdAt == retained.chat.createdAt else { return .unavailable }
+        let known = Dictionary(uniqueKeysWithValues: retained.messages.map { ($0.messageId, $0) })
+        for entry in entries {
+            guard case .message(let row) = entry else { continue }
+            let message = Self.nativeMessage(row, raw: row.chatId, binding: binding)
+            guard let local = known[message.messageId], local.role == message.role,
+                  local.createdAt == message.createdAt, local.hostedText.utf8.elementsEqual(message.hostedText.utf8),
+                  (local.reasoningSummary ?? "").utf8.elementsEqual((message.reasoningSummary ?? "").utf8),
+                  message.citations == nil || local.citations == message.citations,
+                  message.toolSummaries == nil || local.toolSummaries == message.toolSummaries,
+                  message.attachments == nil || local.attachments == message.attachments,
+                  (local.status ?? .completed) == (message.status ?? .completed),
+                  (local.attachmentDetailsUnavailable ?? false) == (message.attachmentDetailsUnavailable ?? false)
+            else { return .unknownMessages }
+        }
+        return .confirmed(cloud)
     }
 
     private static func terminalSnapshotError(_ error: Error) -> Bool {
@@ -404,13 +534,9 @@ actor NativeChatSyncCoordinator {
         }
     }
 
-    private func apply(_ entries: [NativeChatSyncEntry], state: inout Journal, client: NativeChatSyncClient) async throws {
-        var wireIDs = try wireIDs(state)
-        try await apply(entries, state: &state, client: client, wireIDs: &wireIDs)
-    }
-
     private func apply(_ entries: [NativeChatSyncEntry], state: inout Journal, client: NativeChatSyncClient,
-                       wireIDs: inout [UUID: String], fromSnapshot: Bool = false) async throws {
+                       wireIDs: inout [UUID: String], localHeaders: inout [String: NativeHostedChatSyncChat],
+                       fromSnapshot: Bool = false) async throws {
         let groups = Dictionary(grouping: entries, by: \.chatID)
         for raw in groups.keys.sorted() {
             try client.authorize()
@@ -456,10 +582,23 @@ actor NativeChatSyncCoordinator {
                 prior.supersededChatRevisions = nil
             }
             if case .tombstone(let tombstone) = newest {
-                if prior.tombstone?.revision != tombstone.revision, let original = local.snapshot {
-                    _ = try await storage.syncTrash(threadID: id, expectedRevision: original.chat.revision,
-                        deletedAt: tombstone.deletedAt, refreshPresentation: false,
-                        authorize: client.authorize, publication: client.publication)
+                if let original = local.snapshot {
+                    if prior.reconcilingDeletion == true {
+                        // A locally restored chat is the newer choice. Keep it and
+                        // reconcile that choice against the observed Cloud tombstone.
+                        prior.conflict = original.chat.createdAt != prior.chat?.createdAt
+                        prior.conflictReason = prior.conflict ? .deletionNeedsReview : nil
+                    } else if !prior.conflict, prior.tombstone?.revision != tombstone.revision {
+                        _ = try await storage.syncTrash(threadID: id, expectedRevision: original.chat.revision,
+                            deletedAt: tombstone.deletedAt, refreshPresentation: false,
+                            authorize: client.authorize, publication: client.publication)
+                    }
+                } else if case .removed(_, let retained) = local, prior.conflictReason == .deletionNeedsReview,
+                          prior.chat?.createdAt == retained.chat.createdAt {
+                    // Cloud already completed this exact chat's removal. Keep the local
+                    // retained copy for Undo and retire the resolved review.
+                    prior.conflict = false
+                    prior.conflictReason = nil
                 }
                 prior.tombstone = tombstone
                 state.threads[raw] = prior
@@ -468,7 +607,8 @@ actor NativeChatSyncCoordinator {
             let remote: NativeHostedChatSyncChat?
             if case .chat(let chat) = newest { remote = chat } else { remote = prior.chat }
             guard let remote else { throw NativeChatSyncError.fullResync }
-            if case .removed(let tombstone) = local {
+            if case .chat = newest { prior.waitingForLiveHeader = nil }
+            if case .removed(let tombstone, _) = local {
                 let echoesOnly = rows.allSatisfy { entry in
                     switch entry {
                     case .chat(let chat):
@@ -485,7 +625,7 @@ actor NativeChatSyncCoordinator {
                 // An undeleted server chat is not authority to restore an independently
                 // deleted Mac chat. A confirmed Cloud tombstone can be superseded by
                 // a current live snapshot or a new live header, but not a feed echo.
-                if prior.tombstone != nil && newest != nil && (fromSnapshot || !echoesOnly) {
+                if !prior.conflict, prior.tombstone != nil && newest != nil && (fromSnapshot || !echoesOnly) {
                     try await storage.syncRestore(threadID: id, expectedTombstoneRevision: tombstone.revision,
                         refreshPresentation: false, authorize: client.authorize, publication: client.publication)
                     local = try await storage.inspectChatForSync(threadID: id)
@@ -494,6 +634,13 @@ actor NativeChatSyncCoordinator {
                     if !echoesOnly {
                         prior.conflict = true
                         prior.chat = remote
+                    }
+                    if prior.conflict {
+                        if !incomingMessageIDs.isSubset(of: prior.messageIDs) {
+                            prior.conflictReason = .newerCloudMessages
+                        } else if prior.conflictReason == nil {
+                            prior.conflictReason = .deletionNeedsReview
+                        }
                     }
                     state.threads[raw] = prior
                     continue
@@ -514,33 +661,47 @@ actor NativeChatSyncCoordinator {
             }
 
             let remoteChanged = prior.chat.map { !$0.detailsMatch(remote) } ?? true
-            let localDiffers = previousLocal.map {
-                let original = Self.wireChat($0.chat, raw: raw, messageIDs: prior.messageIDs, binding: state.binding)
-                return !(prior.chat ?? remote).detailsMatch(original)
-            } ?? false
-            if remoteChanged && localDiffers { prior.conflict = true }
-            let keepLocal = localDiffers ? previousLocal?.chat : nil
-            let latestMessageAt = incoming.values.reduce(max(remote.createdAt, remote.updatedAt)) { max($0, $1.createdAt) }
+            let keepLocal: Bool
+            var metadataTime = remote.updatedAt
+            if let previousLocal {
+                let current = Self.wireChat(previousLocal.chat, raw: raw, messageIDs: prior.messageIDs, binding: state.binding)
+                let observed = localHeaders[raw].flatMap { $0.detailsMatch(current) ? $0 : nil } ?? current
+                let localDiffers = !(prior.chat ?? remote).detailsMatch(current)
+                keepLocal = localDiffers && (!remoteChanged || observed.updatedAt > remote.updatedAt)
+                // The Cloud can echo unchanged metadata with a newer clock.
+                // Only changed metadata or a newer message should advance the local head.
+                if keepLocal || current.detailsMatch(remote) { metadataTime = current.updatedAt }
+                // A message-only feed page can advance local updatedAt even when
+                // the person made no new metadata change during this pull.
+                localHeaders[raw] = keepLocal ? observed : nil
+            } else { keepLocal = false }
+
+            let latestMessageAt = incoming.values.reduce(max(remote.createdAt, metadataTime)) { max($0, $1.createdAt) }
             let proposed = NativeChatSyncChat(chatId: id, revision: max(1, previousLocal?.chat.revision ?? 0),
-                title: keepLocal?.title ?? remote.title, createdAt: keepLocal?.createdAt ?? remote.createdAt,
-                updatedAt: max(latestMessageAt, keepLocal?.updatedAt ?? remote.updatedAt),
-                pinned: keepLocal?.pinned ?? remote.pinned, archived: keepLocal?.archived ?? remote.archived,
-                summary: summary)
+                title: remote.title, createdAt: remote.createdAt, updatedAt: latestMessageAt,
+                pinned: remote.pinned, archived: remote.archived, summary: summary)
+            let replaceSummary = !keepLocal && prior.chat?.summary != remote.summary
             let result = try await storage.mergeSyncSnapshot(.init(chat: proposed,
                 messages: ordered.compactMap { incoming[$0] }),
-                expectedLocalRevision: previousLocal?.chat.revision, preferRemoteMetadata: keepLocal == nil,
-                refreshPresentation: false,
+                expectedLocalRevision: previousLocal?.chat.revision, preferRemoteMetadata: !keepLocal,
+                replaceSummary: replaceSummary, refreshPresentation: false,
                 authorize: client.authorize, publication: client.publication)
             switch result {
             case .conflictedCopy(let copyID):
                 prior.conflict = true
+                prior.conflictReason = .differingMessages
+                prior.reviewCopy = copyID
                 state.localConflictCopies.insert(copyID)
             case .unreadableConflictCopy(let copyID, let title):
                 Self.deferChat(raw, untilReadable: copyID, title: title, state: &state)
                 state.localConflictCopies.insert(copyID)
                 continue
             case .applied, .unchanged:
-                break
+                if fromSnapshot, prior.conflict, prior.conflictReason == nil,
+                   previousLocal?.chat.createdAt == remote.createdAt {
+                    prior.conflict = false
+                    prior.requiresExplicitDeletion = true
+                }
             }
             prior.chat = remote
             prior.tombstone = nil
@@ -567,6 +728,34 @@ actor NativeChatSyncCoordinator {
                      updatedAt: chat.updatedAt, pinned: chat.pinned, archived: chat.archived, summary: summary)
     }
 
+    private func publishMetadata(_ requested: NativeHostedChatSyncChat, id: UUID, retries: inout Int,
+                                 state: inout Journal, client: NativeChatSyncClient) async throws {
+        let raw = requested.chatId
+        var details = requested
+        while true {
+            let known = state.threads[raw] ?? ThreadState()
+            guard !known.conflict, known.tombstone == nil, known.deferredOnChat == nil else { return }
+            let previous = known.chat
+            guard previous?.detailsMatch(details) != true else { return }
+            let result = try await write([.init(entry: .chat(details), expectedRevision: previous?.revision)],
+                                         state: &state, client: client)
+            guard let receipt = result.results.first else { return }
+            let staleRevision = receipt.status == .conflict && receipt.code == "revision_conflict"
+            let unknownHead = receipt.status == .unchanged && receipt.revision != previous?.revision
+            guard staleRevision || unknownHead else { return }
+            try await pullChanges(state: &state, client: client)
+            if state.threads[raw]?.tombstone == nil, state.threads[raw]?.chat?.revision == previous?.revision {
+                try await captureSnapshot(state: &state, client: client)
+            }
+            guard staleRevision, retries > 0 else { return }
+            retries -= 1
+            guard case .active(let snapshot) = try await storage.inspectChatForSync(threadID: id) else { return }
+            details = Self.wireChat(snapshot.chat, raw: raw, messageIDs: state.threads[raw]?.messageIDs ?? [],
+                                    binding: state.binding)
+            guard (try? NativeChatSyncEntry.chat(details).validate()) != nil else { return }
+        }
+    }
+
     private func publishLocal(state: inout Journal, client: NativeChatSyncClient) async throws {
         let wireIDs = try wireIDs(state)
         var skipped = [UUID: String]()
@@ -589,9 +778,21 @@ actor NativeChatSyncCoordinator {
                 }
                 continue
             }
-            guard !prior.conflict, !state.localConflictCopies.contains(id) else { continue }
-            if case .removed = inspected {
-                if prior.tombstone == nil, let remote = prior.chat {
+            guard !state.localConflictCopies.contains(id) else { continue }
+            if case .removed(let intent, _) = inspected {
+                guard prior.tombstone == nil else { continue }
+                let remote: NativeHostedChatSyncChat?
+                if prior.conflict || prior.requiresExplicitDeletion == true {
+                    // An automatic or legacy Trash entry cannot gain deletion authority through healing.
+                    guard intent.requestedByPerson == true else { continue }
+                    let confirmations = try await captureSnapshot(state: &state, client: client, checkingDeletions: [id: intent])
+                    remote = confirmations[id]
+                } else {
+                    remote = prior.chat
+                }
+                if let remote,
+                   case .removed(let stillRequested, _) = try await storage.inspectChatForSync(threadID: id),
+                   stillRequested == intent {
                     try await write([.init(kind: .delete, chatId: raw, expectedRevision: remote.revision)],
                                     state: &state, client: client)
                 }
@@ -599,66 +800,102 @@ actor NativeChatSyncCoordinator {
             }
             guard let local = inspected.snapshot else { continue }
             let details = Self.wireChat(local.chat, raw: raw, messageIDs: prior.messageIDs, binding: state.binding)
-            let messages: [NativeChatSyncWrite]
-            do {
-                try NativeChatSyncEntry.chat(details).validate()
-                messages = try Self.outboundMessages(local.messages, known: prior.messageIDs,
-                    raw: raw, binding: state.binding)
-            } catch NativeChatSyncError.invalidResponse {
+            let detailsAreValid = (try? NativeChatSyncEntry.chat(details).validate()) != nil
+            let (messages, hasInvalidMessage) = Self.outboundMessages(local.messages,
+                known: prior.messageIDs.union(prior.refusedMessageIDs ?? []), raw: raw, binding: state.binding)
+            if !detailsAreValid || hasInvalidMessage {
                 skipped[id] = details.title.isEmpty ? "Chat \(id.uuidString.lowercased())" : details.title
                 skippedReasons[id] = .hostedWireLimit
-                continue
+                // Keep a new chat complete. After it exists in Cloud, later
+                // valid messages can sync past a locally oversized one.
+                if prior.chat == nil { continue }
             }
             if let tombstone = prior.tombstone {
+                guard !prior.conflict else { continue }
                 try await write([.init(kind: .undo, chatId: raw, expectedRevision: tombstone.revision)],
                                 state: &state, client: client)
                 continue
             }
-            if prior.chat == nil {
-                try await write([.init(entry: .chat(details), expectedRevision: nil)], state: &state, client: client)
+            var retries = 2
+            let needsCreation = prior.chat == nil
+            if needsCreation {
+                try await publishMetadata(details, id: id, retries: &retries, state: &state, client: client)
                 prior = state.threads[raw] ?? ThreadState()
             }
-            if prior.conflict { continue }
+            guard prior.chat?.createdAt == local.chat.createdAt, prior.tombstone == nil,
+                  prior.waitingForLiveHeader != true else { continue }
             for offset in stride(from: 0, to: messages.count, by: 3) {
                 try await write(Array(messages[offset..<min(offset + 3, messages.count)]),
                                 state: &state, client: client)
-                if state.threads[raw]?.conflict == true { break }
+                if state.threads[raw]?.waitingForLiveHeader == true { break }
             }
-            if let current = state.threads[raw], !current.conflict, let remote = current.chat,
-               !remote.detailsMatch(details) {
-                try await write([.init(entry: .chat(details), expectedRevision: remote.revision)], state: &state, client: client)
+            if !needsCreation, detailsAreValid {
+                try await publishMetadata(details, id: id, retries: &retries, state: &state, client: client)
             }
         }
         state.skipped = skipped.isEmpty ? nil : skipped
         state.skippedReasons = skippedReasons.isEmpty ? nil : skippedReasons
-    }
-
-    private static func outboundMessages(_ messages: [NativeChatSyncMessage], known: Set<String>,
-                                         raw: String, binding: Binding) throws -> [NativeChatSyncWrite] {
-        let knownIDs = Set(known.map { binding.deviceID(for: $0, namespace: raw) })
-        return try messages.filter { !knownIDs.contains($0.messageId) }.map { message in
-            let value: NativeChatSyncEntry = .message(.init(chatId: raw, messageId: message.messageId.uuidString.lowercased(),
-                createdAt: message.createdAt, role: message.role, text: message.text, reasoningSummary: message.reasoningSummary,
-                citations: message.citations, toolSummaries: message.toolSummaries, attachments: message.attachments,
-                status: message.status, attachmentDetailsUnavailable: message.attachmentDetailsUnavailable))
-            try value.validate()
-            return .init(entry: value, expectedRevision: nil)
+        if state.threads.values.contains(where: { $0.needsConflictSnapshot == true && $0.deferredOnChat == nil }) {
+            try await captureSnapshot(state: &state, client: client)
         }
     }
 
-    private func write(_ changes: [NativeChatSyncWrite], state: inout Journal, client: NativeChatSyncClient) async throws {
+    private static func outboundMessages(_ messages: [NativeChatSyncMessage], known: Set<String>,
+                                         raw: String, binding: Binding) -> ([NativeChatSyncWrite], Bool) {
+        let knownIDs = Set(known.map { binding.deviceID(for: $0, namespace: raw) })
+        var changes = [NativeChatSyncWrite]()
+        var hasInvalidMessage = false
+        for message in messages where !knownIDs.contains(message.messageId) {
+            let value: NativeChatSyncEntry = .message(.init(chatId: raw, messageId: message.messageId.uuidString.lowercased(),
+                createdAt: message.createdAt, role: message.role, text: message.hostedText, reasoningSummary: message.reasoningSummary,
+                citations: message.citations, toolSummaries: message.toolSummaries, attachments: message.attachments,
+                status: message.status, attachmentDetailsUnavailable: message.attachmentDetailsUnavailable))
+            do {
+                try value.validate()
+                changes.append(.init(entry: value, expectedRevision: nil))
+            } catch {
+                hasInvalidMessage = true
+            }
+        }
+        return (changes, hasInvalidMessage)
+    }
+
+    @discardableResult
+    private func write(_ changes: [NativeChatSyncWrite], state: inout Journal,
+                       client: NativeChatSyncClient) async throws -> NativeChatSyncOutcome {
         try client.authorize()
         let operation = try NativeChatSyncPrepared(changes)
         state.pending = operation
         try save(state)
-        try await finish(operation, state: &state, client: client, justPrepared: true)
+        return try await finish(operation, state: &state, client: client, justPrepared: true)
     }
 
+    @discardableResult
     private func finish(_ operation: NativeChatSyncPrepared, state: inout Journal, client: NativeChatSyncClient,
-                        justPrepared: Bool = false) async throws {
+                        justPrepared: Bool = false) async throws -> NativeChatSyncOutcome {
         let stored = try JSONDecoder().decode(OperationBody.self, from: operation.bytes)
         guard stored.operationId == operation.operationId else { throw NativeChatSyncError.invalidResponse }
-        let receipt = justPrepared ? nil : try await client.receipt(operation)
+        let isDeletion = stored.changes.allSatisfy { $0.kind == .delete }
+        let receipt: NativeChatSyncOutcome?
+        do {
+            receipt = justPrepared ? nil : try await client.receipt(operation)
+        } catch NativeChatSyncError.operationExpired where isDeletion {
+            receipt = nil
+        }
+        if !justPrepared, receipt == nil, isDeletion {
+            // A missing or expired receipt cannot authorize replay of an old
+            // Trash request. Observe Cloud and the current local intent.
+            try client.authorize()
+            for change in stored.changes {
+                guard let raw = change.chatId else { throw NativeChatSyncError.invalidResponse }
+                state.threads[raw, default: ThreadState()].needsConflictSnapshot = true
+                state.threads[raw]?.requiresExplicitDeletion = true
+                state.threads[raw]?.reconcilingDeletion = true
+            }
+            state.pending = nil
+            try save(state)
+            return .init(results: [])
+        }
         let outcome: NativeChatSyncOutcome
         if let receipt { outcome = receipt } else { outcome = try await client.dispatch(operation) }
         try client.authorize()
@@ -667,12 +904,34 @@ actor NativeChatSyncCoordinator {
             guard let raw = change.entry?.chatID ?? change.chatId, raw == result.chatId else { throw NativeChatSyncError.invalidResponse }
             var known = state.threads[raw] ?? ThreadState()
             if result.status == .conflict {
+                if case .chat = change.entry, result.code == "revision_conflict" { continue }
                 known.conflict = true
+                if case .message(let message) = change.entry {
+                    guard result.messageId == nil || result.messageId == message.messageId else {
+                        throw NativeChatSyncError.invalidResponse
+                    }
+                    if result.code == "chat_unavailable" {
+                        known.conflict = state.threads[raw]?.conflict == true
+                        known.waitingForLiveHeader = true
+                        known.needsConflictSnapshot = true
+                    } else if result.code == "message_id_conflict" || result.code == "unsafe_message_text" {
+                        known.refusedMessageIDs = (known.refusedMessageIDs ?? []).union([message.messageId])
+                        if result.code == "message_id_conflict" { known.needsConflictSnapshot = true }
+                        if known.conflictReason == nil { known.conflictReason = .messageRefused }
+                    } else if known.conflictReason == nil {
+                        known.conflictReason = .writeRefused
+                    }
+                } else if known.conflictReason == nil {
+                    known.conflictReason = change.kind == .delete ? .deletionNeedsReview : .writeRefused
+                }
             } else {
                 switch change.entry {
                 case .chat(let write):
                     guard let revision = result.revision, NativeChatSyncEntry.revision(revision) else { throw NativeChatSyncError.invalidResponse }
-                    if result.status == .applied, let previous = known.chat?.revision, previous != revision {
+                    // A placeholder write can be acknowledged without changing the
+                    // server title. Its returned revision does not vouch for our body.
+                    guard result.status == .applied else { continue }
+                    if let previous = known.chat?.revision, previous != revision {
                         known.supersededChatRevisions = (known.supersededChatRevisions ?? []).union([previous])
                     }
                     known.chat = .init(chatId: raw, revision: revision, title: write.title, createdAt: write.createdAt,
@@ -683,6 +942,8 @@ actor NativeChatSyncCoordinator {
                 default:
                     guard let revision = result.revision, NativeChatSyncEntry.revision(revision) else { throw NativeChatSyncError.invalidResponse }
                     if change.kind == .delete {
+                        known.conflict = false
+                        known.conflictReason = nil
                         known.tombstone = .init(chatId: raw, revision: revision, deletedAt: Int64(Date.now.timeIntervalSince1970 * 1000))
                     } else if change.kind == .undo {
                         // The next feed supplies the restored metadata and exact revision.
@@ -694,5 +955,6 @@ actor NativeChatSyncCoordinator {
         }
         state.pending = nil
         try save(state)
+        return outcome
     }
 }

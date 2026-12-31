@@ -146,6 +146,39 @@ actor NativeAgentWorkspaceHost {
         return selected.review
     }
 
+    struct SavedDeletion: Sendable {
+        fileprivate let store: NativeProjectCheckpointStore
+        fileprivate let checkpoint: NativeProjectCheckpointStore.Checkpoint
+        fileprivate let reviewID: UUID
+        fileprivate let absent: NativeProjectCheckpointFile
+    }
+
+    func saveDeleteCheckpoint(reviewID: UUID, authorization: NativeWorkspacePublicationFence,
+                              store: NativeProjectCheckpointStore, profileID: LocalProfileID,
+                              chatID: UUID, turnID: String) async throws -> SavedDeletion {
+        guard let root, let pending = pendingMutation, pending.review.id == reviewID,
+              pending.review.operation == .trashPath, let identity = pending.review.sourceIdentity,
+              authorization.authorize(grantID: grantID) else { throw NativeAgentDeleteFailure.changed }
+        let components = try pending.review.path.split(separator: "/").map {
+            try ProjectRawName(bytes: Data($0.utf8))
+        }
+        let path = try ProjectRelativePath(components: components)
+        let before = try NativeProjectCheckpointFiles.capture(root: root.descriptor.value,
+            expectedRoot: rootIdentity, path: path, expectedFileIdentity: identity) {
+                guard authorization.authorize(grantID: self.grantID) else { throw NativeRuntimeError.cancelled }
+            }
+        try root.validateDelete(pending, policy: protectedPaths)
+        let absent = NativeProjectCheckpointFile(path: path, data: nil, mode: nil)
+        let saved = try await store.createDurablyVerified(project: .init(profileID: profileID, rootIdentity: rootIdentity),
+            files: [before], plannedAfter: [absent], chatID: chatID.uuidString, turnID: turnID,
+            deletionCallID: pending.review.callID)
+        try Task.checkCancellation()
+        guard self.root === root, pendingMutation?.review.id == reviewID,
+              authorization.authorize(grantID: grantID) else { throw NativeAgentDeleteFailure.changed }
+        try root.validateDelete(pending, policy: protectedPaths)
+        return .init(store: store, checkpoint: saved, reviewID: reviewID, absent: absent)
+    }
+
     func commitMutation(reviewID: UUID, authorization: NativeWorkspacePublicationFence) async -> NativeWorkspaceToolResult {
         await commitMutationWithSettlement(reviewID: reviewID, authorization: authorization).toolResult
     }
@@ -153,7 +186,7 @@ actor NativeAgentWorkspaceHost {
     func commitMutationWithSettlement(
         reviewID: UUID, authorization: NativeWorkspacePublicationFence,
         checkpointStore: NativeProjectCheckpointStore? = nil, profileID: LocalProfileID? = nil,
-        chatID: String? = nil, turnID: String? = nil
+        chatID: String? = nil, turnID: String? = nil, savedDeletion: SavedDeletion? = nil
     ) async -> NativeAgentMutationCommitResult {
         if let root, let pendingOutside = pendingOutsideMutation, pendingOutside.review.id == reviewID {
             let authority = pendingOutsideAuthority
@@ -178,6 +211,10 @@ actor NativeAgentWorkspaceHost {
                          disposition: .noCommit)
         }
         if pending.review.operation == .trashPath {
+            if let savedDeletion, savedDeletion.reviewID != reviewID {
+                return .init(toolResult: .init(success: false, output: "The undo copy belongs to a different review."),
+                             disposition: .noCommit)
+            }
             pendingMutation = nil; pendingEnforcesProtectedPaths = true
             deleteInProgress = true
             defer { deleteInProgress = false }
@@ -190,7 +227,12 @@ actor NativeAgentWorkspaceHost {
                     let destination = await deleteRecycler(stage.itemURL)
                     guard self.root === root, !Task.isCancelled,
                           authorization.authorize(grantID: grantID) else { throw CancellationError() }
-                    return try stage.finish(recycledTo: destination)
+                    let result = try stage.finish(recycledTo: destination)
+                    if result.toolResult.success, let savedDeletion {
+                        _ = try? await savedDeletion.store.markVerified(id: savedDeletion.checkpoint.id,
+                            project: savedDeletion.checkpoint.project, expectedAfter: [savedDeletion.absent])
+                    }
+                    return result
                 } catch { return stage.failure(error) }
             } catch {
                 let reason = (error as? LocalizedError)?.errorDescription ?? "The reviewed delete could not be prepared safely."

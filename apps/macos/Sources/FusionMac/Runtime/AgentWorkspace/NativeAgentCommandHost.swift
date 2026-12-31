@@ -15,6 +15,9 @@ struct NativeAgentCommandReview: Identifiable, Equatable, Sendable {
     var gitCommitMessage: String? = nil
     var initializesGitRepository = false
     var projectWriteDeniedBeforeApproval = false
+    var projectDeletionDeniedBeforeApproval = false
+
+    var deniedBeforeApproval: Bool { projectWriteDeniedBeforeApproval || projectDeletionDeniedBeforeApproval }
 
     var isOfflineProjectCommand: Bool {
         networkRequest == nil && shellNetwork == nil && gitCommitMessage == nil && !initializesGitRepository
@@ -320,12 +323,12 @@ actor NativeAgentCommandHost {
             return .notStarted("The reviewed command is no longer active.")
         }
         pending = nil // A review is consumed before launch, including launch failure.
-        return await runPrepared(prepared, authorization: authorization, readOnlyProbe: false, onOutput: onOutput)
+        return await runPrepared(prepared, authorization: authorization, probe: nil, onOutput: onOutput)
     }
 
-    /// Run only a read-only observation. The exact prepared action remains
-    /// reserved until native approval consumes it or cancellation clears it.
-    func probeProjectWrites(reviewID: UUID, authorization: NativeWorkspacePublicationFence) async
+    /// The exact action remains reserved while the native probe enforces its write boundary.
+    func probeProjectWrites(reviewID: UUID, authorization: NativeWorkspacePublicationFence,
+                            probe: NativeAgentCommandWriteProbe = .allWrites) async
         -> NativeAgentCommandExecutionOutcome {
         guard root != nil, running == nil, var prepared = pending, prepared.review.id == reviewID,
               !prepared.probeUsed, !prepared.isFullAccess, prepared.protectGitControls,
@@ -334,7 +337,7 @@ actor NativeAgentCommandHost {
         }
         prepared.probeUsed = true
         pending = prepared
-        let outcome = await runPrepared(prepared, authorization: authorization, readOnlyProbe: true, onOutput: { _ in })
+        let outcome = await runPrepared(prepared, authorization: authorization, probe: probe, onOutput: { _ in })
         if pending?.review.id == reviewID, outcome.readOnlyWriteDenied, outcome.settlement.state == .confirmed {
             pending?.verifiedProbeDenial = true
         }
@@ -342,11 +345,11 @@ actor NativeAgentCommandHost {
     }
 
     private func runPrepared(_ prepared: NativeAgentPreparedCommand, authorization: NativeWorkspacePublicationFence,
-                             readOnlyProbe: Bool, onOutput: @escaping @Sendable (String) -> Void) async
+                             probe: NativeAgentCommandWriteProbe?, onOutput: @escaping @Sendable (String) -> Void) async
         -> NativeAgentCommandExecutionOutcome {
         let cancellation = NativeAgentCommandCancellation()
 #if DEBUG && !FUSION_RELEASE_BUILD
-        if !readOnlyProbe { cancellation.settlementTestControl = settlementTestControl }
+        if probe == nil { cancellation.settlementTestControl = settlementTestControl }
 #endif
         running = cancellation
         let grant = grantID
@@ -355,7 +358,7 @@ actor NativeAgentCommandHost {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let result = NativeAgentCommandWorker.run(prepared, grantID: grant, authorization: authorization,
-                        cancellation: cancellation, readOnlyProbe: readOnlyProbe,
+                        cancellation: cancellation, probe: probe,
                         reportProjectChanges: reportProjectChanges, onOutput: onOutput)
                     continuation.resume(returning: result)
                 }

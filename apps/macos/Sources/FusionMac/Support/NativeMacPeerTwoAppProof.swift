@@ -153,6 +153,7 @@ private struct ProofJournalRow: Encodable {
     var linkedID: String?
     var consent: NativeMacPeerDirectConsent?
     private(set) var savedHomeNetworkChoice: Bool?
+    private(set) var homeNetworkOffNotSaved = false
     private(set) var savedFusionWebChoice: Bool?
     private(set) var canManageSavedWebPause = false
     @ObservationIgnored private var lastAutomaticWebAttempt: ContinuousClock.Instant?
@@ -173,6 +174,8 @@ private struct ProofJournalRow: Encodable {
     @ObservationIgnored private var started = false
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private let headless: Bool
+    @ObservationIgnored private let directTransport: NativeMacPeerDirectTransport
+    @ObservationIgnored private let nearbyProvisioning: NativeMacPeerNearbyProvisioning?
     @ObservationIgnored private var loseNextReceipt = false
     @ObservationIgnored private var lastConsentState: NativeMacPeerDirectConsent.State?
     @ObservationIgnored private var lastWords: [String] = []
@@ -186,9 +189,13 @@ private struct ProofJournalRow: Encodable {
     @ObservationIgnored private var lastChatSnapshot: Data?
     @ObservationIgnored private var chatClockOffset: Int64 = 0
 
-    init(configuration: NativeMacPeerTwoAppProofApp.Configuration, headless: Bool = false) {
+    init(configuration: NativeMacPeerTwoAppProofApp.Configuration, headless: Bool = false,
+         directTransport: NativeMacPeerDirectTransport = .loopback,
+         nearbyProvisioning: NativeMacPeerNearbyProvisioning? = nil) {
         self.configuration = configuration
         self.headless = headless
+        self.directTransport = nearbyProvisioning?.transport ?? directTransport
+        self.nearbyProvisioning = nearbyProvisioning
     }
 
     var canBeginOffer: Bool {
@@ -211,7 +218,17 @@ private struct ProofJournalRow: Encodable {
             let recovery: NativeMacPeerRecoveryStore
             let web: NativeMacPeerWebFallbackClient?
             let localOnly = configuration.workspaceRoute == .direct
-            if let inputs = try ProofWebInputs.load(root: configuration.root, role: configuration.role) {
+            if let nearbyProvisioning {
+                guard headless else { throw NativeMacPeerLink.Failure.unavailable }
+                step = "protected nearby recovery"
+                let prepared = try await nearbyProvisioning.open(allowWeb: !localOnly) { [weak self] in
+                    self?.stopped == false
+                }
+                relay = prepared.relay
+                recovery = prepared.recovery
+                web = localOnly ? nil : nearbyProvisioning.web
+                restoring = true
+            } else if let inputs = try ProofWebInputs.load(root: configuration.root, role: configuration.role) {
                 step = "grant"
                 let selected = try inputs.client()
                 step = "storage"
@@ -281,7 +298,7 @@ private struct ProofJournalRow: Encodable {
             status = configuration.role == .host ? "Ready to create a local pairing offer." : "Ready to join the local pairing offer."
             if restoring { status = "Ready to open this Mac’s saved link." }
             journal(restoring ? "transport.restore-ready" : "transport.ready")
-            if !restoring || localOnly {
+            if !restoring || localOnly || (nearbyProvisioning != nil && relay.hasLocalCarrier) {
                 listenTask = Task { [weak self, owner] in
                     while let self, !Task.isCancelled, !self.stopped {
                         do { try await owner.listen() }
@@ -594,19 +611,12 @@ private struct ProofJournalRow: Encodable {
             canManageSavedWebPause = owner.canManageSavedWebPause
             if canManageSavedWebPause { savedFusionWebChoice = owner.fusionWebPreference }
         }
-        let currentWebState = owner.webFallbackDisplayState
-        if currentWebState != webState || owner.webDeliveryCount != lastWebCount ||
-                owner.hasStagedMessage != lastStaged || owner.hasInterruptedDelivery != lastInterrupted {
-            webState = currentWebState
-            lastWebCount = owner.webDeliveryCount
-            lastStaged = owner.hasStagedMessage
-            lastInterrupted = owner.hasInterruptedDelivery
-            journal("web.state")
-        }
+        updateWebState(owner)
         if linkedID != nil && owner.linkedID == nil {
             linkedID = nil
             consent = nil
             savedHomeNetworkChoice = nil
+            homeNetworkOffNotSaved = false
             savedFusionWebChoice = nil
             status = "The Macs are unpaired. This proof session is complete."
             journal("pair.revoked")
@@ -619,7 +629,7 @@ private struct ProofJournalRow: Encodable {
             savedHomeNetworkChoice = preference
             savedFusionWebChoice = owner.fusionWebPreference
             let direct = NativeMacPeerDirectConsent(owner: owner, localName: configuration.name,
-                peerName: configuration.peerName, approvedByPairing: preference != nil)
+                peerName: configuration.peerName, approvedByPairing: preference != nil, transport: directTransport)
             consent = direct
             direct.setEnabled(preference == true)
             comparisonWords = []
@@ -638,6 +648,18 @@ private struct ProofJournalRow: Encodable {
         if let state = consent?.state, state != lastConsentState {
             lastConsentState = state
             journal("direct.\(stateName(state))")
+        }
+    }
+
+    private func updateWebState(_ owner: NativeMacPeerLink) {
+        let currentWebState = owner.webFallbackDisplayState
+        if currentWebState != webState || owner.webDeliveryCount != lastWebCount ||
+                owner.hasStagedMessage != lastStaged || owner.hasInterruptedDelivery != lastInterrupted {
+            webState = currentWebState
+            lastWebCount = owner.webDeliveryCount
+            lastStaged = owner.hasStagedMessage
+            lastInterrupted = owner.hasInterruptedDelivery
+            journal("web.state")
         }
     }
 
@@ -802,8 +824,11 @@ private struct ProofJournalRow: Encodable {
         }
         if !allowed { consent.turnOff() }
         guard let owner else { throw NativeMacPeerLink.Failure.notPaired }
+        defer {
+            savedHomeNetworkChoice = owner.homeNetworkPreference
+            homeNetworkOffNotSaved = owner.homeNetworkOffNotSaved
+        }
         try owner.setHomeNetworkAllowed(allowed)
-        savedHomeNetworkChoice = allowed
         if allowed { consent.setEnabled(true) }
         if chatSession?.client.connection == .revoked {
             disableChats()
@@ -814,8 +839,11 @@ private struct ProofJournalRow: Encodable {
     func setWorkspaceFusionWeb(_ allowed: Bool) throws {
         guard let owner else { throw NativeMacPeerLink.Failure.notPaired }
         if !allowed { automaticWebTask?.cancel() }
+        defer {
+            savedFusionWebChoice = owner.fusionWebPreference
+            updateWebState(owner)
+        }
         try owner.setFusionWebAllowed(allowed)
-        savedFusionWebChoice = allowed
         if chatSession?.client.connection == .revoked {
             disableChats()
             onWorkspacePairChange?()
@@ -824,6 +852,10 @@ private struct ProofJournalRow: Encodable {
 
     func retryWorkspaceFusionWebPause() async throws {
         guard let owner else { throw NativeMacPeerLink.Failure.notPaired }
+        defer {
+            savedFusionWebChoice = owner.fusionWebPreference
+            updateWebState(owner)
+        }
         try await owner.retryFusionWebPause()
     }
 
@@ -1051,7 +1083,7 @@ private struct ProofWebLoopbackTransport: NativeHTTPTransport {
 
 /// Durable for the joined proof's process restarts. Each instance owns a
 /// 0600 file in its 0700 scratch directory. Linux/production stores are not used.
-private final class ProofFileStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
+final class ProofFileStorage: NativeDeviceLinkSecretStorage, @unchecked Sendable {
     private let directory: URL
     private let record: URL
     private let lock: URL

@@ -1,5 +1,7 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+import AppKit
 import Foundation
+import Network
 import Observation
 
 /// Owns one local decision for the exact saved peer. The peer link retains
@@ -20,7 +22,7 @@ import Observation
         var context: Data? {
             guard let localAddress, let peerAddress else { return nil }
             let addresses = role == .asker ? [localAddress, peerAddress] : [peerAddress, localAddress]
-            let parts = [id.uuidString] + addresses.flatMap { [$0.host, String($0.port)] }
+            let parts = [id.uuidString] + addresses.flatMap(\.contextParts)
             return NativeDeviceLinkCrypto.framed(parts.map(NativeDeviceLinkCrypto.utf8))
         }
     }
@@ -33,37 +35,119 @@ import Observation
     var isEnabled: Bool { state != .off && state != .turnedOff }
 
     private let owner: NativeMacPeerLink
+    private let transport: NativeMacPeerDirectTransport
     @ObservationIgnored private var attempt: Attempt?
-    @ObservationIgnored private var listener: NativeMacPeerLoopbackListener?
+    @ObservationIgnored private var listener: NativeMacPeerListener?
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var timeout: Task<Void, Never>?
-    @ObservationIgnored private var lastAutomaticAttempt: ContinuousClock.Instant?
+    typealias NetworkChangeMonitor = @MainActor (@escaping @MainActor () -> Void) -> (() -> Void)
 
-    init(owner: NativeMacPeerLink, localName: String, peerName: String, approvedByPairing: Bool = false) {
+    @ObservationIgnored private var lastAutomaticAttempt: ContinuousClock.Instant?
+    @ObservationIgnored private var automaticFailureCount = 0
+    @ObservationIgnored private var nearbyLifecycle: NativeMacPeerNearbyLifecycle?
+    @ObservationIgnored private let wakeNotificationCenter: NotificationCenter
+    @ObservationIgnored private let startNetworkMonitor: NetworkChangeMonitor
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var stopNetworkMonitor: (() -> Void)?
+
+    private var canConnect: Bool { nearbyLifecycle?.canConnect ?? true }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    convenience init(owner: NativeMacPeerLink, localName: String, peerName: String, approvedByPairing: Bool = false,
+                     wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+                     startNetworkMonitor: @escaping NetworkChangeMonitor = NativeMacPeerDirectConsent.defaultNetworkMonitor) {
+        self.init(owner: owner, localName: localName, peerName: peerName, approvedByPairing: approvedByPairing,
+                  transport: .loopback, wakeNotificationCenter: wakeNotificationCenter,
+                  startNetworkMonitor: startNetworkMonitor)
+    }
+#endif
+
+    init(owner: NativeMacPeerLink, localName: String, peerName: String, approvedByPairing: Bool = false,
+         transport: NativeMacPeerDirectTransport,
+         wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         startNetworkMonitor: @escaping NetworkChangeMonitor = NativeMacPeerDirectConsent.defaultNetworkMonitor) {
         self.owner = owner
+        self.transport = transport
         self.localName = localName
         self.peerName = peerName
         self.approvedByPairing = approvedByPairing
+        self.wakeNotificationCenter = wakeNotificationCenter
+        self.startNetworkMonitor = startNetworkMonitor
         owner.onDirectSignal = { [weak self] in self?.receive($0) }
         owner.onDirectEnd = { [weak self] in self?.routeEnded() }
     }
 
+    deinit {
+        if let wakeObserver { wakeNotificationCenter.removeObserver(wakeObserver) }
+        stopNetworkMonitor?()
+    }
+
+    func resetAutomaticBackoff() {
+        automaticFailureCount = 0
+        lastAutomaticAttempt = nil
+    }
+
+    private static func defaultNetworkMonitor(_ onChange: @escaping @MainActor () -> Void) -> (() -> Void) {
+        let monitor = NWPathMonitor()
+        let queue = DispatchQueue(label: "fusion.mac.peer.direct.path", qos: .utility)
+        var lastSignature: String?
+        monitor.pathUpdateHandler = { path in
+            let names = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            let signature = "\(path.status)|\(names)"
+            guard let previous = lastSignature else {
+                lastSignature = signature
+                return
+            }
+            guard signature != previous else { return }
+            lastSignature = signature
+            Task { @MainActor in onChange() }
+        }
+        monitor.start(queue: queue)
+        return { monitor.cancel() }
+    }
+
+    private func stopBackoffObservers() {
+        if let wakeObserver {
+            wakeNotificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        stopNetworkMonitor?()
+        stopNetworkMonitor = nil
+    }
+
     func setEnabled(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
-        if enabled { state = .ready }
-        else { turnOff() }
+        if enabled {
+            resetAutomaticBackoff()
+            state = .ready
+            if case .nearby(let interface) = transport.binding {
+                nearbyLifecycle = NativeMacPeerNearbyLifecycle(interface: interface.name) { [weak self] in
+                    self?.interrupt()
+                }
+            }
+            wakeObserver = wakeNotificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resetAutomaticBackoff() }
+            }
+            stopNetworkMonitor = startNetworkMonitor { [weak self] in
+                self?.resetAutomaticBackoff()
+            }
+        } else { turnOff() }
     }
 
     func connectAutomaticallyIfReady() {
-        guard approvedByPairing, owner.initiatesAutomaticDirect, state == .ready || state == .fallback else { return }
+        guard approvedByPairing, canConnect, owner.initiatesAutomaticDirect, state == .ready || state == .fallback else { return }
         let now = ContinuousClock.now
-        guard lastAutomaticAttempt.map({ $0.duration(to: now) >= .seconds(8) }) ?? true else { return }
+        let backoff = min(8 * (1 << min(automaticFailureCount, 4)), 120)
+        guard lastAutomaticAttempt.map({ $0.duration(to: now) >= .seconds(backoff) }) ?? true else { return }
         lastAutomaticAttempt = now
+        automaticFailureCount = min(automaticFailureCount + 1, 4)
         ask()
     }
 
     func ask() {
-        guard state == .ready || state == .declined || state == .fallback else { return }
+        guard canConnect, state == .ready || state == .declined || state == .fallback else { return }
         let id = UUID()
         attempt = Attempt(id: id, role: .asker)
         state = .asking
@@ -75,12 +159,11 @@ import Observation
     }
 
     func allow() {
-        guard state == .request, let id = attempt?.id else { return }
+        guard canConnect, state == .request, let id = attempt?.id else { return }
         state = .connecting
         expire(id, after: .seconds(8))
         perform(id) { model in
-            let listener = try await model.startListener(for: id)
-            let address = NativeMacPeerDirectSignal.Address(port: listener.port)
+            let address = try await model.startListener(for: id)
             model.attempt?.localAddress = address
             try await model.sendNegotiation(.init(.allow, requestID: id, address: address), for: id)
         }
@@ -98,19 +181,24 @@ import Observation
 
     func turnOff() {
         guard isEnabled else { return }
+        nearbyLifecycle?.stop()
+        nearbyLifecycle = nil
+        stopBackoffObservers()
         finishAndNotify(.turnedOff, with: .stop)
     }
 
-    /// Sleep, an address change, or a lost local link cancels the current
-    /// consent attempt. Reconnection requires a new explicit Ask and Allow.
+    /// Sleep, an address change, or a lost local link retires this attempt.
+    /// Only a saved automatic approval may start another attempt on its own.
     func interrupt() {
         guard isEnabled else { return }
+        resetAutomaticBackoff()
         finishAndNotify(.fallback, with: .stop)
     }
 
     private func receive(_ signal: NativeMacPeerDirectSignal) {
         guard isEnabled else { return }
         if signal.kind == .ask || signal.kind == .automaticAsk {
+            guard canConnect else { return }
             // Old pairs keep their explicit controls. A new automatic request
             // must meet the matching-word approval on this Mac as well.
             guard (signal.kind == .automaticAsk) == approvedByPairing else { return }
@@ -121,11 +209,11 @@ import Observation
         guard let attempt, attempt.id == signal.requestID else { return }
         switch signal.kind {
         case .allow:
-            guard state == .asking, attempt.role == .asker, let address = signal.address else { return }
+            guard state == .asking, attempt.role == .asker, let address = signal.address, transport.accepts(address) else { return }
             dial(attempt.id, peerAddress: address)
         case .address:
             guard state == .connecting, attempt.role == .approver, attempt.peerAddress == nil,
-                  let listener, let address = signal.address else { return }
+                  let listener, let address = signal.address, transport.accepts(address) else { return }
             accept(attempt.id, peerAddress: address, listener: listener)
         case .decline:
             guard state == .asking else { return }
@@ -158,18 +246,17 @@ import Observation
         attempt?.peerAddress = peerAddress
         expire(id, after: .seconds(8))
         perform(id) { model in
-            let listener = try await model.startListener(for: id)
-            let address = NativeMacPeerDirectSignal.Address(port: listener.port)
+            let address = try await model.startListener(for: id)
             model.attempt?.localAddress = address
             try await model.sendNegotiation(.init(.address, requestID: id, address: address), for: id)
             try Task.checkCancellation()
-            let socket = try await NativeMacPeerLoopbackSocket.connect(port: peerAddress.port)
+            let socket = try await model.transport.connect(to: peerAddress)
             try await model.attach(socket, to: id)
         }
     }
 
     private func accept(_ id: UUID, peerAddress: NativeMacPeerDirectSignal.Address,
-                        listener: NativeMacPeerLoopbackListener) {
+                        listener: NativeMacPeerListener) {
         attempt?.peerAddress = peerAddress
         perform(id) { model in
             let socket = try await listener.accept()
@@ -177,18 +264,18 @@ import Observation
         }
     }
 
-    private func startListener(for id: UUID) async throws -> NativeMacPeerLoopbackListener {
-        let opened = try await NativeMacPeerLoopbackListener.start()
+    private func startListener(for id: UUID) async throws -> NativeMacPeerDirectSignal.Address {
+        let opened = try await transport.listen()
         guard attempt?.id == id, !Task.isCancelled else {
-            opened.close()
+            opened.listener.close()
             throw CancellationError()
         }
-        listener = opened
-        lastLocalPort = opened.port
-        return opened
+        listener = opened.listener
+        lastLocalPort = opened.address.port
+        return opened.address
     }
 
-    private func attach(_ socket: NativeMacPeerLoopbackSocket, to id: UUID) async throws {
+    private func attach(_ socket: NativeMacPeerSocket, to id: UUID) async throws {
         guard let attempt, attempt.id == id, let context = attempt.context, !Task.isCancelled else {
             socket.close()
             throw CancellationError()
@@ -203,6 +290,8 @@ import Observation
         self.attempt?.peerAddress = nil
         timeout?.cancel()
         timeout = nil
+        automaticFailureCount = 0
+        lastAutomaticAttempt = nil
         state = .connected
     }
 

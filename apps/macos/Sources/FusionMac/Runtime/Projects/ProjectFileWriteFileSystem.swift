@@ -135,7 +135,6 @@ struct ProjectFileWriteSourceObserver: ProjectFileWriteSourceObserving {
               initial.linkCount == 1,
               initial.byteCount >= 0,
               initial.byteCount <= EditorTextLimits.maximumFileBytes,
-              initial.byteCount == baseline.count,
               initial.owner == userID,
               groups.contains(initial.group),
               initial.mode & UInt16(S_ISUID | S_ISGID | S_ISVTX) == 0,
@@ -144,6 +143,10 @@ struct ProjectFileWriteSourceObserver: ProjectFileWriteSourceObserving {
         }
         guard try translated({ try fileSystem.isLocalAPFS(descriptor) }) else {
             throw ProjectFileWriteObservationError.unsupportedSource
+        }
+
+        guard initial.byteCount == baseline.count else {
+            throw ProjectFileWriteObservationError.sourceChanged
         }
 
         var offset = 0

@@ -7,6 +7,7 @@ enum ProjectFileWriteAccessError: String, Error, Equatable, Sendable {
     case invalidSelection
     case scopeUnavailable
     case changed
+    case sourceChanged
     case notRegularFile
     case hardLink
     case unsupportedVolume
@@ -339,10 +340,12 @@ final class ProjectFileWriteAccessTarget: @unchecked Sendable {
         }
         guard metadata.linkCount == 1 else { throw ProjectFileWriteAccessError.hardLink }
         guard metadata.flags & UInt32(SF_DATALESS) == 0,
-              metadata.identity.fileIdentity == source.fileIdentity,
               metadata.byteCount >= 0,
               metadata.byteCount <= EditorTextLimits.maximumFileBytes else {
             throw ProjectFileWriteAccessError.changed
+        }
+        guard metadata.identity.fileIdentity == source.fileIdentity else {
+            throw ProjectFileWriteAccessError.sourceChanged
         }
     }
 

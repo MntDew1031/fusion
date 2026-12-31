@@ -580,6 +580,9 @@ private struct NativeNotificationsSettingsView: View {
 }
 
 private struct SettingsNavigation: View {
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @Environment(\.measuresSettingsSearchResults) private var measuresSearchResults
+#endif
     let selection: NativeSettingsTab
     @Binding var filter: String
     let includeRavenSettings: Bool
@@ -744,8 +747,35 @@ private struct SettingsNavigation: View {
         }
         .accessibilityLabel("\(setting.title), \(setting.tab.title)")
         .accessibilityIdentifier("settings.navigation.setting.\(setting.rawValue)")
+#if DEBUG && !FUSION_RELEASE_BUILD
+        .background {
+            if measuresSearchResults { SettingsSearchResultProbe(setting: setting).accessibilityHidden(true) }
+        }
+#endif
+
     }
 }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+extension EnvironmentValues {
+    @Entry var measuresSettingsSearchResults = false
+}
+
+final class SettingsSearchResultMarker: NSView {
+    var setting: NativeSetting?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct SettingsSearchResultProbe: NSViewRepresentable {
+    let setting: NativeSetting
+    func makeNSView(context: Context) -> SettingsSearchResultMarker { SettingsSearchResultMarker() }
+    func updateNSView(_ view: SettingsSearchResultMarker, context: Context) { view.setting = setting }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SettingsSearchResultMarker, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height else { return nil }
+        return CGSize(width: width, height: height)
+    }
+}
+#endif
 
 private extension NativeSettingsTab {
     var searchTerms: String {

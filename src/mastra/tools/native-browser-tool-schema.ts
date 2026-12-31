@@ -100,25 +100,30 @@ const browserSearchText = utf8String(NATIVE_BROWSER_OPEN_TEXT_BYTES)
 const browserOpenInput = z.object({
   url: z.string().nullish().describe("Absolute HTTP(S) URL without userinfo. Use either url or text."),
   text: z.string().nullish().describe("Nonempty search text, up to 256 UTF-8 bytes. Use either text or url."),
+  newTab: z.boolean().nullish().describe("Set true to open a new browser tab for this chat; omit or false to use the current tab."),
 }).strict().refine(({ url, text }) => Boolean(url) !== Boolean(text), "Provide exactly one URL or search text.")
-  .transform(({ url, text }, context) => {
+  .transform(({ url, text, newTab }, context) => {
     const result = url ? nativeBrowserURLSchema.safeParse(url) : browserSearchText.safeParse(text);
-    if (result.success) return url ? { url: result.data } : { text: result.data };
+    if (result.success) {
+      const base = url ? { url: result.data } : { text: result.data };
+      return typeof newTab === "boolean" ? { ...base, newTab } : base;
+    }
     for (const issue of result.error.issues) context.addIssue({ ...issue });
     return z.NEVER;
   });
 
+const optionalDocumentInput = z.object({ documentId: nativeBrowserIDSchema.optional() }).strict();
 const browserTabsArguments = z.discriminatedUnion("action", [
-  documentInput.extend({ action: z.literal("list") }),
-  documentInput.extend({ action: z.literal("new"), url: nativeBrowserURLSchema }),
-  documentInput.extend({ action: z.literal("select"), tabId: nativeBrowserIDSchema }),
-  documentInput.extend({ action: z.literal("close"), tabId: nativeBrowserIDSchema }),
+  optionalDocumentInput.extend({ action: z.literal("list") }),
+  optionalDocumentInput.extend({ action: z.literal("new"), url: nativeBrowserURLSchema }),
+  optionalDocumentInput.extend({ action: z.literal("select"), tabId: nativeBrowserIDSchema }),
+  optionalDocumentInput.extend({ action: z.literal("close"), tabId: nativeBrowserIDSchema }),
 ]);
 const browserTabsInput = z.object({
-  documentId: nativeBrowserIDSchema.describe("Current document ID from browser_snapshot."),
-  action: z.enum(["list", "new", "select", "close"]).describe("List tabs, open a tab, select a tab, or close a tab."),
-  url: z.string().nullish().describe("Same-origin HTTP(S) URL for new only."),
-  tabId: z.string().nullish().describe("Opaque tab ID from list, for select or close only."),
+  documentId: z.string().nullish().describe("Current document ID from browser_snapshot (optional in tab-scoped chats)."),
+  action: z.enum(["list", "new", "select", "close"]).describe("List this chat's tabs, open a new tab, switch to a tab, or close a tab."),
+  url: z.string().nullish().describe("Absolute HTTP(S) URL for new only."),
+  tabId: z.string().nullish().describe("Opaque tab ID from list or open receipt, for select or close only."),
 }).strict().refine(({ action, url, tabId }) => {
   if (action === "new") return Boolean(url) && !tabId;
   if (action === "select" || action === "close") return Boolean(tabId) && !url;
@@ -126,7 +131,7 @@ const browserTabsInput = z.object({
 }, "Supply a URL for new, a tab ID for select or close, or neither for list.")
   .transform(({ documentId, action, url, tabId }, context) => {
     const result = browserTabsArguments.safeParse({
-      documentId, action, ...(url ? { url } : {}), ...(tabId ? { tabId } : {}),
+      ...(documentId ? { documentId } : {}), action, ...(url ? { url } : {}), ...(tabId ? { tabId } : {}),
     });
     if (result.success) return result.data;
     for (const issue of result.error.issues) context.addIssue({ ...issue });
@@ -280,7 +285,7 @@ const navigateResultSchema = z.object({
   url: nativeBrowserURLSchema,
   navigationMayFollow: z.literal(true),
 }).strict();
-const openResultSchema = z.object({ status: z.literal("opened") }).strict();
+const openResultSchema = z.object({ status: z.literal("opened"), tabId: nativeBrowserIDSchema.optional() }).strict();
 const actionResultSchema = z.object({
   status: z.literal("submitted"),
   documentId: nativeBrowserIDSchema,
@@ -306,13 +311,24 @@ const tabsScheduledResultSchema = z.object({
   inspectAgain: z.literal(true),
   message: z.literal("Tab change queued after this result; new tab needs user access"),
 }).strict();
+const tabsScopedActionResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("opened"), tabId: nativeBrowserIDSchema, inspectAgain: z.literal(true) }).strict(),
+  z.object({ status: z.literal("selected"), tabId: nativeBrowserIDSchema, inspectAgain: z.literal(true) }).strict(),
+  z.object({ status: z.literal("closed"), tabId: nativeBrowserIDSchema, activeTabId: nativeBrowserIDSchema.optional(), inspectAgain: z.literal(true) }).strict(),
+]);
 const tabsListResultSchema = z.object({
   status: z.literal("listed"),
-  documentId: nativeBrowserIDSchema,
-  tabs: z.array(z.object({ tabId: nativeBrowserIDSchema, title: utf8String(1_024), url: nativeBrowserURLSchema.optional(), current: z.boolean() }).strict()).max(32),
+  documentId: nativeBrowserIDSchema.optional(),
+  tabs: z.array(z.object({
+    tabId: nativeBrowserIDSchema, title: utf8String(1_024), url: nativeBrowserURLSchema.optional(),
+    current: z.boolean(), owner: z.enum(["agent", "person"]).optional(),
+  }).strict()).max(32),
 }).strict().superRefine((value, context) => {
   if (new Set(value.tabs.map((tab) => tab.tabId)).size !== value.tabs.length) context.addIssue({ code: "custom", message: "Duplicate browser tab ID." });
-  if (value.tabs.filter((tab) => tab.current).length !== 1) context.addIssue({ code: "custom", message: "Exactly one browser tab must be current." });
+  if (value.tabs.filter((tab) => tab.current).length > 1) context.addIssue({ code: "custom", message: "At most one browser tab may be current." });
+  if (value.tabs.some((tab) => tab.owner === "person" && !tab.current)) {
+    context.addIssue({ code: "custom", message: "Only the current granted person-owned tab may be listed." });
+  }
 });
 export const nativeBrowserScreenshotResultSchema = z.object({
   mimeType: z.literal("image/jpeg"),
@@ -337,7 +353,11 @@ export function validateNativeBrowserCall(grant: NativeBrowser, call: NativeBrow
     && new URL(parsedCall.arguments.url).origin !== parsedGrant.origin) {
     throw new Error("Browser navigation is outside the granted origin.");
   }
+  if (parsedCall.toolName === "browser_tabs" && parsedGrant.tabScoped !== true && !parsedCall.arguments.documentId) {
+    throw new Error("Browser tab action requires a current documentId.");
+  }
   if (parsedCall.toolName === "browser_tabs" && parsedCall.arguments.action === "new"
+    && parsedGrant.tabScoped !== true
     && new URL(parsedCall.arguments.url).origin !== parsedGrant.origin) {
     throw new Error("Browser navigation is outside the granted origin.");
   }
@@ -392,13 +412,31 @@ export function validateNativeBrowserResult(grant: NativeBrowser, call: NativeBr
     if (receipt.documentId !== parsedCall.arguments.documentId) throw new Error("Browser find receipt does not match its input.");
   } else if (parsedCall.toolName === "browser_tabs" && parsedCall.arguments.action === "list") {
     const receipt = tabsListResultSchema.parse(JSON.parse(result.output));
-    if (receipt.documentId !== parsedCall.arguments.documentId || receipt.tabs.some((tab) => tab.url && new URL(tab.url).origin !== parsedGrant.origin)) {
-      throw new Error("Browser tabs receipt does not match its input or grant.");
+    if (parsedGrant.tabScoped !== true) {
+      if (receipt.documentId !== parsedCall.arguments.documentId
+        || receipt.tabs.filter((tab) => tab.current).length !== 1
+        || receipt.tabs.some((tab) => tab.url && new URL(tab.url).origin !== parsedGrant.origin)) {
+        throw new Error("Browser tabs receipt does not match its input or grant.");
+      }
+    } else if (parsedCall.arguments.documentId && receipt.documentId && receipt.documentId !== parsedCall.arguments.documentId) {
+      throw new Error("Browser tabs receipt does not match its input.");
     }
   } else if (parsedCall.toolName === "browser_tabs") {
-    const receipt = tabsScheduledResultSchema.parse(JSON.parse(result.output));
-    if (receipt.documentId !== parsedCall.arguments.documentId) {
-      throw new Error("Scheduled browser tab change does not match its inspected document.");
+    if (parsedGrant.tabScoped === true) {
+      const parsed = JSON.parse(result.output);
+      if (parsed && typeof parsed === "object" && parsed.status === "scheduled") {
+        const receipt = tabsScheduledResultSchema.parse(parsed);
+        if (receipt.documentId !== parsedCall.arguments.documentId) {
+          throw new Error("Scheduled browser tab change does not match its inspected document.");
+        }
+      } else {
+        tabsScopedActionResultSchema.parse(parsed);
+      }
+    } else {
+      const receipt = tabsScheduledResultSchema.parse(JSON.parse(result.output));
+      if (receipt.documentId !== parsedCall.arguments.documentId) {
+        throw new Error("Scheduled browser tab change does not match its inspected document.");
+      }
     }
   } else if (parsedCall.toolName === "browser_type") {
     const receipt = typeResultSchema.parse(JSON.parse(result.output));

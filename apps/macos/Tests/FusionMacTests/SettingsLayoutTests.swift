@@ -3,6 +3,7 @@ import FusionCore
 import ApplicationServices
 import SwiftUI
 import UserNotifications
+import Vision
 import XCTest
 @testable import FusionMac
 
@@ -275,6 +276,89 @@ final class SettingsLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(row.maxY, page.height, "\(setting.title) ends below the page")
         }
     }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    func testConnectionSearchResultsExplainClosedEditor() async throws {
+        for (query, setting, hasConnection) in [("API key", NativeSetting.apiKey, true), ("Model name", .modelID, false)] {
+            let suite = "FusionM29Settings-\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(NativeSettingsTab.general.rawValue, forKey: NativeSettingsTab.storageKey)
+            let option = NativeNamedModelOption(id: "fixture-model", name: "Fixture model")
+            let connection = NativeNamedModelConnection(id: UUID(), name: "Fixture connection",
+                type: .openAICompatible, baseURL: "http://127.0.0.1:1234/v1",
+                models: [option], selectedModelID: option.id)
+            let document = hasConnection
+                ? NativeNamedModelDocument(records: [connection], defaultConnectionID: connection.id, defaultModelID: option.id)
+                : NativeNamedModelDocument()
+            let named = NativeNamedModelConnectionStore(persistence: M29Persistence(document), vault: M29Vault())
+            let models = NativeModelConnectionStore(preferences: PerChatMemoryPreferences(), vault: PerChatEmptyVault(),
+                away: NativeAwayRouteState(readGateway: { nil }, readTailscale: { false }), named: named)
+            await models.load()
+            XCTAssertEqual(named.records.map(\.id), hasConnection ? [connection.id] : [])
+            let reveal = NativeSettingsReveal()
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let root = FusionSettingsView(notificationStatus: { .authorized }, settingsFilter: query, reveal: reveal)
+                .environment(models)
+                .environment(NativeConnectionStore(metadata: NativeAccountMetadataStore(rootURL: directory)))
+                .environment(NativeClaudeSubscriptionStore(factory: { ClaudeSettingsLayoutClient() }, openBrowser: { _ in
+                    XCTFail("Search must not open a browser"); return false
+                }))
+                .defaultAppStorage(defaults)
+                .environment(\.measuresSettingsSearchResults, true)
+                .environment(\.fusionMotionDisabled, true)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 560),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: root)
+            window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            let host = try XCTUnwrap(window.contentView)
+            func find(_ view: NSView) -> SettingsSearchResultMarker? {
+                if let marker = view as? SettingsSearchResultMarker, marker.setting == setting,
+                   !marker.isHiddenOrHasHiddenAncestor, !marker.visibleRect.isEmpty { return marker }
+                return view.subviews.lazy.compactMap(find).first
+            }
+            let deadline = ContinuousClock.now + .seconds(5)
+            var row: SettingsSearchResultMarker?
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                row = find(host)
+                if row == nil { try await Task.sleep(for: .milliseconds(25)) }
+            } while row == nil && ContinuousClock.now < deadline
+            let target = try XCTUnwrap(row, "Settings search result for \(query)")
+            let point = target.convert(NSPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
+            XCTAssertTrue(target.window === window)
+            func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            }
+            window.postEvent(try event(.leftMouseUp), atStart: true)
+            window.sendEvent(try event(.leftMouseDown))
+            if let release = NSApp.nextEvent(matching: [.leftMouseUp], until: .distantPast, inMode: .default, dequeue: true) {
+                if release.windowNumber == window.windowNumber { window.sendEvent(release) }
+                else { NSApp.postEvent(release, atStart: true) }
+            }
+            while reveal.missing != setting, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(defaults.string(forKey: NativeSettingsTab.storageKey), NativeSettingsTab.models.rawValue)
+            XCTAssertEqual(reveal.request?.setting, setting)
+            XCTAssertEqual(reveal.missing, setting)
+            XCTAssertNil(window.attachedSheet, "Search should explain the closed editor without opening it")
+            host.layoutSubtreeIfNeeded()
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let recognition = VNRecognizeTextRequest()
+            try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([recognition])
+            let visible = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+            XCTAssertTrue(visible.contains("Click Edit on a connection"), "\(query): \(visible)")
+            XCTAssertTrue(visible.contains("or use Add connection"), "\(query): \(visible)")
+        }
+    }
+#endif
 
     func testClickingASearchResultShowsTheSetting() async throws {
         if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
@@ -774,4 +858,20 @@ private struct SettingsEmptyRavenStorage: NativeDeviceLinkSecretStorage {
     func load() -> Data? { nil }
     func save(_ data: Data) {}
     func delete() {}
+}
+
+private actor M29Persistence: NativeNamedModelPersisting {
+    private var document: NativeNamedModelDocument
+    init(_ document: NativeNamedModelDocument) { self.document = document }
+    func load() async throws -> NativeNamedModelDocument? { document }
+    func replace(_ replacement: NativeNamedModelDocument, expecting prior: NativeNamedModelDocument?) async throws -> Bool {
+        guard prior == document else { return false }
+        document = replacement
+        return true
+    }
+}
+
+private struct M29Vault: NativeNamedModelCredentialVault {
+    func load(_ scope: NativeNamedModelKeyScope) async throws -> String? { nil }
+    func save(_ value: String?, for scope: NativeNamedModelKeyScope) async throws { throw NativeRuntimeError.cancelled }
 }

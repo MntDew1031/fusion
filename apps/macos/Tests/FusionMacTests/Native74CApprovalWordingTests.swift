@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class Native74CApprovalWordingTests: XCTestCase {
     private let expectedAsk = "Review file changes and project-writing commands; read-only commands run without a question"
-    private let expectedApprove = "Only ask for actions detected as potentially unsafe"
+    private let expectedApprove = "Project files can change or be deleted without asking. Undo a saved deletion from the chat. Fusion asks when it can’t save an undo copy."
     private let expectedFull = "Full computer access (elevated risk)"
 
     func testAskSummaryDisclosesAutomaticEditsAndRetainedReviews() {

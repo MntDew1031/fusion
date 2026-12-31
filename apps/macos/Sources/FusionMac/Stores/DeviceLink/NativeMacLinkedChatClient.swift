@@ -1,4 +1,4 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import Foundation
 import Observation
 
@@ -29,6 +29,7 @@ import Observation
         let linkedChatID: String
         let prompt: String
         let modelID: String?
+        var createsProjectlessChat: Bool?
         var submittedDraft: SubmittedDraft?
         var startBody: String?
         var historyBaseline: UUID?
@@ -47,7 +48,7 @@ import Observation
 
     enum DraftDestination: Codable, Hashable {
         case thread(String)
-        case newChat(String)
+        case newChat(String?)
     }
 
     struct SubmittedDraft: Codable {
@@ -88,6 +89,13 @@ import Observation
     }
 
     private(set) var connection = Connection.offline
+
+    private var sharingWithdrawal: String?
+    var sharingRefusal: String? {
+        if connection == .revoked || !isAuthorized() { return "This Mac link has been closed." }
+        if connection == .offline { return "The other Mac is offline or has stopped sharing." }
+        return sharingWithdrawal
+    }
     private(set) var computerName: String?
     private(set) var projects: [NativeLinkedCatalogMessage.Project] = []
     private(set) var chats: [NativeLinkedCatalogMessage.Chat] = []
@@ -101,15 +109,17 @@ import Observation
     private(set) var activeRun: Run?
     private(set) var completedRuns: [Run] = []
     var withdrawnDraft: WithdrawnDraft?
+    let actions: NativeMacRemoteActions
+    var allowsRemoteWrites: Bool { actions.contains(.send) }
     private var composerDrafts: [DraftDestination: String] = [:]
 
     func draft(for destination: DraftDestination) -> String {
-        guard connection != .revoked, isAuthorized() else { return "" }
+        guard allowsRemoteWrites, connection != .revoked, isAuthorized() else { return "" }
         return composerDrafts[destination] ?? ""
     }
 
     func setDraft(_ text: String, for destination: DraftDestination) {
-        guard connection != .revoked, isAuthorized() else { return }
+        guard allowsRemoteWrites, connection != .revoked, isAuthorized() else { return }
         composerDrafts[destination] = text.isEmpty ? nil : text
     }
 
@@ -133,6 +143,10 @@ import Observation
     private var historyProbe: String?
     private var projectlessProbe: String?
     private var projectlessReady = false
+    private var projectlessNewChatReady = false
+    var canStartProjectlessChat: Bool {
+        actions.contains(.newChat) && connection == .online && isAuthorized() && projectlessNewChatReady
+    }
     private var modelRequest: String?
     private var modelsAreCurrent = false
     private var historyReady = false
@@ -151,7 +165,7 @@ import Observation
     private var selectionEpoch = UUID()
     private var capabilityEpoch = UUID()
 
-    init(now: @escaping () -> Int64, isAuthorized: @escaping () -> Bool,
+    init(now: @escaping () -> Int64, isAuthorized: @escaping () -> Bool, actions: NativeMacRemoteActions = .all,
          checkpoint: Checkpoint = .init(), save: @escaping (Checkpoint) throws -> Void = { _ in },
          startIsStaged: @escaping (String) -> Bool = { _ in false },
          stopIsStaged: @escaping (String) -> Bool = { _ in false },
@@ -159,6 +173,7 @@ import Observation
          send: @escaping (NativeDeviceLinkBody) async throws -> Void) {
         self.now = now
         self.isAuthorized = isAuthorized
+        self.actions = actions
         self.save = save
         self.startIsStaged = startIsStaged
         self.stopIsStaged = stopIsStaged
@@ -168,6 +183,7 @@ import Observation
     }
 
     func restore(_ checkpoint: Checkpoint) {
+        guard allowsRemoteWrites else { return }
         activeRun = checkpoint.activeRun
         completedRuns = checkpoint.completedRuns
         withdrawnDraft = checkpoint.withdrawnDraft
@@ -195,11 +211,14 @@ import Observation
         historyReady = false
         projectlessProbe = nil
         projectlessReady = false
+        projectlessNewChatReady = false
         modelRequest = nil
         modelsAreCurrent = false
         resumeEarlierHistory = resumeEarlierHistory || historyReadBefore != nil
         clearHistoryRequest()
         historyRefreshPending = false
+        if let selectedChat, selectedChat.projectID == nil { clearHistory() }
+        chats.removeAll { $0.projectID == nil }
         // A lost route does not settle the run or its unresolved approval.
     }
 
@@ -224,6 +243,7 @@ import Observation
     func open(_ thread: String) async throws {
         try requireOnline()
         guard chats.contains(where: { $0.threadID == thread }) else { throw Failure.chatUnavailable }
+        sharingWithdrawal = nil
         if selectedThread == thread {
             if historyReady, historyQuery == nil {
                 try await requestHistory(before: nil, replacing: !history.isEmpty)
@@ -330,6 +350,7 @@ import Observation
     /// Nil deliberately uses the host's default model. Keep a missing selection
     /// visible after refresh; sending it requires the person to choose again.
     func selectModel(_ id: String?) throws {
+        try requireRemoteWrites()
         try requireOnline()
         if let id {
             guard modelsAreCurrent, models.contains(where: { $0.id == id }) else { throw Failure.modelUnavailable }
@@ -338,6 +359,7 @@ import Observation
     }
 
     func refreshModels() async throws {
+        try requireRemoteWrites()
         try requireOnline()
         let request = Self.id()
         modelRequest = request
@@ -361,12 +383,13 @@ import Observation
     }
 
     var canRetryStart: Bool {
-        guard !startWriteInProgress, connection != .revoked, isAuthorized(),
+        guard allowsRemoteWrites, !startWriteInProgress, connection != .revoked, isAuthorized(),
               let run = activeRun, run.isActive, !run.started, let body = run.startBody else { return false }
         return startIsStaged(body)
     }
 
     func retryStart() async throws {
+        try requireRemoteWrites()
         try requireAuthorization()
         guard canRetryStart, let encoded = activeRun?.startBody else { throw Failure.runInProgress }
         let body = try NativeDeviceLinkBody.parse(NativeDeviceLinkWire.parseObject(Data(encoded.utf8)))
@@ -374,6 +397,7 @@ import Observation
     }
 
     func send(_ text: String, to target: String? = nil, submittedDraft: SubmittedDraft? = nil) async throws {
+        try requireRemoteWrites()
         try requireOnline()
         if canRetryStart, let run = activeRun, run.threadID == selectedThread,
            target == nil || target == run.threadID, run.prompt == text {
@@ -404,14 +428,22 @@ import Observation
 
     /// The host allocates the thread. The generated chat ID is only this link's
     /// correlation key and is rebound through the host's subsequent catalog.
-    func startNewChat(projectID: String, prompt: String, submittedDraft: SubmittedDraft? = nil) async throws {
+    func startNewChat(projectID: String?, prompt: String, submittedDraft: SubmittedDraft? = nil) async throws {
+        guard actions.contains(.newChat) else { throw Failure.unavailable }
         try requireOnline()
         guard activeRun?.isActive != true else { throw Failure.runInProgress }
-        guard let project = projects.first(where: { $0.projectID == projectID }) else { throw Failure.chatUnavailable }
         try requireSelectedModel()
         let runID = Self.id(), chatID = Self.id()
-        let body = NativeDeviceLinkBody.start(runId: runID, chatId: chatID, projectId: project.legacyProjectID,
-                                              mode: .askForApproval, prompt: prompt, modelId: selectedModelID)
+        let body: NativeDeviceLinkBody
+        if let projectID {
+            guard let project = projects.first(where: { $0.projectID == projectID }) else { throw Failure.chatUnavailable }
+            body = .start(runId: runID, chatId: chatID, projectId: project.legacyProjectID,
+                mode: .askForApproval, prompt: prompt, modelId: selectedModelID)
+        } else {
+            guard canStartProjectlessChat else { throw Failure.unavailable }
+            body = .startProjectless(runId: runID, chatId: chatID, threadId: nil,
+                mode: .askForApproval, prompt: prompt, modelId: selectedModelID)
+        }
         _ = try body.json()
         let previousSelection = selectedThread
         let previousHistory = history, previousCursor = olderHistory, previousError = historyError
@@ -422,6 +454,7 @@ import Observation
         do {
             try await submit(body, run: .init(id: runID, threadID: nil, projectID: projectID,
                                               linkedChatID: chatID, prompt: prompt, modelID: selectedModelID,
+                                              createsProjectlessChat: projectID == nil ? true : nil,
                                               submittedDraft: submittedDraft)) {
                 self.clearHistory()
                 epoch = self.selectionEpoch
@@ -458,6 +491,7 @@ import Observation
                     previous.prompt.utf8.count + previous.reply.utf8.count <= 1_048_576 else { throw Failure.historyRequired }
             completedRuns.append(previous)
         }
+        sharingWithdrawal = nil
         activeRun = run
         activeRun?.startBody = encoded
         activeRun?.historyBaseline = run.threadID == selectedThread ? history.last?.id : nil
@@ -485,15 +519,20 @@ import Observation
     }
 
     var canStop: Bool {
-        guard connection != .revoked, isAuthorized(), !canRetryStart, let run = activeRun, run.isActive else { return false }
+        guard actions.contains(.stop), connection != .revoked, isAuthorized(), !canRetryStart,
+              let run = activeRun, run.isActive else { return false }
         if !run.stopping { return connection == .online }
         guard run.started, now() >= (run.stopRetryAt ?? 0) else { return false }
         return connection == .online || stopIsStaged(run.id)
     }
 
     func stop() async throws {
+        guard actions.contains(.stop) else { throw Failure.unavailable }
         try requireAuthorization()
-        guard canStop, let run = activeRun else { return }
+        guard canStop, let run = activeRun else {
+            if sharingRefusal != nil { throw Failure.unavailable }
+            return
+        }
         let stagedOnly = connection != .online
         activeRun?.stopping = true
         activeRun?.stopRetryAt = now() + 10_000
@@ -515,7 +554,7 @@ import Observation
     func approvalHasExpired(_ approval: Approval) -> Bool { now() >= approval.deadline }
 
     func canDecide(approvalID: String?) -> Bool {
-        guard connection == .online, isAuthorized(), let run = activeRun,
+        guard actions.contains(.approve), connection == .online, isAuthorized(), let run = activeRun,
               run.isActive, run.started, !run.stopping, let approval = run.approval,
               approval.result == nil, !approval.submitted,
               approvalID == nil || approval.id == approvalID else { return false }
@@ -524,6 +563,7 @@ import Observation
     }
 
     func decide(allow: Bool, approvalID: String? = nil) async throws {
+        guard actions.contains(.approve) else { throw Failure.unavailable }
         try requireOnline()
         guard canDecide(approvalID: approvalID), let run = activeRun,
               let approval = run.approval else { throw Failure.approvalUnavailable }
@@ -595,6 +635,7 @@ import Observation
     /// The caller can commit the result and retire the event together first.
     func applyRunEvent(_ body: NativeDeviceLinkBody) throws -> Bool {
         guard connection != .offline, connection != .revoked, isAuthorized() else { throw Failure.unavailable }
+        guard allowsRemoteWrites else { return false }
         switch body {
         case .started(let id) where matches(id):
             if let draft = activeRun?.submittedDraft, self.draft(for: draft.destination) == draft.text {
@@ -630,6 +671,7 @@ import Observation
                 withdrawTarget(of: run, entireProject: code == .projectUnavailable)
             } else {
                 activeRun?.error = code
+                if code == .deviceOff { sharingWithdrawal = "Sharing is off on the other Mac." }
             }
         default: break
         }
@@ -652,6 +694,7 @@ import Observation
     }
 
     private func retireWithdrawnRun(_ run: Run) {
+        sharingWithdrawal = "The other Mac stopped sharing this chat."
         if !run.started {
             let threadID: String?
             if case .newChat? = run.submittedDraft?.destination { threadID = nil }
@@ -686,6 +729,10 @@ import Observation
         guard connection == .online else { throw Failure.unavailable }
     }
 
+    private func requireRemoteWrites() throws {
+        guard allowsRemoteWrites else { throw Failure.unavailable }
+    }
+
     private func receiveOffer(request: String, features: [String]) async throws {
         if request == catalogProbe {
             catalogProbe = nil
@@ -705,6 +752,7 @@ import Observation
         } else if request == projectlessProbe {
             projectlessProbe = nil
             projectlessReady = features.contains(NativeDeviceLinkWire.projectlessFeature)
+            projectlessNewChatReady = projectlessReady && features.contains(NativeDeviceLinkWire.newProjectlessChatFeature)
         }
     }
 
@@ -792,6 +840,7 @@ import Observation
     }
 
     private func probeAfterCatalog() async throws {
+        guard allowsRemoteWrites else { try await probeHistory(); return }
         let epoch = capabilityEpoch
         let projectless = NativeDeviceLinkWire.projectlessProbe + Self.id()
         let model = Self.id()
@@ -843,6 +892,7 @@ import Observation
         let allowedProjects = Set(projects.map(\.projectID))
         self.chats = chats.filter { $0.projectID.map(allowedProjects.contains) ?? true }
         if let previouslySelected, selectedChat?.projectID != previouslySelected.projectID || selectedChat == nil {
+            sharingWithdrawal = "The other Mac stopped sharing this chat."
             clearHistory()
         }
         completedRuns = completedRuns.compactMap { run in
@@ -850,8 +900,8 @@ import Observation
             if let thread = run.threadID {
                 return self.chats.contains { $0.threadID == thread && $0.projectID == run.projectID } ? retained : nil
             }
-            guard let project = run.projectID, allowedProjects.contains(project) else { return nil }
-            let matches = self.chats.filter { $0.projectID == project && $0.linkedChatID == run.linkedChatID }
+            guard run.projectID.map(allowedProjects.contains) ?? (run.createsProjectlessChat == true) else { return nil }
+            let matches = self.chats.filter { $0.projectID == run.projectID && $0.linkedChatID == run.linkedChatID }
             if matches.count == 1 { retained.threadID = matches.first?.threadID }
             return retained
         }
@@ -860,8 +910,8 @@ import Observation
                 if !self.chats.contains(where: { $0.threadID == thread && $0.projectID == run.projectID }) {
                     retireWithdrawnRun(run)
                 }
-            } else if let project = run.projectID, allowedProjects.contains(project) {
-                let matches = self.chats.filter { $0.projectID == project && $0.linkedChatID == run.linkedChatID }
+            } else if run.projectID.map(allowedProjects.contains) ?? (run.createsProjectlessChat == true) {
+                let matches = self.chats.filter { $0.projectID == run.projectID && $0.linkedChatID == run.linkedChatID }
                 if matches.count == 1, let chat = matches.first {
                     activeRun?.threadID = chat.threadID
                     if selectedThread == nil {

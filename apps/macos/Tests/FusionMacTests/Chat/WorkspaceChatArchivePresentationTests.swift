@@ -12,7 +12,9 @@ final class WorkspaceChatArchivePresentationTests: XCTestCase {
         XCTAssertTrue(skills.contains("canPresent: Bool"))
         XCTAssertTrue(skills.contains("!input.isArchived"))
         XCTAssertTrue(mention.contains("workspace.chatLibrary?.archivedChatIDs.contains"))
-        XCTAssertTrue(pane.contains("if !selectedChatIsArchived(chat) && projectMention.isOpen"))
+        XCTAssertTrue(pane.contains(
+            "FusionMotionPresence(isPresented: !selectedChatIsArchived(chat) && projectMention.isOpen)"
+        ), "The animated mention list must still suppress archived chats")
     }
 
     func testBulkRenameIsNotOfferedAndClickAwayEndsInlineEditor() throws {

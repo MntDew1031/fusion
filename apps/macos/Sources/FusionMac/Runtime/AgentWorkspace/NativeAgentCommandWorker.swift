@@ -9,11 +9,12 @@ enum NativeAgentCommandWorker {
     static func run(_ prepared: NativeAgentPreparedCommand, grantID: String,
                     authorization: NativeWorkspacePublicationFence,
                     cancellation: NativeAgentCommandCancellation,
-                    readOnlyProbe: Bool = false, reportProjectChanges: Bool = false,
+                    probe: NativeAgentCommandWriteProbe? = nil, reportProjectChanges: Bool = false,
                     onOutput: @escaping @Sendable (String) -> Void) -> NativeAgentCommandReceipt {
         // One monotonic budget covers admission, inspection and execution.
         // Group cleanup retains its five-second grace. Direct Node adds a separate
         // bounded five-second identity postcheck before publishing its receipt.
+        let readOnlyProbe = probe == .allWrites
         let start = DispatchTime.now().uptimeNanoseconds
         let deadline = start + UInt64(prepared.review.timeoutSeconds) * 1_000_000_000
         var scratch: URL?
@@ -29,13 +30,13 @@ enum NativeAgentCommandWorker {
             try prepared.validate()
             try prepared.validateRestrictedBoundary()
             if prepared.review.networkRequest != nil {
-                guard !readOnlyProbe else { throw NativeAgentCommandFailure.invalidRequest }
+                guard probe == nil else { throw NativeAgentCommandFailure.invalidRequest }
                 return try NativeAgentCommandHTTPWorker.run(prepared, grantID: grantID, authorization: authorization,
                     cancellation: cancellation, deadline: deadline, onOutput: onOutput)
             }
             let isFullAccess = prepared.nodeAdmission == nil && prepared.verificationProtectedRoots == nil && prepared.isFullAccess
             let hasShellNetwork = prepared.review.shellNetwork != nil
-            if readOnlyProbe {
+            if probe != nil {
                 guard !isFullAccess, !hasShellNetwork, prepared.protectGitControls,
                       prepared.verificationProtectedRoots == nil,
                       !prepared.review.initializesGitRepository, prepared.review.gitCommitMessage == nil else {
@@ -55,7 +56,7 @@ enum NativeAgentCommandWorker {
             guard let made = mkdtemp(&template) else { throw NativeAgentCommandFailure.unavailable }
             let temporary = URL(fileURLWithPath: String(cString: made), isDirectory: true)
             scratch = temporary
-            let writeMonitor = try readOnlyProbe ? NativeAgentCommandWriteMonitor(scratch: temporary) : nil
+            let writeMonitor = try probe.map { try NativeAgentCommandWriteMonitor(scratch: temporary, probe: $0) }
             if prepared.review.initializesGitRepository {
                 try NativeAgentGitInitStaging.requireAbsent(root: prepared.root)
                 gitStage = try NativeAgentGitInitStaging(root: prepared.root, authorization: authorization, grantID: grantID)
@@ -79,7 +80,7 @@ enum NativeAgentCommandWorker {
                     + NativeAgentCommandSandbox.recoveryDenials(rootCount: prepared.recoveryDeniedPaths.count,
                         ancestorCount: prepared.recoveryAncestorPaths.count) : policy
                 if let writeMonitor {
-                    // Pass the read-only security boundary directly to
+                    // Pass the probe policy directly to
                     // Seatbelt. The model's writable scratch holds no copy.
                     readOnlyPolicy = protectedPolicy + "\n" + writeMonitor.denialRule
                     profile = nil
@@ -117,7 +118,7 @@ enum NativeAgentCommandWorker {
             try prepared.validateRestrictedBoundary()
             if let writeMonitor, !writeMonitor.confirmReports(beforeLaunch: true, deadline: deadline,
                 cancelled: { cancellation.isCancelled || !authorization.authorize(grantID: grantID) }) {
-                return .notLaunched("Fusion could not verify the read-only command check.")
+                return .notLaunched("Fusion could not verify the command safety check.")
             }
             let previousFiles = (reportProjectChanges && !readOnlyProbe && gitStage == nil)
                 ? try? NativeAgentCommandChangeSummary.observe(prepared, deadline: deadline,
@@ -279,6 +280,8 @@ enum NativeAgentCommandWorker {
                 + (runtimeUnverified || cleanupIncomplete ? "Runtime identity verification is incomplete or changed; the result is unverified. Effects may have occurred." : "Runtime identity checks matched; this is not immutable execution attestation.") } ?? ""
             let finishedMessage = readOnlyProbe
                 ? "Offline command checked with project writes blocked."
+                : probe == .deletion
+                ? "Offline command checked with project file removal blocked."
                 : isFullAccess
                 ? "Full access command finished as your Mac account; Fusion recovery data and Docker broker paths remained protected." + runtimeDetail
                 : hasShellNetwork

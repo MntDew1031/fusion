@@ -296,6 +296,103 @@ final class NativeAskBeforeProjectWritesTests: XCTestCase {
         }
     }
 
+    func testApproveForMeUntrackedTypedDeleteSavesCheckpointWithoutQuestion() async throws {
+        try await assertUntrackedDeletionIsCheckpointed(tool: "trashPath", arguments: .init(path: "untracked.txt"))
+    }
+
+    func testApproveForMeUntrackedShellDeleteSavesCheckpointWithoutQuestion() async throws {
+        try await assertUntrackedDeletionIsCheckpointed(tool: "runCommand", arguments: .init(path: ".", command: "rm untracked.txt"))
+    }
+
+    func testApproveForMeAsksWhenItCannotKeepAnUndoCopy() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.close() }
+        let deniedStorage = fixture.home.appendingPathComponent("not-a-directory")
+        try Data([0]).write(to: deniedStorage)
+        fixture.store.checkpointStore = NativeProjectCheckpointStore(rootURL: deniedStorage)
+        fixture.store.selectChatApprovalMode(.approveForMe)
+        let reviewBridge = NativeChatToolReviewBridge(chatID: UUID(), turnID: "fallback-fixture",
+            prepare: { _, _ in throw NativeRuntimeError.cancelled }, decide: { _, _ in })
+        let context = NativeWorkspaceToolExecutionContext(beginApproval: {}, endApproval: {}, reviewBridge: reviewBridge)
+        let result = try await fixture.sendReviewedMutation("trashPath", arguments: .init(path: "original.txt"),
+            approval: false, context: context) {
+                XCTAssertEqual(try fixture.read("original.txt"), "original\n")
+            }.result
+        XCTAssertFalse(result.success)
+        XCTAssertEqual(try fixture.read("original.txt"), "original\n")
+    }
+
+    func testApproveForMeStopsOpaqueRemovalAndAsksBeforeRetrying() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.close() }
+        fixture.store.selectChatApprovalMode(.approveForMe)
+        let result = try await fixture.sendShell("sh remove.sh", expectingReview: true) {
+            XCTAssertEqual(fixture.store.pendingCommandReview?.command, "sh remove.sh")
+            XCTAssertEqual(fixture.store.pendingCommandReview?.projectDeletionDeniedBeforeApproval, true)
+            XCTAssertEqual(try fixture.read("original.txt"), "original\n")
+        }
+        XCTAssertFalse(result.success)
+        XCTAssertEqual(try fixture.read("original.txt"), "original\n")
+    }
+
+    private func assertUntrackedDeletionIsCheckpointed(tool: String, arguments: NativeWorkspaceToolArguments) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.close() }
+        let file = fixture.root.appendingPathComponent("untracked.txt")
+        let bytes = Data("Synthetic untracked notes\n".utf8)
+        try bytes.write(to: file)
+        XCTAssertEqual(try fixture.git("status", "--short", "--untracked-files=all"), "?? untracked.txt\n")
+        let checkpoints = NativeProjectCheckpointStore(rootURL: fixture.home.appendingPathComponent("checkpoints"))
+        fixture.store.checkpointStore = checkpoints
+        fixture.store.selectChatApprovalMode(.approveForMe)
+        let chatID = UUID()
+        let turnID = "m47-synthetic-turn"
+        let audit = UnexpectedReviewAudit()
+        let bridge = NativeChatToolReviewBridge(chatID: chatID, turnID: turnID,
+            prepare: { _, _ in try await audit.unexpected() }, decide: { _, _ in })
+        let context = NativeWorkspaceToolExecutionContext(beginApproval: {}, endApproval: {}, reviewBridge: bridge)
+        let (call, result) = try await fixture.sendUnreviewed(tool, arguments: arguments, context: context)
+        let reviewCount = await audit.count
+        XCTAssertEqual(reviewCount, 0, "Approve for me should not ask for an eligible backed-up deletion")
+        XCTAssertNil(fixture.store.pendingReview)
+        XCTAssertNil(fixture.store.pendingCommandReview)
+        XCTAssertTrue(result.success, result.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let key = NativeProjectCheckpointStore.ProjectKey(profileID: fixture.selection.profileID,
+                                                            rootIdentity: fixture.selection.rootIdentity)
+        let list = try await checkpoints.list(project: key)
+        let saved = try await checkpoints.load(id: XCTUnwrap(list.first?.id), project: key)
+        XCTAssertEqual(list.count, 1)
+        XCTAssertEqual(saved.chatID, chatID.uuidString)
+        XCTAssertEqual(saved.turnID, turnID)
+        XCTAssertEqual(saved.files.count, 1)
+        XCTAssertEqual(saved.files.first?.before.data, bytes)
+        XCTAssertNil(saved.files.first?.expectedAfter?.data)
+        XCTAssertTrue(saved.isVerified)
+        let reopened = NativeProjectCheckpointStore(rootURL: fixture.home.appendingPathComponent("checkpoints"))
+        let session = try NativeProjectCheckpointSession(url: fixture.root, selection: fixture.selection, store: reopened)
+        let occupied = Data([0, 1, 127, 255])
+        try occupied.write(to: file)
+        do {
+            try await session.undoDeletion(id: saved.id, chatID: chatID.uuidString, turnID: turnID, callID: call.callID)
+            XCTFail("Undo replaced a newer file")
+        } catch NativeProjectCheckpointFiles.Failure.changed {}
+        XCTAssertEqual(try Data(contentsOf: file), occupied)
+        try FileManager.default.removeItem(at: file)
+        try await session.undoDeletion(id: saved.id, chatID: chatID.uuidString, turnID: turnID, callID: call.callID)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertNoThrow(try NativeChatToolHistoryCapture.validatedOutcome(call: call, result: result,
+            commandExecuted: false, observedAtMilliseconds: 10))
+    }
+
+    private actor UnexpectedReviewAudit {
+        private(set) var count = 0
+        func unexpected() throws -> NativeChatToolReview {
+            count += 1
+            throw NativeRuntimeError.cancelled
+        }
+    }
+
     @MainActor
     private final class Fixture {
         enum Resolution { case approve, decline, stop }
@@ -412,19 +509,27 @@ final class NativeAskBeforeProjectWritesTests: XCTestCase {
         }
 
         func sendReviewedMutation(_ tool: String, arguments: NativeWorkspaceToolArguments, approval: Bool,
-                                  beforeDecision: () throws -> Void) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
+                                  context: NativeWorkspaceToolExecutionContext = .unmanaged,
+                                  beforeDecision: () throws -> Void = {}) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
             try await send(tool, arguments: arguments, expectingReview: true, resolution: approval ? .approve : .decline,
-                           beforeDecision: beforeDecision)
+                           beforeDecision: beforeDecision, context: context)
+        }
+
+        func sendUnreviewed(_ tool: String, arguments: NativeWorkspaceToolArguments,
+                            context: NativeWorkspaceToolExecutionContext) async throws -> (NativeWorkspaceToolCall, NativeWorkspaceToolResult) {
+            try await send(tool, arguments: arguments, expectingReview: false, resolution: .decline,
+                           context: context)
         }
 
         private func send(_ tool: String, arguments: NativeWorkspaceToolArguments,
                           expectingReview: Bool, resolution: Resolution,
-                          beforeDecision: () throws -> Void = {}) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
+                          beforeDecision: () throws -> Void = {},
+                          context: NativeWorkspaceToolExecutionContext = .unmanaged) async throws -> (call: NativeWorkspaceToolCall, result: NativeWorkspaceToolResult) {
             let binding = try XCTUnwrap(store.binding(selection: selection, isCurrent: { true }))
             let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
                                                toolName: tool, arguments: arguments)
             var result: NativeWorkspaceToolResult?
-            let task = Task { result = await binding.handler(call, .unmanaged) }
+            let task = Task { result = await binding.handler(call, context) }
             defer { task.cancel() }
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while result == nil, store.pendingReview == nil, store.pendingCommandReview == nil, .now < deadline {

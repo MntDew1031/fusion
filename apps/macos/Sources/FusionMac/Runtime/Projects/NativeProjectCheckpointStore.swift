@@ -133,17 +133,38 @@ actor NativeProjectCheckpointStore {
     func createDurablyVerified(project: ProjectKey, files: [NativeProjectCheckpointFile],
                                plannedAfter: [NativeProjectCheckpointFile],
                                chatID: String? = nil, turnID: String? = nil,
-                               createdAt: Date = .now) throws -> Checkpoint {
+                               deletionCallID: String? = nil, createdAt: Date = .now) throws -> Checkpoint {
         try create(project: project, files: files, plannedAfter: plannedAfter,
                    chatID: chatID, turnID: turnID, createdAt: createdAt,
-                   reviewedBundle: false, durablyVerifyPublication: true)
+                   reviewedBundle: false, durablyVerifyPublication: true, deletionCallID: deletionCallID)
+    }
+
+    /// Resolve only a local checkpoint bound to this exact tool invocation.
+    func lookupDeletion(project: ProjectKey, chatID: String, turnID: String, callID: String) throws -> Checkpoint? {
+        let id = Self.deletionID(project: project, chatID: chatID, turnID: turnID, callID: callID)
+        let checkpoint: Checkpoint
+        do { checkpoint = try load(id: id, project: project) }
+        catch Failure.missing { return nil }
+        guard checkpoint.chatID == chatID, checkpoint.turnID == turnID,
+              checkpoint.files.count == 1, let file = checkpoint.files.first,
+              file.before.data != nil, (file.expectedAfter ?? file.plannedAfter).data == nil else { return nil }
+        return checkpoint
+    }
+
+    private static func deletionID(project: ProjectKey, chatID: String, turnID: String, callID: String) -> UUID {
+        let parts = [project.profileID.rawValue.uuidString, project.rootIdentity.bytes.base64EncodedString(),
+                     chatID, turnID, callID]
+        let input = parts.map { "\($0.utf8.count):\($0)" }.joined()
+        let bytes = Array(SHA256.hash(data: Data(input.utf8)).prefix(16))
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
     }
 
     private func create(project: ProjectKey, files: [NativeProjectCheckpointFile],
                         plannedAfter: [NativeProjectCheckpointFile], chatID: String?,
                         turnID: String?, createdAt: Date, reviewedBundle: Bool,
-                        durablyVerifyPublication: Bool) throws -> Checkpoint {
-        guard validLink(chatID), validLink(turnID), createdAt.timeIntervalSince1970.isFinite,
+                        durablyVerifyPublication: Bool, deletionCallID: String? = nil) throws -> Checkpoint {
+        guard validLink(chatID), validLink(turnID), validLink(deletionCallID), createdAt.timeIntervalSince1970.isFinite,
               !files.isEmpty, files.count <= Self.maximumFileCount,
               Set(files.map(\.path)).count == files.count,
               plannedAfter.count == files.count,
@@ -156,7 +177,17 @@ actor NativeProjectCheckpointStore {
               byteCount(files) <= Self.maximumCheckpointBytes,
               byteCount(plannedAfter) <= Self.maximumCheckpointBytes else { throw Failure.tooLarge }
         let planned = Dictionary(uniqueKeysWithValues: plannedAfter.map { ($0.path, $0) })
-        let checkpoint = Checkpoint(id: UUID(), project: project, createdAt: createdAt,
+        let id: UUID
+        if let deletionCallID {
+            guard let chatID, let turnID, durablyVerifyPublication, !reviewedBundle,
+                  files.count == 1, files.first?.data != nil, plannedAfter.first?.data == nil else {
+                throw Failure.invalidInput
+            }
+            id = Self.deletionID(project: project, chatID: chatID, turnID: turnID, callID: deletionCallID)
+        } else {
+            id = UUID()
+        }
+        let checkpoint = Checkpoint(id: id, project: project, createdAt: createdAt,
                                     chatID: chatID, turnID: turnID,
                                     files: files.map { Entry(before: $0, plannedAfter: planned[$0.path]!, expectedAfter: nil) },
                                     isReviewedBundle: reviewedBundle, bundleStagesPending: reviewedBundle)

@@ -247,6 +247,96 @@ import XCTest
     }
 
     #if DEBUG && !FUSION_RELEASE_BUILD
+    func testSavedLocalPairReopensOverFreshAuthenticatedSocketsWithoutWeb() async throws {
+        let disks = try makeRecoveryDisks(protectWitnesses: true)
+        let original = try await pair(recovery: disks, directEnabled: true, usingWebIdentity: true,
+                                      allowHomeNetworkAfterComparison: true)
+        let linkID = try XCTUnwrap(original.left.linkedID)
+        let leftBinding = original.relay.client(.left).binding
+        let rightBinding = original.relay.client(.right).binding
+        original.left.suspendWorkspaceLink()
+        original.right.suspendWorkspaceLink()
+        var invitationID: UUID?
+
+        // An invitation issued before Off must stay retired even after On.
+        let oldHostStore = disks.left.open()
+        let stale = try await NativeMacPeerLocalBootstrap.hostSavedPair(binding: leftBinding, recovery: oldHostStore,
+            transport: .loopback, isCurrent: { true })
+        defer { stale.relay.close() }
+        try oldHostStore.change { $0.homeNetworkAllowed = false; $0.homeNetworkConsentGeneration = UUID() }
+        try oldHostStore.change { $0.homeNetworkAllowed = true; $0.homeNetworkConsentGeneration = UUID() }
+        let guestRetryStore = disks.right.open()
+        do {
+            let extra = try await NativeMacPeerLocalBootstrap.connectSavedPair(binding: rightBinding,
+                recovery: guestRetryStore, transport: .loopback, invitation: stale.invitation, isCurrent: { true })
+            extra.close()
+            XCTFail("A previously allowed invitation outlived its consent generation")
+        } catch {}
+        XCTAssertEqual(try oldHostStore.load(binding: leftBinding).paired.linkId, linkID)
+
+        for round in 1...2 {
+            let leftStore = disks.left.open(), rightStore = disks.right.open()
+            let host = try await NativeMacPeerLocalBootstrap.hostSavedPair(binding: leftBinding, recovery: leftStore,
+                                                                         transport: .loopback, isCurrent: { true })
+            defer { host.relay.close() }
+            XCTAssertNotEqual(host.invitation.challenge, invitationID)
+            invitationID = host.invitation.challenge
+            let guest = try await NativeMacPeerLocalBootstrap.connectSavedPair(binding: rightBinding, recovery: rightStore,
+                transport: .loopback, invitation: host.invitation, isCurrent: { true })
+            defer { guest.close() }
+            let leftInbox = Inbox(), rightInbox = Inbox()
+            let left = try XCTUnwrap(NativeMacPeerLink(enabled: true, relay: host.relay, recovery: leftStore,
+                directEnabled: true, host: { leftInbox.requests.append($0) }, controller: { leftInbox.replies.append($0) }))
+            let right = try XCTUnwrap(NativeMacPeerLink(enabled: true, relay: guest, recovery: rightStore,
+                directEnabled: true, host: { rightInbox.requests.append($0) }, controller: { rightInbox.replies.append($0) }))
+            defer { left.suspendWorkspaceLink(); right.suspendWorkspaceLink() }
+            let readers = [Task { try? await left.listen() }, Task { try? await right.listen() }]
+            defer { readers.forEach { $0.cancel() } }
+            async let reopenLeft: Void = left.restore()
+            async let reopenRight: Void = right.restore()
+            _ = try await (reopenLeft, reopenRight)
+            let deadline = ContinuousClock.now + .seconds(4)
+            while left.linkedID == nil || right.linkedID == nil {
+                guard ContinuousClock.now < deadline else { throw NativeMacPeerLink.Failure.unavailable }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(left.linkedID, linkID)
+            XCTAssertEqual(right.linkedID, linkID)
+            let leftConsent = NativeMacPeerDirectConsent(owner: left, localName: "Atlas", peerName: "Birch", approvedByPairing: true)
+            let rightConsent = NativeMacPeerDirectConsent(owner: right, localName: "Birch", peerName: "Atlas", approvedByPairing: true)
+            defer { leftConsent.turnOff(); rightConsent.turnOff() }
+            leftConsent.setEnabled(true)
+            rightConsent.setEnabled(true)
+            leftConsent.connectAutomaticallyIfReady()
+            rightConsent.connectAutomaticallyIfReady()
+            while !left.canCarryApplication || !right.canCarryApplication {
+                guard ContinuousClock.now < deadline else { throw NativeMacPeerLink.Failure.unavailable }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(leftConsent.state, .connected)
+            XCTAssertEqual(rightConsent.state, .connected)
+            let request = NativeDeviceLinkBody.listProjects(requestId: "nearby-\(round)")
+            let response = NativeDeviceLinkBody.projects(requestId: "nearby-\(round)", projects: [])
+            try await left.send(request)
+            try await right.send(response)
+            while rightInbox.requests.isEmpty || leftInbox.replies.isEmpty {
+                guard ContinuousClock.now < deadline else { throw NativeMacPeerLink.Failure.unavailable }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(rightInbox.requests, [.message(request)])
+            XCTAssertEqual(leftInbox.replies, [response])
+            if round == 2 {
+                try left.setHomeNetworkAllowed(false)
+                XCTAssertFalse(left.canCarryApplication)
+                let classicLinks = try await host.relay.links()
+                XCTAssertTrue(classicLinks.isEmpty, "Off closes the saved-pair bootstrap as well as Direct")
+                XCTAssertEqual(try leftStore.load(binding: leftBinding).homeNetworkAllowed, false)
+            }
+        }
+        let routing = await original.relay.exchange.routing
+        XCTAssertEqual(routing, [.offer, .list, .claim, .confirm, .confirm])
+    }
+
     func testDirectDefaultsOffAndOneSidedApprovalCannotConnect() async throws {
         let disks = try makeRecoveryDisks()
         let disabled = try await pair(recovery: disks)
@@ -341,7 +431,7 @@ import XCTest
         let probe = NativeDeviceLinkBody.listProjects(requestId: "held-probe")
         var sent: [NativeDeviceLinkBody] = []
         var release: CheckedContinuation<Void, Never>?
-        let writer = NativeMacApplicationWriter { body, _, _, _ in
+        let writer = NativeMacApplicationWriter { body, _, _, _, _ in
             if body == probe { await withCheckedContinuation { release = $0 } }
             sent.append(body)
         }
@@ -366,7 +456,7 @@ import XCTest
         if case .success = await pending.result { XCTFail("A closed writer sent a queued chat action") }
         XCTAssertEqual(sent, [probe])
 
-        let fresh = NativeMacApplicationWriter { body, _, _, _ in sent.append(body) }
+        let fresh = NativeMacApplicationWriter { body, _, _, _, _ in sent.append(body) }
         let replacement = try session(fresh, label: "next-application")
         defer { replacement.close() }
         let freshProbe = NativeDeviceLinkBody.listProjects(requestId: "fresh-probe")
@@ -393,7 +483,7 @@ import XCTest
         var checkpointAtRefresh: Body.FinishReason?
 
         func attach(to peer: NativeMacPeerLink) throws -> NativeMacApplicationSession {
-            let writer = NativeMacApplicationWriter { body, _, _, _ in
+            let writer = NativeMacApplicationWriter { body, _, _, _, _ in
                 writes.append(body)
                 if case .start = body { try await peer.send(body, requiringPeerReceipt: true) }
                 if case .catalog(.list) = body, inspectCompletionRefresh {
@@ -845,6 +935,15 @@ import XCTest
         try await exchangeSessions(paired)
         XCTAssertEqual(paired.left.linkedID, PeerExchange.linkID)
         XCTAssertTrue(paired.left.hasInterruptedDelivery)
+        do {
+            try await paired.left.sendHostApplication(interrupted, delivery: delivery, isAuthorized: { false })
+            XCTFail("A withdrawn host body must await retirement and cannot be sent")
+        } catch NativeDeviceLinkRelayError.streamInterrupted {}
+        XCTAssertTrue(paired.left.hasInterruptedDelivery)
+        XCTAssertTrue(paired.left.canDiscardInterruptedDelivery)
+        let stillPending = try disks.left.open().load(binding: binding)
+        XCTAssertEqual(stillPending.pending?.hostDelivery, delivery)
+        XCTAssertEqual(stillPending.pending?.body, encoded)
         try paired.left.discardInterruptedDelivery()
 
         // The host and peer have separate durable records. Simulate stopping
@@ -1048,6 +1147,387 @@ import XCTest
         XCTAssertNotEqual(saved.webEnrollment, .active)
         paired.left.suspendWorkspaceLink()
         paired.right.suspendWorkspaceLink()
+    }
+
+    func testPeerWebOffIsObservedDuringOutstandingReceive() async throws {
+        let disks = try makeRecoveryDisks()
+        let (paired, service) = try await prepareSharedWebPause(disks)
+        defer {
+            paired.left.suspendWorkspaceLink()
+            paired.right.suspendWorkspaceLink()
+            Task { await service.releaseOutstandingReplies() }
+        }
+        await service.holdRightReplies()
+        paired.left.disconnectDirect()
+        paired.right.disconnectDirect()
+        try await waitForWebPauseCondition { await service.isReceiving(.right) }
+        XCTAssertTrue(paired.right.canCarryApplication)
+
+        try paired.left.setFusionWebAllowed(false)
+        try await paired.left.retryFusionWebPause()
+        paired.right.setApplicationHandlers(host: nil, controller: nil)
+        paired.right.pollApplicationPresence()
+        try await waitForWebPauseCondition { await service.refusedSend(.right) }
+        let deadline = ContinuousClock.now + .milliseconds(700)
+        while paired.right.canCarryApplication && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(paired.right.canCarryApplication, "A known pause must not wait for the outstanding receive or heartbeat timeout")
+        XCTAssertEqual(paired.right.linkedID, PeerExchange.linkID)
+        try await waitForWebPauseCondition { await service.isCheckingRightPause }
+        await service.releaseRightReceive()
+        try await waitForWebPauseCondition { !(await service.isReceiving(.right)) }
+        await Task.yield()
+        XCTAssertFalse(paired.right.canCarryApplication, "A receive started before Off must not reopen sharing")
+        await service.releaseOutstandingReplies()
+        try await waitForWebPauseCondition { paired.right.webFallbackDisplayState == .pausedByOtherMac }
+        XCTAssertFalse(paired.right.canCarryApplication)
+    }
+
+    func testUnsavedWebOffRemainsOffAndRetryPersistsTheChoice() async throws {
+        let disks = try makeRecoveryDisks()
+        let (paired, service) = try await prepareSharedWebPause(disks)
+        defer {
+            paired.left.suspendWorkspaceLink()
+            paired.right.suspendWorkspaceLink()
+        }
+        paired.left.disconnectDirect()
+        paired.right.disconnectDirect()
+        disks.left.witness.failNextSave()
+        XCTAssertThrowsError(try paired.left.setFusionWebAllowed(false))
+        XCTAssertFalse(paired.left.canCarryApplication)
+        XCTAssertEqual(paired.left.fusionWebPreference, false, "The switch must show Off immediately")
+        XCTAssertEqual(paired.left.webFallbackDisplayState.rawValue, "offNotSaved")
+        XCTAssertTrue(try disks.left.open().load(binding: paired.relay.client(.left).binding).fusionWebAllowed == true)
+        let beforeRetry = await service.view(.left)
+        XCTAssertFalse(beforeRetry.local.paused)
+
+        disks.left.witness.failNextSave()
+        do {
+            try await paired.left.retryFusionWebPause()
+            XCTFail("A second failed protected save reported success")
+        } catch NativeMacPeerRecoveryFailure.unavailable {}
+        XCTAssertEqual(paired.left.fusionWebPreference, false)
+        XCTAssertEqual(paired.left.webFallbackDisplayState, .offNotSaved)
+        let afterFailedRetry = await service.view(.left)
+        XCTAssertEqual(afterFailedRetry, beforeRetry)
+
+        try await paired.left.retryFusionWebPause()
+        let saved = try disks.left.open().load(binding: paired.relay.client(.left).binding)
+        XCTAssertEqual(saved.fusionWebAllowed, false)
+        XCTAssertEqual(saved.webPauseConfirmedPaused, true)
+        XCTAssertEqual(paired.left.webFallbackDisplayState, .off)
+    }
+
+    func testUnsavedHomeNetworkOffRemainsOffUntilRetrySavesIt() async throws {
+        let disks = try makeRecoveryDisks()
+        let paired = try await pair(recovery: disks, directEnabled: true, allowHomeNetworkAfterComparison: true)
+        defer {
+            paired.left.suspendWorkspaceLink()
+            paired.right.suspendWorkspaceLink()
+        }
+        try await connectDirect(paired)
+        disks.left.witness.failNextSave()
+        XCTAssertThrowsError(try paired.left.setHomeNetworkAllowed(false))
+        XCTAssertFalse(paired.left.isDirectConnected)
+        XCTAssertFalse(paired.left.canCarryApplication)
+        XCTAssertEqual(paired.left.homeNetworkPreference, false, "The switch must show Off immediately")
+        XCTAssertEqual(try disks.left.open().load(binding: paired.relay.client(.left).binding).homeNetworkAllowed, true)
+        try paired.left.setHomeNetworkAllowed(false)
+        XCTAssertEqual(try disks.left.open().load(binding: paired.relay.client(.left).binding).homeNetworkAllowed, false)
+    }
+
+    private func prepareSharedWebPause(_ disks: (left: PeerRecoveryDisk, right: PeerRecoveryDisk)) async throws
+        -> (Paired, SharedWebPause) {
+        let paired = try await pair(recovery: disks, directEnabled: true, usingWebIdentity: true,
+                                    allowHomeNetworkAfterComparison: true)
+        do {
+            try await connectDirect(paired)
+            let service = SharedWebPause()
+            try paired.left.configureWebFallback(PauseWebApproval(binding: paired.relay.client(.left).binding,
+                installationID: disks.left.installation, shared: service, side: .left))
+            try paired.right.configureWebFallback(PauseWebApproval(binding: paired.relay.client(.right).binding,
+                installationID: disks.right.installation, shared: service, side: .right))
+            try await paired.left.approveWebFallback()
+            try await paired.left.send(.listProjects(requestId: "shared-pause-ticket-arrived"))
+            try await paired.right.approveWebFallback()
+            try await waitForWebPauseCondition {
+                paired.left.webFallbackDisplayState == .active && paired.right.webFallbackDisplayState == .active
+            }
+            return (paired, service)
+        } catch {
+            paired.left.suspendWorkspaceLink()
+            paired.right.suspendWorkspaceLink()
+            throw error
+        }
+    }
+
+    func testDirectUpWithWebStandbyMakesZeroRelayCallsInQuietMinute() async throws {
+        let disks = try makeRecoveryDisks()
+        let paired = try await pair(recovery: disks, directEnabled: true,
+                                    usingWebIdentity: true, allowHomeNetworkAfterComparison: true)
+        let left = paired.left
+        let right = paired.right
+        // Use real wall-clock Date for both sides so 10 s gates run against real time.
+        let leftReal = try makePeer(paired.relay.client(.left), paired.inboxA, recovery: disks.left.open(),
+                                    directEnabled: true, now: Date.init, allowHomeNetworkAfterComparison: true)
+        let rightReal = try makePeer(paired.relay.client(.right), paired.inboxB, recovery: disks.right.open(),
+                                     directEnabled: true, now: Date.init, allowHomeNetworkAfterComparison: true)
+        left.suspendWorkspaceLink()
+        right.suspendWorkspaceLink()
+        defer {
+            leftReal.suspendWorkspaceLink()
+            rightReal.suspendWorkspaceLink()
+        }
+        try await leftReal.restore()
+        try await rightReal.restore()
+        let realPaired: Paired = (paired.relay, leftReal, rightReal, paired.inboxA, paired.inboxB)
+        try await exchangeSessions(realPaired)
+        try await connectDirect(realPaired)
+
+        let service = CountingIdleWebService()
+        let leftWeb = CountingIdleWebClient(binding: paired.relay.client(.left).binding,
+                                            installationID: disks.left.installation, service: service, side: .left)
+        let rightWeb = CountingIdleWebClient(binding: paired.relay.client(.right).binding,
+                                             installationID: disks.right.installation, service: service, side: .right)
+        try leftReal.configureWebFallback(leftWeb)
+        try rightReal.configureWebFallback(rightWeb)
+        try await leftReal.approveWebFallback()
+        try await leftReal.send(.listProjects(requestId: "idle-direct-ticket"))
+        try await rightReal.approveWebFallback()
+        try await waitForWebPauseCondition {
+            leftReal.webFallbackDisplayState == .active && rightReal.webFallbackDisplayState == .active
+        }
+        leftReal.setApplicationHandlers(host: { body, _ in paired.inboxA.receive(body) },
+                                        controller: { paired.inboxA.replies.append($0) })
+        rightReal.setApplicationHandlers(host: { body, _ in paired.inboxB.receive(body) },
+                                         controller: { paired.inboxB.replies.append($0) })
+        try await Task.sleep(for: .seconds(1))
+        await service.resetCounts()
+
+        let start = ContinuousClock.now
+        for second in 1...60 {
+            leftReal.pollApplicationPresence()
+            rightReal.pollApplicationPresence()
+            try await Task.sleep(until: start.advanced(by: .seconds(second)), clock: .continuous)
+            XCTAssertTrue(leftReal.isDirectConnected && rightReal.isDirectConnected)
+        }
+
+        let leftCounts = await service.counts(.left)
+        let rightCounts = await service.counts(.right)
+        print("IDLE_RELAY_DIRECT left=\(leftCounts.summary) right=\(rightCounts.summary)")
+        XCTAssertEqual(leftCounts.total, 0, "Direct-up quiet minute must make 0 Web relay calls on left: \(leftCounts.summary)")
+        XCTAssertEqual(rightCounts.total, 0, "Direct-up quiet minute must make 0 Web relay calls on right: \(rightCounts.summary)")
+
+        // On Direct loss, Web must revalidate status before traffic and deliver a message immediately.
+        leftReal.disconnectDirect()
+        rightReal.disconnectDirect()
+        try await waitForWebPauseCondition {
+            leftReal.canCarryApplication && rightReal.canCarryApplication
+        }
+        let afterLossLeft = await service.counts(.left)
+        let afterLossRight = await service.counts(.right)
+        XCTAssertGreaterThanOrEqual(afterLossLeft.pauseStatus + afterLossLeft.status, 1, "Left must revalidate Web status on Direct loss")
+        XCTAssertGreaterThanOrEqual(afterLossRight.pauseStatus + afterLossRight.status, 1, "Right must revalidate Web status on Direct loss")
+
+        let beforeRequests = paired.inboxB.requests.count
+        let sendStart = ContinuousClock.now
+        try await leftReal.send(.listProjects(requestId: "idle-direct-loss-immediate"))
+        try await waitForWebPauseCondition { paired.inboxB.requests.count > beforeRequests }
+        XCTAssertLessThan(sendStart.duration(to: ContinuousClock.now), .seconds(2), "Message after Direct loss must arrive immediately")
+
+        // Pause / Off must also fire immediately.
+        let pauseStart = ContinuousClock.now
+        try leftReal.setFusionWebAllowed(false)
+        try await waitForWebPauseCondition { await service.counts(.left).setPause >= 1 }
+        XCTAssertLessThan(pauseStart.duration(to: ContinuousClock.now), .seconds(2), "Turning Fusion Web off must pause immediately")
+    }
+
+    func testWebOnlyQuietMinuteUsesAtMostTenRelayCallsPerMac() async throws {
+        let disks = try makeRecoveryDisks()
+        let paired = try await pair(recovery: disks, directEnabled: true,
+                                    usingWebIdentity: true, allowHomeNetworkAfterComparison: true)
+        let leftReal = try makePeer(paired.relay.client(.left), paired.inboxA, recovery: disks.left.open(),
+                                    directEnabled: true, now: Date.init, allowHomeNetworkAfterComparison: true)
+        let rightReal = try makePeer(paired.relay.client(.right), paired.inboxB, recovery: disks.right.open(),
+                                     directEnabled: true, now: Date.init, allowHomeNetworkAfterComparison: true)
+        paired.left.suspendWorkspaceLink()
+        paired.right.suspendWorkspaceLink()
+        defer {
+            leftReal.suspendWorkspaceLink()
+            rightReal.suspendWorkspaceLink()
+        }
+        try await leftReal.restore()
+        try await rightReal.restore()
+        let realPaired: Paired = (paired.relay, leftReal, rightReal, paired.inboxA, paired.inboxB)
+        try await exchangeSessions(realPaired)
+        try await connectDirect(realPaired)
+
+        let service = CountingIdleWebService()
+        let leftWeb = CountingIdleWebClient(binding: paired.relay.client(.left).binding,
+                                            installationID: disks.left.installation, service: service, side: .left)
+        let rightWeb = CountingIdleWebClient(binding: paired.relay.client(.right).binding,
+                                             installationID: disks.right.installation, service: service, side: .right)
+        try leftReal.configureWebFallback(leftWeb)
+        try rightReal.configureWebFallback(rightWeb)
+        try await leftReal.approveWebFallback()
+        try await leftReal.send(.listProjects(requestId: "idle-web-ticket"))
+        try await rightReal.approveWebFallback()
+        try await waitForWebPauseCondition {
+            leftReal.webFallbackDisplayState == .active && rightReal.webFallbackDisplayState == .active
+        }
+        leftReal.setApplicationHandlers(host: { body, _ in paired.inboxA.receive(body) },
+                                        controller: { paired.inboxA.replies.append($0) })
+        rightReal.setApplicationHandlers(host: { body, _ in paired.inboxB.receive(body) },
+                                         controller: { paired.inboxB.replies.append($0) })
+
+        let unavailableDirect = NativeMacPeerDirectTransport.loopbackFirstPair(
+            offers: { [] }, publish: { _ in }, directAvailable: { false }
+        )
+        let leftConsent = NativeMacPeerDirectConsent(owner: leftReal, localName: "Left", peerName: "Right",
+                                                     approvedByPairing: true, transport: unavailableDirect)
+        let rightConsent = NativeMacPeerDirectConsent(owner: rightReal, localName: "Right", peerName: "Left",
+                                                      approvedByPairing: true, transport: unavailableDirect)
+        defer {
+            leftConsent.turnOff()
+            rightConsent.turnOff()
+        }
+        leftConsent.setEnabled(true)
+        rightConsent.setEnabled(true)
+
+        // Move to Web-only.
+        leftReal.disconnectDirect()
+        rightReal.disconnectDirect()
+        try await waitForWebPauseCondition {
+            leftReal.canCarryApplication && rightReal.canCarryApplication &&
+                !leftReal.isDirectConnected && !rightReal.isDirectConnected
+        }
+        let initialRequests = paired.inboxB.requests.count
+        try await leftReal.send(.listProjects(requestId: "idle-web-warm"))
+        try await waitForWebPauseCondition { paired.inboxB.requests.count > initialRequests }
+        // Let any initial automatic Direct attempt settle before measuring the quiet minute.
+        leftConsent.connectAutomaticallyIfReady()
+        rightConsent.connectAutomaticallyIfReady()
+        try await Task.sleep(for: .seconds(2))
+        await service.resetCounts()
+
+        let start = ContinuousClock.now
+        for tick in 1...240 {
+            leftConsent.connectAutomaticallyIfReady()
+            rightConsent.connectAutomaticallyIfReady()
+            leftReal.pollApplicationPresence()
+            rightReal.pollApplicationPresence()
+            try await Task.sleep(until: start.advanced(by: .milliseconds(tick * 250)), clock: .continuous)
+            XCTAssertTrue(leftReal.canCarryApplication && rightReal.canCarryApplication, "Web-only carriers must stay online")
+        }
+
+        let leftCounts = await service.counts(.left)
+        let rightCounts = await service.counts(.right)
+        print("IDLE_RELAY_WEB_ONLY left=\(leftCounts.summary) right=\(rightCounts.summary)")
+        XCTAssertLessThanOrEqual(leftCounts.total, 10, "Web-only quiet minute must use <= 10 relay calls on left: \(leftCounts.summary)")
+        XCTAssertLessThanOrEqual(rightCounts.total, 10, "Web-only quiet minute must use <= 10 relay calls on right: \(rightCounts.summary)")
+
+        // Controls and messages stay immediate after the quiet minute.
+        let beforeImmediate = paired.inboxB.requests.count
+        let msgStart = ContinuousClock.now
+        try await leftReal.send(.listProjects(requestId: "idle-web-immediate"))
+        try await waitForWebPauseCondition { paired.inboxB.requests.count > beforeImmediate }
+        XCTAssertLessThan(msgStart.duration(to: ContinuousClock.now), .seconds(2), "Message on Web-only must arrive immediately")
+
+        let pauseStart = ContinuousClock.now
+        try leftReal.setFusionWebAllowed(false)
+        try await waitForWebPauseCondition { await service.counts(.left).setPause >= 1 }
+        XCTAssertLessThan(pauseStart.duration(to: ContinuousClock.now), .seconds(2), "Pause on Web-only must fire immediately")
+    }
+
+    func testWebOnlyUnansweredPingRetriesOnceAfterTwentySeconds() async throws {
+        var clock = Date(timeIntervalSince1970: 1_700_000_000)
+        let disks = try makeRecoveryDisks()
+        let paired = try await pair(recovery: disks, directEnabled: true,
+                                    usingWebIdentity: true, allowHomeNetworkAfterComparison: true)
+        let left = try makePeer(paired.relay.client(.left), paired.inboxA, recovery: disks.left.open(),
+                                directEnabled: true, now: { clock }, allowHomeNetworkAfterComparison: true)
+        let right = try makePeer(paired.relay.client(.right), paired.inboxB, recovery: disks.right.open(),
+                                 directEnabled: true, now: { clock }, allowHomeNetworkAfterComparison: true)
+        paired.left.suspendWorkspaceLink()
+        paired.right.suspendWorkspaceLink()
+        defer {
+            left.suspendWorkspaceLink()
+            right.suspendWorkspaceLink()
+        }
+        try await left.restore()
+        try await right.restore()
+        let realPaired: Paired = (paired.relay, left, right, paired.inboxA, paired.inboxB)
+        try await exchangeSessions(realPaired)
+        try await connectDirect(realPaired)
+
+        let service = CountingIdleWebService()
+        let leftWeb = CountingIdleWebClient(binding: paired.relay.client(.left).binding,
+                                            installationID: disks.left.installation, service: service, side: .left)
+        let rightWeb = CountingIdleWebClient(binding: paired.relay.client(.right).binding,
+                                             installationID: disks.right.installation, service: service, side: .right)
+        try left.configureWebFallback(leftWeb)
+        try right.configureWebFallback(rightWeb)
+        try await left.approveWebFallback()
+        try await left.send(.listProjects(requestId: "retry-ping-ticket"))
+        try await right.approveWebFallback()
+        try await waitForWebPauseCondition {
+            left.webFallbackDisplayState == .active && right.webFallbackDisplayState == .active
+        }
+        left.setApplicationHandlers(host: { body, _ in paired.inboxA.receive(body) },
+                                    controller: { paired.inboxA.replies.append($0) })
+        right.setApplicationHandlers(host: { body, _ in paired.inboxB.receive(body) },
+                                     controller: { paired.inboxB.replies.append($0) })
+
+        // Move to Web-only.
+        left.disconnectDirect()
+        right.disconnectDirect()
+        try await waitForWebPauseCondition {
+            left.canCarryApplication && right.canCarryApplication &&
+                !left.isDirectConnected && !right.isDirectConnected
+        }
+
+        // Simulate the peer missing the first ping (suspend right so no pong is returned).
+        right.suspendWorkspaceLink()
+        try await Task.sleep(for: .milliseconds(50))
+        await service.resetCounts()
+
+        // t = 0: first ping goes out (advance past any earlier presence timestamp).
+        clock = clock.addingTimeInterval(65)
+        left.pollApplicationPresence()
+        try await waitForWebPauseCondition { await service.counts(.left).send == 1 }
+
+        // t + 19 s: too early for retry.
+        clock = clock.addingTimeInterval(19)
+        left.pollApplicationPresence()
+        try await Task.sleep(for: .milliseconds(100))
+        let at19 = await service.counts(.left).send
+        XCTAssertEqual(at19, 1, "Must not retry unanswered Web ping before 20 s")
+
+        // t + 20 s: one retry ping must be sent.
+        clock = clock.addingTimeInterval(1)
+        left.pollApplicationPresence()
+        try await waitForWebPauseCondition { await service.counts(.left).send == 2 }
+        let at20 = await service.counts(.left).send
+        XCTAssertEqual(at20, 2, "Unanswered Web ping must retry once after 20 s")
+
+        // t + 40 s (20 s after retry): must NOT send a second retry.
+        clock = clock.addingTimeInterval(20)
+        left.pollApplicationPresence()
+        try await Task.sleep(for: .milliseconds(100))
+        let at40 = await service.counts(.left).send
+        XCTAssertEqual(at40, 2, "Must send at most one retry before the next 60 s interval")
+    }
+
+    private func waitForWebPauseCondition(_ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await condition()) {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for the Web pause fixture")
+                throw NativeMacPeerLink.Failure.unavailable
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     func testActiveWebPauseKeepsDirectAndReconcilesLostAnswerBeforeResume() async throws {
@@ -1378,12 +1858,15 @@ import XCTest
         XCTAssertEqual(paired.right.linkedID, PeerExchange.linkID)
     }
 
-    private func makeRecoveryDisks() throws -> (left: PeerRecoveryDisk, right: PeerRecoveryDisk) {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("fusion-mac-peer-" + UUID().uuidString)
+    private func makeRecoveryDisks(protectWitnesses: Bool = false) throws -> (left: PeerRecoveryDisk, right: PeerRecoveryDisk) {
+        let base = protectWitnesses ? URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            : FileManager.default.temporaryDirectory
+        let root = base.appendingPathComponent("fusion-mac-peer-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        return (try PeerRecoveryDisk(root: root, name: "left"), try PeerRecoveryDisk(root: root, name: "right"))
+        return (try PeerRecoveryDisk(root: root, name: "left", protectWitness: protectWitnesses),
+                try PeerRecoveryDisk(root: root, name: "right", protectWitness: protectWitnesses))
     }
 
     private typealias Paired = (relay: PeerFixture, left: NativeMacPeerLink, right: NativeMacPeerLink,
@@ -1523,11 +2006,88 @@ private actor DeferredWebApproval: NativeMacPeerWebFallbackRelaying {
     }
 }
 
+private actor SharedWebPause {
+    private var sides: [PeerSide: NativeMacPeerWebPauseView.Side] = [:]
+    private var receiving: Set<PeerSide> = []
+    private var refused: Set<PeerSide> = []
+    private var holdRight = false
+    private var rightReceive: CheckedContinuation<Void, Never>?
+    private var rightPause: CheckedContinuation<Void, Never>?
+
+    var isCheckingRightPause: Bool { rightPause != nil }
+
+    func holdRightReplies() { holdRight = true }
+
+    func releaseRightReceive() {
+        let response = rightReceive
+        rightReceive = nil
+        response?.resume()
+    }
+
+    func releaseOutstandingReplies() {
+        holdRight = false
+        releaseRightReceive()
+        let response = rightPause
+        rightPause = nil
+        response?.resume()
+    }
+
+    func pauseStatus(_ side: PeerSide) async -> NativeMacPeerWebPauseView {
+        if side == .right, holdRight, paused(side), rightPause == nil {
+            await withCheckedContinuation { rightPause = $0 }
+        }
+        return view(side)
+    }
+
+    func isReceiving(_ side: PeerSide) -> Bool { receiving.contains(side) }
+    func refusedSend(_ side: PeerSide) -> Bool { refused.contains(side) }
+
+    func view(_ side: PeerSide) -> NativeMacPeerWebPauseView {
+        let initial = NativeMacPeerWebPauseView.Side(paused: false, revision: 0)
+        return .init(local: sides[side] ?? initial, peer: sides[side.other] ?? initial)
+    }
+
+    func setPause(_ paused: Bool, side: PeerSide, expectedRevision: UInt64) -> NativeMacPeerWebPauseWriteResult {
+        let current = view(side)
+        guard current.local.revision == expectedRevision else { return .conflict(current) }
+        sides[side] = .init(paused: paused, revision: expectedRevision + 1)
+        return .applied(view(side))
+    }
+
+    func send(_ side: PeerSide) throws -> String {
+        if paused(side) {
+            refused.insert(side)
+            throw NativeMacPeerWebPauseError.paused
+        }
+        return UUID().uuidString.lowercased()
+    }
+
+    func receive(_ side: PeerSide) async throws -> [NativeMacPeerWebFallbackEvent] {
+        guard !paused(side) else { throw NativeMacPeerWebPauseError.paused }
+        receiving.insert(side)
+        defer { receiving.remove(side) }
+        if side == .right, holdRight, rightReceive == nil {
+            // The response was sampled before the peer paused.
+            await withCheckedContinuation { rightReceive = $0 }
+        } else {
+            try await Task.sleep(for: .seconds(4))
+        }
+        return []
+    }
+
+    private func paused(_ side: PeerSide) -> Bool {
+        let current = view(side)
+        return current.local.paused || current.peer.paused
+    }
+}
+
 private actor PauseWebApproval: NativeMacPeerWebFallbackRelaying {
     nonisolated let binding: NativeDeviceLinkBinding
     nonisolated let installationID: UUID
     nonisolated let isAdvertised = true
     nonisolated let supportsPause = true
+    private let shared: SharedWebPause?
+    private let side: PeerSide
     private var paused = false
     private var peerPaused = false
     private var revision: UInt64 = 0
@@ -1537,9 +2097,12 @@ private actor PauseWebApproval: NativeMacPeerWebFallbackRelaying {
     private(set) var lostPauseAnswers = 0
     private(set) var frameSends = 0
 
-    init(binding: NativeDeviceLinkBinding, installationID: UUID) {
+    init(binding: NativeDeviceLinkBinding, installationID: UUID, shared: SharedWebPause? = nil,
+         side: PeerSide = .left) {
         self.binding = binding
         self.installationID = installationID
+        self.shared = shared
+        self.side = side
     }
 
     private var view: NativeMacPeerWebPauseView {
@@ -1567,11 +2130,15 @@ private actor PauseWebApproval: NativeMacPeerWebFallbackRelaying {
         -> NativeMacPeerWebFallbackState { .active }
 
     func status(linkID: String) async throws -> NativeMacPeerWebFallbackState { .active }
-    func pauseStatus(linkID: String) async throws -> NativeMacPeerWebPauseStatus { .active(view) }
+    func pauseStatus(linkID: String) async throws -> NativeMacPeerWebPauseStatus {
+        if let shared { return .active(await shared.pauseStatus(side)) }
+        return .active(view)
+    }
 
     func setPause(linkID: String, paused: Bool, expectedRevision: UInt64) async throws
         -> NativeMacPeerWebPauseWriteResult {
         pauseWrites += 1
+        if let shared { return await shared.setPause(paused, side: side, expectedRevision: expectedRevision) }
         guard expectedRevision == revision else { return .conflict(view) }
         self.paused = paused
         revision += 1
@@ -1585,6 +2152,7 @@ private actor PauseWebApproval: NativeMacPeerWebFallbackRelaying {
 
     func send(linkID: String, frame: String) async throws -> String {
         frameSends += 1
+        if let shared { return try await shared.send(side) }
         if pauseWhenSending {
             pauseWhenSending = false
             peerPaused = true
@@ -1594,6 +2162,7 @@ private actor PauseWebApproval: NativeMacPeerWebFallbackRelaying {
         return UUID().uuidString.lowercased()
     }
     func receive(linkID: String, waitMilliseconds: Int) async throws -> [NativeMacPeerWebFallbackEvent] {
+        if let shared { return try await shared.receive(side) }
         throw NativeDeviceLinkRelayError.transportUnavailable
     }
     func acknowledge(linkID: String, id: String) async throws {}
@@ -1749,8 +2318,9 @@ private struct PeerRecoveryDisk {
     let installation = UUID()
     let profile: PeerTestStorage
     let witness: PeerTestStorage
+    private let protectedWitness: NativeMacPeerProtectedWitness?
 
-    init(root: URL, name: String) throws {
+    init(root: URL, name: String, protectWitness: Bool = false) throws {
         let directory = root.appendingPathComponent(name)
         let protected = root.appendingPathComponent(name + "-witness")
         for path in [directory, protected] {
@@ -1759,10 +2329,20 @@ private struct PeerRecoveryDisk {
         }
         profile = PeerTestStorage(url: directory.appendingPathComponent("mac-peer"))
         witness = PeerTestStorage(url: protected.appendingPathComponent("anchor"))
+        if protectWitness {
+            let file = try NativeMacPeerProtectedWitness(directory: protected,
+                installation: installation, keyStorage: ProtectedWitnessFixtureKey())
+            protectedWitness = file
+        } else {
+            protectedWitness = nil
+        }
     }
 
     @MainActor func open() -> NativeMacPeerRecoveryStore {
-        NativeMacPeerRecoveryStore(installation: installation, profile: profile, witness: witness)
+        let activeWitness: any NativeDeviceLinkSecretStorage
+        if let protectedWitness { activeWitness = protectedWitness }
+        else { activeWitness = witness }
+        return NativeMacPeerRecoveryStore(installation: installation, profile: profile, witness: activeWitness)
     }
 }
 
@@ -1791,3 +2371,191 @@ private struct PeerTestStorage: NativeDeviceLinkSecretStorage {
     }
     func delete() throws { try FileManager.default.removeItem(at: url) }
 }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+private actor CountingIdleWebService {
+    struct Counts: Sendable {
+        var prepare = 0
+        var approve = 0
+        var status = 0
+        var pauseStatus = 0
+        var setPause = 0
+        var send = 0
+        var receive = 0
+        var acknowledge = 0
+        var revoke = 0
+
+        var total: Int {
+            prepare + approve + status + pauseStatus + setPause + send + receive + acknowledge + revoke
+        }
+
+        var summary: String {
+            "total=\(total)(prep=\(prepare),appr=\(approve),stat=\(status),pstat=\(pauseStatus),setP=\(setPause),send=\(send),recv=\(receive),ack=\(acknowledge),rev=\(revoke))"
+        }
+    }
+
+    private var stats: [PeerSide: Counts] = [.left: Counts(), .right: Counts()]
+    private var paused: [PeerSide: Bool] = [.left: false, .right: false]
+    private var revisions: [PeerSide: UInt64] = [.left: 0, .right: 0]
+    private var queues: [PeerSide: [NativeMacPeerWebFallbackEvent]] = [.left: [], .right: []]
+    private var waiters: [PeerSide: [UUID: CheckedContinuation<Void, Never>]] = [.left: [:], .right: [:]]
+    private var nextEventID = 0
+
+    func resetCounts() {
+        stats = [.left: Counts(), .right: Counts()]
+    }
+
+    func counts(_ side: PeerSide) -> Counts {
+        stats[side] ?? Counts()
+    }
+
+    func recordPrepare(_ side: PeerSide) -> NativeMacPeerWebFallbackState {
+        stats[side, default: Counts()].prepare += 1
+        return .pending(expiresAt: Date().addingTimeInterval(3_600))
+    }
+
+    func recordApprove(_ side: PeerSide) -> NativeMacPeerWebFallbackState {
+        stats[side, default: Counts()].approve += 1
+        return .active
+    }
+
+    func recordStatus(_ side: PeerSide) -> NativeMacPeerWebFallbackState {
+        stats[side, default: Counts()].status += 1
+        return .active
+    }
+
+    func recordPauseStatus(_ side: PeerSide) -> NativeMacPeerWebPauseStatus {
+        stats[side, default: Counts()].pauseStatus += 1
+        return .active(view(side))
+    }
+
+    func recordSetPause(_ side: PeerSide, paused value: Bool, expectedRevision: UInt64) -> NativeMacPeerWebPauseWriteResult {
+        stats[side, default: Counts()].setPause += 1
+        let currentRev = revisions[side] ?? 0
+        guard expectedRevision == currentRev else { return .conflict(view(side)) }
+        paused[side] = value
+        revisions[side] = currentRev + 1
+        wake(side)
+        wake(side.other)
+        return .applied(view(side))
+    }
+
+    func recordSend(_ side: PeerSide, linkID: String, frame: String) throws -> String {
+        stats[side, default: Counts()].send += 1
+        if paused[side] == true || paused[side.other] == true {
+            throw NativeMacPeerWebPauseError.paused
+        }
+        nextEventID += 1
+        let id = "idle-evt-\(nextEventID)"
+        queues[side.other, default: []].append(.init(id: id, linkID: linkID, frame: frame))
+        wake(side.other)
+        return id
+    }
+
+    func recordReceive(_ side: PeerSide, waitMilliseconds: Int) async throws -> [NativeMacPeerWebFallbackEvent] {
+        stats[side, default: Counts()].receive += 1
+        if paused[side] == true || paused[side.other] == true {
+            throw NativeMacPeerWebPauseError.paused
+        }
+        if let existing = queues[side], !existing.isEmpty {
+            return existing
+        }
+        let waiterID = UUID()
+        let waitDuration = Duration.milliseconds(max(waitMilliseconds, 0))
+        let sleeper = Task {
+            try? await Task.sleep(for: waitDuration)
+            await self.wakeWaiter(side, id: waiterID)
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if !(queues[side]?.isEmpty ?? true) || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    waiters[side, default: [:]][waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            sleeper.cancel()
+            Task { await self.wakeWaiter(side, id: waiterID) }
+        }
+        sleeper.cancel()
+        try Task.checkCancellation()
+        if paused[side] == true || paused[side.other] == true {
+            throw NativeMacPeerWebPauseError.paused
+        }
+        return queues[side] ?? []
+    }
+
+    func recordAcknowledge(_ side: PeerSide, id: String) {
+        stats[side, default: Counts()].acknowledge += 1
+        queues[side]?.removeAll { $0.id == id }
+    }
+
+    func recordRevoke(_ side: PeerSide) {
+        stats[side, default: Counts()].revoke += 1
+        wake(side)
+        wake(side.other)
+    }
+
+    private func wakeWaiter(_ side: PeerSide, id: UUID) {
+        if let cont = waiters[side]?.removeValue(forKey: id) {
+            cont.resume()
+        }
+    }
+
+    private func wake(_ side: PeerSide) {
+        let pending = waiters[side] ?? [:]
+        waiters[side] = [:]
+        for cont in pending.values { cont.resume() }
+    }
+
+    private func view(_ side: PeerSide) -> NativeMacPeerWebPauseView {
+        .init(local: .init(paused: paused[side] ?? false, revision: revisions[side] ?? 0),
+              peer: .init(paused: paused[side.other] ?? false, revision: revisions[side.other] ?? 0))
+    }
+}
+
+private actor CountingIdleWebClient: NativeMacPeerWebFallbackRelaying {
+    nonisolated let binding: NativeDeviceLinkBinding
+    nonisolated let installationID: UUID
+    nonisolated let isAdvertised = true
+    nonisolated let supportsPause = true
+    private let service: CountingIdleWebService
+    private let side: PeerSide
+
+    init(binding: NativeDeviceLinkBinding, installationID: UUID, service: CountingIdleWebService, side: PeerSide) {
+        self.binding = binding
+        self.installationID = installationID
+        self.service = service
+        self.side = side
+    }
+
+    func prepare(linkID: String, role: NativeMacPeerWebFallbackRole, ticket: String) async throws -> NativeMacPeerWebFallbackState {
+        await service.recordPrepare(side)
+    }
+    func approve(linkID: String, hostTicket: String, guestTicket: String) async throws -> NativeMacPeerWebFallbackState {
+        await service.recordApprove(side)
+    }
+    func status(linkID: String) async throws -> NativeMacPeerWebFallbackState {
+        await service.recordStatus(side)
+    }
+    func pauseStatus(linkID: String) async throws -> NativeMacPeerWebPauseStatus {
+        await service.recordPauseStatus(side)
+    }
+    func setPause(linkID: String, paused: Bool, expectedRevision: UInt64) async throws -> NativeMacPeerWebPauseWriteResult {
+        await service.recordSetPause(side, paused: paused, expectedRevision: expectedRevision)
+    }
+    func send(linkID: String, frame: String) async throws -> String {
+        try await service.recordSend(side, linkID: linkID, frame: frame)
+    }
+    func receive(linkID: String, waitMilliseconds: Int) async throws -> [NativeMacPeerWebFallbackEvent] {
+        try await service.recordReceive(side, waitMilliseconds: waitMilliseconds)
+    }
+    func acknowledge(linkID: String, id: String) async throws {
+        await service.recordAcknowledge(side, id: id)
+    }
+    func revoke(linkID: String) async throws {
+        await service.recordRevoke(side)
+    }
+}
+#endif

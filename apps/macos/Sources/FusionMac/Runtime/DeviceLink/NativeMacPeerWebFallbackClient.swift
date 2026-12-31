@@ -1,3 +1,4 @@
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import CoreFoundation
 import Foundation
 import FusionCore
@@ -318,8 +319,7 @@ struct NativeMacPeerWebFallbackClient: NativeMacPeerWebFallbackRelaying {
     private func checkAuthorization(_ action: Action, pauseOperation: Bool = false) throws {
         try Task.checkCancellation()
         guard grant.session.hasDeviceLinkConsent, grant.session.expiresAt > now(),
-              binding.issuer.rawValue != "https://mac-peer-fixture.example.test",
-              binding.issuer.rawValue != "https://fusion-device-link-fixture.example.test" else {
+              Self.acceptsWebIssuer(binding.issuer) else {
             throw NativeDeviceLinkRelayError.sessionUnavailable
         }
         guard advertised || action == .revoke else {
@@ -327,6 +327,15 @@ struct NativeMacPeerWebFallbackClient: NativeMacPeerWebFallbackRelaying {
         }
         guard !pauseOperation || supportsPause else { throw NativeDeviceLinkRelayError.transportUnavailable }
         try authorize()
+    }
+
+    private static func acceptsWebIssuer(_ issuer: NativeIssuer) -> Bool {
+#if DEBUG && !FUSION_RELEASE_BUILD
+        !NativeMacPeerLocalBootstrap.isFixtureOrigin(issuer) &&
+            issuer.rawValue != "https://fusion-device-link-fixture.example.test"
+#else
+        !NativeMacPeerLocalBootstrap.isFixtureOrigin(issuer)
+#endif
     }
 
     private static func isPausedRefusal(_ data: Data) -> Bool {
@@ -394,3 +403,4 @@ struct NativeMacPeerWebFallbackClient: NativeMacPeerWebFallbackRelaying {
         return date
     }
 }
+#endif

@@ -130,7 +130,7 @@ final class ProjectSourceSaveControllerTests: XCTestCase {
         XCTAssertEqual(second.controller.state, .saved)
         XCTAssertTrue(first.save())
         _ = await first.controller.drain()
-        XCTAssertEqual(first.controller.state, .failed)
+        XCTAssertEqual(first.controller.state, .conflict)
         XCTAssertEqual(first.buffer.document.text, "First window draft")
         XCTAssertTrue(first.buffer.isModified)
         XCTAssertEqual(try Data(contentsOf: first.files.source), Data("Second window saved".utf8))
@@ -152,20 +152,55 @@ final class ProjectSourceSaveControllerTests: XCTestCase {
         _ = await f.owner.close()
     }
 
-    func testWrongFolderAndChangedSourceDoNotCleanEditor() async throws {
-        for wrongFolder in [false, true] {
-            let f = try await NativeSourceSaveUIFixture(
-                accessMode: wrongFolder ? .wrongFolder : .approved)
-            try f.buffer.session.replaceText("B")
-            if !wrongFolder { try Data("external".utf8).write(to: f.files.source) }
-            XCTAssertTrue(f.save()); await f.controller.drain()
-            XCTAssertEqual(f.controller.state, .failed)
-            XCTAssertTrue(f.buffer.isModified)
-            XCTAssertEqual(f.buffer.document.baseline.bytes, Data("A".utf8))
-            XCTAssertEqual(try Data(contentsOf: f.files.source), Data((wrongFolder ? "A" : "external").utf8))
-            XCTAssertEqual(f.budget.snapshot().count(.activeSourceSave), 0)
-            _ = await f.owner.close(); f.files.remove()
-        }
+    func testInitialSourceLengthDriftIsConflictAndPreservesDraft() async throws {
+        let f = try await NativeSourceSaveUIFixture(accessMode: .approved)
+        defer { f.files.remove() }
+        try f.buffer.session.replaceText("Synthetic draft")
+        let external = Data("external length drift".utf8)
+        try external.write(to: f.files.source)
+        XCTAssertTrue(f.save()); await f.controller.drain()
+        XCTAssertEqual(f.controller.state, .conflict)
+        XCTAssertEqual(f.buffer.document.text, "Synthetic draft")
+        XCTAssertTrue(f.buffer.isModified)
+        XCTAssertEqual(f.buffer.document.baseline.bytes, Data("A".utf8))
+        XCTAssertEqual(try Data(contentsOf: f.files.source), external)
+        XCTAssertEqual(f.budget.snapshot().count(.activeSourceSave), 0)
+        _ = await f.owner.close()
+    }
+
+    func testInitialAtomicSourceReplacementIsConflictAndPreservesDraft() async throws {
+        let f = try await NativeSourceSaveUIFixture(accessMode: .approved)
+        defer { f.files.remove() }
+        try f.buffer.session.replaceText("Synthetic draft")
+        let before = try FileManager.default.attributesOfItem(atPath: f.files.source.path)[.systemFileNumber] as? NSNumber
+        let external = Data("Z".utf8)
+        try external.write(to: f.files.source, options: .atomic)
+        let after = try FileManager.default.attributesOfItem(atPath: f.files.source.path)[.systemFileNumber] as? NSNumber
+        XCTAssertNotNil(before)
+        XCTAssertNotNil(after)
+        XCTAssertNotEqual(before, after, "Fixture must replace the file identity")
+        XCTAssertTrue(f.save()); await f.controller.drain()
+        XCTAssertEqual(f.controller.state, .conflict)
+        XCTAssertEqual(f.buffer.document.text, "Synthetic draft")
+        XCTAssertTrue(f.buffer.isModified)
+        XCTAssertEqual(f.buffer.document.baseline.bytes, Data("A".utf8))
+        XCTAssertEqual(try Data(contentsOf: f.files.source), external)
+        XCTAssertEqual(f.budget.snapshot().count(.activeSourceSave), 0)
+        _ = await f.owner.close()
+    }
+
+    func testWrongApprovedFolderIsFailureAndPreservesDraft() async throws {
+        let f = try await NativeSourceSaveUIFixture(accessMode: .wrongFolder)
+        defer { f.files.remove() }
+        try f.buffer.session.replaceText("Synthetic draft")
+        XCTAssertTrue(f.save()); await f.controller.drain()
+        XCTAssertEqual(f.controller.state, .failed)
+        XCTAssertEqual(f.buffer.document.text, "Synthetic draft")
+        XCTAssertTrue(f.buffer.isModified)
+        XCTAssertEqual(f.buffer.document.baseline.bytes, Data("A".utf8))
+        XCTAssertEqual(try Data(contentsOf: f.files.source), Data("A".utf8))
+        XCTAssertEqual(f.budget.snapshot().count(.activeSourceSave), 0)
+        _ = await f.owner.close()
     }
 
     func testGenericCopyDetachedAndClosedOwnersCannotStartSave() async throws {

@@ -181,6 +181,42 @@ import XCTest
         XCTAssertTrue(tabBar.showsNewTab, "Every physical click in the New surface must open the page")
     }
 
+    func testNativeWorkTabSwitchesFromFullTitleToIconWithItsNameIntact() async throws {
+        let workspace = WorkspaceStore()
+        workspace.nativeCloseIsProtected = { true }
+        workspace.requestPreset(.chatCode)
+        workspace.add(.terminal)
+        workspace.add(.browser)
+        let selected = try XCTUnwrap(workspace.layout.workTabs.last)
+        let tabBar = NativeWorkPanelTabBar(workspace: workspace)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 40),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = tabBar
+        window.orderBack(nil)
+        defer { window.close(); _ = workspace.finishNativeClose() }
+
+        func selectedButton() throws -> NSButton {
+            let frame = try XCTUnwrap(tabBar.tabFrame(for: selected.id))
+            return try XCTUnwrap(tabBar.hitTest(NSPoint(x: frame.minX + 5, y: frame.midY)) as? NSButton)
+        }
+        try await settle(tabBar)
+        let full = try selectedButton()
+        let label = try XCTUnwrap(full.accessibilityLabel())
+        let hint = try XCTUnwrap(full.toolTip)
+        XCTAssertEqual(full.imagePosition, .imageLeading)
+
+        window.setContentSize(NSSize(width: 224, height: 40))
+        try await settle(tabBar)
+        let compact = try selectedButton()
+        XCTAssertTrue(compact === full, "Resizing must retain the native mouse target")
+        XCTAssertEqual(compact.imagePosition, .imageOnly)
+        XCTAssertEqual(compact.accessibilityLabel(), label)
+        XCTAssertEqual(compact.toolTip, hint)
+        XCTAssertNotNil(compact.image)
+        XCTAssertNotNil(tabBar.overflowButtonFrame)
+    }
+
     func testNarrowWorkTabsKeepSelectionVisibleAndExposeEveryHiddenPane() async throws {
         for tabCount in [3, 4] {
             for width in [CGFloat(280), 360, 418] {

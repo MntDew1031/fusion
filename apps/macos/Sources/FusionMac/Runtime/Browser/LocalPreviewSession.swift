@@ -68,6 +68,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored var onUserNavigation: (() -> Void)?
     @ObservationIgnored var agentNavigationConsent: NativeBrowserNavigationConsent?
     @ObservationIgnored private var userNavigatedAddress: URL?
+    @ObservationIgnored private var personUsedBrowserControls = false
     @ObservationIgnored private var humanNavigationDeadline: ContinuousClock.Instant?
 
     func noteBrowserNeedsUser() {
@@ -75,8 +76,21 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         browserNeedsUserNotice = "This page action needs you to use the visible browser. Agent access stays paused for this action."
     }
 
+    var canAcceptFirstAgentPage: Bool {
+        !isTornDown && !isLoading && !webView.isLoading && !awaitingNavigationStart &&
+            issuedNavigation == nil && currentNavigation == nil && addressInput.isEmpty &&
+            !webView.canGoBack && !webView.canGoForward &&
+            [currentURL, webView.url].allSatisfy { $0 == nil || $0?.absoluteString == "about:blank" }
+    }
+
+    var canReuseBorrowedAgentPage: Bool {
+        !isTornDown && !personUsedBrowserControls && userNavigatedAddress == nil &&
+            addressInput == currentURL?.absoluteString
+    }
+
     func takeOverBrowser() {
         guard !isTornDown, browserAuthority.grant != nil else { return }
+        personUsedBrowserControls = true
         hasExplicitBrowserControl = true
         enterBrowserUserControl()
         browserNeedsUserNotice = "You have control of this browser tab. Hand back to let the agent continue."
@@ -394,6 +408,7 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func recordBrowserHumanInput() {
+        personUsedBrowserControls = true
         // An undrained agent callback cannot borrow a later physical input's ownership.
         let unambiguous = browserAuthority.pending == nil && !browserDOM.hasPendingAction &&
             agentNavigationSource == nil && issuedNavigation == nil
@@ -1060,12 +1075,12 @@ final class LocalPreviewSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         #endif
     }
 
-    func stopBrowserAgentAccess() {
+    func stopBrowserAgentAccess(cancellingConsent: Bool = true) {
         #if FUSION_QA_PROFILE && !FUSION_VISUAL_QA_PROFILE && !FUSION_CHATGPT_CATALOG_QA
         NativeBrowserRendererPIDDiagnostic.clear(paneID: paneID)
         #endif
         browserTransferReviewEpoch += 1
-        agentNavigationConsent?.cancel()
+        if cancellingConsent { agentNavigationConsent?.cancel() }
         agentNavigationConsent = nil
         revokeAgentTransferSource()
         dismissPendingBrowserDialog()

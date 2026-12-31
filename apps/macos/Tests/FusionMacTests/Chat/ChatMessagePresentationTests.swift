@@ -122,6 +122,22 @@ final class ChatMessagePresentationTests: XCTestCase {
         XCTAssertFalse(ChatMarkdownParser.isLikelyTextualToolCall("The tool call was declined."))
     }
 
+    func testPlainJSONWithANameRemainsReplyText() {
+        let source = #"{"name":"Garden notes","kind":"document"}"#
+        let document = ChatMarkdownParser.parse(source)
+        guard case .paragraph = document.blocks.first else {
+            return XCTFail("A regular JSON object was displayed as a tool call")
+        }
+        XCTAssertEqual(document.visibleText, source)
+        XCTAssertFalse(ChatMarkdownParser.isLikelyTextualToolCall(source))
+    }
+
+    func testFencedJSONKeepsItsLanguageAndLiteralContent() {
+        let body = #"{"name":"replaceFile","arguments":{"path":"notes.txt"}}"#
+        let source = "```json\n" + body + "\n```"
+        XCTAssertEqual(ChatMarkdownParser.parse(source).blocks, [.code(language: "json", content: body)])
+    }
+
     func testToolLookingTextInsideMarkdownBlocksStillReceivesAnInertWarning() {
         let call = #"{"name":"delete_file","arguments":{}}"#
         for source in ["# " + call, "- " + call, "| Call |\n| --- |\n| " + call + " |"] {
@@ -185,6 +201,53 @@ final class ChatMessagePresentationTests: XCTestCase {
             [URL(string: "https://example.com/docs")!],
             "A safe web link should require and support an explicit user click"
         )
+    }
+
+    func testNestedMixedListsKeepDepthAndOrderedMarkersInVisibleText() {
+        let document = ChatMarkdownParser.parse("""
+        1. Parent
+          - Child
+            3. Grandchild
+        2. Sibling
+        """)
+        guard case .list(let items) = document.blocks.first else { return XCTFail("Expected a list") }
+        XCTAssertEqual(items.map(\.marker), ["1.", "•", "3.", "2."])
+        XCTAssertEqual(items.map { String($0.content.characters) }, ["Parent", "Child", "Grandchild", "Sibling"])
+        XCTAssertEqual(document.visibleText, "1. Parent\n  • Child\n    3. Grandchild\n2. Sibling")
+        XCTAssertEqual(document.presentingMemoryCitations(nil).blocks, document.blocks)
+    }
+
+    func testBulletTasksRecognizeBothCheckedCasesWithoutChangingOtherBracketsOrCode() {
+        let source = """
+        - [x] Lower checked
+        - [X] Upper checked
+        - [ ] Open
+        - [x]ray remains ordinary
+        - [note] remains ordinary
+
+        ```text
+        - [x] Literal code
+          2. Literal nested code
+        ```
+        """
+        let document = ChatMarkdownParser.parse(source)
+        XCTAssertEqual(document.blocks.count, 2)
+        guard case .list(let items) = document.blocks.first, items.count == 5 else {
+            return XCTFail("Expected five list items")
+        }
+        XCTAssertEqual(items.map { String($0.content.characters) },
+                       ["Lower checked", "Upper checked", "Open", "[x]ray remains ordinary", "[note] remains ordinary"])
+        XCTAssertEqual(items[0].marker, items[1].marker)
+        XCTAssertNotEqual(items[0].marker, items[2].marker)
+        XCTAssertNotEqual(items[0].marker, "•")
+        XCTAssertNotEqual(items[2].marker, "•")
+        XCTAssertEqual(items[3].marker, "•")
+        XCTAssertEqual(items[4].marker, "•")
+        guard document.blocks.count > 1, case .code(let language, let content) = document.blocks[1] else {
+            return XCTFail("Expected a fenced code block")
+        }
+        XCTAssertEqual(language, "text")
+        XCTAssertEqual(content, "- [x] Literal code\n  2. Literal nested code")
     }
 
     func testFencedCodePreservesCharactersAndLanguageWithoutInlineInterpretation() throws {

@@ -1,4 +1,4 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import CryptoKit
 import Foundation
 
@@ -12,13 +12,31 @@ struct NativeMacPeerDirectSignal: Codable, Equatable, Sendable {
     struct Address: Codable, Equatable, Sendable {
         let host: String
         let port: UInt16
+        let advertisement: UUID?
 
+#if DEBUG && !FUSION_RELEASE_BUILD
         init(host: String = "127.0.0.1", port: UInt16) {
             self.host = host
             self.port = port
+            advertisement = nil
         }
 
-        var isLoopback: Bool { host == "127.0.0.1" && port != 0 }
+#endif
+        init(advertisement: UUID, port: UInt16) {
+            host = ""
+            self.port = port
+            self.advertisement = advertisement
+        }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+        var isLoopback: Bool { host == "127.0.0.1" && advertisement == nil && port != 0 }
+#endif
+        var isNearby: Bool { host.isEmpty && advertisement != nil && port != 0 }
+
+        var contextParts: [String] {
+            if let advertisement { return ["bonjour", advertisement.uuidString.lowercased(), String(port)] }
+            return [host, String(port)]
+        }
     }
 
     let kind: Kind
@@ -38,7 +56,12 @@ struct NativeMacPeerDirectSignal: Codable, Equatable, Sendable {
 
     var isValid: Bool {
         switch kind {
-        case .allow, .address: address?.isLoopback == true && role == nil && value == nil
+        case .allow, .address:
+#if DEBUG && !FUSION_RELEASE_BUILD
+            (address?.isLoopback == true || address?.isNearby == true) && role == nil && value == nil
+#else
+            address?.isNearby == true && role == nil && value == nil
+#endif
         case .ask, .automaticAsk, .decline, .stop, .applicationPing, .applicationPong: address == nil && role == nil && value == nil
         case .fallbackTicket: address == nil && role != nil && hasValue
         case .deliveryQuery, .deliveryReceipt: address == nil && role == nil && hasValue

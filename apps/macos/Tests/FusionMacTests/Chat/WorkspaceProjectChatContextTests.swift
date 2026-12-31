@@ -3,6 +3,7 @@ import ApplicationServices
 import Foundation
 import FusionCore
 import SwiftUI
+import Vision
 import XCTest
 @testable import FusionMac
 
@@ -168,7 +169,26 @@ final class WorkspaceProjectChatContextTests: XCTestCase {
         XCTAssertEqual(fixture.budget.snapshot().reservations, 0)
     }
 
-    private func exerciseHostedComposerMention(fixture: ProjectSearchTestWindow, root: URL) async throws {
+    func testProjectMentionListIsAboveTheDraftInTheNativeComposer() async throws {
+        let files = try ProjectDirectoryFixture()
+        defer { try? files.remove() }
+        let root = files.root.appendingPathComponent("repository", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        for name in ["Source Garden", "Source Lake", "Source Orchard", "Source Pond", "Source Trail", "Source Wood"] {
+            try Data("Synthetic project file\n".utf8).write(to: root.appendingPathComponent(name + ".txt"))
+        }
+        let fixture = ProjectSearchTestWindow(metadataRoot: files.root.appendingPathComponent("grants"))
+        do {
+            try await exerciseHostedComposerMention(fixture: fixture, root: root, verifyGeometry: true)
+        } catch {
+            await fixture.close()
+            throw error
+        }
+        await fixture.close()
+    }
+
+    private func exerciseHostedComposerMention(fixture: ProjectSearchTestWindow, root: URL,
+                                               verifyGeometry: Bool = false) async throws {
         let suite = "FusionProjectMention-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -209,9 +229,36 @@ final class WorkspaceProjectChatContextTests: XCTestCase {
         window.title = "Project mention proposal \(UUID())"
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.makeKeyAndOrderFront(nil)
+        if verifyGeometry { window.orderBack(nil) }
+        else { window.makeKeyAndOrderFront(nil) }
         defer { window.orderOut(nil); window.close() }
         host.layoutSubtreeIfNeeded()
+        if verifyGeometry {
+            chat.draft = "Compare these notes @sour"
+            let request = VNRecognizeTextRequest()
+            let deadline = ContinuousClock.now + .seconds(4)
+            func line(_ text: String) -> CGRect? {
+                request.results?.first {
+                    $0.topCandidates(1).first?.string.localizedCaseInsensitiveContains(text) == true
+                }?.boundingBox
+            }
+            repeat {
+                try await Task.sleep(for: .milliseconds(50))
+                host.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+                if line("Source Wood") != nil, line("Compare these notes") != nil { break }
+            } while ContinuousClock.now < deadline
+
+            let recognized = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+            let draft = try XCTUnwrap(line("Compare these notes"), "Draft missing from native render: \(recognized)")
+            for name in ["Source Garden", "Source Lake", "Source Orchard", "Source Pond", "Source Trail", "Source Wood"] {
+                let row = try XCTUnwrap(line(name), "Proposal missing from native render: \(recognized)")
+                XCTAssertGreaterThan(row.minY, draft.maxY, "\(name) should be completely above the draft")
+            }
+            return
+        }
 
         let welcome = "Ask a question about \(selection.displayName)."
         let welcomeDeadline = ContinuousClock.now + .seconds(2)

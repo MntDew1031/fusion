@@ -30,7 +30,7 @@ struct WorkspaceWorkPanelTabBar: View {
                 .menuStyle(.borderlessButton)
                 .disabled(!workspace.canAddPane)
                 .accessibilityIdentifier("workspace.workPanelAddMenu")
-                .help(workspace.layout.panes.count >= WorkspaceLayout.maximumPaneCount ? "Close a pane to add another (five-pane limit)" :
+                .help(workspace.layout.userPaneCount >= WorkspaceLayout.maximumPaneCount ? "Close a pane to add another (five-pane limit)" :
                     (workspace.canAddPane ? "Add Code workspace, Terminal, Chat, or Browser" : workspace.workPanelInteractionMessage))
             Button("Collapse work panel", systemImage: "sidebar.right") { workspace.setPanelCollapsed(true) }
                 .labelStyle(.iconOnly).buttonStyle(.borderless)

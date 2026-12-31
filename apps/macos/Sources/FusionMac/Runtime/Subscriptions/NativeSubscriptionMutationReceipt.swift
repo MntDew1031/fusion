@@ -34,7 +34,7 @@ enum NativeSubscriptionMutationReceipt {
         switch call.toolName {
         case "createFile", "replaceFile", "editFile":
             let standard: Set<String> = ["path", "byteCount", "sha256", "recoveryPath", "status"]
-            guard Set(object.keys) == (selected == nil ? standard : standard.union(["selectedHunkCount"])),
+            guard Set(object.keys) == (selected == nil ? standard : standard.union(["selectedHunkCount", "message"])),
                   exact(object["status"], "written-and-verified") else { throw NativeSubscriptionToolError.invalidResult }
             let size = try integer(object["byteCount"], maximum: UInt64(NativeWorkspaceToolLimits.maximumTextBytes))
             let hash = try sha256(object["sha256"])
@@ -42,7 +42,8 @@ enum NativeSubscriptionMutationReceipt {
                 guard call.toolName != "createFile", selected.reviewID == uuid,
                       exact(selected.callID, call.callID), exact(selected.grantID, call.grantID),
                       exact(selected.path, call.arguments.path), UInt64(selected.byteCount) == size,
-                      exact(hash, selected.sha256), selected.count > 0,
+                      exact(hash, selected.sha256), selected.count > 0, selected.count < selected.selection.total,
+                      exact(object["message"], selected.selection.message),
                       try integer(object["selectedHunkCount"], maximum: 2048) == UInt64(selected.count)
                 else { throw NativeSubscriptionToolError.invalidResult }
             } else if call.toolName != "editFile" {

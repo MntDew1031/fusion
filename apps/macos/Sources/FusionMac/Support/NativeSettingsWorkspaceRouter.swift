@@ -259,13 +259,15 @@ final class NativeSettingsWorkspaceRouter {
                        host: NativeDeviceLinkHost, quit: NativeQuitCoordinator, agentStop: NativeAgentRunStopCoordinator,
                        notifications: NativeChatNotificationCoordinator,
                        makeWorkspace: @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore,
+                       macOwnerIsCurrent: (@MainActor () -> Bool)? = nil,
                        isCurrent: @escaping @MainActor () -> Bool) async throws -> NativePhoneRunHandle {
         guard isCurrent(), !agentStop.isStopping, library.ownerID == profileID, !request.linkID.isEmpty else {
             throw NativePhoneRunAdmissionError(.deviceOff)
         }
         guard let projectID = request.projectID else {
             return try await startProjectlessPhoneRun(request, profileID: profileID, projectServices: projectServices,
-                library: library, quit: quit, agentStop: agentStop, makeWorkspace: makeWorkspace, isCurrent: isCurrent)
+                library: library, quit: quit, agentStop: agentStop, makeWorkspace: makeWorkspace,
+                macOwnerIsCurrent: macOwnerIsCurrent, isCurrent: isCurrent)
         }
         guard let rawID = UUID(uuidString: projectID), rawID.uuidString.lowercased() == projectID,
               let grant = try await Self.phoneGrants(profileID: profileID, projectServices: projectServices)
@@ -316,6 +318,7 @@ final class NativeSettingsWorkspaceRouter {
         let workspace = chat.workspace
         let run = UUID()
         chat.activeRun = run
+        var detached = false
         let finish: @MainActor () -> Void = { [weak chat] in
             guard let chat, chat.activeRun == run else { return }
             chat.activeRun = nil
@@ -335,7 +338,8 @@ final class NativeSettingsWorkspaceRouter {
                 }
             }
             let mayContinue: @MainActor () -> Bool = { [weak chat, weak projects, weak quit] in
-                guard isCurrent(), let chat, chat.activeRun == run, let projects, let quit, !quit.isQuitting,
+                guard (detached ? macOwnerIsCurrent?() == true : isCurrent()), let chat, chat.activeRun == run,
+                      let projects, let quit, !quit.isQuitting,
                       !chat.workspace.isClosed, projectServices.recoveryState == .idle,
                       let selection = projects.selection else { return false }
                 return Self.matches(selection, grant: grant) && chat.workspace.selectedChatProject?.key == reference.key
@@ -344,7 +348,8 @@ final class NativeSettingsWorkspaceRouter {
 
             let handle = try await workspace.startLinkedPhoneRun(request, isCurrent: mayContinue, decideLocally: {
                 [weak host] threadID, approvalID, allow in
-                host?.authorizeLocalApproval(threadID: threadID, approvalID: approvalID, allow: allow) == true
+                if detached { return macOwnerIsCurrent?() == true }
+                return host?.authorizeLocalApproval(threadID: threadID, approvalID: approvalID, allow: allow) == true
             }, onApproval: { [weak notifications, weak workspace] threadID, id in
                 Task { @MainActor in
                     await notifications?.notify(kind: .approval, ownerID: profileID, threadID: threadID,
@@ -374,8 +379,9 @@ final class NativeSettingsWorkspaceRouter {
                 guard retained == nil, let self, let chat, self.phoneWorkspaces[handle.threadID] === chat else { return }
                 self.retirePhoneChat(handle.threadID)
             }
-            return .init(threadID: handle.threadID, events: handle.events, decide: handle.decide,
-                stop: {
+            var result = NativePhoneRunHandle(threadID: handle.threadID, events: handle.events, decide: { id, allow in
+                    if !detached { handle.decide(id, allow) }
+                }, stop: {
                     if started { handle.stop() } else { abandonAdmission() }
                 }, begin: {
                     do {
@@ -387,6 +393,8 @@ final class NativeSettingsWorkspaceRouter {
                         throw error
                     }
                 }, modelName: handle.modelName)
+            if macOwnerIsCurrent != nil { result.detachFromMac = { detached = true } }
+            return result
         } catch {
             finish()
             if retained == nil { chat.retire() }
@@ -398,44 +406,74 @@ final class NativeSettingsWorkspaceRouter {
             projectServices: NativeProjectServices, library: NativeChatLibraryService, quit: NativeQuitCoordinator,
             agentStop: NativeAgentRunStopCoordinator,
             makeWorkspace: @MainActor (NativeChatLibraryService, NativeProjectServices) -> WorkspaceStore,
+            macOwnerIsCurrent: (@MainActor () -> Bool)?,
             isCurrent: @escaping @MainActor () -> Bool) async throws -> NativePhoneRunHandle {
         guard request.mode == .askForApproval else { throw NativePhoneRunAdmissionError(.approvalModeForbidden) }
-        guard let threadID = request.threadID, let heads = await library.linkedLibraryHeads(),
-              let head = heads.first(where: { $0.id == threadID && $0.ownerID == profileID }),
-              !head.archived, head.project == nil, head.madeElsewhere == false,
-              library.thread(id: threadID)?.revision == head.revision else {
-            throw NativePhoneRunAdmissionError(.chatUnavailable)
+        let knownThread: (id: UUID, revision: UInt64)?
+        if let threadID = request.threadID {
+            guard let heads = await library.linkedLibraryHeads(),
+                  let head = heads.first(where: { $0.id == threadID && $0.ownerID == profileID }),
+                  !head.archived, head.project == nil, head.madeElsewhere == false,
+                  library.thread(id: threadID)?.revision == head.revision else {
+                throw NativePhoneRunAdmissionError(.chatUnavailable)
+            }
+            guard phoneWorkspaces[threadID] == nil, !library.hasRunningResponse(threadID: threadID) else {
+                throw NativePhoneRunAdmissionError(.runBusy)
+            }
+            knownThread = (threadID, head.revision)
+        } else {
+            guard request.createsProjectlessChat else { throw NativePhoneRunAdmissionError(.chatUnavailable) }
+            knownThread = nil
         }
         guard isCurrent(), !quit.isQuitting, !agentStop.isStopping else { throw NativePhoneRunAdmissionError(.deviceOff) }
-        guard phoneWorkspaces[threadID] == nil, !library.hasRunningResponse(threadID: threadID) else {
-            throw NativePhoneRunAdmissionError(.runBusy)
-        }
         let workspace = makeWorkspace(library, projectServices)
         guard let projects = workspace.projects, projects.selection == nil else {
             _ = workspace.finishNativeClose()
             throw NativePhoneRunAdmissionError(.chatUnavailable)
         }
+        let thread: (id: UUID, revision: UInt64)
+        do {
+            if let knownThread { thread = knownThread }
+            else {
+                let created = try await workspace.createLinkedProjectlessChat()
+                thread = (created.id, created.revision)
+            }
+        } catch {
+            _ = workspace.finishNativeClose()
+            throw error
+        }
+        let threadID = thread.id
         let chat = retainPhoneWorkspace(workspace, windowID: projects.windowID, request: request, library: library,
                                         quit: quit, agentStop: agentStop)
         phoneWorkspaces[threadID] = chat
+        var detached = false
         let current: @MainActor () -> Bool = { [weak self, weak chat, weak quit, weak agentStop] in
             guard let self, let chat, self.phoneWorkspaces[threadID] === chat,
-                  quit?.isQuitting == false, agentStop?.isStopping == false, isCurrent() else { return false }
+                  quit?.isQuitting == false, agentStop?.isStopping == false,
+                  (detached ? macOwnerIsCurrent?() == true : isCurrent()) else { return false }
             return library.state == .ready && !library.archivedChatIDs.contains(threadID)
                 && !library.isDeletingThread(threadID) && library.thread(id: threadID).map { $0.project == nil } == true
         }
+        var started = false
         let finish: @MainActor () -> Void = { [weak self, weak chat] in
             guard let self, let chat, self.phoneWorkspaces[threadID] === chat else { return }
             self.retirePhoneChat(threadID)
+            if knownThread == nil, !started {
+                Task { try? await library.cleanupAbandonedEmptyChat(threadID: threadID) }
+            }
         }
         do {
-            let handle = try await workspace.prepareProjectlessPhoneRun(request, revision: head.revision,
-                isCurrent: current, onFinish: finish)
-            return .init(threadID: threadID, events: handle.events, decide: handle.decide, stop: handle.stop,
+            let handle = try await workspace.prepareProjectlessPhoneRun(request, threadID: threadID,
+                revision: thread.revision, isCurrent: current, onFinish: finish)
+            var result = NativePhoneRunHandle(threadID: threadID, events: handle.events, decide: handle.decide, stop: handle.stop,
                 begin: {
-                    do { try handle.begin() }
-                    catch { finish(); throw error }
+                    do {
+                        try handle.begin()
+                        started = true
+                    } catch { finish(); throw error }
                 }, modelName: handle.modelName)
+            if macOwnerIsCurrent != nil { result.detachFromMac = { detached = true } }
+            return result
         } catch {
             finish()
             throw error

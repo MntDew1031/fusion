@@ -16,6 +16,7 @@ Usage: build_qa_profile.sh --endpoint <canonical-private-http(s)-base/v1> [--ad-
                            [--chat-sync-loopback-manifest PATH]
                            [--render328] [--chatstore-69e] [--ssh-reconnect-port PORT]
                            [--visual-preview | --offline-workflow | --chatgpt-catalog | --fake-model | --custom-catalog | --device-link]
+                           [--linked-macs]
 
 Builds a separately identified Fusion Chat QA bundle and retained private data
 root. The script does not install or launch the bundle. Stable configured
@@ -58,6 +59,10 @@ helper exits immediately if launched. The model endpoint must be http://127.0.0.
 Use launch_device_link_qa.sh with the printed QA app path and shared fixture UUID.
 It keeps the private QA home and lets macOS create app-scoped project bookmarks.
 Open the printed synthetic project and allow it in Account → Linked phones.
+
+With --linked-macs, the Debug QA bundle declares the Bonjour services used for
+first pairing and saved pairs. Use its --mac-peer-first-pair entry point to test
+pairing. The local-network permission is exercised only in the separate run.
 EOF
 }
 
@@ -74,6 +79,7 @@ chatstore_69e="false"
 ssh_reconnect_port=""
 custom_catalog="false"
 device_link="false"
+linked_macs="false"
 chat_sync_manifest=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -148,6 +154,11 @@ while [[ $# -gt 0 ]]; do
       device_link="true"
       shift
       ;;
+    --linked-macs)
+      [[ "$linked_macs" == "false" ]] || packaging_fail "--linked-macs may appear only once"
+      linked_macs="true"
+      shift
+      ;;
     --help|-h)
       usage
       exit 0
@@ -189,6 +200,10 @@ done
    "$offline_workflow" == "false" && "$chatgpt_catalog" == "false" && "$fake_model" == "false" && \
    "$custom_catalog" == "false" && -z "$chat_sync_manifest" ) ]] || \
   packaging_fail "Device-link QA requires hardened Developer ID signing, the inert model endpoint, and its own QA mode"
+
+[[ "$linked_macs" == "false" || ( "$device_link" == "false" && "$chatgpt_catalog" == "false" &&
+   "$custom_catalog" == "false" && "$visual_preview" == "false" && "$offline_workflow" == "false" ) ]] ||
+  packaging_fail "Linked Macs QA requires the ordinary QA entry point"
 
 if [[ -n "$chat_sync_manifest" ]]; then
   [[ "$fake_model" == "true" && "$endpoint" == "http://127.0.0.1:1/v1" && "$render328" == "false" && "$chatstore_69e" == "false" ]] || packaging_fail "Chat sync fixture requires ordinary fake-model QA with its inert endpoint"
@@ -436,6 +451,10 @@ icon_source="$app_root/Support/Fusion.icns"
 
 [[ -f "$app_executable" && ! -L "$app_executable" && -x "$app_executable" && -s "$app_executable" ]] || \
   packaging_fail "QA Swift build did not produce the expected executable"
+if [[ "$linked_macs" == "true" ]]; then
+  LC_ALL=C /usr/bin/grep -a -F -q -- '--mac-peer-first-pair' "$app_executable" ||
+    packaging_fail "Linked Macs QA pairing entry point is absent from the built executable"
+fi
 if [[ "$chatgpt_catalog" == "true" ]]; then
   LC_ALL=C /usr/bin/grep -a -F -q 'Fusion ChatGPT Catalog QA' "$app_executable" || \
     packaging_fail "ChatGPT catalog QA entry point is absent from the built executable"
@@ -507,7 +526,12 @@ info_plist="$bundle/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$info_plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$FUSION_EXPECTED_VERSION" "$info_plist"
 /usr/bin/plutil -insert CFBundleVersion -string "$FUSION_EXPECTED_BUILD" "$info_plist"
-/usr/bin/plutil -insert NSLocalNetworkUsageDescription -string "$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION" "$info_plist"
+network_description="$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION"
+if [[ "$linked_macs" == "true" ]]; then
+  network_description="Fusion uses your local network to find and pair with another Mac when you turn on Linked Macs, and to connect to self-hosted AI model servers you configure."
+  /usr/bin/plutil -insert NSBonjourServices -xml '<array><string>_fusion-pair._tcp</string><string>_fusion-peer._tcp</string></array>' "$info_plist"
+fi
+/usr/bin/plutil -insert NSLocalNetworkUsageDescription -string "$network_description" "$info_plist"
 if [[ "$hardened_runtime" == "true" ]]; then
   for usage_key in NSCameraUsageDescription NSMicrophoneUsageDescription; do
     description="$(packaging_plist_value "$app_root/Support/Info.plist" "$usage_key")"
@@ -531,7 +555,7 @@ fi
    "$(packaging_plist_value "$info_plist" CFBundleIconFile)" == "Fusion.icns" && \
    "$(packaging_plist_value "$info_plist" CFBundleShortVersionString)" == "$FUSION_EXPECTED_VERSION" && \
    "$(packaging_plist_value "$info_plist" CFBundleVersion)" == "$FUSION_EXPECTED_BUILD" && \
-   "$(packaging_plist_value "$info_plist" NSLocalNetworkUsageDescription)" == "$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION" && \
+   "$(packaging_plist_value "$info_plist" NSLocalNetworkUsageDescription)" == "$network_description" && \
    "$(packaging_plist_value "$info_plist" NSAppTransportSecurity:NSAllowsLocalNetworking)" == "true" ]] || \
   packaging_fail "QA Info.plist does not match the minted identity and current packaging contract"
 if /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes' "$info_plist" >/dev/null 2>&1; then

@@ -73,6 +73,89 @@ final class ChatHostedGeometryTests: XCTestCase {
     }
 
     @MainActor
+    func testM61OnlyOverflowingMarkdownTablesShowHorizontalScrollCue() async throws {
+        let wide = """
+        One | Two | Three | Four | Five
+        --- | --- | --- | --- | ---
+        Content in column one | Content in column two | Content in column three | Content in column four | Content in column five
+        """
+        let narrow = "Name | Status\n--- | ---\nBuild | Ready"
+        let size = CGSize(width: 380, height: 185)
+        for (source, showsCue) in [(wide, true), (narrow, false)] {
+            let host = NSHostingView(rootView: ChatMessageContentView(source: source, isStreaming: false)
+                .padding(12)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.colorScheme, .light))
+            host.frame = CGRect(origin: .zero, size: size)
+            host.appearance = NSAppearance(named: .aqua)
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+            host.layoutSubtreeIfNeeded()
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let recognition = VNRecognizeTextRequest()
+            recognition.recognitionLevel = .accurate
+            try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([recognition])
+            let visible = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ").lowercased()
+            XCTAssertTrue(visible.contains(showsCue ? "column one" : "status"), visible)
+            XCTAssertEqual(visible.contains("scroll sideways for more columns"), showsCue, visible)
+        }
+    }
+
+    @MainActor
+    func testHostedMarkdownTableShowsAllWrappedLinesBeforeTheNextRow() async throws {
+        let words = "Garden marker. The paths follow the orchard and continue past the shed. " +
+            "The quiet pond is behind the fence, at the end of the trail. Final marker."
+        let source = """
+        Description | Count | Next step
+        --- | ---: | ---
+        \(words) | 3 | Wait
+        Next row marker | 1 | Ready
+        """
+        let size = CGSize(width: 520, height: 240)
+        let host = NSHostingView(rootView: ChatMessageContentView(source: source, isStreaming: false, isRavenReply: true)
+            .padding(12)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(Color.white)
+            .environment(\.colorScheme, .light))
+        host.frame = CGRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: .aqua)
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: image)
+        let recognition = VNRecognizeTextRequest()
+        recognition.recognitionLevel = .accurate
+        try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([recognition])
+        let visible = (recognition.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: " ").lowercased()
+        XCTAssertTrue(visible.contains("description"), visible)
+        XCTAssertTrue(visible.contains("garden marker"), visible)
+        XCTAssertTrue(visible.contains("final marker"), "The last wrapped line should be visible: \(visible)")
+        XCTAssertTrue(visible.contains("next row marker"), "The next row should appear separately: \(visible)")
+        if let path = ProcessInfo.processInfo.environment["FUSION_534_TABLE_CAPTURE"] {
+            let bytes = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            try bytes.write(to: URL(fileURLWithPath: path))
+        }
+
+        func line(_ marker: String) throws -> CGRect {
+            try XCTUnwrap(recognition.results?.first {
+                $0.topCandidates(1).first?.string.localizedCaseInsensitiveContains(marker) == true
+            }).boundingBox
+        }
+        let followingRow = try line("next row marker")
+        let lastLine = try line("final marker")
+        let gap = (lastLine.minY - followingRow.maxY) * size.height
+        XCTAssertGreaterThanOrEqual(gap, 6,
+            "The wrapped line and following row need their own vertical space")
+        let headerToBody = (try line("description").midY - line("garden marker").midY) * size.height
+        XCTAssertLessThan(headerToBody, 44, "Short rows should not inherit the taller row's height")
+    }
+
+    @MainActor
     func testNumberedReplyShowsTheEndOfLongInlineCodeAtBothWindowWidths() async throws {
         let words = String(repeating: "workspace configuration ", count: 13)
         let tag = "<title-" + String(repeating: "configuration", count: 20) + "</title> "
@@ -200,6 +283,68 @@ final class ChatHostedGeometryTests: XCTestCase {
         XCTAssertFalse(container.visiblePaneIDs.contains(codeID),
             "An empty sole Code pane should fold before squeezing the chat and composer")
         XCTAssertGreaterThan(try XCTUnwrap(container.paneHost(for: chatID)).frame.width, 760)
+    }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @MainActor func testStopStaysInPlaceAsDraftShowsTheSendHint() async throws {
+        let owner = LocalProfileID()
+        let library = NativeChatLibraryService(ownerID: owner, profile: GeometryProfile(owner),
+            storage: NativeChatThreadMemoryStorage())
+        await library.load()
+        let thread = try await library.createThread()
+        let runtime = Native73SHeldRuntime()
+        let workspace = WorkspaceStore(makeChatRuntime: { runtime })
+        workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(library)
+        workspace.selectChat(threadID: thread.id)
+        let paneID = workspace.layout.focusedPaneID
+        let chat = try XCTUnwrap(workspace.chatStore(for: paneID))
+        let suite = "FusionStopGeometry-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = NSHostingView(rootView: WorkspaceCanvasView(workspace: workspace)
+            .environment(library).environment(NativeModelConnectionStore())
+            .environment(NativeChatModelSelectionStore(defaults: defaults, synchronize: { true }))
+            .environment(NativeCodexSubscriptionStore()).environment(NativeClaudeSubscriptionStore())
+            .defaultAppStorage(defaults)
+            .environment(\.fusionMotionDisabled, true))
+        let window = NSWindow(contentRect: .init(x: -2000, y: -2000, width: 850, height: 650),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close(); _ = workspace.finishNativeClose() }
+        var position: CGRect?
+        let previous = ChatPaneView.primaryActionFrameDidChange
+        ChatPaneView.primaryActionFrameDidChange = { id, frame in if id == paneID { position = frame } }
+        defer { ChatPaneView.primaryActionFrameDidChange = previous }
+
+        chat.draft = "Check the garden notes"
+        XCTAssertTrue(chat.send())
+        let request = await runtime.waitForRequestID()
+        XCTAssertNotNil(request)
+        defer { chat.cancel() }
+        XCTAssertTrue(chat.isRunning)
+        workspace.nativeCompositionIsClear = { false }
+        defer { workspace.nativeCompositionIsClear = { true } }
+        XCTAssertNil(workspace.chatSendUnavailableReason(from: paneID))
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        let before = try XCTUnwrap(position)
+        chat.draft = "The next garden question"
+        XCTAssertNotNil(workspace.chatSendUnavailableReason(from: paneID))
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        let after = try XCTUnwrap(position)
+        XCTAssertEqual(before.midY, after.midY, accuracy: 1)
+    }
+#endif
+
+    @MainActor func testChangedFileFooterUsesAMacSystemSymbol() {
+        XCTAssertNotNil(NSImage(systemSymbolName: ChatToolMutationResultPresentation.symbolName,
+                               accessibilityDescription: nil))
     }
 
     @MainActor func testHostedCanvasWorker() async throws {

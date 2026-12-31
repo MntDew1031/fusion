@@ -143,6 +143,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
     /// Why the setting can be missing from its page.
     var requirement: String? {
         switch self {
+        case .apiKey, .modelID: "Click Edit on a connection, or use Add connection to set one up."
         case .syncChats: "Sign in to your Cloud server first. Chat sync appears here after that."
         case .linkedPhones: "Sign in to a Cloud server that supports linked phones first. The setting appears here after that."
         case .linkedAgents: "Sign in to a Cloud server that supports Raven first. The setting appears here after that."

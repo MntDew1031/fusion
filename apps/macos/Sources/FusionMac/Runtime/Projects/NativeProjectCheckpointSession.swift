@@ -98,6 +98,45 @@ actor NativeProjectCheckpointSession {
         return entries
     }
 
+    /// An exact saved preimage can restore an absent name, including after a crash before verification.
+    /// Do not create a second checkpoint. The saved preimage may occupy the last slot.
+    func undoDeletion(id: UUID, chatID: String, turnID: String, callID: String) async throws {
+        try check()
+        guard let saved = try await store.lookupDeletion(project: key, chatID: chatID,
+                                                         turnID: turnID, callID: callID),
+              saved.id == id, saved.project == key, saved.files.count == 1,
+              let entry = saved.files.first, entry.before.data != nil else {
+            throw NativeProjectCheckpointStore.Failure.missing
+        }
+        let absent = entry.expectedAfter ?? entry.plannedAfter
+        let path = entry.before.path
+        guard absent.data == nil, absent.path == path else { throw NativeProjectCheckpointStore.Failure.corrupt }
+        let relative = path.components.map { String(decoding: $0.bytes, as: UTF8.self) }.joined(separator: "/")
+        guard NativeWorkspaceToolLimits.validPath(relative),
+              try ProjectRelativePath.checkpointPath(relative) == path else {
+            throw NativeProjectCheckpointFiles.Failure.reservedPath
+        }
+        let target = root.url.appendingPathComponent(relative)
+        func validateTarget() throws {
+            try check()
+            try selection.agentLiveness?.validate()
+            try NativeAgentProtectedPaths.fusionPrivateStorage.validateRestrictedWrite(target, projectRoot: root.url)
+        }
+        try validateTarget()
+        guard try capture(path) == absent else { throw NativeProjectCheckpointFiles.Failure.changed }
+        // Passing the stored absence, never a fresh conflicting image, selects RENAME_EXCL.
+        _ = try NativeProjectCheckpointFiles.restore(root: root.descriptor.value, expectedRoot: key.rootIdentity,
+            target: entry.before, expectedCurrent: absent, retainNewProvenance: true, check: check) { operation in
+                try validateTarget()
+                if let live = selection.agentLiveness {
+                    return try live.withAdmission {
+                        try fence.performAuthorized(grantID: fence.grantID, operation: operation)
+                    }
+                }
+                return try fence.performAuthorized(grantID: fence.grantID, operation: operation)
+            }
+    }
+
     func undoReviewedBundle(id: UUID) async throws {
         try check()
         let transaction = try NativeReviewedFileTransactionSession(url: root.url, selection: selection, store: store)

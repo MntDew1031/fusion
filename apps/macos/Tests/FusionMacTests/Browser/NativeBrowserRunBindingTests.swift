@@ -689,6 +689,65 @@ final class NativeBrowserRunBindingTests: XCTestCase {
         XCTAssertNil(session.browserAuthority.pending)
     }
 
+    func testPersonOpenedTabWithAccessCanClickAfterHandBack() async throws {
+        try await withPersonOpenedTab { session, binding in
+            session.takeOverBrowser()
+            XCTAssertTrue(session.browserAuthority.isUserInControl)
+            session.handBackBrowser()
+            XCTAssertFalse(session.browserAuthority.isUserInControl)
+            let snapshot = try decodeSnapshot(try await binding.execute(snapshotCall(for: binding)))
+            let button = try XCTUnwrap(snapshot.controls.first { $0.name == "Mark ready" })
+
+            let clicked = try await binding.execute(clickCall(for: binding, documentID: snapshot.documentID, ref: button.ref))
+
+            XCTAssertTrue(clicked.success, clicked.output)
+            let clickedValue = try await session.webView.evaluateJavaScript("document.body.dataset.state")
+            XCTAssertEqual(clickedValue as? String, "ready")
+            XCTAssertEqual(session.browserAuthority.grant?.id.uuidString.lowercased(), binding.configuration.grantId)
+        }
+    }
+
+    func testPersonOpenedTabWithAccessCanFillWithoutAskingAgain() async throws {
+        try await withPersonOpenedTab { session, binding in
+            let snapshot = try decodeSnapshot(try await binding.execute(snapshotCall(for: binding)))
+            let field = try XCTUnwrap(snapshot.controls.first { $0.name == "Sample field" })
+
+            let filled = try await binding.execute(fillCall(for: binding, documentID: snapshot.documentID,
+                                                           ref: field.ref, text: "Made-up entry"))
+
+            XCTAssertTrue(filled.success, filled.output)
+            let value = try await session.webView.evaluateJavaScript("document.querySelector('input').value")
+            XCTAssertEqual(value as? String, "Made-up entry")
+            XCTAssertTrue(binding.configuration.tools.contains("browser_navigate"))
+            XCTAssertEqual(session.browserAuthority.grant?.id.uuidString.lowercased(), binding.configuration.grantId)
+        }
+    }
+
+    private func withPersonOpenedTab(
+        _ use: (LocalPreviewSession, NativeBrowserRunBinding) async throws -> Void
+    ) async throws {
+        let store = WorkspaceBrowserStore(profileID: "PersonalBrowserFixture")
+        defer { store.retireAll() }
+        let paneID = UUID()
+        let owner = WorkspaceBrowserStore.ChatOwner(paneID: UUID(), threadID: UUID(), selection: 0)
+        store.associate(paneID, with: owner)
+        let session = try XCTUnwrap(store.ensureSession(for: paneID))
+        session.isBrowserAgentVisible = { true }
+        try await load("""
+            <html><body data-state="waiting">
+            <button onclick="document.body.dataset.state = 'ready'">Mark ready</button>
+            <input aria-label="Sample field">
+            </body></html>
+            """, in: session)
+        try store.allowAgent(on: paneID)
+        let target = try store.target(for: paneID, owner: owner, approvalOwner: .init(paneID: owner.paneID, mode: .askForApproval))
+        let binding = try target.bind()
+        defer { binding.cancel() }
+        try await use(session, binding)
+        XCTAssertTrue(store.session(for: paneID) === session)
+        XCTAssertTrue(store.agentTabs(for: owner).isEmpty)
+    }
+
     func testSendTargetRefreshesSettledSPAAndRejectsChangedTarget() async throws {
         let session = LocalPreviewSession(paneID: UUID())
         defer { session.tearDown() }

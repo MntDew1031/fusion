@@ -1,9 +1,10 @@
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import Foundation
 import FusionCore
 
 /// The offerer and claimant each own both directions of the same Mac link.
-/// The default-off owner has no app entry point. A recoverable Mac link uses
-/// a separately supplied profile and witness, never the phone's saved state.
+/// A recoverable Mac link uses a separate profile and witness. It starts
+/// only after the Linked Macs owner is enabled.
 @MainActor final class NativeMacPeerLink {
     enum Failure: Error, Equatable {
         case unavailable, alreadyStarted, unknownOffer, notPaired, unexpectedFrame, busy
@@ -56,11 +57,12 @@ import FusionCore
     private var sending = false
     private var receiving = false
     private var seenFrames: [Data] = []
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     private let directEnabled: Bool
     private let allowHomeNetworkAfterComparison: Bool
+    private let settingsWebInstallation: UUID?
     private var homeNetworkPaused = false
-    private var directApproval: NativeMacPeerLoopbackSocket?
+    private var directApproval: NativeMacPeerSocket?
     private var direct: NativeMacPeerDirectRoute?
     private(set) var directDeliveryCount = 0
     private(set) var relayDeliveryCount = 0
@@ -74,6 +76,8 @@ import FusionCore
     private var webTask: Task<Void, Never>?
     private var webPolicy = UUID()
     private var webLocallyPaused = false
+    private var webOffNotSaved = false
+    private var webPauseObservation = UUID()
     private var webPeerPaused = false
     private var webPausePeerUnavailable = false
     private var webPauseTask: Task<Void, Never>?
@@ -88,22 +92,25 @@ import FusionCore
     private var webTicket: String?
     private var peerWebTicket: (value: String, seenAt: Date)?
     private var webEnrollmentExpiry: Date?
+    private var webRegistrationAfter: ContinuousClock.Instant?
     private var applicationReceipt: (linkID: String, received: Bool)?
     private var applicationHost: (@MainActor (NativeDeviceLinkEnvelope.Opened, Data) throws -> Void)?
     private var applicationController: ControllerDelivery?
     private var applicationRunController: (@MainActor (NativeDeviceLinkBody, Data) throws -> Void)?
     private var applicationEnabled = false
-    private var applicationProbe: (id: UUID, sentAt: Date)?
+    private var applicationProbe: (id: UUID, sentAt: Date, answered: Bool, retried: Bool)?
     private(set) var lastApplicationPresence: Date?
     private var receiptQueryAt: Date?
     private(set) var webDeliveryCount = 0
     var onDirectSignal: (@MainActor (NativeMacPeerDirectSignal) -> Void)?
     var onDirectEnd: (@MainActor () -> Void)?
+    var onSettingsWebRevoked: (@MainActor () -> Void)?
     #endif
 
     init?(enabled: Bool = NativeMacPeerLink.enabledByDefault, relay: any NativeDeviceLinkRelaying,
           now: @escaping () -> Date = Date.init, recovery: NativeMacPeerRecoveryStore? = nil,
           directEnabled: Bool = false, allowHomeNetworkAfterComparison: Bool = false,
+          settingsWebInstallation: UUID? = nil,
           host: @escaping HostDelivery, controller: @escaping ControllerDelivery) {
         guard enabled, relay.supportsMacPeers else { return nil }
         self.relay = relay
@@ -111,9 +118,10 @@ import FusionCore
         self.recovery = recovery
         self.host = host
         self.controller = controller
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         self.directEnabled = directEnabled
         self.allowHomeNetworkAfterComparison = allowHomeNetworkAfterComparison
+        self.settingsWebInstallation = settingsWebInstallation
         #endif
     }
 
@@ -128,7 +136,7 @@ import FusionCore
         guard let recovery else { throw NativeMacPeerRecoveryFailure.unavailable }
         try beginOnce()
         do {
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             do {
                 if try await retryWebRevocation() { throw NativeMacPeerRecoveryFailure.revoked }
             } catch {
@@ -137,7 +145,7 @@ import FusionCore
             }
             #endif
             let saved = try recovery.load(binding: relay.binding)
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if web?.supportsPause == true, saved.webEnrollment == .active,
                saved.fusionWebAllowed != nil,
                saved.webPauseIntent != nil || saved.webPauseConfirmedPaused == nil {
@@ -208,7 +216,7 @@ import FusionCore
             offer = .init(linkID: saved.paired.linkId, accountBinding: saved.paired.accountBinding,
                           expiresAt: .distantPast)
             try await startFreshSession(using: recovery)
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if permitsFusionWeb, recovery.record?.webEnrollment == .active { startWebLoop() }
             if web?.supportsPause == true, let saved = recovery.record,
                saved.webEnrollment == .active,
@@ -232,7 +240,7 @@ import FusionCore
     var hasStagedMessage: Bool { recovery?.record?.pending != nil }
     var hasInterruptedDelivery: Bool { recovery?.record?.pending?.mayHaveBeenSent == true }
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     var isDirectConnected: Bool { direct?.isOpen == true }
 
     var canCarryApplication: Bool {
@@ -277,10 +285,27 @@ import FusionCore
     }
 
     func pollApplicationPresence() {
-        guard applicationEnabled, canCarryApplication,
-              applicationProbe.map({ now().timeIntervalSince($0.sentAt) >= 10 }) ?? true else { return }
+        guard applicationEnabled, canCarryApplication else { return }
+        let interval: TimeInterval = isDirectConnected ? 10 : 60
+        let current = now()
+        var isRetry = false
+        if let probe = applicationProbe {
+            let elapsed = current.timeIntervalSince(probe.sentAt)
+            if !isDirectConnected && !probe.answered && !probe.retried &&
+               (lastApplicationPresence.map { $0 < probe.sentAt } ?? true) &&
+               elapsed >= 20 && elapsed < interval {
+                isRetry = true
+            } else if elapsed < interval {
+                return
+            }
+        }
+        if !isRetry, !isDirectConnected,
+           let lastPresence = lastApplicationPresence,
+           current.timeIntervalSince(lastPresence) < interval {
+            return
+        }
         let id = UUID()
-        applicationProbe = (id, now())
+        applicationProbe = (id, current, false, isRetry)
         Task { [weak self] in
             try? await self?.sendApplicationSignal(.init(.applicationPing, requestID: id))
         }
@@ -294,13 +319,27 @@ import FusionCore
         if let direct, isDirectConnected {
             try await writeDirect(frame, using: direct)
         } else if let web, webActive, webReachable {
-            _ = try await web.send(linkID: linkID, frame: frame)
+            try await sendWebControlFrame(frame, linkID: linkID, using: web)
         }
     }
 
     func sendDirectSignal(_ signal: NativeMacPeerDirectSignal) async throws {
         let (linkID, frame) = try sealDirectSignal(signal)
-        try await relay.send(linkID: linkID, frame: frame)
+        if (relay as? NativeMacPeerLocalBootstrap)?.hasLocalCarrier == false,
+           canNegotiateDirectThroughWeb(signal.kind), let web, webActive, webReachable {
+            try await sendWebControlFrame(frame, linkID: linkID, using: web)
+        } else {
+            try await relay.send(linkID: linkID, frame: frame)
+        }
+    }
+
+    private func canNegotiateDirectThroughWeb(_ kind: NativeMacPeerDirectSignal.Kind) -> Bool {
+        guard settingsWebInstallation != nil, homeNetworkPreference == true, !homeNetworkPaused,
+              permitsFusionWeb else { return false }
+        switch kind {
+        case .automaticAsk, .allow, .address, .decline, .stop: return true
+        default: return false
+        }
     }
 
     private func sealDirectSignal(_ signal: NativeMacPeerDirectSignal) throws -> (String, String) {
@@ -342,9 +381,10 @@ import FusionCore
             }
         case .applicationPong:
             guard applicationEnabled, overDirect || overWeb, applicationProbe?.id == signal.requestID else { return }
+            applicationProbe?.answered = true
             lastApplicationPresence = now()
         default:
-            guard !overDirect, !overWeb else { return }
+            guard !overDirect, !overWeb || canNegotiateDirectThroughWeb(signal.kind) else { return }
             onDirectSignal?(signal)
         }
         receivedDirectSignal = message.sequence
@@ -352,7 +392,7 @@ import FusionCore
 
     /// Called only after this profile approves this socket for its saved peer.
     /// The peer must independently approve its socket in the same session.
-    func approveDirect(_ socket: NativeMacPeerLoopbackSocket, consentContext: Data = Data()) async throws {
+    func approveDirect(_ socket: NativeMacPeerSocket, consentContext: Data = Data()) async throws {
         guard directEnabled, !homeNetworkPaused, homeNetworkPreference != false,
               !isDirectConnected, directApproval == nil,
               let session, let remote = session.remote, session.waitingFor == nil,
@@ -389,7 +429,8 @@ import FusionCore
         }
     }
 
-    var homeNetworkPreference: Bool? { recovery?.record?.homeNetworkAllowed }
+    private(set) var homeNetworkOffNotSaved = false
+    var homeNetworkPreference: Bool? { homeNetworkOffNotSaved ? false : recovery?.record?.homeNetworkAllowed }
 
     var initiatesAutomaticDirect: Bool {
         guard case .linked(let material) = phase else { return false }
@@ -399,7 +440,9 @@ import FusionCore
     func setHomeNetworkAllowed(_ allowed: Bool) throws {
         if !allowed {
             homeNetworkPaused = true
+            homeNetworkOffNotSaved = true
             disconnectDirect()
+            (relay as? NativeMacPeerLocalBootstrap)?.closeSavedPairCarrier()
         }
         guard let linkID = linkedID, let recovery else { throw Failure.notPaired }
         let current = try recovery.record ?? recovery.load(binding: relay.binding)
@@ -408,6 +451,7 @@ import FusionCore
             do {
                 try recovery.change {
                     $0.homeNetworkAllowed = allowed
+                    $0.homeNetworkConsentGeneration = UUID()
                     if $0.webEnrollment == .pending { $0.webVoteInvalidated = true }
                 }
             }
@@ -416,6 +460,7 @@ import FusionCore
                       saved.paired.linkId == linkID, saved.homeNetworkAllowed == allowed else { throw error }
             }
         }
+        homeNetworkOffNotSaved = false
         if allowed { homeNetworkPaused = false }
     }
 
@@ -437,6 +482,10 @@ import FusionCore
         let route = direct
         directApproval = nil
         direct = nil
+        if route != nil, webActive {
+            webReachable = false
+            webStatusAt = nil
+        }
         socket?.close()
         route?.close()
         onDirectEnd?()
@@ -504,7 +553,7 @@ import FusionCore
         // authenticates a fresh epoch before explicitly retiring the frame.
         guard canDiscardInterruptedDelivery, let recovery else { throw Failure.busy }
         try recovery.change { state in
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if let pending = state.pending, let counter = pending.hostDelivery,
                pending.requiresPeerReceipt == true {
                 state.retiredHostDelivery = .init(counter: counter,
@@ -520,10 +569,11 @@ import FusionCore
         }
     }
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
-    func beginOffer() async throws -> Offer {
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    func beginOffer(typedCode: String? = nil) async throws -> Offer {
         try beginOnce()
-        if directEnabled, relay.binding.issuer.rawValue != NativeMacPeerLocalBootstrap.fixtureOrigin {
+        if directEnabled, relay.binding.issuer.rawValue == NativeMacPeerFirstPair.nearbyOrigin ||
+            !NativeMacPeerLocalBootstrap.isFixtureOrigin(relay.binding.issuer) {
             webRole = .host
         }
         do {
@@ -532,7 +582,7 @@ import FusionCore
             let pairing = try NativeDeviceLinkPairing(identity: NativeDeviceLinkPairing.newIdentity())
             let shown = try pairing.begin(origin: relay.binding.issuer.rawValue, accountBinding: offered.accountBinding,
                                           offerId: offered.linkID, expiresAt: milliseconds(offered.expiresAt),
-                                          now: milliseconds(now()))
+                                          now: milliseconds(now()), typedCode: typedCode)
             phase = .offering(pairing)
             return Offer(linkID: offered.linkID, code: shown.code, expiresAt: offered.expiresAt)
         } catch {
@@ -543,7 +593,8 @@ import FusionCore
 
     func claim(linkID: String, code: String) async throws {
         try beginOnce()
-        if directEnabled, relay.binding.issuer.rawValue != NativeMacPeerLocalBootstrap.fixtureOrigin {
+        if directEnabled, relay.binding.issuer.rawValue == NativeMacPeerFirstPair.nearbyOrigin ||
+            !NativeMacPeerLocalBootstrap.isFixtureOrigin(relay.binding.issuer) {
             webRole = .guest
         }
         do {
@@ -622,7 +673,7 @@ import FusionCore
                 if case .closed = phase { return }
                 if recordReceipt { remember(digest) }
             } else {
-                #if DEBUG && !FUSION_RELEASE_BUILD
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 if (try? NativeMacPeerSessionWire.decode(frame).kind) == .data {
                     duplicateDeliveryCount += 1
                 }
@@ -636,7 +687,7 @@ import FusionCore
 
     /// Host replies and controller requests use the same writer and counter.
     func send(_ body: NativeDeviceLinkBody, requiringPeerReceipt: Bool = false) async throws {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if requiringPeerReceipt {
             do {
                 guard applicationReceipt == nil else { throw Failure.busy }
@@ -661,10 +712,11 @@ import FusionCore
         try await sendPending()
     }
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     /// The host outbox owns this number until the peer's delivery is recorded.
     /// A retry after that receipt returns without reserving another peer frame.
-    func sendHostApplication(_ body: NativeDeviceLinkBody, delivery: UInt64) async throws {
+    func sendHostApplication(_ body: NativeDeviceLinkBody, delivery: UInt64,
+                             isAuthorized: @MainActor () -> Bool = { true }) async throws {
         guard delivery > 0, let recovery, let record = recovery.record else { throw Failure.notPaired }
         if record.lastHostDelivery == delivery { return }
         if let retired = record.retiredHostDelivery, retired.counter == delivery {
@@ -673,19 +725,38 @@ import FusionCore
             }
             throw NativeMacPeerRecoveryFailure.hostDeliveryUnconfirmed
         }
-        guard delivery > max(record.lastHostDelivery ?? 0, record.retiredHostDelivery?.counter ?? 0),
-              canCarryApplication else { throw Failure.notPaired }
+        guard delivery > max(record.lastHostDelivery ?? 0, record.retiredHostDelivery?.counter ?? 0) else {
+            throw Failure.notPaired
+        }
+        if !isAuthorized() {
+            if let pending = record.pending, pending.hostDelivery == delivery {
+                if pending.mayHaveBeenSent || pendingFrame != nil || sending {
+                    // Retain the original attempt for authenticated receipt
+                    // recovery. Nothing else may be sent around that attempt.
+                    if !canDiscardInterruptedDelivery { suspendWorkspaceLink() }
+                    throw NativeDeviceLinkRelayError.streamInterrupted
+                }
+                try recovery.change {
+                    $0.retiredHostDelivery = .init(counter: delivery,
+                        bodyDigest: NativeDeviceLinkCrypto.hash(Data(pending.body.utf8)))
+                    $0.pending = nil
+                }
+            }
+            throw NativeMacPeerRecoveryFailure.hostDeliveryUnconfirmed
+        }
+        guard canCarryApplication else { throw Failure.notPaired }
         if let pending = record.pending {
             guard pending.hostDelivery == delivery, pending.body == (try body.json()) else { throw Failure.busy }
         } else { try stage(body, requiresPeerReceipt: true, hostDelivery: delivery) }
-        try await sendPending()
+        try await sendPendingForApplication(isAuthorized: isAuthorized)
     }
 
     /// History pages are scoped to a request and authorization snapshot. Like a
     /// Classic history page, this can leave once and is never written to disk or
     /// replayed. An uncertain failure retires the counter epoch.
-    func sendEphemeralHostPage(_ body: NativeDeviceLinkBody) async throws {
+    func sendEphemeralHostPage(_ body: NativeDeviceLinkBody, isAuthorized: @MainActor () -> Bool = { true }) async throws {
         try await waitForApplicationWrite()
+        guard isAuthorized() else { throw NativeDeviceLinkRelayError.streamInterrupted }
         guard canCarryApplication, let linkedID, applicationReceipt == nil, !sending,
               pendingFrame == nil, recovery?.record?.pending == nil else { throw Failure.busy }
         try reserveFrame(for: body)
@@ -693,7 +764,8 @@ import FusionCore
         sending = true
         defer { sending = false }
         do {
-            _ = try await sendApplicationFrame(pendingFrame, linkID: linkedID, requiringPeerReceipt: true)
+            _ = try await sendApplicationFrame(pendingFrame, linkID: linkedID, requiringPeerReceipt: true,
+                                               isAuthorized: isAuthorized)
             self.pendingFrame = nil
             pendingFrameMayHaveBeenSent = false
         } catch {
@@ -741,7 +813,7 @@ import FusionCore
 
     /// A Classic enqueue cannot settle a host or client application write.
     /// The receipt that clears the protected frame is the same one this writer awaits.
-    private func sendPendingForApplication() async throws {
+    private func sendPendingForApplication(isAuthorized: @MainActor () -> Bool = { true }) async throws {
         guard let linkID = linkedID, isDirectConnected || webActive else {
             throw Failure.notPaired
         }
@@ -749,15 +821,17 @@ import FusionCore
         defer { applicationReceipt = nil }
         let deadline = ContinuousClock.now + .seconds(30)
         do {
-            try await flushPending(requiringPeerReceipt: true)
+            try await flushPending(requiringPeerReceipt: true, isAuthorized: isAuthorized)
         } catch {
             try Task.checkCancellation()
-            guard linkedID == linkID, hasInterruptedDelivery || applicationReceipt?.received == true else { throw error }
+            guard isAuthorized(), linkedID == linkID,
+                  hasInterruptedDelivery || applicationReceipt?.received == true else { throw error }
         }
         while true {
             try Task.checkCancellation()
             guard linkedID == linkID else { throw Failure.notPaired }
             if applicationReceipt?.received == true { return }
+            guard isAuthorized() else { throw NativeDeviceLinkRelayError.streamInterrupted }
             guard ContinuousClock.now < deadline, hasStagedMessage else {
                 throw NativeMacPeerRecoveryFailure.interruptedSend
             }
@@ -775,7 +849,7 @@ import FusionCore
     private func stage(_ body: NativeDeviceLinkBody, requiresPeerReceipt: Bool?, hostDelivery: UInt64? = nil) throws {
         guard let recovery, linkedID != nil, session?.waitingFor == nil else { throw Failure.notPaired }
         guard recovery.record?.pending == nil, !sending else { throw Failure.busy }
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         guard directApproval == nil, !directWriting else { throw Failure.busy }
         #endif
         let encoded = try body.json()
@@ -791,7 +865,7 @@ import FusionCore
     /// An explicit retry in the same session uses the identical sealed frame.
     /// An ambiguous delivery from a previous process is never replayed.
     func sendPending() async throws {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         guard applicationReceipt == nil else { throw Failure.busy }
         if recovery?.record?.pending?.requiresPeerReceipt == true {
             try await sendPendingForApplication()
@@ -803,10 +877,10 @@ import FusionCore
         try await flushPending(requiringPeerReceipt: false)
     }
 
-    private func flushPending(requiringPeerReceipt: Bool) async throws {
+    private func flushPending(requiringPeerReceipt: Bool, isAuthorized: @MainActor () -> Bool = { true }) async throws {
         guard let linkedID, session?.waitingFor == nil else { throw Failure.notPaired }
         guard !sending else { throw Failure.busy }
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         guard directApproval == nil, !directWriting else { throw Failure.busy }
         #endif
         let local = session?.local
@@ -824,7 +898,7 @@ import FusionCore
             do {
                 try recovery.change { state in
                     state.pending?.mayHaveBeenSent = true
-                    #if DEBUG && !FUSION_RELEASE_BUILD
+                    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                     if requiringPeerReceipt, case .decision(let runID, let approvalID, _)? = reservedBody,
                        state.controller?.checkpoint.activeRun?.id == runID,
                        state.controller?.checkpoint.activeRun?.approval?.id == approvalID {
@@ -845,11 +919,14 @@ import FusionCore
         sending = true
         defer { sending = false }
         let delivered: Bool
-        do { delivered = try await sendApplicationFrame(pendingFrame, linkID: linkedID, requiringPeerReceipt: requiringPeerReceipt) }
+        do {
+            delivered = try await sendApplicationFrame(pendingFrame, linkID: linkedID,
+                requiringPeerReceipt: requiringPeerReceipt, isAuthorized: isAuthorized)
+        }
         catch {
             if let recovery, recovery.record?.pending == nil, self.linkedID == linkedID,
                session?.local == local, session?.remote == remote { return }
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             let paused = error is NativeMacPeerWebPauseError
             #else
             let paused = false
@@ -889,13 +966,15 @@ import FusionCore
         }
         self.pendingFrame = nil
         pendingFrameMayHaveBeenSent = false
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let linkedID, applicationReceipt?.linkID == linkedID { applicationReceipt?.received = true }
         #endif
     }
 
-    private func sendApplicationFrame(_ frame: String, linkID: String, requiringPeerReceipt: Bool) async throws -> Bool {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+    private func sendApplicationFrame(_ frame: String, linkID: String, requiringPeerReceipt: Bool,
+                                      isAuthorized: @MainActor () -> Bool = { true }) async throws -> Bool {
+        guard isAuthorized() else { throw NativeDeviceLinkRelayError.streamInterrupted }
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let direct {
             let local = session?.local
             let remote = session?.remote
@@ -924,19 +1003,22 @@ import FusionCore
             guard linkedID == linkID, session?.local == local, session?.remote == remote,
                   session?.waitingFor == nil, pendingFrame == frame else { throw Failure.notPaired }
             try Task.checkCancellation()
+            guard isAuthorized() else { throw NativeDeviceLinkRelayError.streamInterrupted }
             let previouslyAmbiguous = pendingFrameMayHaveBeenSent
+            let policy = webPolicy
             pendingFrameMayHaveBeenSent = true
             do { _ = try await web.send(linkID: linkID, frame: frame) }
             catch {
+                guard webPolicy == policy, session?.local == local, session?.remote == remote,
+                      pendingFrame == frame, linkedID == linkID else { throw error }
                 if Self.webRefusal(error, status: [429]) || error is NativeMacPeerWebPauseError {
                     pendingFrameMayHaveBeenSent = previouslyAmbiguous
                 }
                 if error is NativeMacPeerWebPauseError {
-                    webReachable = false
-                    webStatusAt = nil
-                    try? await refreshWebStatus(linkID: linkID, force: true)
+                    await observeWebPauseRefusal(linkID: linkID, policy: policy, local: local, remote: remote)
+                } else {
+                    try fenceWebIfNeeded(error)
                 }
-                try fenceWebIfNeeded(error)
                 throw error
             }
             return false
@@ -974,7 +1056,7 @@ import FusionCore
 
     func revoke() async throws {
         let linkID = offer?.linkID
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         let needsWebRevoke = recovery?.record?.webEnrollment != nil
         #else
         let needsWebRevoke = false
@@ -986,12 +1068,12 @@ import FusionCore
         } catch { failure = error }
         do {
             if needsWebRevoke {
-                #if DEBUG && !FUSION_RELEASE_BUILD
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 _ = try await retryWebRevocation()
                 #endif
             } else if let linkID { try await relay.revoke(linkID: linkID) }
         } catch {
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if needsWebRevoke { scheduleWebRevocation(after: error) }
             #endif
             if failure == nil { failure = error }
@@ -1019,7 +1101,7 @@ import FusionCore
     }
 
     private func read(_ frame: String, linkID: String) async throws -> Bool {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if NativeMacPeerSessionWire.isDirectSignal(frame) {
             if let session, let frame = try? NativeMacPeerSessionWire.decode(frame) {
                 readDirectSignal(frame, session: session)
@@ -1029,7 +1111,18 @@ import FusionCore
         #endif
         switch phase {
         case .offering(let pairing):
-            try await apply(pairing.receive(frame, offerId: linkID, now: milliseconds(now())), linkID: linkID)
+            do {
+                try await apply(pairing.receive(frame, offerId: linkID, now: milliseconds(now())), linkID: linkID)
+            } catch {
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+                if pairing.rejectedTypedCode, let local = relay as? NativeMacPeerLocalBootstrap,
+                   local.isFirstPairBootstrap {
+                    try? await local.rejectFirstPair(.wrongCode)
+                    throw NativeMacPeerFirstPair.Problem.wrongCode
+                }
+                #endif
+                throw error
+            }
         case .claiming(let pairing, .frozenKey):
             let reveal = try pairing.reveal(frame)
             comparisonWords = try pairing.comparisonWords()
@@ -1053,7 +1146,7 @@ import FusionCore
         guard nextReceive < UInt64.max else { throw Failure.unexpectedFrame }
         let opened = try NativeDeviceLinkEnvelope.open(frame, expectedCounter: nextReceive,
                                                        now: milliseconds(now()), material: material)
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if case .message(let body) = opened, body.isMacRunEvent, let applicationRunController {
             try applicationRunController(body, digest)
             nextReceive += 1
@@ -1063,7 +1156,7 @@ import FusionCore
         #endif
         nextReceive += 1
         if case .stale = opened { return false }
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         let journal = recovery?.record?.webEnrollment != nil ? recovery : nil
         // A durable host persists the exact admission before the transport can
         // persist its receipt. Its inbox deduplicates by this frame's digest.
@@ -1081,14 +1174,14 @@ import FusionCore
         #endif
         switch opened {
         case .message(let body) where !body.originatesFromPhone:
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if let applicationController { try applicationController(body) }
             else { try controller(body) }
             #else
             try controller(body)
             #endif
         case .message, .startExpired:
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if applicationHost == nil { try host(opened) }
             #else
             try host(opened)
@@ -1096,7 +1189,7 @@ import FusionCore
         case .stale:
             break
         }
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         try journal?.confirmReceived(digest: digest)
         #endif
         return true
@@ -1105,7 +1198,7 @@ import FusionCore
     private func startFreshSession(using recovery: NativeMacPeerRecoveryStore) async throws {
         try recovery.change { saved in
             guard saved.generation < UInt64.max else { throw NativeMacPeerRecoveryFailure.unavailable }
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if let pending = saved.pending, !pending.mayHaveBeenSent, pending.requiresPeerReceipt == true,
                pending.hostDelivery == nil,
                case .decision(let runID, let approvalID, _)? = try? NativeDeviceLinkBody.parse(
@@ -1125,7 +1218,7 @@ import FusionCore
         let local = Epoch(generation: saved.generation, challenge: challenge)
         session = .init(local: local)
         phase = .resuming
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if webResumeHelloPending { return }
         #endif
         do { try await sendControl(.hello, from: local, to: nil, paired: saved.paired) }
@@ -1144,7 +1237,7 @@ import FusionCore
                   current.waitingFor == nil, let payload = frame.payload,
                   case .linked(let material) = phase else { return true }
             try readBody(payload, material: material, digest: NativeDeviceLinkCrypto.hash(Data(wire.utf8)))
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if overWeb { webDeliveryCount += 1 }
             else { relayDeliveryCount += 1 }
             #endif
@@ -1162,7 +1255,7 @@ import FusionCore
         switch frame.kind {
         case .hello:
             if current.remote != frame.from {
-                #if DEBUG && !FUSION_RELEASE_BUILD
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 endDirectSession()
                 #endif
                 session?.waitingFor = frame.from
@@ -1170,7 +1263,7 @@ import FusionCore
             try await replyReady(to: frame.from, local: current.local, paired: saved.paired)
         case .ready:
             guard frame.to == current.local, frame.from != current.remote else { return true }
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             endDirectSession()
             #endif
             session?.waitingFor = frame.from
@@ -1184,7 +1277,7 @@ import FusionCore
             session?.remote = frame.from
             session?.waitingFor = nil
             phase = .linked(NativeMacPeerSessionWire.traffic(local: current.local, remote: frame.from, paired: saved.paired))
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             restoringPausedWebPair = false
             webResumeHelloPending = false
             if web?.supportsPause == true, saved.webEnrollment == .active,
@@ -1193,12 +1286,12 @@ import FusionCore
                 scheduleWebPauseReconciliation(linkID: saved.paired.linkId, policy: webPolicy)
             }
             #endif
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             Task { [weak self] in try? await self?.queryWebReceipt() }
             #endif
         case .data:
             break
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         case .direct:
             break
         #endif
@@ -1215,9 +1308,9 @@ import FusionCore
     private func sendControl(_ kind: NativeMacPeerSessionWire.Kind, from: Epoch, to: Epoch?,
                              paired: NativeDeviceLinkMaterial) async throws {
         let wire = try NativeMacPeerSessionWire.control(kind, from: from, to: to, paired: paired)
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if webActive, let web {
-            _ = try await web.send(linkID: paired.linkId, frame: wire)
+            try await sendWebControlFrame(wire, linkID: paired.linkId, using: web)
             return
         }
         #endif
@@ -1242,9 +1335,10 @@ import FusionCore
               material.origin == relay.binding.issuer.rawValue,
               material.accountBinding == relay.binding.accountBinding else { throw Failure.unknownOffer }
         if let recovery {
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             try recovery.create(material: material, binding: relay.binding, role: webRole,
-                                allowHomeNetworkAfterComparison: allowHomeNetworkAfterComparison)
+                                allowHomeNetworkAfterComparison: allowHomeNetworkAfterComparison,
+                                settingsWebInstallation: settingsWebInstallation)
             #else
             try recovery.create(material: material, binding: relay.binding)
             #endif
@@ -1270,7 +1364,7 @@ import FusionCore
     }
 
     private func end() {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         restoringPausedWebPair = false
         webResumeHelloPending = false
         webPauseTask?.cancel()
@@ -1282,6 +1376,7 @@ import FusionCore
         // Ending an app session is different from closing a live Direct
         // route. Web may already have committed the authorized final vote.
         endDirectSession(preservingPendingWebVote: true)
+        (relay as? NativeMacPeerLocalBootstrap)?.closeSavedPairCarrier()
         #endif
         if case .offering(let pairing) = phase { pairing.cancel() }
         if case .claiming(let pairing, _) = phase { pairing.cancel() }
@@ -1296,13 +1391,13 @@ import FusionCore
     private func milliseconds(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1_000) }
 }
 
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 extension NativeMacPeerLink {
     enum WebFallbackDisplayState: String {
-        case off, offUnconfirmed, pending, active, pausedOnThisMac, pausedByOtherMac, unavailable
+        case off, offNotSaved, offUnconfirmed, pending, active, pausedOnThisMac, pausedByOtherMac, unavailable
     }
 
-    var fusionWebPreference: Bool? { recovery?.record?.fusionWebAllowed }
+    var fusionWebPreference: Bool? { webOffNotSaved ? false : recovery?.record?.fusionWebAllowed }
 
     private var pausedWebRestoreID: String? {
         guard restoringPausedWebPair, case .resuming = phase,
@@ -1319,12 +1414,13 @@ extension NativeMacPeerLink {
         // The local bootstrap lists no entries before the peer is reachable.
         let bootstrap = relay as? NativeMacPeerLocalBootstrap
         let localPeerAbsent = bootstrap != nil && (error as? NativeMacPeerRecoveryFailure) == .revoked
-        // Only the validated, deliberately disconnected joined bootstrap has
-        // no Classic transport across a Web-only restart. A live stream failure
-        // must not acquire this saved-pause recovery authority.
-        let disconnectedJoinedBootstrap = bootstrap?.isDisconnectedJoinedProofBootstrap == true &&
-            (error as? NativeDeviceLinkRelayError) == .streamInterrupted
-        guard networkUnavailable || localPeerAbsent || disconnectedJoinedBootstrap, web?.supportsPause == true,
+        var peerUnavailable = networkUnavailable || localPeerAbsent
+#if DEBUG && !FUSION_RELEASE_BUILD
+        // The deliberately disconnected proof has no Classic transport.
+        peerUnavailable = peerUnavailable || (bootstrap?.isDisconnectedJoinedProofBootstrap == true &&
+            (error as? NativeDeviceLinkRelayError) == .streamInterrupted)
+#endif
+        guard peerUnavailable, web?.supportsPause == true,
               let saved = recovery?.record, saved.paired.linkId == linkID,
               saved.webEnrollment == .active, saved.revoked != true,
               let allowed = saved.fusionWebAllowed else { return false }
@@ -1333,7 +1429,8 @@ extension NativeMacPeerLink {
     }
 
     private var permitsFusionWeb: Bool {
-        guard !webLocallyPaused, fusionWebPreference != false else { return false }
+        guard !webLocallyPaused, fusionWebPreference != false,
+              recovery?.record?.settingsSharingPaused != true else { return false }
         guard web?.supportsPause == true, recovery?.record?.webEnrollment == .active,
               recovery?.record?.fusionWebAllowed != nil else { return true }
         return recovery?.record?.webPauseIntent == nil && recovery?.record?.webPauseConfirmedPaused == false
@@ -1343,6 +1440,7 @@ extension NativeMacPeerLink {
         let policy = UUID()
         webPolicy = policy
         webLocallyPaused = true
+        if !allowed { webOffNotSaved = true }
         webPauseTask?.cancel()
         webPauseTask = nil
         stopWebTraffic()
@@ -1352,14 +1450,16 @@ extension NativeMacPeerLink {
         guard let recovery, let linkID = linkedID ?? pausedWebRestoreID else { throw Failure.notPaired }
         let current = try recovery.record ?? recovery.load(binding: relay.binding)
         guard current.paired.linkId == linkID, current.fusionWebAllowed != nil else { throw Failure.notPaired }
-        let needsPauseIntent = current.webEnrollment == .active && web?.supportsPause == true
+        let needsPauseIntent = current.webEnrollment == .active &&
+            (web?.supportsPause == true || current.settingsWebInstallation != nil)
         let choice = UUID()
         if current.fusionWebAllowed != allowed || needsPauseIntent {
             do {
                 try recovery.change { state in
                     state.fusionWebAllowed = allowed
                     if needsPauseIntent {
-                        state.webPauseIntent = .init(generation: choice, paused: !allowed, attemptedRevision: nil)
+                        state.webPauseIntent = .init(generation: choice,
+                            paused: !allowed || state.settingsSharingPaused == true, attemptedRevision: nil)
                     } else {
                         state.webPauseIntent = nil
                         state.webPauseConfirmedPaused = nil
@@ -1374,6 +1474,7 @@ extension NativeMacPeerLink {
                       !needsPauseIntent || saved.webPauseIntent?.generation == choice else { throw error }
             }
         }
+        webOffNotSaved = false
         if needsPauseIntent {
             scheduleWebPauseReconciliation(linkID: linkID, policy: policy)
             return
@@ -1403,6 +1504,7 @@ extension NativeMacPeerLink {
     }
 
     var webFallbackDisplayState: WebFallbackDisplayState {
+        if webOffNotSaved { return .offNotSaved }
         if fusionWebPreference == false {
             return recovery?.record?.webEnrollment == .active &&
                 (recovery?.record?.webPauseIntent != nil ||
@@ -1425,9 +1527,38 @@ extension NativeMacPeerLink {
         }
     }
 
+    private var canRegisterWebNow: Bool {
+        webRegistrationAfter.map { ContinuousClock.now >= $0 } ?? true
+    }
+
+    private func deferWebRegistration(after error: Error) {
+        if settingsWebInstallation != nil, Self.webRefusal(error, status: [429]) {
+            // rc.21 uses a one-minute registration budget for the account.
+            webRegistrationAfter = ContinuousClock.now + .seconds(60)
+        }
+    }
+
     var canApproveWebFallback: Bool {
-        permitsFusionWeb && web?.isAdvertised == true && isDirectConnected &&
+        canRegisterWebNow && permitsFusionWeb && web?.isAdvertised == true && isDirectConnected &&
             recovery?.record?.webEnrollment != .active && !webActive && !webApproving && !webPreparing
+    }
+
+    func detachWebAuthority() {
+        webPolicy = UUID()
+        webPauseTask?.cancel()
+        webPauseTask = nil
+        webRevokeTask?.cancel()
+        webRevokeTask = nil
+        stopWebTraffic()
+        webTicket = nil
+        peerWebTicket = nil
+        webEnrollmentExpiry = nil
+        web = nil
+    }
+
+    var canKeepWorkspaceWithoutBootstrap: Bool {
+        isDirectConnected || (web != nil && hasSavedApplicationPair &&
+            fusionWebPreference != false && recovery?.record?.webEnrollment == .active)
     }
 
     /// A scoped client alone does not contact Web.
@@ -1437,8 +1568,8 @@ extension NativeMacPeerLink {
         default: throw Failure.notPaired
         }
         guard client.binding == relay.binding,
-              client.installationID == recovery?.installation,
-              client.binding.issuer.rawValue != NativeMacPeerLocalBootstrap.fixtureOrigin else {
+              client.installationID == (settingsWebInstallation ?? recovery?.installation),
+              !NativeMacPeerLocalBootstrap.isFixtureOrigin(client.binding.issuer) else {
             throw NativeMacPeerRecoveryFailure.differentAccount
         }
         webPolicy = UUID()
@@ -1469,9 +1600,24 @@ extension NativeMacPeerLink {
     /// A visible retry uses only the newest protected intent. It never repairs
     /// application delivery, replays a frame, or changes Direct availability.
     func retryFusionWebPause() async throws {
+        if webOffNotSaved {
+            try setFusionWebAllowed(false)
+            guard webFallbackDisplayState == .offUnconfirmed else { return }
+        }
         guard let linkID = linkedID ?? pausedWebRestoreID else { throw Failure.notPaired }
         webPauseTask?.cancel()
         webPauseTask = nil
+        try await reconcileWebPause(linkID: linkID, policy: webPolicy)
+    }
+
+    /// Apply a saved sharing choice with no application carrier or peer session.
+    func reconcileSavedSettingsPause(linkID: String) async throws {
+        guard let record = recovery?.record, record.settingsWebInstallation != nil,
+              record.paired.linkId == linkID, record.webPauseIntent != nil else {
+            throw Failure.notPaired
+        }
+        try beginOnce()
+        defer { end() }
         try await reconcileWebPause(linkID: linkID, policy: webPolicy)
     }
 
@@ -1479,7 +1625,21 @@ extension NativeMacPeerLink {
         webPauseTask?.cancel()
         webPauseTask = Task { [weak self] in
             defer { if self?.webPolicy == policy { self?.webPauseTask = nil } }
-            try? await self?.reconcileWebPause(linkID: linkID, policy: policy)
+            var delay = 1
+            while !Task.isCancelled {
+                do {
+                    try await self?.reconcileWebPause(linkID: linkID, policy: policy)
+                    return
+                } catch {
+                    guard let self, self.webPolicy == policy, self.settingsWebInstallation != nil,
+                          self.recovery?.record?.webPauseIntent != nil,
+                          Self.isRetryableWebRevocation(error) else { return }
+                    let wait = Self.webRefusal(error, status: [429]) ? 60 : delay
+                    do { try await Task.sleep(for: .seconds(wait)) }
+                    catch { return }
+                    delay = min(delay * 2, 60)
+                }
+            }
         }
     }
 
@@ -1498,7 +1658,8 @@ extension NativeMacPeerLink {
 
     private func reconcileWebPause(linkID: String, policy: UUID) async throws {
         guard let web, web.supportsPause, let recovery,
-              web.binding == relay.binding, web.installationID == recovery.installation else {
+              web.binding == relay.binding,
+              web.installationID == (settingsWebInstallation ?? recovery.installation) else {
             throw NativeDeviceLinkRelayError.transportUnavailable
         }
         let local = session?.local, remote = session?.remote
@@ -1733,13 +1894,17 @@ extension NativeMacPeerLink {
             guard isCurrent() else { throw Failure.notPaired }
             startWebLoop()
         } catch {
-            if isCurrent() { try fenceWebIfNeeded(error) }
+            if isCurrent() {
+                deferWebRegistration(after: error)
+                try fenceWebIfNeeded(error)
+            }
             throw error
         }
     }
 
     private func voteForWebFallback() async throws {
-        guard permitsFusionWeb, !webApproving, !webActive, let web, let linkID = linkedID, isDirectConnected,
+        guard canRegisterWebNow, permitsFusionWeb, !webApproving, !webActive, let web,
+              let linkID = linkedID, isDirectConnected,
               let role = recovery?.record?.pairRole, let webTicket, let peerWebTicket,
               let expiry = webEnrollmentExpiry, now() < expiry,
               now().timeIntervalSince(peerWebTicket.seenAt) < 300 else { return }
@@ -1765,6 +1930,7 @@ extension NativeMacPeerLink {
             try applyWebState(state)
         } catch {
             if webPolicy == policy, permitsFusionWeb, linkedID == linkID, self.direct === direct {
+                deferWebRegistration(after: error)
                 try fenceWebIfNeeded(error)
             }
             throw error
@@ -1826,6 +1992,29 @@ extension NativeMacPeerLink {
         webReachable = peerAvailable && !view.local.paused && !view.peer.paused && permitsFusionWeb
     }
 
+    private func sendWebControlFrame(_ wire: String, linkID: String,
+                                     using web: any NativeMacPeerWebFallbackRelaying) async throws {
+        let policy = webPolicy
+        let local = session?.local, remote = session?.remote
+        do { _ = try await web.send(linkID: linkID, frame: wire) }
+        catch NativeMacPeerWebPauseError.paused {
+            await observeWebPauseRefusal(linkID: linkID, policy: policy, local: local, remote: remote)
+            throw NativeMacPeerWebPauseError.paused
+        }
+    }
+
+    private func observeWebPauseRefusal(linkID: String, policy: UUID, local: Epoch?, remote: Epoch?) async {
+        guard webPolicy == policy, permitsFusionWeb, offer?.linkID == linkID,
+              session?.local == local, session?.remote == remote, webActive || webReachable else { return }
+        // Fence traffic before asking which Mac paused. A receive or status
+        // sampled before the refusal cannot make the route reachable again.
+        webPauseObservation = UUID()
+        webActive = false
+        webReachable = false
+        webStatusAt = nil
+        try? await refreshWebStatus(linkID: linkID, force: true)
+    }
+
     private func refreshWebStatus(linkID: String, force: Bool = false) async throws {
         guard permitsFusionWeb, let web, offer?.linkID == linkID,
               recovery?.record?.paired.linkId == linkID, let local = session?.local else {
@@ -1833,6 +2022,7 @@ extension NativeMacPeerLink {
         }
         guard recovery?.record?.canCheckWebEnrollment == true else { return }
         let policy = webPolicy
+        let pauseObservation = webPauseObservation
         let remote = session?.remote
         if let webStatusAt, now().timeIntervalSince(webStatusAt) < 10,
            !force || webPeerPaused { return }
@@ -1842,8 +2032,8 @@ extension NativeMacPeerLink {
                 ? try await web.pauseStatus(linkID: linkID) : nil
             let state = pause == nil ? try await web.status(linkID: linkID) : nil
             try Task.checkCancellation()
-            guard webPolicy == policy, permitsFusionWeb, offer?.linkID == linkID,
-                  recovery?.record?.paired.linkId == linkID,
+            guard webPolicy == policy, webPauseObservation == pauseObservation,
+                  permitsFusionWeb, offer?.linkID == linkID, recovery?.record?.paired.linkId == linkID,
                   recovery?.record?.canCheckWebEnrollment == true,
                   session?.local == local, session?.remote == remote else { throw Failure.notPaired }
             if let pause {
@@ -1862,7 +2052,8 @@ extension NativeMacPeerLink {
                 }
             } else if let state { try applyWebState(state) }
         } catch {
-            if webPolicy == policy, permitsFusionWeb, offer?.linkID == linkID {
+            if webPolicy == policy, webPauseObservation == pauseObservation, permitsFusionWeb,
+               offer?.linkID == linkID, session?.local == local, session?.remote == remote {
                 try fenceWebIfNeeded(error)
             }
             throw error
@@ -1871,7 +2062,7 @@ extension NativeMacPeerLink {
 }
 #endif
 
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 extension NativeMacPeerLink {
     private func startWebLoop() {
         guard permitsFusionWeb, webTask == nil, session != nil, recovery?.record?.webEnrollment != nil else { return }
@@ -1885,6 +2076,7 @@ extension NativeMacPeerLink {
         var delay = 1
         var receivingFromWeb = false
         while !Task.isCancelled, webPolicy == policy, permitsFusionWeb {
+            let local = session?.local, remote = session?.remote
             do {
                 if let expiry = webEnrollmentExpiry, expiry <= now(), !webActive {
                     webTicket = nil
@@ -1915,13 +2107,19 @@ extension NativeMacPeerLink {
                     try await queryWebReceipt()
                     try Task.checkCancellation()
                     guard session != nil, offer?.linkID == linkID else { return }
+                    let pauseObservation = webPauseObservation
                     let events = try await web.receive(linkID: linkID, waitMilliseconds: 15_000)
                     try Task.checkCancellation()
                     guard webPolicy == policy, permitsFusionWeb else { return }
+                    guard webPauseObservation == pauseObservation, webActive,
+                          session?.local == local, session?.remote == remote else { continue }
                     webReachable = true
                     if !isDirectConnected {
                         for event in events { try await readWebEvent(event, web: web) }
                     }
+                } else if webActive && isDirectConnected {
+                    receivingFromWeb = false
+                    try await Task.sleep(for: .milliseconds(250))
                 } else {
                     receivingFromWeb = false
                     try await refreshWebStatus(linkID: linkID)
@@ -1932,10 +2130,11 @@ extension NativeMacPeerLink {
                 return
             } catch {
                 guard webPolicy == policy, permitsFusionWeb else { return }
-                webReachable = false
+                guard session?.local == local, session?.remote == remote else { continue }
                 if error is NativeMacPeerWebPauseError {
-                    webStatusAt = nil
-                    try? await refreshWebStatus(linkID: linkID)
+                    await observeWebPauseRefusal(linkID: linkID, policy: policy, local: local, remote: remote)
+                } else {
+                    webReachable = false
                 }
                 do { try fenceWebIfNeeded(error) }
                 catch { return }
@@ -1960,6 +2159,9 @@ extension NativeMacPeerLink {
             if !seenFrames.contains(digest) {
                 do {
                     if try await readRecoveryFrame(event.frame, overWeb: true) { remember(digest) }
+                } catch NativeMacPeerWebPauseError.paused {
+                    // A pause can race the reply to an already-released hello.
+                    throw NativeMacPeerWebPauseError.paused
                 } catch {
                     end()
                     throw error
@@ -1984,7 +2186,7 @@ extension NativeMacPeerLink {
         if let direct, isDirectConnected {
             try await writeDirect(wire, using: direct)
         } else {
-            _ = try await web.send(linkID: linkID, frame: wire)
+            try await sendWebControlFrame(wire, linkID: linkID, using: web)
         }
     }
 
@@ -2010,7 +2212,13 @@ extension NativeMacPeerLink {
     private func fenceWebIfNeeded(_ error: Error) throws {
         if Self.webRefusal(error, status: [410]) {
             end()
-            if let recovery, recovery.record != nil { try recovery.revokeSavedPair() }
+            if let recovery, let record = recovery.record {
+                try recovery.revokeSavedPair()
+                if settingsWebInstallation != nil {
+                    defer { onSettingsWebRevoked?() }
+                    try recovery.completeWebRevocation(linkID: record.paired.linkId)
+                }
+            }
         } else if Self.webRefusal(error, status: [401, 403, 404]) ||
                     (error as? NativeDeviceLinkRelayError) == .sessionUnavailable {
             webActive = false
@@ -2053,9 +2261,10 @@ extension NativeMacPeerLink {
         }
     }
 
-    private static func isRetryableWebRevocation(_ error: Error) -> Bool {
+    static func isRetryableWebRevocation(_ error: Error) -> Bool {
         Self.webRefusal(error, status: [409, 429, 503]) || error is URLError ||
             (error as? NativeDeviceLinkRelayError) == .transportUnavailable
     }
 }
+#endif
 #endif

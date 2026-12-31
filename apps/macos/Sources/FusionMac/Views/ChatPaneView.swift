@@ -56,6 +56,9 @@ final class ChatLatestScrollScheduler {
 }
 
 struct ChatPaneView: View {
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @MainActor static var primaryActionFrameDidChange: ((UUID, CGRect) -> Void)?
+#endif
     @Environment(\.workspacePaneRole) private var paneRole
     @Environment(\.workspaceUsesChatToolbar) private var usesChatToolbar
     @Environment(NativeChatLibraryService.self) private var chats
@@ -586,7 +589,8 @@ struct ChatPaneView: View {
                    isInline: true)
                     .id(review.id)
                     .frame(maxHeight: 450)
-                    .padding(.horizontal, Spectrum.Space.md)
+                    .padding(.horizontal, Spectrum.Space.lg)
+                    .layoutPriority(1)
                     .accessibilityIdentifier("chat.agentMutationReview")
                     .onAppear { workspace.pinInlineAgentMutationReview(id: review.id, paneID: paneID) }
             }
@@ -736,6 +740,23 @@ struct ChatPaneView: View {
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("chat.followupQueued")
                     }
+                    if let loss = workspace.lostChatProjectAccess(for: chat) {
+                        HStack(spacing: Spectrum.Space.sm) {
+                            Text("Folder unavailable")
+                                .foregroundStyle(Spectrum.warning)
+                                .accessibilityIdentifier("chat.composer.sendUnavailable")
+                                .help(loss.message)
+                            Button("Reconnect") { workspace.regrantLostProjectAccess(from: chat, loss: loss) }
+                                .disabled(!workspace.canOpenProject(from: chat, allowReopen: true))
+                                .accessibilityIdentifier("chat.reconnectProjectAccess")
+                        }
+                        .font(.caption)
+                    } else if let reason = workspace.chatSendUnavailableReason(from: paneID) {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("chat.composer.sendUnavailable")
+                    }
                     composerInput(chat)
 
                     awayRoutePrompt(chat)
@@ -809,23 +830,6 @@ struct ChatPaneView: View {
                     }
                     .environment(\.composerRowIsNarrow, composerRowIsNarrow)
                     .onGeometryChange(for: Bool.self) { $0.size.width < ComposerRowIsNarrow.width } action: { composerRowIsNarrow = $0 }
-                    if let loss = workspace.lostChatProjectAccess(for: chat) {
-                        HStack(spacing: Spectrum.Space.sm) {
-                            Text("Folder unavailable")
-                                .foregroundStyle(Spectrum.warning)
-                                .accessibilityIdentifier("chat.composer.sendUnavailable")
-                                .help(loss.message)
-                            Button("Reconnect") { workspace.regrantLostProjectAccess(from: chat, loss: loss) }
-                                .disabled(!workspace.canOpenProject(from: chat, allowReopen: true))
-                                .accessibilityIdentifier("chat.reconnectProjectAccess")
-                        }
-                        .font(.caption)
-                    } else if let reason = workspace.chatSendUnavailableReason(from: paneID) {
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(Spectrum.secondary)
-                            .accessibilityIdentifier("chat.composer.sendUnavailable")
-                    }
                 }
 
               }
@@ -841,15 +845,16 @@ struct ChatPaneView: View {
               }
               .onDisappear { projectMention.close() }
               .overlay(alignment: .top) {
-                  if !selectedChatIsArchived(chat) && projectMention.isOpen {
+                  FusionMotionPresence(isPresented: !selectedChatIsArchived(chat) && projectMention.isOpen) {
                       NativeProjectMentionList(list: projectMention) { item in
                           if !selectedChatIsArchived(chat),
                              projectMention.pick(item, workspace: workspace, chat: chat) {
                               keyboardFocus.wrappedValue = .composer(paneID)
                           }
                       }
-                      .alignmentGuide(.top) { $0[.bottom] + Spectrum.Space.sm }
+                      .fixedSize(horizontal: false, vertical: true)
                   }
+                  .alignmentGuide(.top) { $0[.bottom] + Spectrum.Space.sm }
               }
 
             }
@@ -1249,27 +1254,31 @@ struct ChatPaneView: View {
     private func compactMutationResults(for executionID: String, chat: NativeChatPaneStore) -> some View {
         let threadID = chat.selectedThreadID
         let generation = chat.selectionGeneration
-        ForEach(ChatToolMutationResultPresentation.results(for: executionID, in: chat.transcriptItems)) { result in
-            if let reference = result.reference,
-               workspace.toolMutationFileReference(for: result.record, chatPaneID: paneID) == reference {
-                Button {
-                    guard let threadID else { return }
-                    workspace.openToolMutationFile(reference, record: result.record, chat: chat,
-                        chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
-                } label: {
-                    Label(result.label, systemImage: "doc.badge.checkmark")
+        let results = ChatToolMutationResultPresentation.results(for: executionID, in: chat.transcriptItems)
+        if !results.isEmpty {
+            VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                ForEach(results) { result in
+                    if let reference = result.reference,
+                       workspace.toolMutationFileReference(for: result.record, chatPaneID: paneID) == reference {
+                        Button {
+                            guard let threadID else { return }
+                            workspace.openToolMutationFile(reference, record: result.record, chat: chat,
+                                chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
+                        } label: {
+                            Label(result.label, systemImage: ChatToolMutationResultPresentation.symbolName)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Spectrum.workDisclosure)
+                        .help("Open the current file in Editor. It may have changed since this reply.")
+                        .accessibilityIdentifier("chat.verifiedFileResult")
+                    } else {
+                        Label(result.label, systemImage: ChatToolMutationResultPresentation.symbolName)
+                            .foregroundStyle(Spectrum.body)
+                            .accessibilityIdentifier("chat.verifiedFileResult")
+                    }
                 }
-                .buttonStyle(.plain)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Spectrum.workDisclosure)
-                .help("Open the current file in Editor. It may have changed since this reply.")
-                .accessibilityIdentifier("chat.verifiedFileResult")
-            } else {
-                Label(result.label, systemImage: "doc.badge.checkmark")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Spectrum.secondary)
-                    .accessibilityIdentifier("chat.verifiedFileResult")
             }
+            .font(.system(size: Spectrum.TypeSize.control, weight: .medium))
         }
     }
 
@@ -1344,6 +1353,16 @@ struct ChatPaneView: View {
                 workspace.openToolMutationFile(reference, record: record, chat: chat,
                     chatPaneID: paneID, threadID: threadID, selectionGeneration: generation)
             })
+            if let threadID, let selection = workspace.chatAgentProject(for: paneID)?.selection {
+                ForEach(rows.filter {
+                    ($0.record.toolName == "trashPath" || $0.record.toolName == "runCommand") &&
+                    ($0.record.outcome != nil || $0.executionStatus != .running)
+                }) { row in
+                    ChatDeletionUndoView(workspace: workspace, chat: chat, paneID: paneID,
+                        threadID: threadID, generation: generation, selection: selection, record: row.record)
+                }
+                .id(generation)
+            }
         case .skills(_, let uses):
             NativeSkillUseLine(uses: uses)
         case .previousAttempts(_, let attempts):
@@ -1917,6 +1936,11 @@ struct ChatPaneView: View {
             stop: { workspace.stopChat(chat) },
             continueResponse: { _ = chat.continueInterruptedResponse() },
             send: { send(chat) })
+#if DEBUG && !FUSION_RELEASE_BUILD
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                Self.primaryActionFrameDidChange?(paneID, $0)
+            }
+#endif
     }
 
     private func compactionControls(_ chat: NativeChatPaneStore, canCompact: Bool) -> some View {
@@ -2539,7 +2563,7 @@ struct ChatTerminalExecutionStatusView: View {
     }
 }
 
-private struct ChatReplyWaitingView: View {
+struct ChatReplyWaitingView: View {
     let connectionMessage: String?
     @State private var started = ContinuousClock.now
 

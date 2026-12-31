@@ -50,31 +50,115 @@ struct FusionMacApp: App {
 #endif
     @State private var agentRunStop = NativeAgentRunStopCoordinator()
     @State private var agentWorkerStopID: UUID?
-#if DEBUG && !FUSION_RELEASE_BUILD
-    @State private var macLinks = NativeMacLinkedDevices()
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+#if FUSION_QA_PROFILE
+    @State private var macLinks: NativeMacLinkedDevices? = NativeMacLinkedDevices()
+#else
+    @State private var macLinks = NativeMacLinkedDevices.production()
+#endif
     private var macLinkScope: NativeMacLinkedDevices.Scope {
-        .init(profile: deviceServices.profileID, credential: connection.connected?.credentialKey)
+        .init(profile: deviceServices.state == .ready ? deviceServices.profileID : nil,
+              credential: connection.connected?.credentialKey)
+    }
+
+#if !FUSION_QA_PROFILE
+    private struct MacLinkWebInput: Equatable {
+        let scope: NativeMacLinkedDevices.Scope
+        let settingsGeneration: UUID
+        let grantGeneration: UUID?
+        let handshake: NativeHostedHandshake?
+    }
+
+    private var macLinkWebInput: MacLinkWebInput? {
+        guard let macLinks, macLinks.usesLocalSettings, macLinks.isEnabled, macLinkScope.profile != nil else { return nil }
+        return .init(scope: macLinkScope, settingsGeneration: macLinks.generation,
+                     grantGeneration: connection.hostedSession?.deviceLinkGrantID,
+                     handshake: connection.hostedSession?.handshake)
+    }
+
+    private func refreshMacLinkWebAuthority() async {
+        guard let input = macLinkWebInput else { return }
+        let access = await connection.linkedMacAccountAccess()
+        guard !Task.isCancelled, macLinkWebInput == input else { return }
+        macLinks?.updateLocalWebAuthority(access, generation: input.grantGeneration, for: input.scope)
+    }
+#endif
+
+    private func bindMacLinkScope(_ scope: NativeMacLinkedDevices.Scope) {
+        guard let macLinks else { return }
+#if !FUSION_QA_PROFILE
+        macLinks.bindLocalWebPermission(canOffer: { [weak connection] in
+            connection?.canOfferLinkedMacDeviceLinkPermission == true
+        }, open: { [weak connection] in
+            connection?.offerLinkedMacDeviceLinkPermission()
+        })
+        let models = linkedPhoneModels
+        let quit = applicationDelegate.quitCoordinator
+        let makeWorkspace = makeLinkedPhoneWorkspace
+        let profile = scope.profile
+        macLinks.bindLocalCatalog(ownerIsCurrent: { [weak deviceServices] in
+            guard let deviceServices else { return false }
+            return deviceServices.state == .ready && deviceServices.profileID == profile
+        }) { [weak deviceServices, weak settingsRouter, weak quit, weak agentRunStop, weak chatNotifications] profile, isCurrent, shares in
+            guard let deviceServices, let settingsRouter, deviceServices.state == .ready,
+                  deviceServices.profileID == profile, let projects = deviceServices.projects,
+                  let chats = deviceServices.chats else { return nil }
+            let ownerIsCurrent: @MainActor () -> Bool = { [weak deviceServices, weak projects, weak chats] in
+                guard let deviceServices, let projects, let chats else { return false }
+                return deviceServices.state == .ready && deviceServices.profileID == profile &&
+                    deviceServices.projects === projects && deviceServices.chats === chats
+            }
+            return NativeMacWorkspaceCatalog(owner: profile, router: settingsRouter, projects: projects, library: chats,
+                isCurrent: { isCurrent() && ownerIsCurrent() }, sharedProjectIDs: shares, remoteRuns: .init(models: {
+                    isCurrent() && ownerIsCurrent() ? models.catalog(profile: profile) : .empty
+                }, start: { [weak settingsRouter, weak projects, weak chats, weak quit, weak agentRunStop, weak chatNotifications] host, request, linkIsCurrent in
+                    guard ownerIsCurrent(), isCurrent(), linkIsCurrent(), let settingsRouter, let projects, let chats, let quit,
+                          let agentRunStop, let chatNotifications, !quit.isQuitting else {
+                        throw NativePhoneRunAdmissionError(.deviceOff)
+                    }
+                    return try await settingsRouter.startPhoneRun(request, profileID: profile, projectServices: projects,
+                        library: chats, host: host, quit: quit, agentStop: agentRunStop,
+                        notifications: chatNotifications, makeWorkspace: makeWorkspace, macOwnerIsCurrent: ownerIsCurrent) {
+                        ownerIsCurrent() && isCurrent() && linkIsCurrent() && !quit.isQuitting
+                    }
+                }))
+        }
+        macLinks.bindLocalProjectSource { [weak deviceServices] profile in
+            guard let deviceServices, deviceServices.state == .ready, deviceServices.profileID == profile,
+                  let projects = deviceServices.projects else { return [] }
+            let choices = try await NativeSettingsWorkspaceRouter.phoneProjects(profileID: profile, projectServices: projects)
+            guard deviceServices.state == .ready, deviceServices.profileID == profile,
+                  deviceServices.projects === projects else { return [] }
+            return choices
+        }
+#endif
+        macLinks.bind(scope)
     }
 #endif
     @State private var updates = NativeUpdateController.shared
     @AppStorage(NativeAppearance.storageKey) private var appearance = NativeAppearance.system
+    @State private var systemAppearance = NativeSystemAppearance()
 
     private var macLinkProofColorScheme: ColorScheme? {
 #if DEBUG && !FUSION_RELEASE_BUILD
-        macLinks.fixtureColorScheme
+        macLinks?.fixtureColorScheme
 #else
         nil
 #endif
     }
 
-    private var workspaceColorScheme: ColorScheme? {
+    private var selectedColorScheme: ColorScheme {
+        appearance == .system ? systemAppearance.colorScheme : appearance.colorScheme
+    }
+
+    private var workspaceColorScheme: ColorScheme {
         if let macLinkProofColorScheme { return macLinkProofColorScheme }
 #if FUSION_VISUAL_QA_PROFILE
         if let captureAppearance = Native79EVisualEvidence.captureAppearance {
             return captureAppearance.colorScheme
         }
 #endif
-        return appearance.colorScheme
+        return selectedColorScheme
     }
 
     var body: some Scene {
@@ -126,12 +210,17 @@ struct FusionMacApp: App {
             .environment(claudeSubscription)
             .environment(\.chatGPTConnections, chatGPTConnections)
             .environment(deviceServices)
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             .environment(\.macLinks, macLinks)
-            .onChange(of: macLinkScope, initial: true) { _, scope in macLinks.bind(scope) }
-            .task { await macLinks.runFixtureCommands() }
+            .onChange(of: macLinkScope, initial: true) { _, scope in bindMacLinkScope(scope) }
+#if !FUSION_QA_PROFILE
+            .task(id: macLinkWebInput) { await refreshMacLinkWebAuthority() }
+#endif
+#if DEBUG && !FUSION_RELEASE_BUILD
+            .task { await macLinks?.runFixtureCommands() }
+#endif
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                macLinks.finish()
+                macLinks?.finish()
             }
 #endif
             .environment(applicationDelegate.quitCoordinator)
@@ -300,9 +389,12 @@ struct FusionMacApp: App {
                 .environment(vaultSync)
                 .environment(chatSync)
                 .environment(deviceServices)
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                 .environment(\.macLinks, macLinks)
-                .onChange(of: macLinkScope, initial: true) { _, scope in macLinks.bind(scope) }
+                .onChange(of: macLinkScope, initial: true) { _, scope in bindMacLinkScope(scope) }
+#if !FUSION_QA_PROFILE
+                .task(id: macLinkWebInput) { await refreshMacLinkWebAuthority() }
+#endif
 #endif
                 .environment(connection)
                 .environment(modelConnections)
@@ -318,7 +410,7 @@ struct FusionMacApp: App {
                     chatGPTConnections.startUnifiedMigration(legacy: subscriptions)
                 }
             }
-                .preferredColorScheme(macLinkProofColorScheme ?? appearance.colorScheme)
+                .preferredColorScheme(macLinkProofColorScheme ?? selectedColorScheme)
                 .tint(Spectrum.accent)
         }
         .defaultSize(width: FusionSettingsView.defaultWidth, height: FusionSettingsView.defaultHeight)
@@ -331,7 +423,7 @@ struct FusionMacApp: App {
 #if FUSION_VISUAL_QA_PROFILE
                 .background(Native77MVisualWindowCapture(name: "model-setup"))
 #endif
-                .preferredColorScheme(appearance.colorScheme)
+                .preferredColorScheme(selectedColorScheme)
                 .tint(Spectrum.accent)
         }
         .windowResizability(.contentSize)
@@ -341,7 +433,7 @@ struct FusionMacApp: App {
                 NativeAgentMutationReviewQAFixture()
                     .environment(projects)
                     .background(Native77MVisualWindowCapture(name: "file-review"))
-                    .preferredColorScheme(appearance.colorScheme)
+                    .preferredColorScheme(selectedColorScheme)
                     .tint(Spectrum.accent)
             }
         }

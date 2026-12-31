@@ -14,7 +14,7 @@ public enum WorkspaceLayoutError: Error, Equatable, LocalizedError, Sendable {
         case .invalidWorkPanel:
             "The work panel does not match the workspace panes and focus."
         case .paneLimitReached:
-            "A workspace supports at most \(WorkspaceLayout.maximumPaneCount) panes. Close a pane before adding another."
+            "A workspace supports at most \(WorkspaceLayout.maximumPaneCount) personal panes and four private browser tabs per chat."
         case .cannotCloseLastPane:
             "Keep at least one pane open in the workspace."
         case .unknownPane:
@@ -22,10 +22,68 @@ public enum WorkspaceLayoutError: Error, Equatable, LocalizedError, Sendable {
         case .invalidDestinationIndex:
             "The requested pane position is outside this workspace."
         case .invalidPaneCount:
-            "A workspace must contain between \(WorkspaceLayout.minimumPaneCount) and \(WorkspaceLayout.maximumPaneCount) panes."
+            "A workspace must contain between \(WorkspaceLayout.minimumPaneCount) and \(WorkspaceLayout.maximumPaneCount) personal panes."
         case .duplicatePaneID:
             "Every workspace pane must have a distinct identity."
         }
+    }
+}
+
+fileprivate enum WorkspaceAgentConversationKey: Hashable {
+    case thread(UUID, sideChatID: UUID?)
+    case pane(UUID, sideChatID: UUID?)
+}
+
+/// Inert attribution for a private browser pane. It does not restore or grant
+/// browser control after a window is reopened.
+public struct WorkspaceAgentBrowserOwner: Codable, Equatable, Hashable, Sendable {
+    public let chatPaneID: UUID
+    public let threadID: UUID?
+    public let sideChatID: UUID?
+
+    public init(chatPaneID: UUID, threadID: UUID?, sideChatID: UUID? = nil) {
+        self.chatPaneID = chatPaneID
+        self.threadID = threadID
+        self.sideChatID = sideChatID
+    }
+
+    public func sharesConversation(with other: Self) -> Bool {
+        conversationKey == other.conversationKey
+    }
+
+    fileprivate var conversationKey: WorkspaceAgentConversationKey {
+        if let threadID { return .thread(threadID, sideChatID: sideChatID) }
+        return .pane(chatPaneID, sideChatID: sideChatID)
+    }
+}
+
+/// Exact runtime arrangement stored only in the new private sidecar. The main
+/// presentation continues to encode the 533-compatible user-pane projection.
+public struct WorkspaceAgentBrowserLayoutSnapshot: Codable, Equatable, Sendable {
+    public let panes: [PaneInstance]
+    public let focusedPaneID: UUID
+    public let workPanel: WorkspaceWorkPanel
+    public let splitPaneID: UUID?
+    public let poppedPanes: [UUID: WorkspacePaneFrame]
+    public let agentBrowserOwners: [UUID: WorkspaceAgentBrowserOwner]
+
+    public init(layout: WorkspaceLayout) {
+        panes = layout.panes
+        focusedPaneID = layout.focusedPaneID
+        workPanel = layout.workPanel
+        splitPaneID = layout.splitPaneID
+        poppedPanes = layout.poppedPanes
+        agentBrowserOwners = layout.agentBrowserOwners
+    }
+
+    public func restoring(base: WorkspaceLayout) throws -> WorkspaceLayout {
+        let restored = try WorkspaceLayout(panes: panes, focusedPaneID: focusedPaneID,
+            workPanel: workPanel, splitPaneID: splitPaneID, poppedPanes: poppedPanes,
+            agentBrowserOwners: agentBrowserOwners)
+        guard restored.userPaneProjection == base, !agentBrowserOwners.isEmpty else {
+            throw WorkspaceLayoutError.invalidWorkPanel
+        }
+        return restored
     }
 }
 
@@ -34,6 +92,7 @@ public enum WorkspaceLayoutError: Error, Equatable, LocalizedError, Sendable {
 public struct WorkspaceLayout: Codable, Equatable, Sendable {
     public static let minimumPaneCount = 1
     public static let maximumPaneCount = 5
+    public static let maximumAgentBrowsersPerConversation = 4
     public static let currentSchemaVersion = 3
 
     public private(set) var panes: [PaneInstance]
@@ -41,8 +100,10 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
     public private(set) var workPanel: WorkspaceWorkPanel
     public private(set) var splitPaneID: UUID?
     public private(set) var poppedPanes: [UUID: WorkspacePaneFrame] = [:]
+    public private(set) var agentBrowserOwners: [UUID: WorkspaceAgentBrowserOwner] = [:]
 
     public var workTabs: [PaneInstance] { panes.filter { $0.id != workPanel.primaryPaneID } }
+    public var userPaneCount: Int { panes.count - agentBrowserOwners.count }
     public var isWorkPanelVisible: Bool { !workTabs.isEmpty && !workPanel.isPanelCollapsed }
 
     public init(preset: LayoutPreset = .chat) {
@@ -53,12 +114,15 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
     }
 
     public init(panes: [PaneInstance], focusedPaneID: UUID, workPanel: WorkspaceWorkPanel? = nil,
-                splitPaneID: UUID? = nil, poppedPanes: [UUID: WorkspacePaneFrame] = [:]) throws {
-        try Self.validate(panes: panes, focusedPaneID: focusedPaneID)
+                splitPaneID: UUID? = nil, poppedPanes: [UUID: WorkspacePaneFrame] = [:],
+                agentBrowserOwners: [UUID: WorkspaceAgentBrowserOwner] = [:]) throws {
+        try Self.validate(panes: panes, focusedPaneID: focusedPaneID, agentBrowserOwners: agentBrowserOwners)
         self.panes = panes
         self.focusedPaneID = focusedPaneID
+        self.agentBrowserOwners = agentBrowserOwners
         let panel = workPanel ?? Self.initialPanel(panes: panes, focusedPaneID: focusedPaneID)
-        try Self.validate(panel: panel, panes: panes, focusedPaneID: focusedPaneID, splitPaneID: splitPaneID)
+        try Self.validate(panel: panel, panes: panes, focusedPaneID: focusedPaneID,
+                          splitPaneID: splitPaneID, agentBrowserOwners: agentBrowserOwners)
         self.workPanel = panel
         self.splitPaneID = splitPaneID
         guard Set(poppedPanes.keys).isSubset(of: Set(panes.map(\.id))) else {
@@ -77,9 +141,29 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
         return restored
     }
 
+    public func agentBrowserCount(for owner: WorkspaceAgentBrowserOwner) -> Int {
+        agentBrowserOwners.values.filter { $0.sharesConversation(with: owner) }.count
+    }
+
+    @discardableResult
+    public mutating func addAgentBrowser(owner: WorkspaceAgentBrowserOwner) throws -> PaneInstance {
+        guard panes.contains(where: { $0.id == owner.chatPaneID && $0.kind == .chat && agentBrowserOwners[$0.id] == nil }) else {
+            throw WorkspaceLayoutError.unknownPane(owner.chatPaneID)
+        }
+        guard agentBrowserCount(for: owner) < Self.maximumAgentBrowsersPerConversation else {
+            throw WorkspaceLayoutError.paneLimitReached
+        }
+        let pane = PaneInstance(kind: .browser)
+        panes.append(pane)
+        agentBrowserOwners[pane.id] = owner
+        focusedPaneID = pane.id
+        workPanel = try WorkspaceWorkPanel(primaryPaneID: workPanel.primaryPaneID, selectedTabID: pane.id)
+        return pane
+    }
+
     @discardableResult
     public mutating func add(_ kind: PaneKind) throws -> PaneInstance {
-        guard panes.count < Self.maximumPaneCount else {
+        guard userPaneCount < Self.maximumPaneCount else {
             throw WorkspaceLayoutError.paneLimitReached
         }
         let pane = PaneInstance(kind: kind)
@@ -90,16 +174,25 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
     }
 
     public mutating func close(id: UUID) throws {
-        let index = try index(of: id)
-        guard panes.count > Self.minimumPaneCount else {
+        _ = try index(of: id)
+        guard agentBrowserOwners[id] != nil || userPaneCount > Self.minimumPaneCount else {
             throw WorkspaceLayoutError.cannotCloseLastPane
         }
+        if agentBrowserOwners[id] == nil {
+            for agentID in agentBrowserOwners.filter({ $0.value.chatPaneID == id }).map(\.key) {
+                try close(id: agentID)
+            }
+        }
+        let index = try index(of: id)
         let oldTabs = workTabs
         let removedTabIndex = oldTabs.firstIndex { $0.id == id }
         panes.remove(at: index)
+        agentBrowserOwners.removeValue(forKey: id)
         poppedPanes.removeValue(forKey: id)
         let primary = workPanel.primaryPaneID == id
-            ? (workPanel.selectedTabID.flatMap { candidate in panes.first { $0.id == candidate }?.id } ?? panes[0].id)
+            ? (workPanel.selectedTabID.flatMap { candidate in
+                panes.first { $0.id == candidate && agentBrowserOwners[$0.id] == nil }?.id
+            } ?? panes.first { agentBrowserOwners[$0.id] == nil }!.id)
             : workPanel.primaryPaneID
         let tabs = panes.filter { $0.id != primary }
         if splitPaneID == id || tabs.count < 2 { splitPaneID = nil }
@@ -185,16 +278,39 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
 
     /// Store the arrangement only. Pop-outs remain owned by the window that opened them.
     public var projectArrangement: Self {
-        var saved = self
+        var saved = userPaneProjection
         saved.poppedPanes.removeAll()
         return saved
+    }
+
+    /// The primary presentation remains readable by build 533, including when
+    /// the runtime has private agent tabs selected or popped out.
+    public var userPaneProjection: Self {
+        guard !agentBrowserOwners.isEmpty else { return self }
+        let userPanes = panes.filter { agentBrowserOwners[$0.id] == nil }
+        let userIDs = Set(userPanes.map(\.id))
+        let primary = agentBrowserOwners[workPanel.primaryPaneID] == nil
+            ? workPanel.primaryPaneID : (userPanes.first(where: { $0.kind == .chat }) ?? userPanes[0]).id
+        let userTabs = userPanes.filter { $0.id != primary }
+        let split = userTabs.count >= 2 ? splitPaneID.flatMap { userIDs.contains($0) && $0 != primary ? $0 : nil } : nil
+        let tabs = userPanes.filter { $0.id != primary && $0.id != split }
+        let selected = workPanel.selectedTabID.flatMap { userIDs.contains($0) && $0 != primary && $0 != split ? $0 : nil }
+            ?? tabs.first?.id
+        let panel = try! WorkspaceWorkPanel(primaryPaneID: primary, selectedTabID: selected,
+            isPanelCollapsed: workPanel.isPanelCollapsed || userPanes.count == 1)
+        let focus = userIDs.contains(focusedPaneID) &&
+            (focusedPaneID == primary || focusedPaneID == split || focusedPaneID == selected)
+            ? focusedPaneID : (selected ?? primary)
+        return try! Self(panes: userPanes, focusedPaneID: panel.isPanelCollapsed ? primary : focus,
+            workPanel: panel, splitPaneID: split,
+            poppedPanes: poppedPanes.filter { userIDs.contains($0.key) })
     }
 
     /// Reuse this window's live pane identities. Retain additional panes as
     /// tabs so switching a project cannot close an editor, chat or terminal.
     public func restoringProjectArrangement(_ saved: Self) throws -> Self {
-        let template = saved.restoringLegacyTaskPanesAsChats()
-        var unused = panes
+        let template = saved.userPaneProjection.restoringLegacyTaskPanesAsChats()
+        var unused = panes.filter { agentBrowserOwners[$0.id] == nil }
         var identities: [UUID: UUID] = [:]
         var arrangement: [PaneInstance] = []
         for pane in template.panes {
@@ -208,21 +324,30 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
             arrangement.append(instance)
         }
         arrangement += unused
-        guard arrangement.count <= Self.maximumPaneCount else { throw WorkspaceLayoutError.paneLimitReached }
+        let availableUserIDs = Set(arrangement.map(\.id))
+        let retainedAgents = panes.filter { pane in
+            agentBrowserOwners[pane.id].map { availableUserIDs.contains($0.chatPaneID) } == true
+        }
+        arrangement += retainedAgents
+        guard arrangement.count - retainedAgents.count <= Self.maximumPaneCount else {
+            throw WorkspaceLayoutError.paneLimitReached
+        }
         guard let primary = identities[template.workPanel.primaryPaneID],
               let focus = identities[template.focusedPaneID] else { throw WorkspaceLayoutError.invalidWorkPanel }
         let selected = template.workPanel.selectedTabID.flatMap { identities[$0] }
-        let panel = try WorkspaceWorkPanel(primaryPaneID: primary, selectedTabID: selected ?? unused.first?.id,
+        let panel = try WorkspaceWorkPanel(primaryPaneID: primary,
+                                           selectedTabID: selected ?? unused.first?.id ?? retainedAgents.first?.id,
                                            isPanelCollapsed: template.workPanel.isPanelCollapsed ||
                                                (selected == nil && !unused.isEmpty))
         return try Self(panes: arrangement, focusedPaneID: focus, workPanel: panel,
-                        splitPaneID: template.splitPaneID.flatMap { identities[$0] }, poppedPanes: poppedPanes)
+                        splitPaneID: template.splitPaneID.flatMap { identities[$0] }, poppedPanes: poppedPanes,
+                        agentBrowserOwners: agentBrowserOwners.filter { availableUserIDs.contains($0.value.chatPaneID) })
     }
 
     /// Match each requested kind to the next existing instance of that kind.
     /// Reapplying a preset therefore does not reset draft/selection identities.
     public mutating func apply(preset: LayoutPreset) {
-        var available = Dictionary(grouping: panes, by: \.kind)
+        var available = Dictionary(grouping: panes.filter { agentBrowserOwners[$0.id] == nil }, by: \.kind)
         let replacement = preset.paneKinds.map { kind in
             if let existing = available[kind]?.first {
                 available[kind]?.removeFirst()
@@ -230,8 +355,13 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
             }
             return PaneInstance(kind: kind)
         }
-        panes = replacement
-        let retainedIDs = Set(replacement.map(\.id))
+        let userIDs = Set(replacement.map(\.id))
+        let retainedAgents = panes.filter { pane in
+            agentBrowserOwners[pane.id].map { userIDs.contains($0.chatPaneID) } == true
+        }
+        panes = replacement + retainedAgents
+        agentBrowserOwners = agentBrowserOwners.filter { userIDs.contains($0.value.chatPaneID) }
+        let retainedIDs = Set(panes.map(\.id))
         poppedPanes = poppedPanes.filter { retainedIDs.contains($0.key) }
         splitPaneID = nil
         if !panes.contains(where: { $0.id == focusedPaneID }) {
@@ -249,7 +379,8 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
     }
 
     private static func validate(panel: WorkspaceWorkPanel, panes: [PaneInstance], focusedPaneID: UUID,
-                                 splitPaneID: UUID?) throws {
+                                 splitPaneID: UUID?,
+                                 agentBrowserOwners: [UUID: WorkspaceAgentBrowserOwner]) throws {
         guard panes.contains(where: { $0.id == panel.primaryPaneID }) else { throw WorkspaceLayoutError.invalidWorkPanel }
         let tabs = panes.filter { $0.id != panel.primaryPaneID }
         guard splitPaneID == nil || tabs.contains(where: { $0.id == splitPaneID && $0.id != panel.selectedTabID }),
@@ -266,8 +397,10 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
         return index
     }
 
-    private static func validate(panes: [PaneInstance], focusedPaneID: UUID) throws {
-        guard (minimumPaneCount...maximumPaneCount).contains(panes.count) else {
+    private static func validate(panes: [PaneInstance], focusedPaneID: UUID,
+                                 agentBrowserOwners: [UUID: WorkspaceAgentBrowserOwner]) throws {
+        guard panes.count >= minimumPaneCount,
+              (minimumPaneCount...maximumPaneCount).contains(panes.count - agentBrowserOwners.count) else {
             throw WorkspaceLayoutError.invalidPaneCount(panes.count)
         }
         var seen = Set<UUID>()
@@ -278,6 +411,19 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
         }
         guard seen.contains(focusedPaneID) else {
             throw WorkspaceLayoutError.unknownPane(focusedPaneID)
+        }
+        let kinds = Dictionary(uniqueKeysWithValues: panes.map { ($0.id, $0.kind) })
+        for (id, owner) in agentBrowserOwners {
+            guard kinds[id] == .browser, kinds[owner.chatPaneID] == .chat,
+                  agentBrowserOwners[owner.chatPaneID] == nil else { throw WorkspaceLayoutError.invalidWorkPanel }
+        }
+        var conversationCounts: [WorkspaceAgentConversationKey: Int] = [:]
+        for owner in agentBrowserOwners.values {
+            let key = owner.conversationKey
+            conversationCounts[key, default: 0] += 1
+            guard conversationCounts[key, default: 0] <= maximumAgentBrowsersPerConversation else {
+                throw WorkspaceLayoutError.paneLimitReached
+            }
         }
     }
 
@@ -352,12 +498,13 @@ public struct WorkspaceLayout: Codable, Equatable, Sendable {
     }
 
     public func encode(to encoder: Encoder) throws {
+        let saved = userPaneProjection
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
-        try container.encode(panes, forKey: .panes)
-        try container.encode(focusedPaneID, forKey: .focusedPaneID)
-        try container.encode(workPanel, forKey: .workPanel)
-        try container.encodeIfPresent(splitPaneID, forKey: .splitPaneID)
-        if !poppedPanes.isEmpty { try container.encode(poppedPanes, forKey: .poppedPanes) }
+        try container.encode(saved.panes, forKey: .panes)
+        try container.encode(saved.focusedPaneID, forKey: .focusedPaneID)
+        try container.encode(saved.workPanel, forKey: .workPanel)
+        try container.encodeIfPresent(saved.splitPaneID, forKey: .splitPaneID)
+        if !saved.poppedPanes.isEmpty { try container.encode(saved.poppedPanes, forKey: .poppedPanes) }
     }
 }

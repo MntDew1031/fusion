@@ -204,6 +204,27 @@ final class NativeHostedSession {
 #endif
     }
 
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    var advertisesLinkedMacWeb: Bool {
+        guard let capabilities = handshake?.capabilities else { return false }
+        return capabilities.contains(NativeMacPeerWebFallbackClient.capability) &&
+            capabilities.contains(NativeMacPeerWebFallbackClient.pauseCapability)
+    }
+
+    func linkedMacWebRelay(installationID: UUID) -> NativeMacPeerWebFallbackClient? {
+        guard canUseDeviceLinkRelay, let grant, advertisesLinkedMacWeb else { return nil }
+        let publication = NativeMemoryVault.ImportPublication(
+            lease: deviceLinkLease, deadline: grant.session.expiresAt, now: now)
+        let check = checkRejectedSession
+        let token = grant.accessToken
+        let credential = credentialKey
+        return .init(grant: grant, installationID: installationID, advertised: true,
+            pauseAdvertised: true,
+            authorize: { try publication.active {} }, now: now,
+            sessionRejected: { await check(credential, token) })
+    }
+#endif
+
     private func revokeDeviceLinkAccess() {
         deviceLinkLease.revoke()
         deviceLinkLease = NativeMemoryVault.Lease()

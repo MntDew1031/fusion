@@ -10,7 +10,7 @@ enum NativeChatStorageMutation: Sendable {
     case rename(threadID: UUID, expectedThreadRevision: UInt64,
                 title: String, updatedAt: Date, expectedGeneration: UInt64)
     case delete(threadID: UUID, expectedThreadRevision: UInt64,
-                updatedAt: Date, expectedGeneration: UInt64)
+                updatedAt: Date, expectedGeneration: UInt64, requestedByPerson: Bool = false)
     case branch(intent: NativeChatBranchIntent)
     case beginExecution(threadID: UUID, expectedThreadRevision: UInt64,
                         userMessage: NativeChatMessageRecord, execution: NativeChatExecutionRecord,
@@ -49,7 +49,7 @@ enum NativeChatStorageMutation: Sendable {
     var threadID: UUID {
         switch self {
         case .create(let thread, _): thread.id
-        case .append(let id, _, _, _, _), .rename(let id, _, _, _, _), .delete(let id, _, _, _): id
+        case .append(let id, _, _, _, _), .rename(let id, _, _, _, _), .delete(let id, _, _, _, _): id
         case .branch(let intent): intent.branchID
         case .beginExecution(let id, _, _, _, _, _, _), .startExecution(let id, _, _, _, _),
              .completeExecution(let id, _, _, _, _, _, _),
@@ -84,7 +84,7 @@ enum NativeChatStorageMutation: Sendable {
     var expectedGeneration: UInt64 {
         switch self {
         case .create(_, let value), .append(_, _, _, _, let value),
-             .rename(_, _, _, _, let value), .delete(_, _, _, let value): value
+             .rename(_, _, _, _, let value), .delete(_, _, _, let value, _): value
         case .branch(let intent): intent.expectedGeneration
         case .beginExecution(_, _, _, _, _, let value, _), .startExecution(_, _, _, _, let value),
              .completeExecution(_, _, _, _, _, _, let value),
@@ -177,13 +177,13 @@ enum NativeChatStorageMutation: Sendable {
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
                 expectedGeneration: expectedGeneration
             ))
-        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration):
+        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration, let requestedByPerson):
             return try encoder.encode(LegacyDeletePayload(
                 kind: kind.rawValue,
                 threadID: threadID,
                 expectedThreadRevision: expectedRevision,
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
-                expectedGeneration: expectedGeneration
+                expectedGeneration: expectedGeneration, requestedByPerson: requestedByPerson ? true : nil
             ))
         case .branch, .beginExecution, .startExecution, .completeExecution,
              .terminalExecution, .interruptExecution:
@@ -220,14 +220,14 @@ enum NativeChatStorageMutation: Sendable {
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
                 expectedGeneration: expectedGeneration
             ))
-        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration):
+        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration, let requestedByPerson):
             return try encoder.encode(CurrentDeletePayload(
                 digestSchemaVersion: NativeChatDigestSchemaVersion.currentV2.rawValue,
                 kind: kind.rawValue,
                 threadID: threadID,
                 expectedThreadRevision: expectedRevision,
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
-                expectedGeneration: expectedGeneration
+                expectedGeneration: expectedGeneration, requestedByPerson: requestedByPerson ? true : nil
             ))
         case .branch(let intent):
             return try encoder.encode(CurrentBranchPayload(intent: intent))
@@ -266,14 +266,14 @@ enum NativeChatStorageMutation: Sendable {
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
                 expectedGeneration: expectedGeneration
             ))
-        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration):
+        case .delete(let threadID, let expectedRevision, let updatedAt, let expectedGeneration, let requestedByPerson):
             return try encoder.encode(SchemaThreeDeletePayload(
                 digestSchemaVersion: NativeChatDigestSchemaVersion.currentV3.rawValue,
                 kind: kind.rawValue,
                 threadID: threadID,
                 expectedThreadRevision: expectedRevision,
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
-                expectedGeneration: expectedGeneration
+                expectedGeneration: expectedGeneration, requestedByPerson: requestedByPerson ? true : nil
             ))
         case .branch(let intent):
             return try encoder.encode(CurrentBranchPayload(
@@ -387,6 +387,7 @@ enum NativeChatStorageMutation: Sendable {
     private struct LegacyDeletePayload: Encodable {
         let kind: String; let threadID: UUID; let expectedThreadRevision: UInt64
         let updatedAtMilliseconds: Int64; let expectedGeneration: UInt64
+        let requestedByPerson: Bool?
     }
 
     private struct CurrentMessagePayload: Encodable {
@@ -437,6 +438,7 @@ enum NativeChatStorageMutation: Sendable {
     private struct CurrentDeletePayload: Encodable {
         let digestSchemaVersion: Int; let kind: String; let threadID: UUID; let expectedThreadRevision: UInt64
         let updatedAtMilliseconds: Int64; let expectedGeneration: UInt64
+        let requestedByPerson: Bool?
     }
 
     private struct CurrentBranchClonePayload: Encodable {
@@ -690,7 +692,7 @@ enum NativeChatMutationReducer {
             guard threads[index].revision == expectedRevision else { throw NativeChatLibraryError.staleThread }
             threads[index] = try threads[index].renamed(to: title, updatedAt: updatedAt)
             revision = threads[index].revision
-        case .delete(let threadID, let expectedRevision, _, _):
+        case .delete(let threadID, let expectedRevision, _, _, _):
             guard let index = threads.firstIndex(where: { $0.id == threadID }) else {
                 throw NativeChatLibraryError.threadNotFound
             }

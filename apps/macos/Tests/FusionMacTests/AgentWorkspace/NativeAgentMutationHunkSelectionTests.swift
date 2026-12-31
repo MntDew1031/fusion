@@ -28,6 +28,44 @@ final class NativeAgentMutationHunkSelectionTests: XCTestCase {
     private func write(_ text: String) throws { try Data(text.utf8).write(to: root.appendingPathComponent("file.txt")) }
     private func bytes() throws -> Data { try Data(contentsOf: root.appendingPathComponent("file.txt")) }
 
+    private func assertPartialResult(_ result: NativeWorkspaceToolResult, call: NativeWorkspaceToolCall,
+                                     file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertTrue(result.success, result.output, file: file, line: line)
+        let data = Data(result.output.utf8)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any], file: file, line: line)
+        XCTAssertEqual(object["selectedHunkCount"] as? Int, 1, file: file, line: line)
+        XCTAssertEqual(object["message"] as? String,
+            "Applied 1 of 2 changes. The remaining changes were intentionally left out. Do not propose them again unless the user asks.",
+            file: file, line: line)
+        let proof = try XCTUnwrap(result.selectedMutation, file: file, line: line)
+        XCTAssertNoThrow(try NativeSubscriptionMutationReceipt.validate(data, call: call, selected: proof), file: file, line: line)
+        XCTAssertThrowsError(try NativeSubscriptionMutationReceipt.validate(data, call: call), file: file, line: line)
+    }
+
+    func testPartialWorkspaceResultExplainsIntentionalOmission() async throws {
+        let host = try NativeAgentWorkspaceHost(rootURL: root, allowsEditing: true)
+        let call = self.call(host)
+        let review = try await host.prepareMutation(call)
+        let selected = try await host.selectMutationHunks(reviewID: review.id, call: call, hunkIDs: [0])
+        let result = await host.commitMutation(reviewID: selected.id, authorization: try .init(grantID: host.grantID))
+        try assertPartialResult(result, call: call)
+        XCTAssertEqual(try bytes(), Data("FIRST\nkeep\nlast\n".utf8))
+    }
+
+    func testPartialOutsideWorkspaceResultExplainsIntentionalOmission() async throws {
+        let project = root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        let host = try NativeAgentWorkspaceHost(rootURL: project, allowsEditing: true)
+        let call = NativeWorkspaceToolCall(callID: UUID().uuidString.lowercased(), grantID: host.grantID,
+            toolName: "replaceFile", arguments: .init(path: root.appendingPathComponent("file.txt").path,
+                text: proposed, expectedHash: hash(original)))
+        let review = try await host.prepareMutation(call, allowOutsidePaths: true)
+        let selected = try await host.selectMutationHunks(reviewID: review.id, call: call, hunkIDs: [0])
+        let result = await host.commitMutation(reviewID: selected.id, authorization: try .init(grantID: host.grantID))
+        try assertPartialResult(result, call: call)
+        XCTAssertEqual(try bytes(), Data("FIRST\nkeep\nlast\n".utf8))
+    }
+
     func testSelectingHunksMakesFreshReviewWithoutWritingAndSupersedesOldID() async throws {
         let host = try NativeAgentWorkspaceHost(rootURL: root, allowsEditing: true)
         let call = self.call(host), first = try await host.prepareMutation(call)

@@ -1,6 +1,98 @@
 import Darwin
+import CryptoKit
 import Foundation
 import FusionCore
+
+/// Two generations keep the preceding private arrangement reachable if the
+/// primary replacement fails after publishing the next sidecar record.
+private struct WorkspaceAgentTabsSidecar: Codable {
+    static let version = 1
+    let schemaVersion: Int
+    let records: [Record]
+
+    struct Record: Codable {
+        let profileID: LocalProfileID
+        let revision: UInt64
+        let primarySHA256: Data
+        let scenes: [Scene]
+
+        func matches(_ document: WorkspacePresentationDocument, bytes: Data) -> Bool {
+            profileID == document.profileID && revision == document.revision &&
+                primarySHA256 == Data(SHA256.hash(data: bytes))
+        }
+    }
+
+    struct Scene: Codable {
+        let sceneID: UUID
+        let layout: WorkspaceAgentBrowserLayoutSnapshot
+    }
+
+    static func record(for document: WorkspacePresentationDocument, bytes: Data) -> Record? {
+        let scenes = document.scenes.compactMap { scene -> Scene? in
+            guard !scene.layout.agentBrowserOwners.isEmpty else { return nil }
+            return .init(sceneID: scene.sceneID, layout: .init(layout: scene.layout))
+        }
+        guard !scenes.isEmpty else { return nil }
+        return .init(profileID: document.profileID, revision: document.revision,
+            primarySHA256: Data(SHA256.hash(data: bytes)), scenes: scenes)
+    }
+
+    static func decode(_ bytes: Data?) throws -> Self? {
+        guard let bytes else { return nil }
+        guard bytes.count <= WorkspaceSnapshotName.agentTabs.maximumBytes else {
+            throw WorkspacePresentationStorageError.unsafeStorage
+        }
+        try StrictLocalJSONDocument.validate(bytes)
+        let value = try JSONDecoder().decode(Self.self, from: bytes)
+        guard value.schemaVersion == version, value.records.count <= 2,
+              Set(value.records.map { $0.primarySHA256 }).count == value.records.count,
+              value.records.allSatisfy({ $0.revision > 0 && $0.primarySHA256.count == 32 &&
+                  $0.scenes.count <= WorkspacePresentationDocument.maximumScenes &&
+                  Set($0.scenes.map(\.sceneID)).count == $0.scenes.count }) else {
+            throw WorkspacePresentationStorageError.unsafeStorage
+        }
+        return value
+    }
+
+    static func restoringIfValid(_ base: WorkspacePresentationDocument, primaryBytes: Data,
+                                 sidecarBytes: Data?) -> WorkspacePresentationDocument {
+        guard let sidecar = try? decode(sidecarBytes) else { return base }
+        return (try? sidecar.restoring(base, bytes: primaryBytes)) ?? base
+    }
+
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(self)
+        guard bytes.count <= WorkspaceSnapshotName.agentTabs.maximumBytes else {
+            throw WorkspacePresentationStorageError.unsafeStorage
+        }
+        return bytes
+    }
+
+    func restoring(_ base: WorkspacePresentationDocument, bytes: Data) throws -> WorkspacePresentationDocument {
+        guard let record = records.first(where: { $0.matches(base, bytes: bytes) }) else { return base }
+        let entries = Dictionary(uniqueKeysWithValues: record.scenes.map { ($0.sceneID, $0.layout) })
+        guard Set(entries.keys).isSubset(of: Set(base.scenes.map(\.sceneID))) else {
+            throw WorkspacePresentationStorageError.unsafeStorage
+        }
+        let scenes = try base.scenes.map { scene -> WorkspaceScenePresentation in
+            guard let snapshot = entries[scene.sceneID] else { return scene }
+            let layout = try snapshot.restoring(base: scene.layout)
+            return try WorkspaceScenePresentation(sceneID: scene.sceneID, revision: scene.revision,
+                layout: layout, chatSelections: scene.chatSelections, composerDrafts: scene.composerDrafts,
+                retainedEditorDrafts: scene.retainedEditorDrafts, projectSelection: scene.projectSelection,
+                editorRecoveryReserved: scene.editorRecoveryReserved,
+                editorRecoveryReference: scene.editorRecoveryReference)
+        }
+        return try WorkspacePresentationDocument(profileID: base.profileID, revision: base.revision,
+            preferredSceneID: base.preferredSceneID, scenes: scenes, projectLayouts: base.projectLayouts)
+    }
+
+    init(records: [Record]) {
+        schemaVersion = Self.version
+        self.records = records
+    }
+}
 
 protocol WorkspacePresentationStoring: Sendable {
     func load() async throws -> WorkspacePresentationDocument?
@@ -58,7 +150,10 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
 
     func load() async throws -> WorkspacePresentationDocument? {
         try io.transaction(create: false) { directory, _ in
-            try io.read(.presentation, directory: directory).map(WorkspacePresentationDocument.decode)
+            guard let bytes = try io.read(.presentation, directory: directory) else { return nil }
+            let base = try WorkspacePresentationDocument.decode(bytes)
+            let sidecarBytes = try io.read(.agentTabs, directory: directory)
+            return WorkspaceAgentTabsSidecar.restoringIfValid(base, primaryBytes: bytes, sidecarBytes: sidecarBytes)
         }
     }
 
@@ -91,6 +186,10 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
                 }
             }
             if let valid, valid.profileID != ownerID { throw WorkspacePresentationStorageError.ownerConflict }
+            if let base = valid, let bytes {
+                let sidecarBytes = try io.read(.agentTabs, directory: directory)
+                valid = WorkspaceAgentTabsSidecar.restoringIfValid(base, primaryBytes: bytes, sidecarBytes: sidecarBytes)
+            }
             let backup: Data?
             let drafts: WorkspacePresentationDocument?
             do {
@@ -250,7 +349,10 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
     func replace(_ document: WorkspacePresentationDocument,
                  expecting prior: WorkspacePresentationDocument?, composerAttachments: [UUID: Data]) async throws -> Bool {
         let data = try document.encoded()
-        _ = try WorkspacePresentationDocument.decode(data)
+        let base = try WorkspacePresentationDocument.decode(data)
+        let nextRecord = WorkspaceAgentTabsSidecar.record(for: document, bytes: data)
+        let verified = try nextRecord.map { try WorkspaceAgentTabsSidecar(records: [$0]).restoring(base, bytes: data) } ?? base
+        guard verified == document else { throw WorkspacePresentationStorageError.unsafeStorage }
         guard Set(composerAttachments.keys).isSubset(of: document.attachmentSnapshotIDs),
               composerAttachments.allSatisfy({ $0.value.count <= WorkspaceSnapshotName.composerAttachments($0.key).maximumBytes }) else {
             throw WorkspacePresentationStorageError.unavailable
@@ -264,7 +366,12 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
         return try io.transaction(create: true) { directory, lock in
             guard let directory, let lock else { throw WorkspacePresentationStorageError.unavailable }
             let bytes = try io.read(.presentation, directory: directory)
-            let current = try bytes.map(WorkspacePresentationDocument.decode)
+            let currentBase = try bytes.map(WorkspacePresentationDocument.decode)
+            let priorSidecarBytes = try io.read(.agentTabs, directory: directory)
+            let priorSidecar = try? WorkspaceAgentTabsSidecar.decode(priorSidecarBytes)
+            let current = currentBase.map { base in
+                WorkspaceAgentTabsSidecar.restoringIfValid(base, primaryBytes: bytes!, sidecarBytes: priorSidecarBytes)
+            }
             if let current, current.profileID != document.profileID { throw WorkspacePresentationStorageError.ownerConflict }
             guard current == prior else { return false }
             let backup = try io.read(.drafts, directory: directory)
@@ -297,8 +404,26 @@ actor WorkspacePresentationFileStorage: WorkspacePresentationStoring {
                     }
                 } else if existing == nil { throw WorkspacePresentationStorageError.unavailable }
             }
+            var publishedSidecarBytes = priorSidecarBytes
+            if let nextRecord {
+                let previousRecord: WorkspaceAgentTabsSidecar.Record? = currentBase.flatMap { base in
+                    guard let priorSidecar, let bytes,
+                          (try? priorSidecar.restoring(base, bytes: bytes)) != nil else { return nil }
+                    return priorSidecar.records.first { $0.matches(base, bytes: bytes) }
+                }
+                let records = [nextRecord] + (previousRecord.map { [$0] } ?? [])
+                let nextSidecarBytes = try WorkspaceAgentTabsSidecar(records: records).encoded()
+                if nextSidecarBytes != priorSidecarBytes {
+                    try io.commit(nextSidecarBytes, to: .agentTabs, prior: priorSidecarBytes,
+                                  directory: directory, lock: lock, revalidate: revalidateReferences)
+                }
+                publishedSidecarBytes = nextSidecarBytes
+            }
             try io.commit(data, to: .presentation, prior: bytes, directory: directory, lock: lock) {
                 try revalidateReferences()
+                guard try self.io.read(.agentTabs, directory: directory) == publishedSidecarBytes else {
+                    throw WorkspacePresentationStorageError.commitUncertain
+                }
                 for id in requiredIDs {
                     guard let stored = try self.io.read(.composerAttachments(id), directory: directory),
                           composerAttachments[id].map({ $0 == stored }) ?? true else {

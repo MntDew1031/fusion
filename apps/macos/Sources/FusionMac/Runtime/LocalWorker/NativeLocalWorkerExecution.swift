@@ -242,7 +242,7 @@ actor NativeLocalWorkerExecution {
                 return try noMutationReceipt(for: call, detail: "Native mutation was not written and verified; inspect before retrying.")
             }
             let data = Data(result.output.utf8)
-            try NativeSubscriptionMutationReceipt.validate(data, call: call)
+            try NativeSubscriptionMutationReceipt.validate(data, call: call, selected: result.selectedMutation)
             let evidence = try JSONDecoder().decode(MutationEvidence.self, from: data)
             guard evidence.status == "written-and-verified", evidence.path == call.arguments.path,
                   evidence.recoveryPath.hasPrefix(".fusion-agent-recovery-"),

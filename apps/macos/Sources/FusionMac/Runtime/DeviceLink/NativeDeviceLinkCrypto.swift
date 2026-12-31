@@ -451,6 +451,9 @@ enum NativeDeviceLinkEnvelope {
     private var state: State?
     private var issuedIDs: Set<String> = []
     private(set) var failureCount = 0
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    private(set) var rejectedTypedCode = false
+    #endif
 
     var activeOfferID: String? { offer?.id }
     var hasAdmittedAttempt: Bool { state?.admitted == true }
@@ -466,7 +469,7 @@ enum NativeDeviceLinkEnvelope {
     }
 
     func begin(origin: String, accountBinding: String, offerId: String, expiresAt: Int64, now: Int64,
-               includeComputerIdentityQR: Bool = false) throws -> Display {
+               includeComputerIdentityQR: Bool = false, typedCode: String? = nil) throws -> Display {
         try NativeDeviceLinkCrypto.validate(origin: origin, accountBinding: accountBinding, offerId: offerId)
         try NativeDeviceLinkWire.requireTimestamp(now)
         try NativeDeviceLinkWire.requireTimestamp(expiresAt)
@@ -476,7 +479,15 @@ enum NativeDeviceLinkEnvelope {
         }
         let qrSecret = try random(16)
         let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
-        let code = try Data(random(6).map { alphabet[Int($0 & 31)] })
+        let code: Data
+        if let typedCode {
+            guard typedCode.utf8.count == 6, typedCode.utf8.allSatisfy(alphabet.contains) else {
+                throw NativeDeviceLinkWireError.invalidPairing
+            }
+            code = Data(typedCode.utf8)
+        } else {
+            code = try Data(random(6).map { alphabet[Int($0 & 31)] })
+        }
         let identityQRSecret = includeComputerIdentityQR ? try random(16) : nil
         guard identityQRSecret != qrSecret else { throw NativeDeviceLinkWireError.invalidPairing }
         let offer = Offer(origin: origin, accountBinding: accountBinding, id: offerId,
@@ -500,6 +511,9 @@ enum NativeDeviceLinkEnvelope {
     }
 
     func receive(_ frame: String, offerId: String, now: Int64) throws -> Step {
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        rejectedTypedCode = false
+        #endif
         guard let offer, let state, offer.id == offerId, !expire(now: now) else {
             throw NativeDeviceLinkWireError.invalidPairing
         }
@@ -570,6 +584,9 @@ enum NativeDeviceLinkEnvelope {
                         : NativeDeviceLinkWireError.invalidPairing
                 }
                 guard NativeDeviceLinkCrypto.equalCode(receivedCode, code, root: comparison.root) else {
+                    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+                    rejectedTypedCode = true
+                    #endif
                     throw NativeDeviceLinkWireError.invalidPairing
                 }
                 comparison.phoneApproved = true

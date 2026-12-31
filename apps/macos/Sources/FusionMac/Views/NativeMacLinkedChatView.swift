@@ -1,10 +1,11 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import FusionCore
 import SwiftUI
 
 enum NativeMacWorkspaceDestination: Equatable {
     case chat(String)
     case newChat(String)
+    case newProjectlessChat
 }
 
 /// Rows for one linked Mac. The host's catalog is the only source of project and
@@ -16,6 +17,7 @@ struct NativeMacLinkedSidebarSection: View {
     let onNewChat: (String) -> Void
     var selectedNewProjectID: String? = nil
     var peerName: String? = nil
+    var onNewProjectlessChat: (() -> Void)? = nil
 
     @State private var collapsedProjects: Set<String> = []
     @State private var hoveredChat: String?
@@ -50,7 +52,7 @@ struct NativeMacLinkedSidebarSection: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityLabel("\(computerName), \(statusText)")
 
-            if client.chats.isEmpty, !isOnline, let run = client.activeRun {
+            if client.allowsRemoteWrites, client.chats.isEmpty, !isOnline, let run = client.activeRun {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     if client.canRetryStart {
                         Button("Try sending again") { retryPendingAction(stop: false) }
@@ -69,7 +71,7 @@ struct NativeMacLinkedSidebarSection: View {
                     .foregroundStyle(Spectrum.secondary)
                     .padding(.horizontal, Spectrum.Space.sm)
             }
-            if client.withdrawnDraft != nil {
+            if client.allowsRemoteWrites, client.withdrawnDraft != nil {
                 Button("Unsent draft") { showsSavedDraft = true }
                     .controlSize(.small)
                     .padding(.horizontal, Spectrum.Space.sm)
@@ -84,14 +86,28 @@ struct NativeMacLinkedSidebarSection: View {
             }
 
             let projectless = client.chats.filter { $0.projectID == nil }
-            if !projectless.isEmpty {
-                Text("Chats")
-                    .font(.system(size: Spectrum.TypeSize.caption, weight: .medium))
-                    .foregroundStyle(Spectrum.secondary)
-                    .padding(.horizontal, Spectrum.Space.sm)
-                    .padding(.top, Spectrum.Space.sm)
-                    .padding(.bottom, Spectrum.Space.xs)
-                    .accessibilityAddTraits(.isHeader)
+            if !projectless.isEmpty || client.canStartProjectlessChat {
+                HStack {
+                    Text("Chats")
+                        .font(.system(size: Spectrum.TypeSize.caption, weight: .medium))
+                        .foregroundStyle(Spectrum.secondary)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if client.canStartProjectlessChat, let onNewProjectlessChat {
+                        Button(action: onNewProjectlessChat) {
+                            Image(systemName: "plus")
+                                .foregroundStyle(Spectrum.subtleText)
+                                .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("New chat without a project on \(computerName)")
+                        .accessibilityLabel("New chat without a project on \(computerName)")
+                        .accessibilityIdentifier("sidebar.linkedMac.projectlessCompose")
+                    }
+                }
+                .padding(.horizontal, Spectrum.Space.sm)
+                .padding(.top, Spectrum.Space.sm)
+                .padding(.bottom, Spectrum.Space.xs)
                 ForEach(projectless, id: \.threadID) { chat in chatRow(chat) }
             }
 
@@ -140,17 +156,19 @@ struct NativeMacLinkedSidebarSection: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(project.name), \(expanded ? "expanded" : "collapsed")")
-                Button { onNewChat(project.projectID) } label: {
-                    Image(systemName: "plus")
-                        .foregroundStyle(isOnline ? Spectrum.subtleText : Spectrum.tertiary)
-                        .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
-                        .contentShape(Rectangle())
+                if client.actions.contains(.newChat) {
+                    Button { onNewChat(project.projectID) } label: {
+                        Image(systemName: "plus")
+                            .foregroundStyle(isOnline ? Spectrum.subtleText : Spectrum.tertiary)
+                            .frame(width: Spectrum.Metric.control, height: Spectrum.Metric.control)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!isOnline)
+                    .help("New chat in \(project.name) on \(computerName)")
+                    .accessibilityLabel("New chat in \(project.name) on \(computerName)")
+                    .accessibilityIdentifier("sidebar.linkedMac.projectCompose.\(project.projectID)")
                 }
-                .buttonStyle(.borderless)
-                .disabled(!isOnline)
-                .help("New chat in \(project.name) on \(computerName)")
-                .accessibilityLabel("New chat in \(project.name) on \(computerName)")
-                .accessibilityIdentifier("sidebar.linkedMac.projectCompose.\(project.projectID)")
             }
             .padding(.horizontal, Spectrum.Space.sm)
             .frame(height: Spectrum.Metric.sidebarRow)
@@ -242,6 +260,7 @@ struct NativeMacLinkedChatView: View {
     let client: NativeMacLinkedChatClient
     let threadID: String?
     let newProjectID: String?
+    var isNewProjectless = false
     var onBack: (() -> Void)? = nil
 
     @State private var actionError: String?
@@ -252,7 +271,8 @@ struct NativeMacLinkedChatView: View {
 
     private var draftDestination: NativeMacLinkedChatClient.DraftDestination? {
         if let threadID = threadID ?? mappedNewThread { return .thread(threadID) }
-        return newProjectID.map(NativeMacLinkedChatClient.DraftDestination.newChat)
+        if isNewProjectless || newProjectID != nil { return .newChat(newProjectID) }
+        return nil
     }
     private var draft: String {
         draftDestination.map { client.draft(for: $0) } ?? ""
@@ -265,8 +285,8 @@ struct NativeMacLinkedChatView: View {
 
     private var isOnline: Bool { client.connection == .online }
     private var mappedNewThread: String? {
-        guard let newProjectID, let run = client.activeRun,
-              run.projectID == newProjectID, let thread = run.threadID,
+        guard threadID == nil, let run = client.activeRun, matchesNewDestination(run),
+              let thread = run.threadID,
               client.selectedThread == thread else { return nil }
         return thread
     }
@@ -285,21 +305,25 @@ struct NativeMacLinkedChatView: View {
     private var displayedLocalTurns: [NativeMacLinkedChatClient.LocalTurn] {
         let turns = client.localTurns(for: threadID ?? mappedNewThread)
         guard threadID == nil else { return turns }
-        return turns.filter { $0.run.projectID == newProjectID }
+        return turns.filter { matchesNewDestination($0.run) }
     }
     private var displayedRun: NativeMacLinkedChatClient.Run? {
         guard let run = client.activeRun else { return nil }
         let matches: Bool
         if let threadID { matches = run.threadID == threadID }
-        else if let newProjectID { matches = run.projectID == newProjectID &&
+        else { matches = matchesNewDestination(run) &&
             (run.threadID == nil || run.threadID == client.selectedThread) }
-        else { matches = false }
         guard matches else { return nil }
         if !run.isActive && displayedHistory.contains(where: { $0.runID == run.id && $0.role == .assistant }) {
             return nil
         }
         return run
     }
+    private func matchesNewDestination(_ run: NativeMacLinkedChatClient.Run) -> Bool {
+        if isNewProjectless { return run.createsProjectlessChat == true }
+        return newProjectID != nil && run.projectID == newProjectID
+    }
+
     private var showsWithdrawnDraft: Bool {
         guard let withdrawn = client.withdrawnDraft else { return false }
         if let threadID { return withdrawn.threadID == threadID }
@@ -308,8 +332,9 @@ struct NativeMacLinkedChatView: View {
 
     private var destinationReady: Bool {
         if let threadID { return client.selectedThread == threadID && displayedChat != nil }
+        if isNewProjectless { return client.canStartProjectlessChat && !isAwaitingNewThread }
         if let newProjectID {
-            return !isAwaitingNewThread && client.projects.contains { $0.projectID == newProjectID }
+            return client.actions.contains(.newChat) && !isAwaitingNewThread && client.projects.contains { $0.projectID == newProjectID }
         }
         return false
     }
@@ -318,7 +343,7 @@ struct NativeMacLinkedChatView: View {
         return run.started && run.finish != nil && run.threadID == nil
     }
     private var canSend: Bool {
-        isOnline && !isSubmitting && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        client.allowsRemoteWrites && isOnline && !isSubmitting && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         client.activeRun?.isActive != true && destinationReady
     }
 
@@ -336,12 +361,15 @@ struct NativeMacLinkedChatView: View {
                             .frame(maxWidth: .infinity)
                     }
                     ForEach(displayedHistory, id: \.id) { message in messageRow(message).id(message.id) }
-                    ForEach(displayedLocalTurns) { turn in localTurnRow(turn) }
-                    if let run = displayedRun { runStatusRow(run) }
+                    if client.allowsRemoteWrites {
+                        ForEach(displayedLocalTurns) { turn in localTurnRow(turn) }
+                        if let run = displayedRun { runStatusRow(run) }
+                    }
                     if displayedHistory.isEmpty && displayedLocalTurns.isEmpty && displayedRun == nil {
                         Text(!isOnline ? "Reconnect to load shared history." :
                              (client.isLoadingHistory ? "Loading shared history…" :
-                             (newProjectID == nil ? "No shared messages yet." : "Start a chat in this shared project.")))
+                             (isNewProjectless ? "Start a chat without a project." :
+                                 newProjectID == nil ? "No shared messages yet." : "Start a chat in this shared project.")))
                             .font(.system(size: Spectrum.TypeSize.body))
                             .foregroundStyle(Spectrum.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -359,7 +387,7 @@ struct NativeMacLinkedChatView: View {
                         }
                         .font(.system(size: Spectrum.TypeSize.small))
                     }
-                    if let actionError {
+                    if let actionError = actionError ?? client.sharingRefusal {
                         Text(actionError)
                             .font(.system(size: Spectrum.TypeSize.small))
                             .foregroundStyle(Spectrum.warning)
@@ -373,11 +401,13 @@ struct NativeMacLinkedChatView: View {
             }
             .scrollPosition(id: $historyScrollID, anchor: .top)
             .onChange(of: threadID ?? mappedNewThread) { historyScrollID = nil }
-            if showsWithdrawnDraft {
-                NativeMacWithdrawnDraftEditor(client: client)
-                    .frame(maxWidth: Spectrum.Metric.threadWidth)
-            } else {
-                composer
+            if client.allowsRemoteWrites {
+                if showsWithdrawnDraft {
+                    NativeMacWithdrawnDraftEditor(client: client)
+                        .frame(maxWidth: Spectrum.Metric.threadWidth)
+                } else {
+                    composer
+                }
             }
         }
         .background(Spectrum.canvas)
@@ -399,7 +429,7 @@ struct NativeMacLinkedChatView: View {
                     .accessibilityLabel("Back to chats")
             }
             VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
-                Text(displayedChat?.title ?? (newProjectID == nil ? "Shared chat" : "New chat"))
+                Text(displayedChat?.title ?? (newProjectID == nil && !isNewProjectless ? "Shared chat" : "New chat"))
                     .font(.system(size: Spectrum.TypeSize.heading, weight: .semibold))
                     .lineLimit(1)
                 Text("\(client.computerName ?? "Linked Mac")\(displayedProject.map { " · \($0.name)" } ?? "")")
@@ -410,6 +440,10 @@ struct NativeMacLinkedChatView: View {
             Spacer(minLength: 0)
             if !isOnline {
                 Label("Offline", systemImage: "wifi.slash")
+                    .font(.system(size: Spectrum.TypeSize.small))
+                    .foregroundStyle(Spectrum.secondary)
+            } else if !client.allowsRemoteWrites {
+                Text("Read-only")
                     .font(.system(size: Spectrum.TypeSize.small))
                     .foregroundStyle(Spectrum.secondary)
             }
@@ -469,7 +503,8 @@ struct NativeMacLinkedChatView: View {
     private func runStatusRow(_ run: NativeMacLinkedChatClient.Run) -> some View {
         if let approval = run.approval {
             VStack(alignment: .leading, spacing: Spectrum.Space.md) {
-                Label("Approval needed on \(client.computerName ?? "the other Mac")", systemImage: "checkmark.shield")
+                Label(approval.result == nil ? "Review this action from \(client.computerName ?? "the other Mac")"
+                      : "Review answered", systemImage: "checkmark.shield")
                     .font(.system(size: Spectrum.TypeSize.control, weight: .medium))
                 Text(approval.summary)
                     .font(.system(size: Spectrum.TypeSize.body))
@@ -488,9 +523,13 @@ struct NativeMacLinkedChatView: View {
                             Text("Waiting for the other Mac…")
                                 .font(.system(size: Spectrum.TypeSize.small))
                                 .foregroundStyle(Spectrum.secondary)
+                        } else if !client.actions.contains(.approve) {
+                            Text("Answer on the Mac running this chat.")
+                                .font(.system(size: Spectrum.TypeSize.small))
+                                .foregroundStyle(Spectrum.secondary)
                         } else {
                             HStack(spacing: Spectrum.Space.sm) {
-                                Button("Deny") { decide(false, approvalID: approval.id) }
+                                Button("Decline") { decide(false, approvalID: approval.id) }
                                 Button("Approve") { decide(true, approvalID: approval.id) }
                             }
                             .buttonStyle(.bordered)
@@ -516,7 +555,7 @@ struct NativeMacLinkedChatView: View {
             Text("Delivery couldn’t be confirmed. Check the chat history before sending it again.")
                 .font(.system(size: Spectrum.TypeSize.small))
                 .foregroundStyle(Spectrum.secondary)
-        } else if let error = run.error {
+        } else if let error = run.error, error != .deviceOff {
             Text("The other Mac ended this reply (\(error.rawValue.replacingOccurrences(of: "_", with: " "))).")
                 .font(.system(size: Spectrum.TypeSize.small))
                 .foregroundStyle(Spectrum.warning)
@@ -550,7 +589,7 @@ struct NativeMacLinkedChatView: View {
                     Button("Try sending again") { retryStart() }
                         .disabled(isSubmitting)
                         .accessibilityIdentifier("linkedMac.chat.retrySend")
-                } else if let run = displayedRun, run.isActive {
+                } else if client.actions.contains(.stop), let run = displayedRun, run.isActive {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         let canStop = client.canStop
                         if run.stopping {
@@ -628,7 +667,7 @@ struct NativeMacLinkedChatView: View {
             } catch NativeMacLinkedChatClient.WriteFailure.retryableStart {
                 actionError = "This draft is still waiting to be sent."
             } catch {
-                actionError = "Could not confirm the send. Check the other Mac before trying again."
+                actionError = client.sharingRefusal ?? "Could not confirm the send. Check the other Mac before trying again."
             }
         }
     }
@@ -653,14 +692,14 @@ struct NativeMacLinkedChatView: View {
     private func stop() {
         Task {
             do { try await client.stop(); actionError = nil }
-            catch { actionError = "Could not confirm Stop on the other Mac." }
+            catch { actionError = client.sharingRefusal ?? "Could not confirm Stop on the other Mac." }
         }
     }
 
     private func decide(_ allow: Bool, approvalID: String) {
         Task {
             do { try await client.decide(allow: allow, approvalID: approvalID); actionError = nil }
-            catch { actionError = "This approval is no longer available. Check the other Mac." }
+            catch { actionError = client.sharingRefusal ?? "This approval is no longer available. Check the other Mac." }
         }
     }
 

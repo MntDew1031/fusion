@@ -8,7 +8,7 @@ final class NativeAgentApprovalSettingsTests: XCTestCase {
     func testPermissionSummariesMatchTheDesktopPicker() {
         XCTAssertEqual(NativeAgentApprovalMode.askForApproval.summary,
             "Review file changes and project-writing commands; read-only commands run without a question")
-        XCTAssertEqual(NativeAgentApprovalMode.approveForMe.summary, "Only ask for actions detected as potentially unsafe")
+        XCTAssertEqual(NativeAgentApprovalMode.approveForMe.summary, "Project files can change or be deleted without asking. Undo a saved deletion from the chat. Fusion asks when it can’t save an undo copy.")
         XCTAssertEqual(NativeAgentApprovalMode.fullAccess.summary, "Full computer access (elevated risk)")
     }
 

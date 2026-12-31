@@ -187,6 +187,7 @@ enum ChatToolReviewPresentation {
 /// A verified saved file change. This display value grants no file access; the
 /// workspace rechecks the selected chat, project and receipt when it is opened.
 struct ChatToolMutationResultPresentation: Identifiable {
+    static let symbolName = "checkmark.circle"
     let record: NativeChatToolRecord
     let reference: ChatFileReference?
     let label: String

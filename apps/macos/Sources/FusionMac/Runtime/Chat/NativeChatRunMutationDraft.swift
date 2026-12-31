@@ -238,12 +238,12 @@ enum NativeChatRunMutationDraft: Sendable {
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
                 expectedGeneration: generation
             ))
-        case .delete(let threadID, let revision, let updatedAt, let generation):
+        case .delete(let threadID, let revision, let updatedAt, let generation, let requestedByPerson):
             return try encoder.encode(DeletePayload(
                 draftSchemaVersion: 4, family: family, kind: mutation.kind.rawValue,
                 threadID: threadID, expectedThreadRevision: revision,
                 updatedAtMilliseconds: NativeChatMessageRecord.milliseconds(updatedAt),
-                expectedGeneration: generation
+                expectedGeneration: generation, requestedByPerson: requestedByPerson ? true : nil
             ))
         case .branch:
             throw NativeChatLibraryError.corrupt
@@ -323,6 +323,7 @@ enum NativeChatRunMutationDraft: Sendable {
     private struct DeletePayload: Encodable {
         let draftSchemaVersion: Int; let family: String; let kind: String; let threadID: UUID
         let expectedThreadRevision: UInt64; let updatedAtMilliseconds: Int64; let expectedGeneration: UInt64
+        let requestedByPerson: Bool?
     }
     private struct BeginPayload: Encodable {
         let draftSchemaVersion: Int; let family: String; let kind: String; let threadID: UUID

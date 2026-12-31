@@ -323,6 +323,44 @@ final class NativeConnectionStore {
         authorize(.chatSync, chatSyncCompletion: completion)
     }
 
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    private(set) var linkedMacPermissionOfferRevision = UUID()
+
+    private func linkedMacPermissionOfferKey(_ account: NativeAccountKey) -> String {
+        "linkedMacDeviceLinkPermissionOffered." + NativeDeviceLinkRelay.accountBinding(for: account)
+    }
+
+    var canOfferLinkedMacDeviceLinkPermission: Bool {
+        _ = linkedMacPermissionOfferRevision
+        guard !isBusy, let account = connected?.key, let hostedSession,
+              hostedSession.advertisesDeviceLink, hostedSession.advertisesLinkedMacWeb,
+              !hostedSession.hasCurrentDeviceLinkConsent else { return false }
+        return serverDefaults?.bool(forKey: linkedMacPermissionOfferKey(account)) == false
+    }
+
+    func offerLinkedMacDeviceLinkPermission() {
+        guard canOfferLinkedMacDeviceLinkPermission, let account = connected?.key else { return }
+        serverDefaults?.set(true, forKey: linkedMacPermissionOfferKey(account))
+        linkedMacPermissionOfferRevision = UUID()
+        authorizeDeviceLink { _ in }
+    }
+
+    func linkedMacAccountAccess() async -> NativeMacPeerFirstPair.AccountAccess? {
+        guard let session = connected else { return nil }
+        guard let hostedSession, hostedSession.credentialKey == session.credentialKey else { return nil }
+        guard hostedSession.advertisesLinkedMacWeb else { return nil }
+        guard hostedSession.hasCurrentDeviceLinkConsent else {
+            return .init(account: session.key, hasDeviceLinkPermission: false, web: nil)
+        }
+        let grant = hostedSession.deviceLinkGrantID
+        let installation = await installationID.identifier()
+        guard !Task.isCancelled, connected?.credentialKey == session.credentialKey,
+              self.hostedSession === hostedSession, hostedSession.deviceLinkGrantID == grant else { return nil }
+        return .init(account: session.key, hasDeviceLinkPermission: true,
+            web: installation.flatMap { hostedSession.linkedMacWebRelay(installationID: $0) })
+    }
+#endif
+
     func authorizeDeviceLink(completion: @escaping (Result<Void, NativeDeviceLinkAuthorizationError>) -> Void) {
         guard !isBusy, let session = connected, session.expiresAt > now(),
               let hostedSession, hostedSession.credentialKey == session.credentialKey,

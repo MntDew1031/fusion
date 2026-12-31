@@ -106,6 +106,21 @@ struct NativeChatSyncMessage: Codable, Equatable, Sendable {
         return attachments.map { "Attachment: \($0.fileName) (\($0.size) bytes)" }.joined(separator: "\n")
     }
 
+    /// rc.21 checks assistant text against ECMAScript trimEnd. Keep the original
+    /// native bytes in the local transcript, including on an echoed upload.
+    var hostedText: String {
+        guard role == .assistant else { return text }
+        let scalars = text.unicodeScalars
+        let last = scalars.lastIndex { scalar in
+            switch scalar.value {
+            case 0x0009...0x000D, 0x0020, 0x00A0, 0x1680, 0x2000...0x200A,
+                 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF: false
+            default: true
+            }
+        }
+        return String(scalars[..<(last.map { scalars.index(after: $0) } ?? scalars.startIndex)])
+    }
+
     func rebound(to chatID: UUID) -> Self {
         .init(chatId: chatID, messageId: messageId, createdAt: createdAt, role: role,
               text: text, reasoningSummary: reasoningSummary, citations: citations,
@@ -137,10 +152,13 @@ struct NativeChatSyncTombstone: Codable, Equatable, Sendable {
     let deletedAt: Int64
 
     let localOnly: Bool?
+    let requestedByPerson: Bool?
 
-    init(chatId: UUID, revision: UInt64, deletedAt: Int64, localOnly: Bool? = nil) {
+    init(chatId: UUID, revision: UInt64, deletedAt: Int64, localOnly: Bool? = nil,
+         requestedByPerson: Bool? = nil) {
         kind = "tombstone"; self.chatId = chatId; self.revision = revision; self.deletedAt = deletedAt
         self.localOnly = localOnly
+        self.requestedByPerson = requestedByPerson
     }
 }
 
@@ -158,11 +176,13 @@ struct NativeLocalChatTrashEntry: Equatable, Identifiable, Sendable {
 struct NativeChatSyncSnapshot: Codable, Equatable, Sendable {
     let chat: NativeChatSyncChat
     let messages: [NativeChatSyncMessage]
+    var localSummarySuppressedThrough: Int64?
 
     func validate() throws {
         guard chat.kind == "chat", chat.revision > 0, chat.createdAt >= 0,
               chat.updatedAt >= chat.createdAt,
               chat.title.utf8.count <= NativeChatSyncLimits.maxTitleBytes,
+              localSummarySuppressedThrough.map({ $0 >= 0 }) ?? true,
               messages.count <= NativeChatFolderStore.maximumSyncSnapshotMessages,
               Set(messages.map(\.messageId)).count == messages.count,
               chat.summary.map({ summary in summary.text.utf8.count <= 64 * 1_024 &&

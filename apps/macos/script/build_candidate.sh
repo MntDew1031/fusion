@@ -7,6 +7,15 @@ packaging_common="$app_root/script/packaging_common.sh"
 # shellcheck source=packaging_common.sh
 source "$packaging_common"
 freeze_packaging_contract
+track=stable
+if [[ $# -ne 0 ]]; then
+  [[ $# -eq 2 && "$1" == --track && ( "$2" == stable || "$2" == beta ) ]] || {
+    printf 'Usage: %s [--track stable|beta]\n' "${0##*/}" >&2
+    exit 64
+  }
+  track="$2"
+fi
+readonly track
 export FUSION_RELEASE_PROFILE
 export SDKROOT="$(/usr/bin/xcrun --no-cache --sdk macosx --show-sdk-path)"
 
@@ -26,6 +35,7 @@ candidate_parent="$(cd "$candidate_parent" && pwd -P)"
 
 candidate_suffix=""
 [[ "$FUSION_RELEASE_PROFILE" == public ]] && candidate_suffix="-public"
+[[ "${track:-stable}" == beta ]] && candidate_suffix="$candidate_suffix-beta"
 candidate_leaf="$version-$build$candidate_suffix"
 archive_leaf="Fusion-$version-$build$candidate_suffix.zip"
 candidate_root="$candidate_parent/$candidate_leaf"
@@ -48,6 +58,9 @@ swift_build=(swift build --package-path "$app_root" --scratch-path "$swift_scrat
   -Xswiftc -DFUSION_RELEASE_BUILD -Xswiftc -gnone
   -Xswiftc -file-prefix-map -Xswiftc "$repository_root=."
   -Xlinker -S)
+if [[ "$track" == beta ]]; then
+  swift_build+=(-Xswiftc -DFUSION_LINKED_MACS_BETA)
+fi
 "${swift_build[@]}"
 app_build_dir="$("${swift_build[@]}" --show-bin-path)"
 app_build_dir="$(cd "$app_build_dir" && pwd -P)"
@@ -81,8 +94,10 @@ assemble_bundle_payload "$staged_bundle" "$app_executable" "$runtime_source" "$i
   "$app_root/TerminalSpike/renderer/.build-deps/SwiftTerm/Sources/SwiftTerm/Apple/Metal/Shaders.metal" \
   "$app_root/TerminalSpike/renderer/Policy/LICENSE" "$app_build_dir/FusionLanguageServiceHelper" \
   "$icon_source"
+stamp_build_track_plist "$staged_bundle/Contents/Info.plist" "$track"
 FUSION_SWIFTPM_SCRATCH="$swift_scratch" /usr/bin/python3 -B "$app_root/script/normalize_swift_diagnostics.py" \
   "$staged_bundle/Contents/MacOS/$FUSION_EXECUTABLE_NAME" "$repository_root"
+verify_release_track "$staged_bundle" "$track"
 stage_updater_payload "$staged_bundle" "$app_root/.build/updater-module-cache"
 stage_node_runtime "$staged_bundle"
 "$app_root/script/package_remote_helper.sh" --stage "$staged_bundle"

@@ -1,18 +1,129 @@
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
 import SwiftUI
 
 struct NativeMacLinkedDevicesSettingsView: View {
     let links: NativeMacLinkedDevices
 
+#if DEBUG && !FUSION_RELEASE_BUILD
     @State private var codeDraft = ""
     @State private var joinRequested = false
-    @State private var showsUnpairConfirmation = false
+#endif
 
+    @State private var pendingUnpair: NativeMacLinkedDevices.UnpairTarget?
+
+#if DEBUG && !FUSION_RELEASE_BUILD
     private var trimmedCode: String {
         codeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+#endif
 
     var body: some View {
+        Group {
+#if DEBUG && !FUSION_RELEASE_BUILD
+            if links.usesLocalSettings || links.firstPair != nil { localSettings }
+            else { existingSettings }
+#else
+            localSettings
+#endif
+        }
+        .confirmationDialog("Unpair this Mac?", isPresented: Binding(
+            get: { pendingUnpair != nil },
+            set: { if !$0 { pendingUnpair = nil } }
+        ), titleVisibility: .visible, presenting: pendingUnpair) { target in
+            Button("Unpair Mac", role: .destructive) { links.unpair(target) }
+                .accessibilityIdentifier("settings.linkedMacs.unpairConfirm")
+            Button("Cancel", role: .cancel) {}
+                .accessibilityIdentifier("settings.linkedMacs.unpairCancel")
+        } message: { _ in
+            Text("This ends the Mac link and stops sharing chats with the other Mac. You can pair again later.")
+        }
+        .onChange(of: links.unpairTarget) { _, current in
+            if pendingUnpair != current { pendingUnpair = nil }
+        }
+    }
+
+    private var localSettings: some View {
+        Section("Linked Macs") {
+            if !links.isEnabled {
+                Text("Off. Nothing is shared and this Mac does not look for other Macs.")
+                    .foregroundStyle(Spectrum.secondary)
+                    .accessibilityIdentifier("settings.linkedMacs.off")
+            }
+            Toggle("Allow linked Macs", isOn: Binding(
+                get: { links.isEnabled }, set: { links.setEnabled($0) }
+            ))
+            .disabled(!links.isAvailable && !links.isEnabled)
+            .accessibilityIdentifier("settings.linkedMacs.allow")
+            Text("Link another Mac to open the projects and chats it shares. You choose which projects to share. Chats without a project are always shared. Both Macs must be on the same home network the first time you pair.")
+                .foregroundStyle(Spectrum.secondary)
+            if links.enabledChoiceNotSaved {
+                Text("Linked Macs is off on this Mac. This choice couldn’t be saved.")
+                    .foregroundStyle(Spectrum.secondary)
+                Button("Try again") { links.retrySavingOff() }
+                    .accessibilityIdentifier("settings.linkedMacs.retryOff")
+            }
+            if let error = links.errorMessage {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Spectrum.danger)
+                    .accessibilityIdentifier("settings.linkedMacs.error")
+            }
+            if links.isEnabled, let firstPair = links.firstPair {
+                if links.localSharingPaused || links.isLocalUnpairing {
+                    Text(links.statusText).foregroundStyle(Spectrum.secondary)
+                        .accessibilityIdentifier("settings.linkedMacs.status")
+                } else {
+                    NativeMacFirstPairSettingsContent(coordinator: firstPair,
+                                                      allowWebPermission: links.allowWebPermission)
+                }
+                if links.usesLocalSettings, links.isPaired {
+                    Toggle("Pause sharing on this Mac", isOn: Binding(
+                        get: { links.localSharingPaused }, set: { links.setLocalSharingPaused($0) }
+                    ))
+                    .disabled(links.isLocalUnpairing || links.localUnpairFailed)
+                    .accessibilityIdentifier("settings.linkedMacs.pauseLocal")
+                    if links.localPauseNotSaved {
+                        Text("Sharing is paused, but this choice wasn’t saved.")
+                            .foregroundStyle(Spectrum.secondary)
+                        Button("Try again") { links.setLocalSharingPaused(true) }
+                            .accessibilityIdentifier("settings.linkedMacs.retryLocalPause")
+                    }
+                    if links.showsLocalWebStatus {
+                        Text(links.localWebStatus)
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("settings.linkedMacs.localWebStatus")
+                        if links.canTurnOffLocalFusionWeb {
+                            Button("Turn off Fusion Web") { links.setFusionWeb(false) }
+                                .accessibilityIdentifier("settings.linkedMacs.localWebOff")
+                        }
+                    }
+                    if let notice = links.fusionWebOffNotice {
+                        Text(notice).foregroundStyle(Spectrum.secondary)
+                        Button("Try again") { Task { await links.retryFusionWebPause() } }
+                            .accessibilityIdentifier("settings.linkedMacs.retryLocalWebOff")
+                    }
+                    if !links.projects.isEmpty {
+                        Text("Projects to share").font(.body.weight(.medium))
+                        ForEach(links.projects) { project in
+                            Toggle(project.title, isOn: Binding(
+                                get: { links.projects.first { $0.id == project.id }?.isShared == true },
+                                set: { links.setShared($0, projectID: project.id) }
+                            ))
+                            .disabled(links.isLocalUnpairing || links.localUnpairFailed || links.localPauseNotSaved)
+                            .accessibilityIdentifier("settings.linkedMacs.project.\(project.id.uuidString.lowercased())")
+                        }
+                    }
+                    interruptedDeliveryControls
+                    unpairButton.disabled(links.isLocalUnpairing)
+                }
+            }
+        }
+        .task(id: links.localProjectRefreshID) {
+            await links.refreshLocalProjects()
+        }
+    }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    private var existingSettings: some View {
         Section("Linked Macs") {
             Toggle("Allow linked Macs", isOn: Binding(
                 get: { links.isEnabled },
@@ -53,15 +164,6 @@ struct NativeMacLinkedDevicesSettingsView: View {
                     pairingControls
                 }
             }
-        }
-        .confirmationDialog("Unpair this Mac?", isPresented: $showsUnpairConfirmation,
-                            titleVisibility: .visible) {
-            Button("Unpair Mac", role: .destructive) { links.unpair() }
-                .accessibilityIdentifier("settings.linkedMacs.unpairConfirm")
-            Button("Cancel", role: .cancel) {}
-                .accessibilityIdentifier("settings.linkedMacs.unpairCancel")
-        } message: {
-            Text("This ends the Mac link and stops sharing projects with the other Mac. You can pair again later.")
         }
         .onChange(of: links.isPaired) { _, paired in
             if paired {
@@ -136,12 +238,10 @@ struct NativeMacLinkedDevicesSettingsView: View {
                 .accessibilityIdentifier("settings.linkedMacs.cancelPairing")
         }
     }
+#endif
 
     @ViewBuilder
-    private var pairedControls: some View {
-        LabeledContent("Paired Mac", value: links.peerName ?? "Linked Mac")
-            .accessibilityIdentifier("settings.linkedMacs.peer")
-
+    private var interruptedDeliveryControls: some View {
         if links.canResolveInterruptedDelivery {
             Text("An earlier message or reply could not be confirmed. Refresh to continue without sending it again.")
                 .font(.callout)
@@ -150,6 +250,15 @@ struct NativeMacLinkedDevicesSettingsView: View {
             Button("Refresh linked chats") { links.resolveInterruptedDelivery() }
                 .accessibilityIdentifier("settings.linkedMacs.resolveInterruptedDelivery")
         }
+    }
+
+#if DEBUG && !FUSION_RELEASE_BUILD
+    @ViewBuilder
+    private var pairedControls: some View {
+        LabeledContent("Paired Mac", value: links.peerName ?? "Linked Mac")
+            .accessibilityIdentifier("settings.linkedMacs.peer")
+
+        interruptedDeliveryControls
 
         if links.projects.isEmpty {
             Text("No projects are available to share with the other Mac.")
@@ -174,6 +283,11 @@ struct NativeMacLinkedDevicesSettingsView: View {
                     set: { links.setHomeNetwork($0) }
                 ))
                 .accessibilityIdentifier("settings.linkedMacs.useHomeNetwork")
+                if let notice = links.homeNetworkOffNotice {
+                    Text(notice).foregroundStyle(Spectrum.secondary)
+                    Button("Try again") { links.setHomeNetwork(false) }
+                        .accessibilityIdentifier("settings.linkedMacs.retryHomeNetworkOff")
+                }
                 fusionWebControls
             }
         } else if links.canEnableDirect || links.directState != nil {
@@ -198,12 +312,11 @@ struct NativeMacLinkedDevicesSettingsView: View {
             set: { links.setFusionWeb($0) }
         ))
         .accessibilityIdentifier("settings.linkedMacs.useFusionWeb")
-        if links.hasUnconfirmedWebPause {
-            Text("Fusion Web is off on this Mac. The Web pause hasn’t been confirmed.")
-                .foregroundStyle(Spectrum.secondary)
+        if let notice = links.fusionWebOffNotice {
+            Text(notice).foregroundStyle(Spectrum.secondary)
             Button("Try again") { Task { await links.retryFusionWebPause() } }
                 .accessibilityIdentifier("settings.linkedMacs.retryWebPause")
-        } else if links.webPausedByPeer, links.directState == .connected {
+        } else if links.webPausedByPeer {
             Text("Paused by the other Mac")
                 .foregroundStyle(Spectrum.secondary)
         } else if links.canResumeWebLocally {
@@ -211,12 +324,15 @@ struct NativeMacLinkedDevicesSettingsView: View {
                 .accessibilityIdentifier("settings.linkedMacs.resumeWeb")
         }
     }
+#endif
 
     private var unpairButton: some View {
-        Button("Unpair Mac…", role: .destructive) { showsUnpairConfirmation = true }
+        Button("Unpair Mac…", role: .destructive) { pendingUnpair = links.unpairTarget }
+            .disabled(links.unpairTarget == nil)
             .accessibilityIdentifier("settings.linkedMacs.unpair")
     }
 
+#if DEBUG && !FUSION_RELEASE_BUILD
     @ViewBuilder
     private var directControls: some View {
         Text("Direct connection")
@@ -286,5 +402,6 @@ struct NativeMacLinkedDevicesSettingsView: View {
         joinRequested = false
         links.cancelPairing()
     }
+#endif
 }
 #endif

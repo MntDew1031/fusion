@@ -112,7 +112,7 @@ enum NativeChatToolHistoryCapture {
               !result.output.contains("\0") else { throw NativeRuntimeError.malformedResponse }
         try result.validateResult(for: call, commandExecuted: commandExecuted)
         _ = try result.readContextBytes(for: call)
-        if call.toolName == "runCommand" {
+        if call.toolName == "runCommand", result.nativeRemovalPath == nil {
             // The strict validator also ties launched evidence to the native
             // execution lifecycle and rejects inconsistent status/exit flags.
             try NativeSubscriptionCommandReceipt.validate(result: result, call: call,
@@ -136,7 +136,8 @@ enum NativeChatToolHistoryCapture {
                              output: .init(observedUTF8: result.output))
         }
         if result.success && ["createFile", "replaceFile", "editFile", "createDirectory", "movePath", "trashPath"].contains(call.toolName) {
-            try NativeSubscriptionMutationReceipt.validate(Data(result.output.utf8), call: call)
+            try NativeSubscriptionMutationReceipt.validate(Data(result.output.utf8), call: call,
+                                                           selected: result.selectedMutation)
         }
         return try .init(status: result.success ? .completed : .failed,
             observedAtMilliseconds: observedAtMilliseconds, output: .init(observedUTF8: result.output))

@@ -95,7 +95,10 @@ extension ChatMarkdownDocument {
             switch block {
             case .heading(let level, let content): .heading(level: level, content: present(content))
             case .paragraph(let content): .paragraph(present(content))
-            case .list(let items): .list(items: items.map { .init(marker: $0.marker, content: present($0.content)) })
+            case .list(let items): .list(items: items.map {
+                .init(marker: $0.marker, content: present($0.content),
+                      indentation: $0.indentation, taskComplete: $0.taskComplete)
+            })
             case .blockQuote(let quote): .blockQuote(.init(lines: quote.lines.map {
                 .init(depth: $0.depth, content: present($0.content))
             }))

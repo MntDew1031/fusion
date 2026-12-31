@@ -4,17 +4,19 @@ import FusionCore
 
 /// Closed private snapshot namespace. Names and byte bounds never come from persisted paths.
 enum WorkspaceSnapshotName: Equatable, Sendable {
-    case presentation, drafts, damaged(UUID), composerAttachments(UUID)
+    case presentation, drafts, agentTabs, damaged(UUID), composerAttachments(UUID)
     var value: String {
         switch self {
         case .presentation: "workspace-presentation.json"
         case .drafts: "workspace-drafts.json"
+        case .agentTabs: "workspace-agent-tabs.json"
         case .damaged(let id): "workspace-presentation-damaged-\(id.uuidString.lowercased()).json"
         case .composerAttachments(let id): "workspace-composer-attachments-\(id.uuidString.lowercased()).snapshot"
         }
     }
     var maximumBytes: Int {
         if case .composerAttachments = self { return 2 * 1_024 * 1_024 }
+        if case .agentTabs = self { return 512 * 1_024 }
         return WorkspacePresentationDocument.maximumBytes
     }
 
@@ -157,6 +159,7 @@ struct WorkspacePrivateSnapshotStorage: Sendable {
         var found = false
         try enumerate(directory) { name in
             if name == WorkspaceSnapshotName.presentation.value || name == WorkspaceSnapshotName.drafts.value ||
+                name == WorkspaceSnapshotName.agentTabs.value ||
                 name.hasPrefix("workspace-presentation-damaged-") || name.hasPrefix(".workspace-presentation-") ||
                 WorkspaceSnapshotName.composerAttachmentID(name) != nil { found = true }
         }

@@ -34,12 +34,42 @@ final class NativeAppearanceTests: XCTestCase {
         }
     }
 
-    func testPreferencePersistsAndSystemRemovesOverride() throws {
+    func testSystemResolvesTheApplicationAppearanceAfterAnExplicitLightChoice() throws {
+        let app = NSApplication.shared
+        let prior = app.appearance
+        defer { app.appearance = prior }
+        app.appearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        XCTAssertEqual(NativeAppearance.light.colorScheme, .light)
+        XCTAssertEqual(NativeAppearance.system.colorScheme, .dark)
+        app.appearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        XCTAssertEqual(NativeAppearance.dark.colorScheme, .dark)
+        XCTAssertEqual(NativeAppearance.system.colorScheme, .light)
+    }
+
+
+    func testSystemAppearanceTracksAChangeWithoutBeingRecreated() async throws {
+        let app = NSApplication.shared
+        let prior = app.appearance
+        defer { app.appearance = prior }
+        app.appearance = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        let system = NativeSystemAppearance()
+        XCTAssertEqual(system.colorScheme, .dark)
+
+        app.appearance = try XCTUnwrap(NSAppearance(named: .aqua))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while system.colorScheme != .light && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(system.colorScheme, .light)
+    }
+
+    func testPreferencePersistsAndSystemFollowsMacOS() throws {
         let suite = "fusion-appearance-test-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let preference = AppStorage(wrappedValue: NativeAppearance.system, NativeAppearance.storageKey, store: defaults)
-        XCTAssertNil(preference.wrappedValue.colorScheme)
+        let ambient = NativeAppearance.system.colorScheme
+        XCTAssertEqual(preference.wrappedValue.colorScheme, ambient)
         preference.wrappedValue = .light
         XCTAssertEqual(defaults.string(forKey: NativeAppearance.storageKey), "light")
         let reopened = AppStorage(wrappedValue: NativeAppearance.system, NativeAppearance.storageKey, store: defaults)
@@ -47,10 +77,10 @@ final class NativeAppearanceTests: XCTestCase {
         reopened.wrappedValue = .dark
         XCTAssertEqual(reopened.wrappedValue.colorScheme, .dark)
         reopened.wrappedValue = .system
-        XCTAssertNil(reopened.wrappedValue.colorScheme)
+        XCTAssertEqual(reopened.wrappedValue.colorScheme, ambient)
         defaults.set("unsupported-future-theme", forKey: NativeAppearance.storageKey)
         let invalid = AppStorage(wrappedValue: NativeAppearance.system, NativeAppearance.storageKey, store: defaults)
-        XCTAssertNil(invalid.wrappedValue.colorScheme)
+        XCTAssertEqual(invalid.wrappedValue.colorScheme, ambient)
     }
 
     func testPaletteAndRetainedNativeEditorAdaptAcrossAppearances() throws {

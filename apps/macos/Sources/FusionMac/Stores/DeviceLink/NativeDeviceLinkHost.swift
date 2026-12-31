@@ -17,12 +17,17 @@ struct NativePhoneRunRequest {
     /// The device chose `threadID` from the library list. Without that chat, nothing starts.
     let namesChat: Bool
     let historyOriginScope: NativeLinkedPhoneOrigin.Scope?
+    let allowsReviewedDelete: Bool
+    let createsProjectlessChat: Bool
 
     init(id: String, chatID: String, projectID: String?, mode: NativeDeviceLinkMode,
          prompt: String, threadID: UUID?, legacyThreadID: UUID? = nil, linkID: String = "", modelID: String? = nil,
-         namesChat: Bool = false, historyOriginScope: NativeLinkedPhoneOrigin.Scope? = nil) {
+         namesChat: Bool = false, historyOriginScope: NativeLinkedPhoneOrigin.Scope? = nil,
+         allowsReviewedDelete: Bool = false, createsProjectlessChat: Bool = false) {
         self.namesChat = namesChat
         self.historyOriginScope = historyOriginScope
+        self.allowsReviewedDelete = allowsReviewedDelete
+        self.createsProjectlessChat = createsProjectlessChat
         self.id = id
         self.chatID = chatID
         self.linkID = linkID
@@ -50,6 +55,7 @@ struct NativePhoneRunHandle {
     let stop: () -> Void
     var begin: () throws -> Void = {}
     var modelName: String? = nil
+    var detachFromMac: (@MainActor () -> Void)? = nil
 }
 
 enum NativePhoneChatAccessEnd {
@@ -74,7 +80,7 @@ final class NativeDeviceLinkHost {
         }
     }
 
-    private static let maximumSharedProjects = 48
+    static let maximumSharedProjects = 48
 
     struct ProjectSharingSnapshot: Equatable {
         let profileID: LocalProfileID
@@ -222,6 +228,11 @@ final class NativeDeviceLinkHost {
         /// Numbers used up by pages that did not arrive, since the last message that did.
         var lostPages: Int?
         var admittedRuns: Set<String> = []
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        /// A confirmed terminal can leave the outbox before a repeated Stop arrives.
+        var macTerminalRuns: Set<String>?
+        var macWithdrawnRuns: Set<String>?
+        #endif
         var threads: [String: UUID] = [:]
 
         var canVerifyForReceive: Bool {
@@ -291,6 +302,10 @@ final class NativeDeviceLinkHost {
             outbox = try c.decodeIfPresent([String].self, forKey: .outbox) ?? []
             lostPages = try c.decodeIfPresent(Int.self, forKey: .lostPages)
             admittedRuns = try c.decodeIfPresent(Set<String>.self, forKey: .admittedRuns) ?? []
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+            macTerminalRuns = try c.decodeIfPresent(Set<String>.self, forKey: .macTerminalRuns)
+            macWithdrawnRuns = try c.decodeIfPresent(Set<String>.self, forKey: .macWithdrawnRuns)
+            #endif
             threads = try c.decodeIfPresent([String: UUID].self, forKey: .threads) ?? [:]
         }
     }
@@ -482,7 +497,7 @@ final class NativeDeviceLinkHost {
     @ObservationIgnored private var listener: Task<Void, Never>?
     @ObservationIgnored private var listenerID = UUID()
     @ObservationIgnored private var connected = false
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     struct MacApplicationScope: Equatable {
         let linkID: String
         let binding: NativeDeviceLinkBinding
@@ -492,12 +507,15 @@ final class NativeDeviceLinkHost {
 
     private struct MacApplication {
         let scope: MacApplicationScope
+        let actions: NativeMacRemoteActions
         let isCurrent: @MainActor () -> Bool
-        let write: @MainActor (NativeDeviceLinkBody, UInt64?) async throws -> Void
+        let write: @MainActor (NativeDeviceLinkBody, UInt64?, @escaping @MainActor () -> Bool) async throws -> Void
     }
 
     @ObservationIgnored private var macApplication: MacApplication?
     @ObservationIgnored private var macInboxTask: Task<Void, Never>?
+    @ObservationIgnored private var unsentMacCatalog: [UInt64: NativeDeviceLinkBody] = [:]
+    @ObservationIgnored private var macCatalogEpoch = UUID()
     #endif
     @ObservationIgnored private var verifiedLinks: Set<String> = []
     private var peerPresenceByLink: [String: PeerPresence] = [:]
@@ -838,13 +856,13 @@ final class NativeDeviceLinkHost {
     }
 #endif
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     /// Used on a dedicated host instance whose storage belongs to the paired Mac
     /// application. The normal phone host and relay never adopt these records.
     func bindMacApplication(scope: MacApplicationScope, owner: LocalProfileID, peerName: String,
-                            sharedProjects: Set<String>?,
+                            sharedProjects: Set<String>?, actions: NativeMacRemoteActions = .all,
                             isCurrent: @escaping @MainActor () -> Bool,
-                            write: @escaping @MainActor (NativeDeviceLinkBody, UInt64?) async throws -> Void,
+                            write: @escaping @MainActor (NativeDeviceLinkBody, UInt64?, @escaping @MainActor () -> Bool) async throws -> Void,
                             projects: @escaping @MainActor () async throws -> [ProjectChoice],
                             models: @escaping @MainActor () -> ModelCatalog, library: Library,
                             start: @escaping StartRun) throws {
@@ -875,7 +893,7 @@ final class NativeDeviceLinkHost {
         loadProjects = projects
         loadModels = models
         startRun = start
-        macApplication = .init(scope: scope, isCurrent: isCurrent, write: write)
+        macApplication = .init(scope: scope, actions: actions, isCurrent: isCurrent, write: write)
         do {
             try change {
                 $0.owner = owner
@@ -929,8 +947,10 @@ final class NativeDeviceLinkHost {
 
     func closeMacApplication(revoked: Bool) {
         guard let mac = macApplication else { return }
+        invalidateUnsentMacCatalog()
         macInboxTask?.cancel()
         macInboxTask = nil
+        for run in runs.values where run.linkID == mac.scope.linkID { disconnectMacRun(run) }
         if revoked {
             try? change {
                 $0.macInbox = nil
@@ -939,9 +959,6 @@ final class NativeDeviceLinkHost {
             }
             removeLink(mac.scope.linkID, notifyRelay: false)
         } else {
-            for run in runs.values where run.linkID == mac.scope.linkID {
-                complete(run, reason: .stopped, cancel: true)
-            }
             let unstarted = Set((state?.macInbox ?? []).compactMap { item -> String? in
                 guard let body = item.body,
                       let parsed = try? NativeDeviceLinkBody.parse(NativeDeviceLinkWire.parseObject(Data(body.utf8)))
@@ -1049,10 +1066,18 @@ final class NativeDeviceLinkHost {
         guard let state, !secureStateLost else { throw HostError.unavailable }
         let removed = state.projects.intersection(ids)
         guard !removed.isEmpty else { return [] }
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        invalidateUnsentMacCatalog()
+        #endif
         var damaged: [String] = []
         try change {
             $0.projects.subtract(removed)
             for (id, link) in $0.links {
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+                if isMacApplication {
+                    $0.links[id]?.macWithdrawnRuns = withdrawnMacRuns(for: link, removing: removed)
+                }
+                #endif
                 if let outbox = outbox(of: link, id: id, without: removed) {
                     $0.links[id]?.outbox = outbox
                 } else if link.quarantined != true {
@@ -1070,7 +1095,10 @@ final class NativeDeviceLinkHost {
         for link in Array(historyPeers.keys) { resetHistory(link) }
         for id in removed.sorted() {
             dropUnsentReplies(project: id)
-            for run in runs.values where run.project == id { complete(run, reason: .stopped, cancel: true) }
+            for run in runs.values where run.project == id {
+                if isMacApplication { disconnectMacRun(run) }
+                else { complete(run, reason: .stopped, cancel: true) }
+            }
             endChatAccess?(.project(id))
         }
         return removed
@@ -1696,7 +1724,7 @@ final class NativeDeviceLinkHost {
     }
 
     private var isMacApplication: Bool {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         macApplication != nil
         #else
         false
@@ -1704,7 +1732,7 @@ final class NativeDeviceLinkHost {
     }
 
     private var transportBinding: NativeDeviceLinkBinding? {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let macApplication { return macApplication.scope.binding }
         #endif
         return relay?.binding
@@ -2527,6 +2555,24 @@ final class NativeDeviceLinkHost {
     private func dispatch(_ body: NativeDeviceLinkBody, linkID: String) async {
         guard connected, verifiedLinks.contains(linkID), linkCanContinue(linkID) else { return }
         defer { deviceIsBack(linkID) }
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        if let actions = macApplication?.actions {
+            switch body {
+            case .start(let id, _, _, _, _, _) where !actions.contains(.newChat):
+                enqueue(.error(runId: id, code: .deviceOff), linkID: linkID)
+                return
+            case .startInChat(let id, _, _, _, _, _, _) where !actions.contains(.send),
+                 .startProjectless(let id, _, _, _, _, _) where !actions.contains(.send):
+                enqueue(.error(runId: id, code: .deviceOff), linkID: linkID)
+                return
+            case .stop where !actions.contains(.stop),
+                 .decision where !actions.contains(.approve),
+                 .listModels where !actions.contains(.send):
+                return
+            default: break
+            }
+        }
+        #endif
         switch body {
         case .listProjects(let requestID):
             // An older version of the device's app asks this way, and it knows none of the list messages.
@@ -2542,9 +2588,14 @@ final class NativeDeviceLinkHost {
             if NativeDeviceLinkWire.isRequest(requestID, prefix: NativeDeviceLinkWire.projectlessProbe) {
                 if library.isReady(), projectlessCatalogPeers.contains(linkID) {
                     projectlessPeers.insert(linkID)
-                    enqueue(.catalogOffer(requestId: requestID, projects: Array(projects),
-                                          features: ["models", NativeDeviceLinkWire.projectlessFeature]), linkID: linkID,
-                            advertisesModels: true)
+                    var features = ["models", NativeDeviceLinkWire.projectlessFeature]
+                    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+                    if macApplication?.actions.contains(.newChat) == true {
+                        features.append(NativeDeviceLinkWire.newProjectlessChatFeature)
+                    }
+                    #endif
+                    enqueue(.catalogOffer(requestId: requestID, projects: Array(projects), features: features),
+                            linkID: linkID, advertisesModels: true)
                 } else {
                     enqueue(.projects(requestId: requestID, projects: projects, supportsModels: false), linkID: linkID)
                 }
@@ -2584,9 +2635,19 @@ final class NativeDeviceLinkHost {
             admit(runID: runID, chatID: chatID, project: projectID, mode: mode, prompt: prompt, linkID: linkID,
                   modelID: modelID, namedThread: thread)
         case .startProjectless(let runID, let chatID, let threadID, let mode, let prompt, let modelID):
-            guard let thread = UUID(uuidString: threadID) else { return }
-            admit(runID: runID, chatID: chatID, project: nil, mode: mode, prompt: prompt, linkID: linkID,
-                  modelID: modelID, namedThread: thread)
+            if let threadID, let thread = UUID(uuidString: threadID) {
+                admit(runID: runID, chatID: chatID, project: nil, mode: mode, prompt: prompt, linkID: linkID,
+                      modelID: modelID, namedThread: thread)
+                return
+            }
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+            if threadID == nil, macApplication?.actions.contains(.newChat) == true {
+                admit(runID: runID, chatID: chatID, project: nil, mode: mode, prompt: prompt, linkID: linkID,
+                      modelID: modelID, createsProjectlessChat: true)
+                return
+            }
+            #endif
+            enqueue(.error(runId: runID, code: .deviceOff), linkID: linkID)
         case .catalog(let message):
             await answerLibrary(message, linkID: linkID)
         case .history(.read(let query, let before)):
@@ -2611,6 +2672,9 @@ final class NativeDeviceLinkHost {
               !finishingRuns.contains(where: { $0.key == key }),
               link.sendCounter > UInt64(link.outbox.count) else { return }
 
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        if isMacApplication, link.macTerminalRuns?.contains(runID) == true { return }
+        #endif
         let first = link.sendCounter - UInt64(link.outbox.count)
         for (index, frame) in link.outbox.enumerated() {
             var hasTerminal = false
@@ -2681,14 +2745,31 @@ final class NativeDeviceLinkHost {
     @discardableResult
     private func enqueue(_ body: NativeDeviceLinkBody, linkID: String, advertisesModels: Bool = false) -> Bool {
         guard let link = state?.links[linkID], link.confirmed, link.quarantined != true else { return true }
+        var storedBody = body
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        let catalogFallback = macApplication != nil ? Self.macCatalogFallback(for: body) : nil
+        if let catalogFallback { storedBody = catalogFallback }
+        #endif
         do {
             try change { state in
                 guard var link = state.links[linkID], link.sendCounter < .max else { throw HostError.counterExhausted }
                 guard link.hasRoom(for: body) else { throw HostError.queueFull }
-                let wire = try NativeDeviceLinkEnvelope.seal(body, counter: link.sendCounter, timestamp: now(),
+                let wire = try NativeDeviceLinkEnvelope.seal(storedBody, counter: link.sendCounter, timestamp: now(),
                                                               material: link.material)
                 link.sendCounter += 1
                 link.outbox.append(wire)
+                #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+                if isMacApplication {
+                    let terminalID: String? = switch body {
+                    case .finished(let id, _): id
+                    case .error(let id, let code) where code != .deliveryUnconfirmed: id
+                    default: nil
+                    }
+                    if let terminalID, link.admittedRuns.contains(terminalID) {
+                        link.macTerminalRuns = (link.macTerminalRuns ?? []).union([terminalID])
+                    }
+                }
+                #endif
                 if let digest = body.computerNameDigest { link.lastComputerNameDigest = digest }
                 if advertisesModels { link.supportsModels = true }
                 state.links[linkID] = link
@@ -2700,6 +2781,9 @@ final class NativeDeviceLinkHost {
             quarantine(linkID, reason: .outboundFailure)
             return true
         }
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        if catalogFallback != nil { unsentMacCatalog[link.sendCounter] = body }
+        #endif
         if case .reply = body {} else {
             traffic[linkID, default: .init()].queuedShortMessage(at: now())
             refusalWaits[linkID]?.cancel()
@@ -2859,7 +2943,7 @@ final class NativeDeviceLinkHost {
                     }
                     if self.stoppedDeliveryTimeout != nil, self.sendTasks.isEmpty { self.closeTransport() }
                     else { self.drain(linkID); self.sendReplyPiece(linkID) }
-                    #if DEBUG && !FUSION_RELEASE_BUILD
+                    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                     self.drainMacInbox()
                     #endif
                 }
@@ -2900,7 +2984,7 @@ final class NativeDeviceLinkHost {
         if let task = page.task { task.cancel() }
         else {
             pages[linkID] = nil
-            #if DEBUG && !FUSION_RELEASE_BUILD
+            #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             drainMacInbox()
             #endif
         }
@@ -3003,7 +3087,7 @@ final class NativeDeviceLinkHost {
                 } catch {
                     guard !Task.isCancelled, self.listenerID == generation, self.streamID == stream,
                           self.state?.links[id]?.outbox.first == wire else { return }
-                    #if DEBUG && !FUSION_RELEASE_BUILD
+                    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
                     if self.isMacApplication, error as? NativeMacPeerRecoveryFailure == .hostDeliveryUnconfirmed {
                         do { try self.retireUnconfirmedMacFrame(wire, link: link); backoff.reset(); continue }
                         catch { self.quarantine(id, reason: .outboundFailure); return }
@@ -3035,7 +3119,48 @@ final class NativeDeviceLinkHost {
         }
     }
 
-    #if DEBUG && !FUSION_RELEASE_BUILD
+    #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+    private func invalidateUnsentMacCatalog() {
+        unsentMacCatalog.removeAll()
+        macCatalogEpoch = UUID()
+    }
+
+    /// A catalog answer is a snapshot for a particular read. Only a reply
+    /// containing no shared names or chat data belongs in this durable queue.
+    private static func macCatalogFallback(for body: NativeDeviceLinkBody) -> NativeDeviceLinkBody? {
+        switch body {
+        case .projects(let request, let projects, let supportsModels) where !projects.isEmpty:
+            return .projects(requestId: request, projects: [], supportsModels: supportsModels)
+        case .catalogOffer(let request, let projects, let features) where !projects.isEmpty:
+            return .catalogOffer(requestId: request, projects: [], features: features)
+        case .catalog(.page(let page)) where !page.projects.isEmpty || !page.chats.isEmpty:
+            return .catalog(.refused(requestID: page.requestID, .notReady))
+        case .catalog(.chatsPage(let request, _, let chats, _)) where !chats.isEmpty:
+            return .catalog(.refused(requestID: request, .notReady))
+        case .catalog(.changed(let change)) where !change.projects.isEmpty || !change.chats.isEmpty:
+            return .catalog(.changed(.init(epoch: UUID().uuidString.lowercased(), from: change.from, revision: change.revision)))
+        default:
+            return nil
+        }
+    }
+
+    private func withdrawnMacRuns(for link: Link, removing projects: Set<String>) -> Set<String> {
+        let linkID = link.material.linkId
+        var withdrawn = link.macWithdrawnRuns ?? []
+        for (key, project) in runProjects where key.linkID == linkID && projects.contains(project) {
+            if link.admittedRuns.contains(key.id) { withdrawn.insert(key.id) }
+        }
+        // After a restart a staged head may belong to an unknown run. Fence
+        // its original body for safe receipt or retirement instead of editing it.
+        if let first = link.outbox.first, link.sendCounter > UInt64(link.outbox.count),
+           let body = try? macApplicationBody(first, counter: link.sendCounter - UInt64(link.outbox.count), link: link),
+           let id = body.macRunIdentifier, link.admittedRuns.contains(id),
+           runProjects[.init(linkID: linkID, id: id)] == nil {
+            withdrawn.insert(id)
+        }
+        return withdrawn
+    }
+
     private func retireUnconfirmedMacFrame(_ frame: String, link: Link) throws {
         let id = link.material.linkId
         let counter = link.sendCounter - UInt64(link.outbox.count)
@@ -3072,13 +3197,28 @@ final class NativeDeviceLinkHost {
     #endif
 
     private func writeTransport(link: Link, frame: String, counter: UInt64, ephemeralPage: Bool = false) async throws {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let macApplication {
             guard macApplication.scope.linkID == link.material.linkId, macApplication.isCurrent() else {
                 throw HostError.wrongScope
             }
-            let body = try macApplicationBody(frame, counter: counter, link: link)
-            try await macApplication.write(body, ephemeralPage ? nil : counter)
+            if let catalog = unsentMacCatalog.removeValue(forKey: counter) {
+                let epoch = macCatalogEpoch
+                try await macApplication.write(catalog, nil) { [weak self] in
+                    macApplication.isCurrent() && self?.macCatalogEpoch == epoch
+                }
+            } else {
+                let body = try macApplicationBody(frame, counter: counter, link: link)
+                let runID: String? = switch body {
+                case .reply(let id, _), .approval(let id, _, _, _): id
+                default: nil
+                }
+                try await macApplication.write(body, ephemeralPage ? nil : counter) { [weak self] in
+                    guard let self, macApplication.isCurrent(), self.linkCanContinue(macApplication.scope.linkID) else { return false }
+                    guard let runID else { return true }
+                    return self.state?.links[macApplication.scope.linkID]?.macWithdrawnRuns?.contains(runID) != true
+                }
+            }
             return
         }
         #endif
@@ -3283,7 +3423,7 @@ struct NativePhoneRunAdmissionError: Error {
 
 private extension NativeDeviceLinkHost {
     func authorizationIsCurrent() -> Bool {
-        #if DEBUG && !FUSION_RELEASE_BUILD
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
         if let macApplication { return isEnabled && macApplication.isCurrent() }
         #endif
         guard isEnabled, let relay else { return false }
@@ -3307,7 +3447,8 @@ private extension NativeDeviceLinkHost {
     }
 
     func admit(runID: String, chatID: String, project: String?, mode: NativeDeviceLinkMode,
-               prompt: String, linkID: String, modelID: String?, namedThread: UUID? = nil) {
+               prompt: String, linkID: String, modelID: String?, namedThread: UUID? = nil,
+               createsProjectlessChat: Bool = false) {
         guard verifiedLinks.contains(linkID), linkCanContinue(linkID), let link = state?.links[linkID],
               !link.admittedRuns.contains(runID) else { return }
         guard isEnabled else { enqueue(.error(runId: runID, code: .deviceOff), linkID: linkID); return }
@@ -3319,7 +3460,7 @@ private extension NativeDeviceLinkHost {
                 enqueue(.error(runId: runID, code: .projectUnavailable), linkID: linkID); return
             }
         } else {
-            guard namedThread != nil, projectlessPeers.contains(linkID), library.isReady() else {
+            guard namedThread != nil || createsProjectlessChat, projectlessPeers.contains(linkID), library.isReady() else {
                 enqueue(.error(runId: runID, code: .deviceOff), linkID: linkID); return
             }
         }
@@ -3339,11 +3480,18 @@ private extension NativeDeviceLinkHost {
         let mappingKey = (project ?? "") + ":" + chatID
         let previousThread = link.threads[mappingKey]
         let mappedThread = namedThread ?? previousThread
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        let allowsReviewedDelete = macApplication?.actions.contains(.approve) == true
+        #else
+        let allowsReviewedDelete = false
+        #endif
         let request = NativePhoneRunRequest(id: runID, chatID: chatID, projectID: project, mode: mode,
                                             prompt: prompt, threadID: mappedThread,
                                             legacyThreadID: mappedThread == nil ? link.threads[chatID] : nil,
                                             linkID: linkID, modelID: modelID, namesChat: namedThread != nil,
-                                            historyOriginScope: historyOriginScope(linkID))
+                                            historyOriginScope: historyOriginScope(linkID),
+                                            allowsReviewedDelete: allowsReviewedDelete,
+                                            createsProjectlessChat: createsProjectlessChat && mappedThread == nil)
         let key = RunKey(linkID: linkID, id: runID)
         let current = Run(key: key, project: project, chatID: chatID, mode: mode)
         runs[key] = current
@@ -3497,6 +3645,13 @@ private extension NativeDeviceLinkHost {
         current.approvalTasks.removeValue(forKey: approvalID)?.cancel()
         if fromPhone || requested != allow { handle.decide(approval.nativeID, allow) }
         return !fromPhone && requested == allow
+    }
+
+    private func disconnectMacRun(_ run: Run) {
+        let detach = run.handle?.detachFromMac
+        detach?()
+        run.pendingReply = ""
+        complete(run, reason: .stopped, cancel: detach == nil)
     }
 
     private func complete(_ current: Run, reason: NativeDeviceLinkBody.FinishReason, cancel: Bool) {
@@ -3672,7 +3827,11 @@ extension NativeDeviceLinkHost {
     private func offerLibrary(requestID: String, projects: [NativeDeviceLinkBody.Project], linkID: String) {
         let offers = library.isReady()
         if !offers { endLibraryFeed(linkID) } else if libraryFeeds[linkID] == nil { libraryFeeds[linkID] = .init() }
+        #if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
+        if offers && macApplication?.actions.contains(.send) != false { projectlessCatalogPeers.insert(linkID) }
+        #else
         if offers { projectlessCatalogPeers.insert(linkID) }
+        #endif
         enqueue(.catalogOffer(requestId: requestID, projects: projects,
                               features: offers ? ["models", NativeDeviceLinkWire.catalogFeature] : ["models"]),
                 linkID: linkID, advertisesModels: true)

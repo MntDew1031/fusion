@@ -1464,7 +1464,8 @@ final class NativeChatLibraryService {
         try Task.checkCancellation()
         _ = try await commitAdmittedDelete(.delete(
             threadID: target.id, expectedThreadRevision: target.revision,
-            updatedAt: now(), expectedGeneration: refreshed.generation
+            updatedAt: now(), expectedGeneration: refreshed.generation,
+            requestedByPerson: emptyCleanupProtectedThreadIDs == nil
         ))
         if !deletesChatsToTrash { await forgetDeletedChatCitations(target.id) }
         folderRollingCheckpoints.removeValue(forKey: target.id)

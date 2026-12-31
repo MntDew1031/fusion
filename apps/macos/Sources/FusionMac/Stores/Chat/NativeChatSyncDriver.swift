@@ -30,6 +30,7 @@ final class NativeChatSyncDriver {
     private var syncNotice: String?
     private(set) var skippedReasons: [UUID: NativeChatSyncCoordinator.SkipReason] = [:]
     private(set) var trashed: [NativeChatSyncTombstone] = []
+    private(set) var conflictReviews: [NativeChatSyncCoordinator.ConflictReview] = []
     @ObservationIgnored private var worker: NativeChatSyncCoordinator?
     @ObservationIgnored private var key: Input?
     private var pendingEnable: EnableRequest?
@@ -90,6 +91,7 @@ final class NativeChatSyncDriver {
         isSyncing = false
         syncNotice = nil
         skippedReasons = [:]
+        conflictReviews = []
         if storageID != id {
             worker = storage.map { NativeChatSyncCoordinator(storage: $0) }
             storageID = id
@@ -342,6 +344,37 @@ final class NativeChatSyncDriver {
 
     func checkSoon() { nextCheck = .distantPast }
 
+    var reviewedDeletions: [NativeChatSyncTombstone] {
+        let eligible = Set(conflictReviews.lazy.filter { $0.reason == .deletionNeedsReview }.map(\.id))
+        return trashed.filter { eligible.contains($0.chatId) }
+    }
+
+    func deleteReviewed(_ selected: [NativeChatSyncTombstone], connection: NativeConnectionStore,
+                        library: NativeChatLibraryService?) {
+        guard enabled, !isSyncing, !isEnabling, !connection.isBusy, let worker, let library,
+              let account = connection.connected?.key,
+              let client = connection.hostedSession?.chatSyncClient(),
+              !selected.isEmpty, Set(selected.map(\.chatId)).count == selected.count,
+              selected.allSatisfy(reviewedDeletions.contains) else { return }
+        let binding = NativeChatSyncCoordinator.Binding(key: account, profile: library.ownerID)
+        let captured = input(connection: connection, library: library)
+        isSyncing = true
+        Task {
+            do {
+                let status = try await worker.deleteReviewed(selected, binding: binding, client: client)
+                guard key == captured else { return }
+                try await library.refreshAfterChatSync(excludingUnreadable: Set(status.skipped.keys))
+                guard key == captured else { return }
+                apply(status)
+            } catch {
+                guard key == captured else { return }
+                if let status = try? await worker.status(for: binding), key == captured { apply(status) }
+                guard key == captured else { return }
+                record(error)
+            }
+        }
+    }
+
     func restore(_ deleted: NativeChatSyncTombstone, connection: NativeConnectionStore,
                  library: NativeChatLibraryService?) {
         guard enabled, !isSyncing, let worker, let library, let account = connection.connected?.key,
@@ -367,10 +400,8 @@ final class NativeChatSyncDriver {
     private func apply(_ status: NativeChatSyncCoordinator.Status) {
         enabled = status.enabled; lastSync = status.lastSync; trashed = status.trashed; isSyncing = false
         skippedReasons = status.skippedReasons
-        let conflicts = status.conflicts == 0 ? nil : "\(status.conflicts) chat conflicts. Both copies were kept for review."
-        let skipped = Self.skippedNotice(status.skipped)
-        let notices = [skipped, conflicts].compactMap { $0 }
-        syncNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
+        conflictReviews = status.conflictReviews
+        syncNotice = Self.skippedNotice(status.skipped)
     }
 
     static func skippedNotice(_ skipped: [UUID: String]) -> String? {

@@ -8,7 +8,7 @@ struct NativeAccountSettingsView: View {
     @Environment(NativeChatSyncDriver.self) private var chatSync: NativeChatSyncDriver?
     @Environment(NativeVaultSyncDriver.self) private var vaultSync: NativeVaultSyncDriver?
     @Environment(NativeDeviceLinkHost.self) private var linkedPhones: NativeDeviceLinkHost?
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
     @Environment(\.macLinks) private var macLinks: NativeMacLinkedDevices?
 #endif
     @Environment(NativeRavenController.self) private var ravenController: NativeRavenController?
@@ -120,7 +120,7 @@ struct NativeAccountSettingsView: View {
                 )
             }
 
-#if DEBUG && !FUSION_RELEASE_BUILD
+#if (DEBUG && !FUSION_RELEASE_BUILD) || FUSION_LINKED_MACS_BETA
             if let macLinks {
                 NativeMacLinkedDevicesSettingsView(links: macLinks)
             }
@@ -236,7 +236,47 @@ struct NativeAccountSettingsView: View {
     }
 }
 
+#if DEBUG && !FUSION_RELEASE_BUILD
+extension EnvironmentValues {
+    @Entry var measuresChatSyncSettingsControls = false
+}
+
+/// A geometry marker for an explicitly opted-in hosted Settings fixture.
+final class ChatSyncSettingsMarker: NSView {
+    enum Control: Equatable {
+        case syncToggle, disclosure, review(UUID), open(UUID), undo(UUID)
+        case deleteEverywhere(UUID), deleteAll
+    }
+
+    var control: Control?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct ChatSyncSettingsControlProbe: ViewModifier {
+    @Environment(\.measuresChatSyncSettingsControls) private var enabled
+    let control: ChatSyncSettingsMarker.Control
+
+    func body(content: Content) -> some View {
+        content.background {
+            if enabled { Marker(control: control).accessibilityHidden(true) }
+        }
+    }
+
+    private struct Marker: NSViewRepresentable {
+        let control: ChatSyncSettingsMarker.Control
+
+        func makeNSView(context: Context) -> ChatSyncSettingsMarker { ChatSyncSettingsMarker() }
+        func updateNSView(_ view: ChatSyncSettingsMarker, context: Context) { view.control = control }
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChatSyncSettingsMarker, context: Context) -> CGSize? {
+            guard let width = proposal.width, let height = proposal.height else { return nil }
+            return CGSize(width: width, height: height)
+        }
+    }
+}
+#endif
+
 struct NativeAccountSyncSection: View {
+    @Environment(NativeSettingsWorkspaceRouter.self) private var workspaceRouter: NativeSettingsWorkspaceRouter?
     let connection: NativeConnectionStore
     let chatSync: NativeChatSyncDriver
     let vaultSync: NativeVaultSyncDriver?
@@ -252,6 +292,74 @@ struct NativeAccountSyncSection: View {
             Button("Sync now") { chatSync.checkSoon(); vaultSync?.checkSoon() }
                 .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy || (!chatSync.enabled && vaultSync?.session == nil))
             if let notice = vaultSync?.notice { Text(notice).foregroundStyle(Spectrum.secondary) }
+            if !chatSync.conflictReviews.isEmpty {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        let eligible = chatSync.reviewedDeletions
+                        if eligible.count >= 2 {
+                            Button("Delete all", role: .destructive) {
+                                chatSync.deleteReviewed(eligible, connection: connection, library: library)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy)
+#if DEBUG && !FUSION_RELEASE_BUILD
+                            .modifier(ChatSyncSettingsControlProbe(control: .deleteAll))
+#endif
+                        }
+                        ForEach(chatSync.conflictReviews) { review in
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(review.title)
+                                    Text(conflictMessage(review.reason))
+                                        .foregroundStyle(Spectrum.secondary)
+                                }
+                                .fixedSize(horizontal: false, vertical: true)
+#if DEBUG && !FUSION_RELEASE_BUILD
+                                    .modifier(ChatSyncSettingsControlProbe(control: .review(review.id)))
+#endif
+                                Spacer()
+                                if let deleted = chatSync.trashed.first(where: { $0.chatId == review.id }) {
+                                    HStack(spacing: 12) {
+                                        if eligible.contains(deleted) {
+                                            Button("Delete everywhere", role: .destructive) {
+                                                chatSync.deleteReviewed([deleted], connection: connection, library: library)
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .accessibilityLabel("Delete everywhere for \(review.title)")
+#if DEBUG && !FUSION_RELEASE_BUILD
+                                            .modifier(ChatSyncSettingsControlProbe(control: .deleteEverywhere(review.id)))
+#endif
+                                        }
+                                        Button("Undo delete") { chatSync.restore(deleted, connection: connection, library: library) }
+                                            .accessibilityLabel("Undo delete for \(review.title)")
+#if DEBUG && !FUSION_RELEASE_BUILD
+                                            .modifier(ChatSyncSettingsControlProbe(control: .undo(review.id)))
+#endif
+                                    }
+                                    .disabled(chatSync.isSyncing || chatSync.isEnabling || connection.isBusy)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                } else if let library, let workspaceRouter {
+                                    Button(review.copyID == nil ? "Open chat" : "Open copy") {
+                                        workspaceRouter.openNotificationChat(ownerID: library.ownerID,
+                                            threadID: review.copyID ?? review.id, currentOwnerID: library.ownerID)
+                                    }
+                                    .accessibilityLabel(review.copyID == nil ? "Open chat \(review.title)" : "Open copy of \(review.title)")
+#if DEBUG && !FUSION_RELEASE_BUILD
+                                        .modifier(ChatSyncSettingsControlProbe(control: .open(review.id)))
+#endif
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 12)
+                    .fixedSize(horizontal: false, vertical: true)
+                } label: {
+                    Text("Chats to review (\(chatSync.conflictReviews.count))")
+#if DEBUG && !FUSION_RELEASE_BUILD
+                        .modifier(ChatSyncSettingsControlProbe(control: .disclosure))
+#endif
+                }
+            }
             if !chatSync.trashed.isEmpty {
                 NativeRemovedChatsDisclosure(
                     trashed: chatSync.trashed,
@@ -261,6 +369,16 @@ struct NativeAccountSyncSection: View {
                     chatSync.restore(deleted, connection: connection, library: library)
                 }
             }
+        }
+    }
+
+    private func conflictMessage(_ reason: NativeChatSyncCoordinator.ConflictReason) -> String {
+        switch reason {
+        case .differingMessages: "Both versions were saved. Open the copy to compare them."
+        case .messageRefused: "A message couldn’t be shared with your other devices. It’s still on this Mac."
+        case .newerCloudMessages: "This chat was kept because it has a newer message."
+        case .deletionNeedsReview: "Removing this chat still needs your attention."
+        case .writeRefused: "A change couldn’t be shared with your other devices."
         }
     }
 
@@ -278,6 +396,10 @@ struct NativeChatSyncAccountControl: View {
         Toggle("Sync chats with Cloud", isOn: Binding(get: { driver.enabled }, set: {
             driver.setEnabled($0, connection: connection, library: library)
         }))
+        .accessibilityIdentifier("settings.chatSync.enabled")
+#if DEBUG && !FUSION_RELEASE_BUILD
+        .modifier(ChatSyncSettingsControlProbe(control: .syncToggle))
+#endif
         .disabled(connection.isBusy || connection.connected == nil || driver.isEnabling || driver.isSyncing ||
                   library?.usesFolderStorage != true)
 

@@ -170,6 +170,7 @@ import SwiftUI
             let tabWidth = min(requestedTabWidth, sharedWidth)
             tab.isHidden = false; close.isHidden = false
             tab.frame = NSRect(x: x, y: 5, width: tabWidth, height: controlHeight)
+            tab.fitTitle(to: tabWidth)
             // The close control shares the tab's surface, so it is aligned with
             // the label while still retaining its own generous click target.
             close.frame = NSRect(x: tab.frame.maxX - 28, y: 5, width: 28, height: controlHeight)
@@ -183,6 +184,7 @@ import SwiftUI
             button.isHidden = !shown; close.isHidden = !shown
             guard shown else { continue }
             button.frame = NSRect(x: x, y: 5, width: accessoryWidth, height: controlHeight)
+            button.fitTitle(to: accessoryWidth)
             close.frame = NSRect(x: button.frame.maxX - 28, y: 5, width: 28, height: controlHeight)
             x = button.frame.maxX + gap
         }
@@ -700,6 +702,19 @@ private final class WorkPanelChromeButton: NSButton {
     var contentTrailingInset: CGFloat = 0 { didSet { needsDisplay = true } }
     var centersIconAndTitle = false { didSet { needsDisplay = true } }
 
+    private static let horizontalInset: CGFloat = 10
+
+    func fitTitle(to width: CGFloat) {
+        guard let image, !title.isEmpty else { return }
+        let labelWidth = (title as NSString).size(withAttributes: [.font: font as Any]).width
+        let requiredWidth = Self.horizontalInset * 2 + contentTrailingInset + image.size.width + 6 + labelWidth
+        let position: NSControl.ImagePosition = width >= ceil(requiredWidth) ? .imageLeading : .imageOnly
+        if position != imagePosition {
+            imagePosition = position
+            needsDisplay = true
+        }
+    }
+
     /// Borderless NSButton cells can reject transparent padding around their
     /// title and image. The visible rounded rectangle is the control, so every
     /// point inside that rectangle must return the native button itself.
@@ -733,7 +748,7 @@ private final class WorkPanelChromeButton: NSButton {
     }
 
     private func drawCenteredContent(reservingTrailing trailing: CGFloat) {
-        let horizontalInset: CGFloat = 10
+        let horizontalInset = imagePosition == .imageOnly ? 4 : Self.horizontalInset
         let contentRect = bounds.insetBy(dx: horizontalInset, dy: 0)
         let usableRect = NSRect(
             x: contentRect.minX,
@@ -747,10 +762,11 @@ private final class WorkPanelChromeButton: NSButton {
             .font: font ?? .systemFont(ofSize: NSFont.systemFontSize),
             .foregroundColor: contentTintColor ?? NSColor.labelColor,
         ]
-        let titleSize = (title as NSString).size(withAttributes: titleAttributes)
+        let visibleTitle = imagePosition == .imageOnly ? "" : title
+        let titleSize = (visibleTitle as NSString).size(withAttributes: titleAttributes)
         let image = self.image.flatMap { $0.size.width <= usableRect.width ? $0 : nil }
         let imageSize = image?.size ?? .zero
-        let gap: CGFloat = image == nil || title.isEmpty ? 0 : 6
+        let gap: CGFloat = image == nil || visibleTitle.isEmpty ? 0 : 6
         let maximumTitleWidth = max(0, usableRect.width - imageSize.width - gap)
         let drawnTitleWidth = min(titleSize.width, maximumTitleWidth)
         let contentWidth = imageSize.width + gap + drawnTitleWidth
@@ -773,7 +789,7 @@ private final class WorkPanelChromeButton: NSButton {
             width: drawnTitleWidth,
             height: titleSize.height
         )
-        (title as NSString).draw(
+        (visibleTitle as NSString).draw(
             with: titleRect,
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
             attributes: titleAttributes

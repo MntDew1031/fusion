@@ -688,6 +688,102 @@ final class NativeWorkspaceTransportTests: XCTestCase {
         XCTAssertTrue(secondTicket.acknowledgeCleanup())
     }
 
+    @MainActor
+    func testPartialFileReviewFinishesReplyAndAllowsNextTurn() async throws {
+        let runtime = try NativeWorkspacePythonFixture(mode: "partial-edit")
+        let files = try ChatTransferFolderFixture()
+        let workspace = try await NativeEnduranceWorkspaceFixture(profile: files.owner, approval: .askForApproval)
+        defer {
+            runtime.remove()
+            workspace.remove()
+            files.remove()
+        }
+
+        let file = workspace.root.appendingPathComponent("notes.txt")
+        try Data("first\nkeep\nlast\n".utf8).write(to: file)
+        let library = files.service()
+        await library.load()
+        let thread = try await library.createThread()
+        let environment = ProcessInfo.processInfo.environment
+        let locator: StaticNativeRuntimeExecutableLocator
+        let provider: NativeLocalModelProvider
+        if let port = environment["FUSION_PARTIAL_EDIT_FIXTURE_PORT"] {
+            let node = try XCTUnwrap(environment["FUSION_PARTIAL_EDIT_TEST_NODE"])
+            let bundle = try XCTUnwrap(environment["FUSION_PARTIAL_EDIT_TEST_RUNTIME"])
+            locator = StaticNativeRuntimeExecutableLocator(location: .init(
+                executableURL: URL(fileURLWithPath: node), arguments: [bundle]))
+            provider = .init(kind: .custom, providerId: "custom", modelId: "fixture-model",
+                baseUrl: "http://127.0.0.1:\(port)/v1")
+        } else {
+            locator = runtime.locator
+            provider = .developerDefault
+        }
+        let supervisor = NativeRuntimeProcessSupervisor(locator: locator)
+        let receipts = NativeEnduranceCallRecorder()
+
+        func turn(_ id: String, expecting text: String) async throws {
+            let owner = NativeChatRunOwner(paneID: UUID(), threadID: thread.id,
+                selectionGeneration: 1, requestID: id)
+            try library.reserveRun(owner)
+            defer { library.releaseRun(owner) }
+            _ = try await library.beginExecution(prompt: "Update the notes", userMessageID: UUID(),
+                assistantMessageID: UUID(), provider: provider, owner: owner)
+            let binding = workspace.binding
+                .observingResults { receipts.record($0, result: $1) }
+                .withChatHistoryBridge(NativeChatToolHistoryCapture.bridge(library: library, owner: owner))
+            let messages = try XCTUnwrap(library.thread(id: thread.id)).messages.dropLast()
+            let history = messages.map {
+                NativeChatHistoryMessage(role: $0.role == .user ? .user : .assistant, content: $0.content)
+            }
+            let request = try NativeRuntimeGenerateRequest(requestID: id, prompt: "Update the notes",
+                history: history, provider: provider, timeout: .seconds(15), workspace: binding.configuration)
+            let ticket = try supervisor.reserveRun(requestID: id)
+            var terminal: NativeRuntimeEvent?
+            for try await event in supervisor.events(for: request, ticket: ticket, workspaceBinding: binding) {
+                terminal = event
+            }
+            try await waitForCleanup(ticket, mode: .finish, expected: .settled)
+            XCTAssertTrue(ticket.acknowledgeCleanup())
+            guard case .completed(let reply, "stop", let usage) = terminal else {
+                XCTFail("Expected a completed turn, received \(String(describing: terminal))")
+                return
+            }
+            XCTAssertEqual(reply, text)
+            _ = try await library.completeExecution(text: reply, finishReason: "stop", usage: usage, owner: owner)
+        }
+
+        let choose = Task { @MainActor in
+            while !Task.isCancelled {
+                if let plan = workspace.store.pendingHunkPlan, let review = workspace.store.pendingReview {
+                    XCTAssertEqual(plan.hunks.count, 2)
+                    workspace.store.approveHunkReview(id: review.id, hunkIDs: [0])
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { choose.cancel() }
+
+        do {
+            try await turn("partial-edit-first", expecting: "Applied the first change and kept the last line.")
+        } catch {
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "FIRST\nkeep\nlast\n")
+            let observation = try XCTUnwrap(receipts.observations.last)
+            let partial = try XCTUnwrap(observation.result.selectedMutation)
+            XCTFail("Native writer verified \(partial.count) selected change, but the runtime refused its receipt: \(error)")
+            return
+        }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "FIRST\nkeep\nlast\n")
+        try await turn("partial-edit-next", expecting: "Ready for another change.")
+        let persisted = try await files.persistedThread(thread.id)
+        let record = try XCTUnwrap(persisted.toolHistory?.records.first)
+        XCTAssertEqual(record.delivery, .delivered)
+        XCTAssertEqual(record.outcome?.status, .completed)
+        XCTAssertEqual(persisted.executions.map(\.status), [.complete, .complete])
+        let settled = await library.drain()
+        XCTAssertTrue(settled)
+    }
+
     func testChatHistoryStartFailurePreventsNativeHandler() async throws {
         let fixture = try NativeWorkspacePythonFixture(mode: "success")
         defer { fixture.remove() }
@@ -1025,7 +1121,8 @@ private final class NativeEnduranceWorkspaceFixture {
 
     var releases: Int { releaseProbe.value }
 
-    init() async throws {
+    init(profile: LocalProfileID = LocalProfileID(),
+         approval: NativeAgentApprovalMode = .fullAccess) async throws {
         root = URL(
             fileURLWithPath: "/private/tmp/FusionWorkspaceEndurance-" + UUID().uuidString,
             isDirectory: true
@@ -1038,11 +1135,11 @@ private final class NativeEnduranceWorkspaceFixture {
         host = try NativeAgentWorkspaceHost(rootURL: root, allowsEditing: true)
         commands = try NativeAgentCommandHost(rootURL: root, grantID: host.grantID)
         let settings = NativeAgentApprovalSettings()
-        settings.setMode(.fullAccess)
+        settings.setMode(approval)
         store = NativeAgentWorkspaceAccessStore(approvalSettings: settings)
-        store.selectChatApprovalMode(.fullAccess)
+        store.selectChatApprovalMode(approval)
         let selection = ProjectSelectionContext(
-            requestID: UUID(), windowID: UUID(), profileID: LocalProfileID(), grantID: ProjectGrantID(),
+            requestID: UUID(), windowID: UUID(), profileID: profile, grantID: ProjectGrantID(),
             grantRevision: 1, rootIdentity: host.rootIdentity, displayName: host.displayName,
             persistence: .sessionOnly
         )
@@ -1181,6 +1278,26 @@ if mode == "history-two-calls":
     call(4, call_id="00000000-0000-0000-0000-000000000002")
     read_request(3, session_id, session_key)
     emit(response({"type":"result", "requestId":request_id, "text":"done", "finishReason":"stop"}, 5, session_id, session_key))
+elif mode == "partial-edit":
+    if request_id == "partial-edit-next":
+        emit(response({"type": "result", "requestId": request_id, "text": "Ready for another change.", "finishReason": "stop"}, 3, session_id, session_key))
+        sys.exit(0)
+    original = b"first\nkeep\nlast\n"
+    call(3, tool="replaceFile", arguments={
+        "path": "notes.txt", "text": "FIRST\nkeep\nLAST\n",
+        "expectedHash": hashlib.sha256(original).hexdigest()
+    })
+    for sequence, state in [(2, "waiting"), (3, "resumed")]:
+        phase = read_request(sequence, session_id, session_key)
+        if phase != {"type": "tool-approval", "requestId": request_id, "callId": CALL_ID, "grantId": grant_id, "state": state}:
+            sys.exit(51)
+    result = read_request(4, session_id, session_key)
+    if result.get("type") != "tool-result" or result.get("callId") != CALL_ID or not result.get("success"):
+        sys.exit(52)
+    output = json.loads(result["output"])
+    if output.get("selectedHunkCount") != 1 or output.get("sha256") != hashlib.sha256(b"FIRST\nkeep\nlast\n").hexdigest():
+        sys.exit(53)
+    emit(response({"type": "result", "requestId": request_id, "text": "Applied the first change and kept the last line.", "finishReason": "stop"}, 4, session_id, session_key))
 elif mode == "endurance":
     source_before = 'func greeting() -> String { "before" }\n'
     source_hash = hashlib.sha256(source_before.encode("utf-8")).hexdigest()

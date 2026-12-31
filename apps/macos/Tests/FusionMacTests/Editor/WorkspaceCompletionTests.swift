@@ -182,6 +182,9 @@ final class WorkspaceCompletionTests: XCTestCase {
         XCTAssertTrue(preview.confirmConsent(id: consent.id))
         await preview.drain()
         XCTAssertEqual(preview.state, .preview)
+        // AppKit can move key-window focus while the fixture awaits the read.
+        // Check the preview gate with the original editor otherwise ready.
+        try fixture.focus(fixture.firstText, paneID: fixture.firstPaneID)
         XCTAssertFalse(fixture.workspace.canCompleteFocusedDocument)
         XCTAssertFalse(fixture.workspace.completeFocusedDocument())
         preview.closePreview()

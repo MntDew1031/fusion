@@ -26,6 +26,9 @@ final class ProjectFileWriteCoordinator: ProjectFileWriteCoordinating,
             catch { accessorError = error }
         }
         if let accessorError { throw accessorError }
-        if coordinationError != nil { throw ProjectFileWriteOperationError.coordinationFailed }
+        if let coordinationError {
+            ProjectSourceSaveDiagnostics.record(coordinationError, stage: "file coordinator")
+            throw ProjectFileWriteOperationError.coordinationFailed
+        }
     }
 }

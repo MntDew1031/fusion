@@ -1,6 +1,36 @@
 import Foundation
 import FusionCore
 import Observation
+import OSLog
+
+/// Record a fixed stage and an allowlisted error code. File names, text and
+/// NSError descriptions may contain personal data and are never logged here.
+enum ProjectSourceSaveDiagnostics {
+    private static let logger = Logger(subsystem: "com.obsidian-raven.fusion.mac.app", category: "SourceSave")
+
+    static func record(_ error: any Error, stage: StaticString) {
+        let reason: String
+        switch error {
+        case let failure as ProjectFileWriteConsentError: reason = "consent.\(failure.rawValue)"
+        case let failure as ProjectFileWriteAccessError: reason = "file-access.\(failure.rawValue)"
+        case let failure as ProjectFileWriteObservationError: reason = "observation.\(failure.rawValue)"
+        case let failure as ProjectFileWriteOperationError: reason = "operation.\(failure.rawValue)"
+        case let failure as ProjectAccessError: reason = "access.\(failure.rawValue)"
+        case let failure as ProjectGrantStorageError: reason = "grant-store.\(failure.rawValue)"
+        case let failure as ProjectFileWriteRecoveryStoreError: reason = "recovery-store.\(failure.rawValue)"
+        case let failure as ProjectFileWriteRecoveryRecordError: reason = "recovery-record.\(failure.rawValue)"
+        case let failure as ProjectFileWritePostCommitFailure: reason = "post-commit.\(failure.rawValue)"
+        default:
+            let native = error as NSError
+            switch native.domain {
+            case NSPOSIXErrorDomain: reason = "posix.\(native.code)"
+            case NSCocoaErrorDomain: reason = "cocoa.\(native.code)"
+            default: reason = "other"
+            }
+        }
+        logger.error("Source save failed during \(String(describing: stage), privacy: .public) (\(reason, privacy: .public))")
+    }
+}
 
 protocol ProjectSourceSaveExecuting: Sendable {
     func prepare() async throws
@@ -91,6 +121,7 @@ final class ProjectSourceSaveController {
             }
             return true
         } catch {
+            ProjectSourceSaveDiagnostics.record(error, stage: "consent")
             state = .failed; runID = nil
             return false
         }
@@ -130,6 +161,7 @@ final class ProjectSourceSaveController {
         var operation: ProjectFileWriteOperation?
         var terminal: ProjectFileWriteOperation.TerminalObservation?
         var failure: (any Error)?
+        var stage: StaticString = "prepare"
         let generation = buffer.sourceGeneration
         func ownerIsCurrent() -> Bool {
             guard runID == id, let owner else { return false }
@@ -142,10 +174,12 @@ final class ProjectSourceSaveController {
             try await runtime.prepare()
             try Task.checkCancellation()
             guard ownerIsCurrent() else { throw ProjectFileWriteConsentError.staleOwner }
+            stage = "request"
             let opened = try await access.beginFileWriteSelection(authorization: authorization)
             request = opened
             try Task.checkCancellation()
             guard ownerIsCurrent() else { throw ProjectFileWriteConsentError.staleOwner }
+            stage = "approved folder"
             guard let selectedCallback = try await access.selectApprovedProjectFolder(
                 for: opened, context: authorization.context) else {
                 throw ProjectAccessError.writeUpgradeRequired
@@ -155,10 +189,12 @@ final class ProjectSourceSaveController {
             guard !cancellationRequested, ownerIsCurrent() else {
                 throw ProjectFileWriteConsentError.staleOwner
             }
+            stage = "write lease"
             let granted = try await access.fileWriteLease(selection: selectedCallback)
             lease = granted
             try Task.checkCancellation()
             guard ownerIsCurrent() else { throw ProjectFileWriteConsentError.staleOwner }
+            stage = "operation admission"
             let claimed = try await granted.claimOperation(expecting: granted.key)
             operation = claimed; activeOperation = claimed
             try Task.checkCancellation()
@@ -166,6 +202,7 @@ final class ProjectSourceSaveController {
                 bufferID: buffer.id, paneID: paneID) == true else { throw ProjectFileWriteConsentError.staleOwner }
             state = .saving
             try Task.checkCancellation()
+            stage = "execution"
             terminal = try await runtime.execute(claimed)
         } catch { failure = error }
 
@@ -191,8 +228,13 @@ final class ProjectSourceSaveController {
         else if terminal?.commitMayHaveHappened == true || failure is ProjectFileWritePostCommitFailure { state = .uncertain }
         else if cancellationRequested || failure is CancellationError { state = .cancelled }
         else if failure as? ProjectAccessError == .writeUpgradeRequired { state = .needsProjectAccess }
-        else if failure as? ProjectFileWriteOperationError == .sourceChanged { state = .conflict }
-        else { state = .failed }
+        else if failure as? ProjectFileWriteOperationError == .sourceChanged ||
+                    failure as? ProjectFileWriteAccessError == .sourceChanged { state = .conflict }
+        else {
+            if let failure { ProjectSourceSaveDiagnostics.record(failure, stage: stage) }
+            else { ProjectSourceSaveDiagnostics.record(ProjectFileWriteOperationError.coordinationFailed, stage: "result reconciliation") }
+            state = .failed
+        }
         task = nil; runID = nil
     }
 }

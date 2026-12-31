@@ -179,9 +179,8 @@ struct WorkspaceCommands: Commands {
             },
             .init(title: "Open Project", shortcut: .openProject, isEnabled: workspace.projects?.canChooseFolder == true) { [weak workspace] in workspace?.openProject() },
             .init(title: "Quick Open File", shortcut: .quickOpen,
-                  isEnabled: workspace.isNewTabPagePresented ? workspace.canOpenFilesFromNewTab : workspace.canPresentQuickOpen) { [weak workspace] in
-                if workspace?.isNewTabPagePresented == true { workspace?.openFilesFromNewTab() }
-                else { workspace?.presentQuickOpen() }
+                  isEnabled: workspace.canActivateQuickOpenCommand) { [weak workspace] in
+                workspace?.activateQuickOpenCommand()
             },
             .init(title: workspace.focusedDocumentSaveTitle, shortcut: .save, isEnabled: workspace.canSaveFocusedDocument) { [weak workspace] in workspace?.saveFocusedDocument() },
             .init(title: "Find in Document", shortcut: .find, isEnabled: workspace.canFindFocusedDocument) { [weak workspace] in workspace?.findFocusedDocument() },
@@ -272,12 +271,9 @@ struct WorkspaceCommands: Commands {
             Button("Open Project…") { workspace?.openProject() }
                 .keyboardShortcut(WorkspaceShortcut.openProject.binding)
                 .disabled(workspace?.projects?.canChooseFolder != true || workspace?.hasPendingConfirmation == true)
-            Button("Quick Open…") {
-                if workspace?.isNewTabPagePresented == true { workspace?.openFilesFromNewTab() }
-                else { workspace?.presentQuickOpen() }
-            }
-            .keyboardShortcut(WorkspaceShortcut.quickOpen.binding)
-            .disabled(workspace.map { $0.isNewTabPagePresented ? $0.canOpenFilesFromNewTab : $0.canPresentQuickOpen } != true)
+            Button("Quick Open…") { workspace?.activateQuickOpenCommand() }
+                .keyboardShortcut(WorkspaceShortcut.quickOpen.binding)
+                .disabled(workspace?.canActivateQuickOpenCommand != true)
         }
         CommandGroup(replacing: .saveItem) {
             Button(workspace?.focusedDocumentSaveTitle ?? "Save") { workspace?.saveFocusedDocument() }

@@ -362,20 +362,35 @@ struct NativeWorkspaceToolResult: Equatable, Sendable {
     /// grant/run check, and may revoke it synchronously until publication.
     let publicationFence: NativeWorkspacePublicationFence?
     let selectedMutation: NativeAgentSelectedMutationReceipt?
+    let nativeRemovalPath: String?
 
     init(
         success: Bool,
         output: String,
         publicationFence: NativeWorkspacePublicationFence? = nil,
-        selectedMutation: NativeAgentSelectedMutationReceipt? = nil
+        selectedMutation: NativeAgentSelectedMutationReceipt? = nil,
+        nativeRemovalPath: String? = nil
     ) {
         self.success = success
         self.output = output
         self.publicationFence = publicationFence
         self.selectedMutation = selectedMutation
+        self.nativeRemovalPath = nativeRemovalPath
+    }
+
+    func validateNativeRemoval(for call: NativeWorkspaceToolCall, commandExecuted: Bool) throws {
+        guard let nativeRemovalPath, success, !commandExecuted,
+              let removal = NativeAgentSimpleRemove.parse(call), removal.call.arguments.path == nativeRemovalPath else {
+            throw NativeRuntimeError.unsafeCapabilities
+        }
+        try NativeSubscriptionMutationReceipt.validate(Data(output.utf8), call: removal.call)
     }
 
     func validateResult(for call: NativeWorkspaceToolCall, commandExecuted: Bool = false) throws {
+        if nativeRemovalPath != nil {
+            try validateNativeRemoval(for: call, commandExecuted: commandExecuted)
+            return
+        }
         let bytes = output.utf8.count
         if call.toolName == "runCommand", success || commandExecuted || bytes > NativeWorkspaceToolLimits.maximumFailureResultBytes || output.hasPrefix("{") {
             guard bytes <= 524288 else { throw NativeRuntimeError.outputTooLarge }
@@ -448,7 +463,8 @@ struct NativeWorkspaceToolResult: Equatable, Sendable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.success == rhs.success, lhs.output == rhs.output,
-              lhs.selectedMutation == rhs.selectedMutation else { return false }
+              lhs.selectedMutation == rhs.selectedMutation,
+              lhs.nativeRemovalPath == rhs.nativeRemovalPath else { return false }
         switch (lhs.publicationFence, rhs.publicationFence) {
         case (nil, nil): return true
         case let (left?, right?): return left === right

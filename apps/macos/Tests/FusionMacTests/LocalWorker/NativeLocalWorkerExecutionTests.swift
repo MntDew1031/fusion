@@ -167,6 +167,52 @@ final class NativeLocalWorkerExecutionTests: XCTestCase {
         XCTAssertEqual(receipt.sha256, fixture.digest("new value\n"))
     }
 
+    func testPartialHunkMutationIsRecordedByPublicationBridge() async throws {
+        var fixture = try Fixture()
+        defer { fixture.remove() }
+        let workspace = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("FusionWorkerPartialReview-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let sourceDirectory = workspace.appendingPathComponent("Sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        let sourceURL = sourceDirectory.appendingPathComponent("App.swift")
+        let original = "first\nkeep\nlast\n"
+        let proposed = "FIRST\nkeep\nLAST\n"
+        let partial = "first\nkeep\nLAST\n"
+        try Data(original.utf8).write(to: sourceURL)
+        let host = try NativeAgentWorkspaceHost(rootURL: workspace, allowsEditing: true)
+        fixture.runtimeGrantID = host.grantID
+        let harness = try await fixture.attachedHarness()
+        let call = NativeWorkspaceToolCall(
+            callID: UUID().uuidString.lowercased(), grantID: host.grantID, toolName: "replaceFile",
+            arguments: .init(path: "Sources/App.swift", text: proposed, expectedHash: fixture.digest(original))
+        )
+        let review = try await host.prepareMutation(call)
+        let selected = try await host.selectMutationHunks(reviewID: review.id, call: call, hunkIDs: [1])
+        XCTAssertEqual(selected.newText, partial)
+        let result = await host.commitMutation(
+            reviewID: selected.id, authorization: try .init(grantID: host.grantID)
+        )
+        XCTAssertTrue(result.success, result.output)
+        XCTAssertEqual(try Data(contentsOf: sourceURL), Data(partial.utf8))
+        let proof = try XCTUnwrap(result.selectedMutation)
+        XCTAssertNoThrow(try NativeSubscriptionMutationReceipt.validate(Data(result.output.utf8), call: call, selected: proof))
+        let fencedResult = NativeWorkspaceToolResult(
+            success: result.success, output: result.output,
+            publicationFence: harness.binding.publicationFence, selectedMutation: proof
+        )
+        let reference = try await harness.bridge.commit(call, fencedResult, false)
+        try await harness.bridge.resolve(reference, .delivered)
+        let stored = try await harness.storedTask()
+        let receipt = try XCTUnwrap(stored.receipts.first)
+        XCTAssertEqual(receipt.kind, .mutation)
+        XCTAssertEqual(receipt.delivery, .delivered)
+        XCTAssertEqual(receipt.path, "Sources/App.swift")
+        XCTAssertEqual(receipt.byteCount, partial.utf8.count)
+        XCTAssertEqual(receipt.sha256, fixture.digest(partial))
+    }
+
     func testCommandReceiptRequiresExecutedNativeCommandAndRetainsStructuredEvidence() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -444,7 +490,7 @@ final class NativeLocalWorkerExecutionTests: XCTestCase {
     private struct Fixture {
         let root: URL
         let projectGrantID = ProjectGrantID(UUID(uuidString: "11111111-1111-1111-1111-111111111111")!)
-        let runtimeGrantID = "12345678-1234-1234-1234-123456789abc"
+        var runtimeGrantID = "12345678-1234-1234-1234-123456789abc"
         let profileID = LocalProfileID(UUID(uuidString: "22222222-2222-2222-2222-222222222222")!)
         let rootIdentity = try! ProjectFileIdentity(bytes: Data([1, 2, 3, 4]))
         let validationCommand = "swift test --filter NativeLocalWorkerExecutionTests"
