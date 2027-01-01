@@ -93,7 +93,7 @@ test("browser tools remove empty and null placeholders and retain strict action 
     { action: "list", unexpected: true },
   ]) assert.throws(() => tabs.parse({ documentId, ...argumentsForTab }));
   assert.deepEqual(validateNativeBrowserCall(tabGrant(), { callId: documentId, grantId,
-    toolName: "browser_open", arguments: { url, text: null } }).arguments, { url });
+    toolName: "browser_open", arguments: { url, text: null } } as unknown as Parameters<typeof validateNativeBrowserCall>[1]).arguments, { url });
 });
 
 test("browser_open needs tab scope and tool authority before dispatch and returns only opened", async () => {

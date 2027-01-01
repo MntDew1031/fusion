@@ -2,16 +2,16 @@ import { expect } from "@playwright/test";
 import { test } from "./local-network-fixture";
 
 const thisServer = "a".repeat(64);
-const example-compute-5 = "b".repeat(64);
+const otherServer = "b".repeat(64);
 const disconnected = "c".repeat(64);
 
 test.skip(process.env.FUSION_WEB_CODE_WORKSPACE !== "false", "Run against the companion server.");
 
 test("filters chats by the saved sidebar server and labels All servers", async ({ page }) => {
-  let selection = example-compute-5;
+  let selection = otherServer;
   const servers = [
     { id: thisServer, kind: "local", label: "fusion.example.test", archived: false, memoryCount: 1 },
-    { id: example-compute-5, kind: "ssh", label: "example-compute-5", archived: false, memoryCount: 2 },
+    { id: otherServer, kind: "ssh", label: "example-compute-5", archived: false, memoryCount: 2 },
     { id: "c".repeat(64), kind: "archived", label: "Old server (disconnected)", archived: true, memoryCount: 3 },
   ];
   await page.route("**/api/connected-servers**", (route) => {
@@ -20,7 +20,7 @@ test("filters chats by the saved sidebar server and labels All servers", async (
   });
   await page.route("**/api/chat?list=threads", (route) => route.fulfill({ json: { threads: [
     { id: "local-chat", title: "Local planning", updatedAt: 3, serverId: thisServer, serverLabel: "This server" },
-    { id: "server-chat", title: "example-compute-5 planning", updatedAt: 2, serverId: example-compute-5, serverLabel: "example-compute-5" },
+    { id: "server-chat", title: "example-compute-5 planning", updatedAt: 2, serverId: otherServer, serverLabel: "example-compute-5" },
     { id: "old-chat", title: "Old planning", updatedAt: 1, serverId: null, serverLabel: null },
   ] } }));
   await page.goto("/");
@@ -44,11 +44,11 @@ test("filters chats by the saved sidebar server and labels All servers", async (
 });
 
 test("keeps the open chat's server, then moves it explicitly", async ({ page }) => {
-  let selection = example-compute-5;
-  let thread = { id: "assigned-chat", title: "example-compute-5 planning", updatedAt: 2, serverId: example-compute-5, serverLabel: "example-compute-5", serverNotices: [] as { id: string; label: string }[] };
+  let selection = otherServer;
+  let thread = { id: "assigned-chat", title: "example-compute-5 planning", updatedAt: 2, serverId: otherServer, serverLabel: "example-compute-5", serverNotices: [] as { id: string; label: string }[] };
   const servers = [
     { id: thisServer, kind: "local", label: "fusion.example.test", archived: false, memoryCount: 1 },
-    { id: example-compute-5, kind: "ssh", label: "example-compute-5", archived: false, memoryCount: 2 },
+    { id: otherServer, kind: "ssh", label: "example-compute-5", archived: false, memoryCount: 2 },
   ];
   let sent: { threadId?: string; serverId?: string; workspaceConnectionId?: string } = {};
   await page.route("**/api/connected-servers**", (route) => {
@@ -92,11 +92,11 @@ test("keeps the open chat's server, then moves it explicitly", async ({ page }) 
 });
 
 test("Memory uses the same server picker and writes to the selected place", async ({ page }) => {
-  let selection = example-compute-5;
+  let selection = otherServer;
   let writePath = "";
   const all = [
     { key: thisServer, serverId: thisServer, label: "This server", serverLabel: "This server", kind: "mounted", connected: true, memoryCount: 1 },
-    { key: example-compute-5, serverId: example-compute-5, label: "example-compute-5", serverLabel: "example-compute-5", kind: "ssh", connected: true, memoryCount: 1 },
+    { key: otherServer, serverId: otherServer, label: "example-compute-5", serverLabel: "example-compute-5", kind: "ssh", connected: true, memoryCount: 1 },
     { key: disconnected, serverId: disconnected, label: "Old server (disconnected)", serverLabel: "Old server (disconnected)", kind: "archived", connected: false, archived: true, memoryCount: 1 },
   ];
   await page.route("**/api/connected-servers**", (route) => {
@@ -137,7 +137,7 @@ test("Memory uses the same server picker and writes to the selected place", asyn
   await page.getByRole("textbox", { name: "Memory note path" }).fill("fixture.md");
   await page.getByRole("textbox", { name: "Memory note content" }).fill("Synthetic note.");
   await page.getByRole("button", { name: "Save note", exact: true }).click();
-  await expect.poll(() => writePath).toBe(`workspaces/${example-compute-5}/fixture.md`);
+  await expect.poll(() => writePath).toBe(`workspaces/${otherServer}/fixture.md`);
   await sidebar.getByRole("button", { name: "Server: example-compute-5" }).click();
   await sidebar.getByRole("menuitemradio", { name: "All servers" }).click();
   await expect(tree).toContainText("Shared");
@@ -145,14 +145,14 @@ test("Memory uses the same server picker and writes to the selected place", asyn
   await expect(tree).toContainText("example-compute-5");
   await expect(tree).toContainText("Old server (disconnected)");
   await expect(page.getByText("Select a server to change automatic context.")).toBeVisible();
-  await expect(page.locator("body")).not.toContainText(example-compute-5);
+  await expect(page.locator("body")).not.toContainText(otherServer);
 });
 
 test("an older unassigned chat asks before sending and keeps the draft", async ({ page }) => {
   const thread = { id: "legacy-chat", title: "Old planning", updatedAt: 1, serverId: null, serverLabel: null };
   await page.route("**/api/connected-servers**", (route) => route.fulfill({ json: {
-    selection: example-compute-5,
-    servers: [{ id: thisServer, kind: "local" }, { id: example-compute-5, kind: "ssh", label: "example-compute-5" }],
+    selection: otherServer,
+    servers: [{ id: thisServer, kind: "local" }, { id: otherServer, kind: "ssh", label: "example-compute-5" }],
   } }));
   await page.route("**/api/chat?list=threads", (route) => route.fulfill({ json: { threads: [thread] } }));
   await page.route("**/api/chat?threadId=legacy-chat*", (route) => {
@@ -176,5 +176,5 @@ test("an older unassigned chat asks before sending and keeps the draft", async (
   expect(sent).toBeUndefined();
   await page.getByRole("button", { name: "Assign to example-compute-5", exact: true }).click();
   await send.click();
-  await expect.poll(() => sent).toMatchObject({ threadId: thread.id, serverId: example-compute-5, confirmServerAssignment: true });
+  await expect.poll(() => sent).toMatchObject({ threadId: thread.id, serverId: otherServer, confirmServerAssignment: true });
 });

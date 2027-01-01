@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import * as nodeModule from "node:module";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -26,6 +26,9 @@ Object.assign(process.env, {
 });
 // Cloud's picture decoder runs inside a Linux-only sandbox. On this Mac the same decoder script runs without
 // it, on synthetic pictures only. Nothing in the checkout is changed, and PDFs are not covered here.
+const { registerHooks } = nodeModule as typeof nodeModule & {
+  registerHooks(hooks: { load(url: string, context: unknown, next: (url: string, context: unknown) => { source?: unknown }): unknown }): { deregister(): void };
+};
 registerHooks({ load(url, context, next) {
   const result = next(url, context);
   if (!url.endsWith("/account-raven-attachment-process.ts")) return result;
