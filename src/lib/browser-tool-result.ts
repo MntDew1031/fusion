@@ -39,6 +39,15 @@ export function browserToolText(result: unknown): string {
   }).join("\n");
 }
 
+const REFUSED_CONNECTION = "Fusion did not open this address because it is not on the public internet, or the site did not answer. "
+  + "If it is a server you trust, the person who runs Fusion can add its host name to FUSION_BROWSER_PRIVATE_HOST_ALLOWLIST.";
+
+/** Chromium shows no page for an HTTPS connection that the browser proxy refused, so the result explains it. */
+export function explainRefusedConnection<Result extends { isError?: boolean; content: unknown[] }>(result: Result): Result {
+  if (!result.isError || !browserToolText(result).includes("ERR_TUNNEL_CONNECTION_FAILED")) return result;
+  return { ...result, content: [...result.content, { type: "text", text: REFUSED_CONNECTION }] };
+}
+
 /** Preserve structured outputs while flattening unstructured MCP proxy
  * results before they cross another MCPServer boundary. */
 export function browserProxyResult(result: unknown, hasOutputSchema: boolean) {

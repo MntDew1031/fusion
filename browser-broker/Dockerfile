@@ -25,6 +25,8 @@ RUN rm -rf /usr/local/lib/node_modules/npm \
 
 WORKDIR /opt/fusion
 COPY --chown=1001:1001 dist/browser-broker.cjs /opt/fusion/browser-broker.cjs
+COPY --chown=1001:1001 dist/browser-proxy.cjs /opt/fusion/browser-proxy.cjs
+COPY --chown=1001:1001 browser-broker/chromium-network.mjs /opt/fusion/chromium-network.mjs
 COPY --chown=1001:1001 browser-broker/start-shared-runtime.mjs /opt/fusion/start-shared-runtime.mjs
 
 USER 1001:1001

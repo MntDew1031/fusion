@@ -1,9 +1,12 @@
 import { build } from "esbuild";
 import { resolve } from "node:path";
 
-await build({
-  entryPoints: ["browser-broker/server.ts"],
-  outfile: "dist/browser-broker.cjs",
+for (const [entry, outfile] of [
+  ["browser-broker/server.ts", "dist/browser-broker.cjs"],
+  ["browser-broker/destination-proxy-main.ts", "dist/browser-proxy.cjs"],
+]) await build({
+  entryPoints: [entry],
+  outfile,
   bundle: true,
   platform: "node",
   format: "cjs",

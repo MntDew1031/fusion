@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { chromiumNetworkArguments } from "./chromium-network.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("/app/node_modules/playwright-core");
@@ -8,6 +9,7 @@ const { chromium } = require("/app/node_modules/playwright-core");
 const chromePort = 9222;
 const mcpPort = 8931;
 const brokerPort = 8932;
+const proxyPort = 8930;
 const children = new Set();
 let stopping = false;
 
@@ -64,6 +66,9 @@ process.once("SIGTERM", () => shutdown(0));
 process.once("SIGINT", () => shutdown(0));
 
 async function start() {
+  launch(process.execPath, ["/opt/fusion/browser-proxy.cjs"], { FUSION_BROWSER_PROXY_PORT: String(proxyPort) });
+  await waitFor(`http://127.0.0.1:${proxyPort}/healthz`, "Fusion browser proxy");
+
   launch(chromium.executablePath(), [
     "--headless=new",
     "--no-sandbox",
@@ -80,6 +85,7 @@ async function start() {
     `--remote-debugging-port=${chromePort}`,
     "--remote-debugging-address=127.0.0.1",
     "--user-data-dir=/tmp/fusion-browser-profile",
+    ...chromiumNetworkArguments(proxyPort),
     "about:blank",
   ], {
     HOME: runtimeHome,

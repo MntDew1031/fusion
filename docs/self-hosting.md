@@ -25,4 +25,8 @@ To enable WorkOS sign-in, set `WORKOS_CLIENT_ID`, `WORKOS_API_KEY`, `WORKOS_COOK
 
 The named volume stores application state. Back up the volume and the encryption secret together so you can recover encrypted records. Store provider keys and account secrets in deployment secrets or the server environment. Adapt the [Compose example](../deploy/README.md) to your network and storage before offering access to others.
 
+## Optional browser worker
+
+The Compose sample does not start a browser worker. If you run one from `browser-broker/Dockerfile`, run `npm run build:browser` and rebuild its image whenever you update Fusion, and update the web server at the same time. The worker opens public websites only. To allow a private server you trust, set `FUSION_BROWSER_PRIVATE_HOST_ALLOWLIST` to its `host` or `host:port`, separated by commas, for both the web server and the worker. A name that leads to a private address needs an entry too. Keep the worker on its own network, reachable only from the web server.
+
 For a source checkout and tests, see [Development](development.md).

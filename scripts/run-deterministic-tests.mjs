@@ -46,6 +46,8 @@ const suites = [
   "test:browser-frame",
   "test:browser-ticket",
   "test:browser-broker",
+  "test:browser-destinations",
+  "test:ssh-destinations",
   "test:layout",
 ];
 

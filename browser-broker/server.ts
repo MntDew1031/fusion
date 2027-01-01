@@ -26,7 +26,7 @@ import {
   encodeBrowserFrameStreamPacket,
 } from "../src/lib/browser-frame-stream-protocol";
 import { verifyBrowserRuntimeTicket, type BrowserRuntimeTicket } from "../src/lib/browser-runtime-ticket";
-import { browserProxyResult, browserToolText } from "../src/lib/browser-tool-result";
+import { browserProxyResult, browserToolText, explainRefusedConnection } from "../src/lib/browser-tool-result";
 import { FUSION_BROWSER_TOOL_ALLOWLIST } from "../src/lib/browser-tool-policy";
 import { assertBrowserToolNetworkInput } from "../src/lib/browser-network-policy";
 
@@ -386,7 +386,7 @@ async function executeUpstreamTool(
       }
       const tabTargetChanged = toolName === "browser_tabs" && input.action !== "list";
       try {
-        const result = await target.execute!(input, {} as never) as Awaited<ReturnType<Client["callTool"]>>;
+        const result = explainRefusedConnection(await target.execute!(input, {} as never) as Awaited<ReturnType<Client["callTool"]>>);
         if (browserCdpEndpoint() && !result.isError && (!session.targetMarker || tabTargetChanged)) {
           // Takeover waits for the completed mutation and its target update.
           if (session.contextId && !(await browserCdpContextList(cdp)).includes(session.contextId)) return result;

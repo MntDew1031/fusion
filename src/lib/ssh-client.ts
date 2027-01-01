@@ -4,6 +4,7 @@ import { lookup } from "node:dns/promises";
 import net from "node:net";
 import path from "node:path";
 import { Client, type ConnectConfig, type SFTPWrapper } from "ssh2";
+import { addressBytes, inRange, type Range } from "@/lib/browser-network-policy";
 import type { SshConnectionInput, StoredServerConnection } from "@/lib/server-connections";
 
 export type SshConnectionErrorCode =
@@ -35,15 +36,29 @@ export function sshConnectionErrorDetails(error: unknown) {
     : {};
 }
 
+// Servers at home are the normal case here, so private addresses stay allowed.
+const blockedIpv4: readonly Range[] = [[[0], 8], [[127], 8], [[169, 254], 16], [[224], 3]];
+// Link-local, multicast, a cloud metadata address, Teredo and local-use translation.
+const blockedIpv6: readonly Range[] = [
+  [[0xfe, 0x80], 10], [[0xff], 8], [[0xfd, 0, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54], 128],
+  [[0x20, 0x01, 0, 0], 32], [[0, 0x64, 0xff, 0x9b, 0, 1], 48],
+];
+// IPv6 forms that carry an IPv4 address, and where it starts: compatible (with :: and ::1), mapped, translated, 64:ff9b and 6to4.
+const carriers: readonly (readonly [range: Range, start: number])[] = [
+  [[[], 96], 12], [[[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], 96], 12], [[[0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff], 96], 12],
+  [[[0, 0x64, 0xff, 0x9b], 96], 12], [[[0x20, 0x02], 16], 2],
+];
+
 function blockedAddress(address: string) {
-  const normalized = address.toLowerCase();
-  if (normalized === "::" || normalized === "::1" || normalized.startsWith("fe80:") || normalized.startsWith("ff")) return true;
-  if (!net.isIPv4(address)) return false;
-  const [first, second] = address.split(".").map(Number);
-  return first === 0 || first === 127 || first >= 224 || (first === 169 && second === 254);
+  const bytes = addressBytes(address);
+  if (!bytes) return true;
+  if (bytes.length === 4) return blockedIpv4.some((range) => inRange(bytes, range));
+  const carrier = carriers.find(([range]) => inRange(bytes, range));
+  const inner = carrier && bytes.slice(carrier[1], carrier[1] + 4);
+  return blockedIpv6.some((range) => inRange(bytes, range)) || Boolean(inner && blockedIpv4.some((range) => inRange(inner, range)));
 }
 
-async function resolveAllowedHost(host: string) {
+export async function resolveAllowedHost(host: string, find = lookup) {
   const normalized = host.toLowerCase();
   if (["localhost", "0.0.0.0", "::", "::1"].includes(normalized) || normalized.startsWith("127.")) {
     throw new Error("Loopback SSH targets are blocked.");
@@ -59,7 +74,7 @@ async function resolveAllowedHost(host: string) {
     throw new Error("That SSH host is not included in FUSION_SSH_HOST_ALLOWLIST.");
   }
   if (!net.isIP(host) && !/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error("Enter a valid SSH host or IP address.");
-  const addresses = net.isIP(host) ? [{ address: host }] : await lookup(host, { all: true, verbatim: true });
+  const addresses = net.isIP(host) ? [{ address: host }] : await find(host, { all: true, verbatim: true });
   if (!addresses.length || addresses.some(({ address }) => blockedAddress(address))) {
     throw new Error("The SSH host resolved to a blocked loopback, link-local, metadata, or multicast address.");
   }
