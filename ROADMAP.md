@@ -2,13 +2,11 @@
 
 What's planned for Fusion, roughly in order. There are no dates: Fusion is built by one person, and plans change with feedback. Have an idea or found a bug? Open an [issue](https://github.com/MntDew1031/fusion/issues) or start a [discussion](https://github.com/MntDew1031/fusion/discussions).
 
-## Now: Mac 1.0.0, build 533
+## Now: Mac 1.0.0, build 534
 
 Stable and Beta are the same build. We are working on:
 
 - Chats that stop syncing between your devices.
-- Letting the agent open a second browser tab and switch between its own tabs.
-- Source links under a reply that look like links.
 - Opening and steering chats on one Mac from another Mac.
 
 See [known limitations](docs/macos/1.0-known-limitations.md) for what works today.
