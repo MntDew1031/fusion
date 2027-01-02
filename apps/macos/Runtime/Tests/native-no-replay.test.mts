@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -23,7 +24,8 @@ test("native inference never replays a submitted POST across native entry points
   const byId = new Map(fixtures.map(fixture => [fixture.id, fixture]));
   const marker = "SYNTHETIC_PRIVATE_ERROR_BODY";
   const server = createServer(async (request, response) => {
-    assert.equal(request.method, "POST"); assert.equal(request.url, "/v1/chat/completions");
+    if (omitOllamaStatusRoute(request, response)) return;
+    assert.equal(request.method, "POST"); assert.ok(["/v1/chat/completions", "/api/chat"].includes(request.url ?? ""), String(request.url));
     const pieces: Buffer[] = [];
     for await (const piece of request) pieces.push(piece);
     const body = JSON.parse(Buffer.concat(pieces).toString("utf8"));

@@ -95,6 +95,8 @@ assemble_bundle_payload "$staged_bundle" "$app_executable" "$runtime_source" "$i
   "$app_root/TerminalSpike/renderer/Policy/LICENSE" "$app_build_dir/FusionLanguageServiceHelper" \
   "$icon_source"
 stamp_build_track_plist "$staged_bundle/Contents/Info.plist" "$track"
+/usr/bin/python3 -B "$app_root/script/verify_release_build.py" --track "$track" \
+  --bundle "$staged_bundle" --stamp-localization
 FUSION_SWIFTPM_SCRATCH="$swift_scratch" /usr/bin/python3 -B "$app_root/script/normalize_swift_diagnostics.py" \
   "$staged_bundle/Contents/MacOS/$FUSION_EXECUTABLE_NAME" "$repository_root"
 verify_release_track "$staged_bundle" "$track"

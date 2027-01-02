@@ -255,22 +255,40 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
         return bound
     }
 
+    func selectNamedConnection(_ connectionID: UUID, local: NativeModelConnectionStore,
+                               chat key: NativeChatModelSelectionKey? = nil) throws {
+        try updateNamedChoice(connectionID: connectionID, modelID: nil, local: local, chat: key)
+    }
+
     func selectNamedModel(connectionID: UUID, modelID: String, local: NativeModelConnectionStore,
                           chat key: NativeChatModelSelectionKey? = nil) throws {
+        try updateNamedChoice(connectionID: connectionID, modelID: modelID, local: local, chat: key)
+    }
+
+    private func updateNamedChoice(connectionID: UUID, modelID: String?, local: NativeModelConnectionStore,
+                                   chat key: NativeChatModelSelectionKey?) throws {
         guard isLoaded, !preferencesFailed,
-              let connection = local.named?.connection(connectionID), connection.isEnabled,
-              connection.option(modelID) != nil else { throw NativeModelConnectionError.notConfigured }
+              let named = local.named, let connection = named.connection(connectionID), connection.isEnabled,
+              modelID.map({ connection.option($0) != nil }) ?? true else {
+            throw NativeModelConnectionError.notConfigured
+        }
         let kind = connection.runtimeKind
         var next = choices(for: key) ?? NativeChatModelChoices(provider: kind, choices: [:])
-        let previous = next.selected
-        let keep = previous?.connectionID == connectionID && previous?.provider == kind &&
-            previous?.endpoint?.utf8.elementsEqual(connection.baseURL.utf8) == true &&
-            previous?.modelID?.utf8.elementsEqual(modelID.utf8) == true
+        var history = next.lastNamedChoices?.filter { named.connection($0.key) != nil } ?? [:]
+        if let previous = next.choices[kind.rawValue], let id = previous.connectionID,
+           previous.modelID != nil, named.connection(id) != nil {
+            history[id] = previous
+        }
+        let remembered = history[connectionID].flatMap { previous -> NativeChatModelChoice? in
+            guard previous.provider == kind, previous.endpoint?.utf8.elementsEqual(connection.baseURL.utf8) == true,
+                  let id = previous.modelID, connection.option(id) != nil,
+                  modelID.map({ $0.utf8.elementsEqual(id.utf8) }) ?? true else { return nil }
+            return previous
+        }
         next.provider = kind
-        next.choices[kind.rawValue] = .init(provider: kind, endpoint: connection.baseURL, modelID: modelID,
-                                           manualContextLimit: keep ? previous?.manualContextLimit : nil,
-                                           maximumTurnOutputTokens: keep ? previous?.maximumTurnOutputTokens : nil,
-                                           connectionID: connectionID)
+        next.choices[kind.rawValue] = remembered ?? .init(provider: kind, endpoint: connection.baseURL,
+            modelID: modelID, connectionID: connectionID)
+        next.lastNamedChoices = history.isEmpty ? nil : history
         try saveChoice(next, for: key)
     }
 
@@ -285,6 +303,19 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             let key = NativeChatModelSelectionKey(ownerID: library.ownerID, threadID: thread.id)
             cells[key]?.value = next.defaults
         }
+    }
+
+    private static func strippingChatLimitOverrides(_ choices: NativeChatModelChoices) -> NativeChatModelChoices {
+        var copy = choices
+        func withoutLimits(_ route: NativeChatModelChoice) -> NativeChatModelChoice {
+            var route = route
+            route.manualContextLimit = nil
+            route.maximumTurnOutputTokens = nil
+            return route
+        }
+        copy.choices = copy.choices.mapValues(withoutLimits)
+        copy.lastNamedChoices = copy.lastNamedChoices?.mapValues(withoutLimits)
+        return copy
     }
 
     func prepareNewChat(ownerID: LocalProfileID, copying source: NativeChatModelSelectionKey? = nil)
@@ -305,7 +336,9 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
             if let admittedSource, let routeLocal = self.localStore,
                self.choices(for: admittedSource.key) == admittedSource.choices,
                self.routeAvailable(for: admittedSource.key, local: routeLocal) {
-                value = admittedSource.choices
+                value = Self.strippingChatLimitOverrides(admittedSource.choices)
+            } else if self.localStore?.named != nil {
+                value = Self.strippingChatLimitOverrides(defaultChoice)
             } else { value = defaultChoice }
             try self.insert(value, for: .init(ownerID: ownerID, threadID: id))
         }
@@ -857,10 +890,12 @@ struct NativeModelLimitOverride: Codable, Equatable, Sendable {
                 throw NativeNamedModelRouteError.missing
             }
             let limits = namedModelLimits(for: record, modelID: model)
+            let defaultRoute = defaultCell.value?.choices[route.provider.rawValue]
             return try local.namedConfiguration(connectionID: id, modelID: model, refreshNetwork: refreshNetwork,
                                                 expectedEndpoint: endpoint,
                                                 manualLimit: route.manualContextLimit ?? limits?.context,
-                                                maximumOutput: route.maximumTurnOutputTokens ?? limits?.reply)
+                                                generalDefaultLimit: defaultRoute?.manualContextLimit,
+                                                maximumOutput: route.maximumTurnOutputTokens ?? limits?.reply ?? defaultRoute?.maximumTurnOutputTokens)
         }
         let override = route.endpoint.flatMap { modelLimitOverride(kind: route.provider, endpoint: $0, modelID: model) }
         return try local.chatConfiguration(choice: route, refreshNetwork: refreshNetwork,

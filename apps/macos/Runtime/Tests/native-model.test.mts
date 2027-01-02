@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { test, type TestContext } from "node:test";
@@ -206,6 +207,7 @@ test("hosted fixture failures retain fixed diagnostics and refuse redirects", as
 test("all four native provider kinds forward exact models and optional auth to the selected proxy endpoint", async (context) => {
   const received: { path: string | undefined; authorization: string | undefined; body: Record<string, unknown> }[] = [];
   const baseURL = await serve(context, (incoming, response) => {
+    if (omitOllamaStatusRoute(incoming, response, "/proxy/api/ps")) return;
     let body = ""; incoming.setEncoding("utf8"); incoming.on("data", (chunk) => { body += chunk; });
     incoming.on("end", () => {
       received.push({ path: incoming.url, authorization: incoming.headers.authorization, body: JSON.parse(body) });
@@ -223,7 +225,7 @@ test("all four native provider kinds forward exact models and optional auth to t
     const deltas: string[] = [];
     const result = await generateNativeLocalResponse(request(`${baseURL}/proxy`, kind, apiKey), AbortSignal.timeout(5000), async (delta) => { deltas.push(delta); });
     assert.equal(result.text, "Ready"); assert.equal(result.finishReason, "stop"); assert.deepEqual(deltas, ["Ready"]);
-    assert.equal(received[index].path, "/proxy/v1/chat/completions");
+    assert.equal(received[index].path, kind === "ollama" ? "/proxy/api/chat" : "/proxy/v1/chat/completions");
     assert.equal(received[index].authorization, apiKey ? `Bearer ${apiKey}` : undefined);
     assert.equal(received[index].body.model, "team/exact-model:Q4");
     assert.equal(received[index].body.stream, true);

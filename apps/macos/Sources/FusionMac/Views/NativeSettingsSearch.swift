@@ -43,7 +43,7 @@ enum NativeSetting: String, CaseIterable, Identifiable {
         case .apiKey: "API key"
         case .modelID: "Exact model ID"
         case .modelLimits: "Advanced model limits"
-        case .chatLimits: "Chat context & reply reserve"
+        case .chatLimits: "Default limits"
         case .homeNetwork: "Home network and away routing"
         case .chatGPT: "ChatGPT"
         case .claudeCode: "Claude Code"

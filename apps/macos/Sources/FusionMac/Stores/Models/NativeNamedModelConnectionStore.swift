@@ -36,6 +36,7 @@ enum NativeNamedModelEditError: Error, LocalizedError, Equatable {
     private(set) var isChanging = false
     private var attempts: [UUID: TestAttempt] = [:]
     @ObservationIgnored var onRouteChange: ((UUID) -> Void)?
+    @ObservationIgnored var onReportedLimitScopeChange: ((UUID) -> Void)?
     @ObservationIgnored private var keys: [NativeNamedModelKeyScope: CachedKey] = [:]
     @ObservationIgnored private var durable: NativeNamedModelDocument?
     @ObservationIgnored private let persistence: any NativeNamedModelPersisting
@@ -382,10 +383,14 @@ enum NativeNamedModelEditError: Error, LocalizedError, Equatable {
             guard let current = after[id], current.isEnabled == attempt.record.isEnabled else { return false }
             return attempt.record.hasSameTestRoute(as: current)
         }
+        let previous = document.records
         keys = hydrated
         durable = saved
         document = next
         isLoaded = true
+        for old in previous where after[old.id].map({ !old.hasSameTestRoute(as: $0) }) ?? true {
+            onReportedLimitScopeChange?(old.id)
+        }
     }
 
     private func invalidate() {

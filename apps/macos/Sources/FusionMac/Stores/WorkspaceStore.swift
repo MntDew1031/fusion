@@ -849,6 +849,23 @@ final class WorkspaceStore {
     }
     @ObservationIgnored private var chatSubscriptionReadiness: (@MainActor (UUID?) -> SubscriptionReadiness?)?
     @ObservationIgnored private weak var chatModelChoices: NativeChatModelSelectionStore?
+    @ObservationIgnored private weak var boundLocalModelConnections: NativeModelConnectionStore?
+
+    /// Connects a chat pane to the quiet server-limit read of the named connection in use.
+    func attachQuietNamedServerLimitRefresh(to chat: NativeChatPaneStore) {
+        chat.saveOllamaReadback = { [weak self] readback, request in
+            self?.boundLocalModelConnections?.rememberOllamaReadback(readback, request: request)
+        }
+        chat.quietNamedServerLimitRefresh = { [weak self] connectionID, modelID in
+            guard let store = self?.boundLocalModelConnections else { return nil }
+            return await store.refreshNamedServerLimitQuietly(connectionID: connectionID, modelID: modelID)
+        }
+    }
+
+    private func attachQuietNamedServerLimitRefreshToOpenChats() {
+        for chat in chatStoreStorage.values { attachQuietNamedServerLimitRefresh(to: chat) }
+        if let side = sideChat?.pane { attachQuietNamedServerLimitRefresh(to: side) }
+    }
     private struct ProjectToolMetadata: Equatable {
         let bindingRevision: UUID
         let revision: UUID
@@ -2021,6 +2038,8 @@ final class WorkspaceStore {
 
     func bindModelConnections(_ connections: NativeModelConnectionStore) {
         guard !isClosed else { return }
+        boundLocalModelConnections = connections
+        attachQuietNamedServerLimitRefreshToOpenChats()
         chatConfigurationRevision = UUID()
         chatConfiguration = { try connections.chatConfiguration() }
         invalidateChatContextProof = { try await connections.invalidateContextProof(for: $0) }
@@ -2100,6 +2119,8 @@ final class WorkspaceStore {
                         codex: NativeCodexSubscriptionStore, claude: NativeClaudeSubscriptionStore,
                         chatGPT: NativeChatGPTConnectionStore? = nil) {
         guard !isClosed else { return }
+        boundLocalModelConnections = local
+        attachQuietNamedServerLimitRefreshToOpenChats()
         chatConfigurationRevision = UUID()
         invalidateChatContextProof = { try await local.invalidateContextProof(for: $0) }
         let mergedRegistration: (@MainActor () -> UUID?)?
@@ -4210,6 +4231,7 @@ final class WorkspaceStore {
                 }
                 sidePane.standaloneExtensions = library.extensions
                 sidePane.sideExtensionProject = source?.project
+                attachQuietNamedServerLimitRefresh(to: sidePane)
                 self.sideChat = SideChat(parentPaneID: paneID, parentThreadID: threadID, selectionGeneration: generation,
                     revision: source?.revision, boundary: boundary, modelKey: key, pane: sidePane)
                 self.sideChatOwnerScope = SideChatOwnerScope(library: ObjectIdentifier(library),
@@ -6217,6 +6239,7 @@ final class WorkspaceStore {
                 composerMemoryVaultAccess: composerMemoryVaultAccess
             )
             source = chat
+            attachQuietNamedServerLimitRefresh(to: chat)
             chat.queueRetryAfterCleanup = { [weak self, weak chat] replyID in
                 guard let self, let chat, self.chatStoreStorage[id] === chat,
                       self.canRetryFocusedChat, chat.canQueueRetryAfterCleanup else { return }

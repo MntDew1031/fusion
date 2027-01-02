@@ -20,6 +20,8 @@ struct NativeRuntimeContextAccountingSnapshot: Equatable, Sendable {
     var expectedCriticalReceipts: Int? = nil
     var requestWitness: NativeRuntimeRequestWitness? = nil
     var subscriptionDispatch: NativeSubscriptionDispatchSnapshot? = nil
+    var estimatedInputTokens: Int? = nil
+    var ollamaContext: NativeOllamaContextReadback? = nil
 
     var hasConfirmedSettlement: Bool { finalReceipt == .confirmed }
 }
@@ -33,6 +35,8 @@ final class NativeRuntimeContextAccounting: @unchecked Sendable {
     private let lock = NSLock()
     private var progress: NativeRuntimeContextProgress?
     private var charges: [NativeRuntimeContextCharge] = []
+    private var estimatedInputTokens: Int?
+    private var ollamaContext: NativeOllamaContextReadback?
     private var finalReceipt: NativeRuntimeContextFinalReceipt
     private var isFrozen = false
     private let expectedCriticalReceipts: Int?
@@ -50,7 +54,8 @@ final class NativeRuntimeContextAccounting: @unchecked Sendable {
         lock.withLock {
             .init(requestID: requestID, policy: policy, progress: progress,
                   charges: charges, finalReceipt: finalReceipt, isFrozen: isFrozen,
-                  expectedCriticalReceipts: expectedCriticalReceipts, requestWitness: requestWitness)
+                  expectedCriticalReceipts: expectedCriticalReceipts, requestWitness: requestWitness,
+                  estimatedInputTokens: estimatedInputTokens, ollamaContext: ollamaContext)
         }
     }
 
@@ -105,7 +110,15 @@ final class NativeRuntimeContextAccounting: @unchecked Sendable {
             // A receipt may know additional reservations that were not delivered
             // as progress. Do not infer missing reports or totalTokens as zero.
             charges = settlement.charges
+            if let estimate = settlement.estimatedInputTokens { estimatedInputTokens = estimate }
             finalReceipt = settlement.cleanupConfirmed ? .confirmed : .cleanupUnconfirmed
+        }
+    }
+
+    func record(ollamaContext next: NativeOllamaContextReadback) throws {
+        try lock.withLock {
+            guard !isFrozen, ollamaContext == nil else { throw NativeRuntimeError.malformedResponse }
+            ollamaContext = next
         }
     }
 

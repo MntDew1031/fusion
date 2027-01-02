@@ -22,10 +22,18 @@ export function nativeNamedModelIdentityMatches(provider: {
   return isNativeModelConnectionID(provider.providerId) && provider.kind === kindForAdapter[provider.namedAdapter];
 }
 
+export const nativeOllamaContextSchema = z.object({
+  requestedTokens: z.number().int().min(1_000).max(2_000_000),
+  activeTokens: z.number().int().min(1_000).max(2_000_000),
+}).strict().refine(result => result.activeTokens < result.requestedTokens);
+
 export const nativeProviderConfigSchema = providerConfigSchema.extend({
   kind: nativeProviderKindSchema,
   namedAdapter: nativeNamedModelAdapterSchema.optional(),
-}).refine(nativeNamedModelIdentityMatches);
+  ollamaGeneralDefaultTokens: z.number().int().min(1_000).max(2_000_000).optional(),
+  ollamaPreviousContext: nativeOllamaContextSchema.optional(),
+}).refine(nativeNamedModelIdentityMatches)
+  .refine(provider => provider.kind === "ollama" || (provider.ollamaGeneralDefaultTokens === undefined && provider.ollamaPreviousContext === undefined));
 
 export type NativeProviderKind = z.infer<typeof nativeProviderKindSchema>;
 export type NativeNamedModelAdapter = z.infer<typeof nativeNamedModelAdapterSchema>;

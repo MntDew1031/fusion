@@ -313,6 +313,40 @@ struct NativeModelContextCapacity: Codable, Sendable, Equatable {
     }
 
     /// Resolves context capacity given optional manual override and advertised endpoint capacity.
+    /// Returns a quiet one-line notice when the server's reported active context window
+    /// is smaller than the request that was sent, meaning the server may have cut the text.
+    static func truncationNotice(sentEstimatedTokens: Int, reportedLimit: Int, modelName: String) -> String? {
+        guard sentEstimatedTokens > reportedLimit, reportedLimit > 0 else { return nil }
+        return "The server reports a \(reportedLimit.formatted())-token context window for \(modelName), smaller than the request sent (about \(sentEstimatedTokens.formatted()) tokens), so the server may have cut the text."
+    }
+
+    /// Returns a quiet one-line notice when Ollama loaded a smaller context window
+    /// than Fusion requested.
+    static func smallerThanRequestedNotice(askedTokens: Int, reportedLimit: Int, modelName: String) -> String? {
+        guard askedTokens > 0, reportedLimit > 0, reportedLimit < askedTokens else { return nil }
+        return "Ollama loaded \(modelName) with \(reportedLimit.formatted()) tokens instead of the \(askedTokens.formatted()) requested. Fusion will use \(reportedLimit.formatted())."
+    }
+
+    /// Resolves the num_ctx to request from Ollama: chat limit, then model limit,
+    /// then max(ollamaOwnLimit, 16,384) without shrinking a larger Ollama setting;
+    /// generalDefault counts only where the server reports nothing.
+    static func ollamaRequestedNumCtx(
+        chatLimit: Int?,
+        modelLimit: Int?,
+        ollamaOwnLimit: Int?,
+        generalDefault: Int?
+    ) -> Int {
+        if let chatLimit, chatLimit >= minimumLimit { return chatLimit }
+        if let modelLimit, modelLimit >= minimumLimit { return modelLimit }
+        if let ollamaOwnLimit, ollamaOwnLimit >= minimumLimit {
+            return max(ollamaOwnLimit, fallbackLimit)
+        }
+        if let generalDefault, generalDefault >= minimumLimit {
+            return max(generalDefault, fallbackLimit)
+        }
+        return fallbackLimit
+    }
+
     static func resolve(manual: Int?, advertised: Int?) -> NativeModelContextCapacity {
         resolve(
             manual: manual,
@@ -370,6 +404,21 @@ struct NativeModelConfiguration: Sendable, Equatable {
     let requestedOutputOverrideTokens: Int?
     let supportsFunctionCalling: Bool?
     let supportsVision: Bool?
+    /// A loaded Ollama model can report 4,096 before the next native
+    /// request raises it. Admit that request to the runtime at the normal
+    /// automatic floor, while preserving model and chat limits set by the user.
+    var chatPlanningContextCapacity: NativeModelContextCapacity? {
+        guard provider.kind == .ollama, let contextCapacity else { return contextCapacity }
+        let floor = NativeModelContextCapacity.fallbackLimit
+        if provider.ollamaGeneralDefaultTokens != nil {
+            return .init(limit: max(floor, contextCapacity.limit), provenance: .fallback)
+        }
+        if contextCapacity.provenance == .advertised && contextCapacity.limit < floor {
+            return .init(limit: floor, provenance: .fallback)
+        }
+        return contextCapacity
+    }
+
     var admitsModelTools: Bool { supportsFunctionCalling != false }
     var effectiveMaximumTurnOutputTokens: Int? {
         provider.kind.isSubscription ? nil : maximumTurnOutputTokens ?? NativeRuntimeGenerateRequest.defaultMaximumTurnOutputTokens

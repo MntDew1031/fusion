@@ -37,13 +37,11 @@ def check_plist(path, track, stamp=False):
         info["FusionBuildTrack"] = track
         if track == "beta":
             info["NSBonjourServices"] = SERVICES
-            info["NSLocalNetworkUsageDescription"] = BETA_PURPOSE
         path.write_bytes(plistlib.dumps(info, sort_keys=False))
         return check_plist(path, track)
     if info.get("FusionBuildTrack") != track:
         raise ValueError(f"embedded build track must match {track}")
-    purpose = BETA_PURPOSE if track == "beta" else MODEL_PURPOSE
-    if info.get("NSLocalNetworkUsageDescription") != purpose:
+    if info.get("NSLocalNetworkUsageDescription") != MODEL_PURPOSE:
         raise ValueError(f"incorrect {track} local network purpose")
     if track == "beta":
         if info.get("NSBonjourServices") != SERVICES:
@@ -51,6 +49,31 @@ def check_plist(path, track, stamp=False):
     elif "NSBonjourServices" in info:
         raise ValueError("Stable cannot declare Bonjour services")
     return info
+
+
+def check_localized_network_purpose(bundle, track, stamp=False):
+    resources = bundle / "Contents" / "Resources"
+    for directory in (bundle, bundle / "Contents", resources):
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError("expected regular app bundle resource directories")
+    language = resources / "en.lproj"
+    localized = language / "InfoPlist.strings"
+    if language.is_symlink() or localized.is_symlink():
+        raise ValueError("localized network purpose cannot be symbolic")
+    if track == "stable":
+        if localized.exists():
+            raise ValueError("Stable must not override the network purpose")
+        return
+    if track != "beta":
+        raise ValueError("invalid build track")
+    if stamp:
+        language.mkdir(exist_ok=True)
+        with localized.open("xb") as output:
+            output.write(plistlib.dumps({"NSLocalNetworkUsageDescription": BETA_PURPOSE}))
+    if not language.is_dir() or not localized.is_file():
+        raise ValueError("Beta localized network purpose is missing")
+    if plistlib.loads(localized.read_bytes()) != {"NSLocalNetworkUsageDescription": BETA_PURPOSE}:
+        raise ValueError("incorrect Beta localized network purpose")
 
 
 def check_executable(path, track):
@@ -101,6 +124,7 @@ def disk_image_build(image, track=None):
             if expected_track not in ("stable", "beta"):
                 raise ValueError("invalid embedded build track")
             check_plist(plist, expected_track)
+            check_localized_network_purpose(plist.parent.parent, expected_track)
             executable = plist.parent / "MacOS" / "FusionMac"
             if executable.resolve() != executable:
                 raise ValueError("symbolic release executable path")
@@ -116,6 +140,8 @@ def main():
     parser.add_argument("--plist", type=Path)
     parser.add_argument("--stamp", action="store_true")
     parser.add_argument("--executable", type=Path)
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--stamp-localization", action="store_true")
     parser.add_argument("--updater-network-digest", action="store_true")
     parser.add_argument("--packaging", type=Path)
     parser.add_argument("--exported-packaging", type=Path)
@@ -124,17 +150,21 @@ def main():
     if options.updater_network_digest:
         if len(sys.argv) != 2:
             parser.error("--updater-network-digest is a standalone operation")
-        print(hashlib.sha256("\n".join([BETA_PURPOSE, *SERVICES, ""]).encode()).hexdigest())
+        print(hashlib.sha256("\n".join([MODEL_PURPOSE, *SERVICES, ""]).encode()).hexdigest())
         return
-    if options.plist or options.executable or options.stamp:
+    if options.plist or options.executable or options.stamp or options.bundle or options.stamp_localization:
         if not options.track or options.dmg or options.packaging or options.exported_packaging:
             parser.error("plist and executable verification require --track and no DMG options")
         if options.stamp and (not options.plist or options.executable):
             parser.error("--stamp requires --plist alone with --track")
+        if options.stamp_localization and (not options.bundle or options.plist or options.executable or options.stamp):
+            parser.error("--stamp-localization requires --bundle alone with --track")
         if options.plist:
             check_plist(options.plist, options.track, options.stamp)
         if options.executable:
             check_executable(options.executable, options.track)
+        if options.bundle:
+            check_localized_network_purpose(options.bundle, options.track, options.stamp_localization)
         return
     if not (options.packaging and options.exported_packaging and options.dmg):
         parser.error("DMG verification requires --packaging, --exported-packaging and --dmg")

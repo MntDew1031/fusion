@@ -38,10 +38,13 @@ struct NativeClaudeSubscriptionSettingsSection: View {
                      : "For a new sign-in, use Console API billing instead of a Claude subscription.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Text("Claude's page may tell you to paste the code into a terminal. Paste it here in Fusion instead.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if subscription.state == .awaitingBrowser {
                 VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
-                    Text("If Claude shows an authorization code, paste the complete code here.")
+                    Text("Claude's page may tell you to paste the code into a terminal. Paste it here in Fusion instead.")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     SecureField("Authorization code", text: $authorizationCode)

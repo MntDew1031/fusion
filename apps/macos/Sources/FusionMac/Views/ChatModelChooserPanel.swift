@@ -1,6 +1,26 @@
 import SwiftUI
 
 struct ChatModelChooserPanel: View {
+    enum ConnectionRow: Equatable, Identifiable {
+        case named(NativeNamedModelConnection)
+        case provider(NativeLocalProviderKind)
+
+        var id: String {
+            switch self {
+            case .named(let record): record.id.uuidString.lowercased()
+            case .provider(let provider): provider.rawValue
+            }
+        }
+    }
+
+    static func connectionRows(_ namedRecords: [NativeNamedModelConnection]?) -> [ConnectionRow] {
+        let named = namedRecords?.filter(\.isEnabled).map(ConnectionRow.named) ?? []
+        let legacy = NativeLocalProviderKind.allCases.filter {
+            $0 != .codex && (namedRecords == nil || $0.isSubscription)
+        }
+        return named + [.provider(.codex)] + legacy.map(ConnectionRow.provider)
+    }
+
     @Binding var provider: NativeLocalProviderKind
     let destinations: [NativeLocalProviderKind: String]
     let chosen: String
@@ -36,6 +56,7 @@ struct ChatModelChooserPanel: View {
     var selectedNamedID: UUID? = nil
     var canChooseNamed = false
     var chooseNamed: ((UUID, String) -> Void)? = nil
+    var selectNamedConnection: ((UUID) -> Void)? = nil
     @Environment(\.fusionReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var manualID = ""
@@ -47,6 +68,11 @@ struct ChatModelChooserPanel: View {
 
     private var filtered: [NativeChatModelOption] { ChatModelChooserPresentation.filtered(models, query: query) }
 
+    private var namedSearchMatches: [NativeNamedModelConnection] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !search.isEmpty, let namedRecords, chooseNamed != nil else { return [] }
+        return namedRecords.filter { !NativeNamedModelPickerGroups.matchingModels($0, query: search).isEmpty }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             HStack {
@@ -77,48 +103,14 @@ struct ChatModelChooserPanel: View {
             .accessibilityLabel("Connection for the next message")
             .accessibilityValue("\(connectionTitle), \(presentation.destination)")
             .accessibilityIdentifier("chat.connectionSelector")
-            .help("Changing connections restores its last model. Running responses keep their original connection.")
-            if showsConnections {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
-                        if unifiedChatGPT {
-                            connectionRow("ChatGPT · \(destinations[.codex] ?? "Not connected")",
-                                identifier: "chat.connection.chatGPT", selected: provider == .codex) {
-                                if let chatGPTRegistrationID {
-                                    selectCodexConnection?(.chatGPTRegistration(chatGPTRegistrationID))
-                                } else { settings() }
-                            }
-                        } else {
-                            connectionRow("Codex · \(destinations[.codex] ?? "Not connected")",
-                                identifier: "chat.connection.codex", selected: provider == .codex) {
-                                if let selectCodexConnection { selectCodexConnection(.managedCodex) }
-                                else { provider = .codex }
-                            }
-                        }
-                        ForEach(NativeLocalProviderKind.allCases.filter {
-                            $0 != .codex && (namedRecords == nil || $0.isSubscription)
-                        }, id: \.self) { kind in
-                            connectionRow("\(kind.connectionPickerName) · \(destinations[kind] ?? "Not configured")",
-                                identifier: "chat.connection.\(kind.rawValue)", selected: provider == kind) {
-                                provider = kind
-                            }
-                        }
-                    }.padding(Spectrum.Space.xs)
-                }
-                .frame(maxHeight: 164)
-                .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous)
-                        .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-                .transition(FusionMotion.menuGrow(anchor: .top, reduceMotion: reduceMotion))
-                .accessibilityIdentifier("chat.connectionChoices")
-            }
+            .help("Changing connections restores the last model used here if it is still available. Running responses keep their original connection.")
+            if showsConnections { connectionList }
             #endif
-            if let records = namedRecords, !provider.isSubscription || showsConnections, let chooseNamed {
+            if let records = namedRecords, !provider.isSubscription, let chooseNamed {
                 NativeNamedModelPickerGroups(records: records, selectionID: selectedNamedID,
-                    selectedModel: chosen, disabled: !canChooseNamed, choose: chooseNamed)
+                    selectedModel: chosen, disabled: !canChooseNamed, focusesSelectedConnection: true,
+                    settings: settings, choose: chooseNamed)
+                .id(selectedNamedID)
             } else {
             HStack(spacing: Spectrum.Space.sm) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Spectrum.secondary)
@@ -149,18 +141,24 @@ struct ChatModelChooserPanel: View {
                     .buttonStyle(.borderless).disabled(!canRefresh)
                     .accessibilityLabel("Refresh model catalog").help("Check this connection’s catalog; no inference request")
             }
+            let otherConnections = namedSearchMatches
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Spectrum.Space.sm) {
-                        if filtered.isEmpty {
+                        if filtered.isEmpty && otherConnections.isEmpty {
                             Text(query.isEmpty ? "No model choices available" : "No matching models")
                                 .foregroundStyle(Spectrum.secondary).frame(maxWidth: .infinity, minHeight: 72)
                         }
                         ForEach(filtered, id: \.wireID) { model in
                             modelRow(model)
                         }
+                        if let records = namedRecords, !otherConnections.isEmpty, let chooseNamed {
+                            NativeNamedModelPickerGroups(records: records, selectionID: selectedNamedID,
+                                selectedModel: chosen, disabled: !canChooseNamed, embeddedSearch: query,
+                                settings: settings, choose: chooseNamed)
+                        }
                     }
-                }.frame(height: min(208, max(72, CGFloat(filtered.count) * 44)))
+                }.frame(height: otherConnections.isEmpty ? min(208, max(72, CGFloat(filtered.count) * 44)) : 208)
                 .onChange(of: highlighted) { _, id in if let id { proxy.scrollTo(id) } }
             }
             if provider == .custom, let manualState, let chooseManual {
@@ -242,8 +240,59 @@ struct ChatModelChooserPanel: View {
         .accessibilityIdentifier("chat.modelChooserPanel")
     }
 
+    private var connectionList: some View {
+        let rows = Self.connectionRows(namedRecords)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                ForEach(rows) { row in
+                    switch row {
+                    case .named(let record):
+                        let suffix = NativeNamedModelPickerGroups.duplicateSuffix(record, among: namedRecords ?? [])
+                        let title = suffix.map { record.name + " · " + $0 } ?? record.name
+                        connectionRow(title, identifier: "chat.connection.named.\(record.id.uuidString.lowercased())",
+                            selected: !provider.isSubscription && selectedNamedID == record.id,
+                            enabled: canChooseNamed && selectNamedConnection != nil) {
+                            selectNamedConnection?(record.id)
+                        }
+                    case .provider(.codex):
+                        if unifiedChatGPT {
+                            connectionRow("ChatGPT · \(destinations[.codex] ?? "Not connected")",
+                                identifier: "chat.connection.chatGPT", selected: provider == .codex) {
+                                if let chatGPTRegistrationID {
+                                    selectCodexConnection?(.chatGPTRegistration(chatGPTRegistrationID))
+                                } else { settings() }
+                            }
+                        } else {
+                            connectionRow("Codex · \(destinations[.codex] ?? "Not connected")",
+                                identifier: "chat.connection.codex", selected: provider == .codex) {
+                                if let selectCodexConnection { selectCodexConnection(.managedCodex) }
+                                else { provider = .codex }
+                            }
+                        }
+                    case .provider(let kind):
+                        connectionRow("\(kind.connectionPickerName) · \(destinations[kind] ?? "Not configured")",
+                            identifier: "chat.connection.\(kind.rawValue)", selected: provider == kind) {
+                            provider = kind
+                        }
+                    }
+                }
+            }.padding(Spectrum.Space.xs)
+        }
+        .frame(height: namedRecords == nil ? nil : min(176,
+            CGFloat(rows.count) * 34 + 8))
+        .frame(maxHeight: namedRecords == nil ? 164 : 176)
+        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Spectrum.Radius.menuItem, style: .continuous)
+                .strokeBorder(Spectrum.subtleSeparator, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .transition(FusionMotion.menuGrow(anchor: .top, reduceMotion: reduceMotion))
+        .accessibilityIdentifier("chat.connectionChoices")
+    }
+
     private func connectionRow(_ title: String, identifier: String, selected: Bool,
-                               action: @escaping () -> Void) -> some View {
+                               enabled: Bool = true, action: @escaping () -> Void) -> some View {
         Button {
             action()
             showsConnections = false
@@ -253,7 +302,7 @@ struct ChatModelChooserPanel: View {
                 Spacer(minLength: 4)
                 if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
             }
-            .frame(maxWidth: .infinity, minHeight: Spectrum.Metric.menuRow, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: namedRecords == nil ? Spectrum.Metric.menuRow : 30, alignment: .leading)
             .padding(.horizontal, Spectrum.Space.sm)
             .background(
                 selected ? Spectrum.selection : (hoveredConnection == identifier ? Spectrum.interactive : Color.clear),
@@ -268,7 +317,9 @@ struct ChatModelChooserPanel: View {
             if hovering { hoveredConnection = identifier }
             else if hoveredConnection == identifier { hoveredConnection = nil }
         }
+        .disabled(!enabled)
         .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
 
@@ -325,7 +376,9 @@ struct ChatModelChooserPanel: View {
         if provider == .codex, unifiedChatGPT { return "ChatGPT" }
         if provider == .codex, case .chatGPTRegistration = codexConnection { return "ChatGPT in Fusion" }
         if !provider.isSubscription, let records = namedRecords {
-            return records.first { $0.id == selectedNamedID }?.name ?? "Choose a connection"
+            guard let selected = records.first(where: { $0.id == selectedNamedID }) else { return "Choose a connection" }
+            let suffix = NativeNamedModelPickerGroups.duplicateSuffix(selected, among: records)
+            return suffix.map { selected.name + " · " + $0 } ?? selected.name
         }
         return provider.displayName
     }

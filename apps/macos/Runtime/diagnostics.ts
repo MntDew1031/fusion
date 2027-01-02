@@ -4,6 +4,7 @@ import { NativeContextError } from "../../../src/mastra/native-context-cycles";
 import { NativeProviderStreamDisconnectedError } from "../../../src/mastra/native-reasoning-response";
 import { isNativeModelCertificateCode, NativePreRequestConnectionError } from "../../../src/mastra/native-away-transport";
 import { NativeToolsUnsupportedError } from "../../../src/mastra/native-compatible-tools";
+import { NativeOllamaMemoryError } from "../../../src/mastra/native-ollama-chat";
 /** Fixed diagnostics only. Provider messages, bodies, URLs, headers and request
  * objects never enter IPC or the native UI through this boundary. */
 export const NATIVE_FAILURE_MESSAGES = Object.freeze({
@@ -13,6 +14,7 @@ export const NATIVE_FAILURE_MESSAGES = Object.freeze({
   "provider-authentication": "The model server refused authentication. Check the API key and model access in Models settings.",
   "provider-request-rejected": "The model server rejected the request. Check the selected model and its support for the requested tools or images.",
   "provider-context-exceeded": "The request exceeded this model's context window. Reduce the prompt or attached context, or increase the model's configured context limit.",
+  "provider-model-memory-exceeded": "Ollama could not load the model at this context size because there is not enough memory. Try a smaller limit in Model limits.",
   "provider-newest-input-too-large": "Your newest message and attachments are too large for this model’s input budget. Shorten them and try again. Your chat history is kept.",
   "provider-model-unavailable": "The model or chat endpoint was not found. Check the model ID and server address in Models settings.",
   "provider-rate-limited": "The model server is busy or rate limited. Wait briefly and try again.",
@@ -303,6 +305,7 @@ export function nativeFailureDiagnostic(error: unknown): { code: NativeFailureCo
     if (current instanceof NativeTurnOutputBudgetError) { code = current.code === "overrun" ? "provider-output-budget-overrun" : "provider-output-budget-exhausted"; break; }
     if (current instanceof NativeCriticalStateWitnessError) { code = "provider-critical-state-unverified"; break; }
     if (current instanceof NativeToolsUnsupportedError) { code = "provider-tools-unsupported"; break; }
+    if (current instanceof NativeOllamaMemoryError) { return { code: "provider-model-memory-exceeded", message: current.message }; }
     if (current instanceof NativeContextError && current.code === "newest-input-too-large") { code = "provider-newest-input-too-large"; break; }
     if (current instanceof NativeProviderStreamDisconnectedError) { code = "provider-stream-disconnected"; break; }
     if (current instanceof NativePreRequestConnectionError) {

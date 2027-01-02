@@ -89,6 +89,7 @@ function deduplicate(messages: readonly OriginalMessage[], origin: string | unde
 export class NativeContextCoordinator {
   readonly policy: ContextBudgetPolicy;
   readonly summaryPolicy: ContextBudgetPolicy;
+  readonly #summaryReservation: ContextBudgetPolicy;
   readonly bytesPerTokenEstimate: NativeWireEstimateRatio;
   readonly signal: AbortSignal;
   readonly #cancel = new AbortController();
@@ -119,11 +120,14 @@ export class NativeContextCoordinator {
     protectedHistoricalText?: string;
     newestUserInput?: { prompt: string; attachmentCount: number };
     bytesPerTokenEstimate?: NativeWireEstimateRatio;
+    summaryAdmissionPolicy?: ContextBudgetPolicy;
+    summaryReservationPolicy?: ContextBudgetPolicy;
     isRejectedToolCall?: import("./native-context-cycles").RejectedNativeToolCall }) {
     this.policy = snapshotAndValidatePolicy(options.policy);
     this.bytesPerTokenEstimate = options.bytesPerTokenEstimate ?? 4;
     if (this.bytesPerTokenEstimate !== 3 && this.bytesPerTokenEstimate !== 4) throw new NativeContextError("context-exceeded");
-    this.summaryPolicy = contextSummaryPolicy(this.policy);
+    this.summaryPolicy = contextSummaryPolicy(options.summaryAdmissionPolicy ?? this.policy);
+    this.#summaryReservation = contextSummaryPolicy(options.summaryReservationPolicy ?? this.policy);
     this.signal = AbortSignal.any([options.signal, this.#cancel.signal]);
     this.#summarize = options.summarize;
     this.#progress = options.progress;
@@ -167,7 +171,7 @@ export class NativeContextCoordinator {
     const newestOnly = newest?.attachmentCount === 0 ? { role: "user", content: newest.prompt }
       : newest && Array.isArray(latestUser.content) && latestUser.content.length === newest.attachmentCount + 1
         && latestUser.content[0]?.type === "text" && latestUser.content[0]?.text === newest.prompt ? latestUser : undefined;
-    if (this.#allowObservationProjection && newestOnly && newestUserContentExceedsBudget(
+    if (this.policy.capacityProvenance !== "fallback" && this.#allowObservationProjection && newestOnly && newestUserContentExceedsBudget(
       newestOnly, this.policy, this.bytesPerTokenEstimate)) {
       throw new NativeContextError("newest-input-too-large");
     }
@@ -224,11 +228,12 @@ export class NativeContextCoordinator {
     const coverage = coverOriginalCycles(originals);
     if (!coverage || (this.#coverage && coverage.end <= this.#coverage.end)) {
       const reduced = reduceObservations(messages);
-      if (measure(reduced).isAdmitted) return reduced;
+      if (measure(reduced).isAdmitted || this.policy.capacityProvenance === "fallback") return reduced;
       throw new NativeContextError("context-exceeded");
     }
     // Protect receipts/latest observations even if the generated prose were tiny.
     if (!measure(reduceObservations(project(coverage, "Context summary pending."))).isAdmitted) {
+      if (this.policy.capacityProvenance === "fallback") return reduceObservations(messages);
       throw new NativeContextError("context-exceeded");
     }
     const previousEnd = this.#coverage?.end ?? coverage.start;
@@ -246,7 +251,7 @@ export class NativeContextCoordinator {
     }
     const final = measure(messages);
     this.#check(signal);
-    if (!final.isAdmitted) throw new NativeContextError("context-exceeded");
+    if (!final.isAdmitted && this.policy.capacityProvenance !== "fallback") throw new NativeContextError("context-exceeded");
     // The working target is a goal, not authority to discard a protected suffix.
     // Original generation/work budgets and receipts survive every projection.
     this.#coverage = coverage;
@@ -292,14 +297,14 @@ export class NativeContextCoordinator {
         throw new NativeContextError("summary-limit");
       }
       if (this.#charges.length >= 32
-        || this.#chargedInput + this.summaryPolicy.capacityTokens > this.policy.capacityTokens * 16) {
+        || this.#chargedInput + this.#summaryReservation.capacityTokens > this.#summaryReservation.capacityTokens * 16) {
         if (this.#allowObservationProjection) return { summary, omitted: true };
         throw new NativeContextError("summary-limit");
       }
       const input = inputForEnd(end);
       const chargeIndex = this.#charges.length;
-      const charge = Object.freeze({ reservedInputTokens: this.summaryPolicy.capacityTokens,
-        reservedOutputTokens: this.summaryPolicy.outputReserveTokens });
+      const charge = Object.freeze({ reservedInputTokens: this.#summaryReservation.capacityTokens,
+        reservedOutputTokens: this.#summaryReservation.outputReserveTokens });
       this.#charges.push(charge); this.#chargedInput += charge.reservedInputTokens;
       await this.#progress?.({ phase: "summarizing", coveredCycles: coveredCount,
         summaryRequests: this.#charges.length });

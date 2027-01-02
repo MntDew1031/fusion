@@ -637,12 +637,23 @@ struct ChatPaneView: View {
                     usageNotice
                 } else if let error = chat.errorMessage {
                     NativeDismissibleNoticeStrip(identity: "chatError:\(error)", onDismiss: { chat.dismissError() }) {
-                    HStack(alignment: .top, spacing: Spectrum.Space.sm) {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(Spectrum.warning)
-                            .textSelection(.enabled)
-                        Spacer(minLength: Spectrum.Space.sm)
+                    VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                        HStack(alignment: .top, spacing: Spectrum.Space.sm) {
+                            Label(error, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(Spectrum.warning)
+                                .textSelection(.enabled)
+                            Spacer(minLength: Spectrum.Space.sm)
+                        }
+                        if chat.errorIsContextLimit {
+                            Button("Open model limits") {
+                                settingsTab = .models
+                                openWindow(id: FusionSettingsView.windowID)
+                            }
+                            .buttonStyle(.link)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("chat.banner.openModelLimits")
+                        }
                     }
                     .padding(Spectrum.Space.md)
                     .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.md, style: .continuous))
@@ -653,6 +664,13 @@ struct ChatPaneView: View {
                     }
                     }
                     .fusionErrorShake(trigger: chatErrorShakeCount)
+                } else if let truncation = chat.serverTruncationNotice {
+                    NativeDismissibleNoticeStrip(identity: "serverTruncation:\(truncation)", onDismiss: { chat.dismissServerTruncationNotice() }) {
+                        Text(truncation)
+                            .font(.caption)
+                            .foregroundStyle(Spectrum.secondary)
+                            .accessibilityIdentifier("chat.banner.serverTruncation")
+                    }
                 } else if let problem = workspace.codexProjectModelProblem(paneID: paneID) {
                     NativeDismissibleNoticeStrip(identity: "codexModel:\(problem)") {
                     Text(problem)
@@ -1367,11 +1385,16 @@ struct ChatPaneView: View {
             NativeSkillUseLine(uses: uses)
         case .previousAttempts(_, let attempts):
             ChatPreviousAttemptsView(attempts: attempts)
-        case .terminal(_, let presentation):
+        case .terminal(let execID, let presentation):
             ChatTerminalExecutionStatusView(
                 presentation: presentation,
+                detailOverride: chat.contextLimitErrorByExecutionID[execID],
                 retry: { requestWorkspaceChatRetry(workspace: workspace, paneID: paneID, chat: chat) },
-                retryIsEnabled: !workspace.isInputFrozen && chats.canMutate && chat.canRetryLastResponse
+                retryIsEnabled: !workspace.isInputFrozen && chats.canMutate && chat.canRetryLastResponse,
+                openModelLimits: {
+                    settingsTab = .models
+                    openWindow(id: FusionSettingsView.windowID)
+                }
             )
             compactMutationResults(for: item.id, chat: chat)
         case .unfinished(_, let presentation):
@@ -2495,8 +2518,10 @@ struct ChatAssistantExecutionMetadataView: View {
 struct ChatTerminalExecutionStatusView: View {
     static let isKeyboardReachable = true
     let presentation: ChatTerminalExecutionPresentation
+    var detailOverride: String? = nil
     let retry: () -> Void
     let retryIsEnabled: Bool
+    var openModelLimits: (() -> Void)? = nil
     @State private var showingFailureDetails = false
     @FocusState private var focusedElement: String?
 
@@ -2536,11 +2561,17 @@ struct ChatTerminalExecutionStatusView: View {
                     }
                 }
             }
-            if let detail = presentation.detail {
+            if let detail = detailOverride ?? presentation.detail {
                 Text(detail)
                     .font(presentation.kind == .cancelled ? .subheadline : .caption)
                     .foregroundStyle(presentation.kind == .cancelled ? Color.primary : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if presentation.modelLimitsAvailable, let openModelLimits {
+                Button("Open model limits", action: openModelLimits)
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("chat.terminal.openModelLimits")
             }
             if presentation.localNetworkSettingsAvailable {
                 Button("Open Local Network Settings") {

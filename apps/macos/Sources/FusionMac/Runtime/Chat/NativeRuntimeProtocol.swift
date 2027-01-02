@@ -218,9 +218,12 @@ struct NativeRuntimeContextSettlement: Equatable, Sendable {
     let charges: [NativeRuntimeContextCharge]
     let cleanupConfirmed: Bool
 
-    init(charges: [NativeRuntimeContextCharge], cleanupConfirmed: Bool) throws {
+    let estimatedInputTokens: Int?
+
+    init(charges: [NativeRuntimeContextCharge], cleanupConfirmed: Bool, estimatedInputTokens: Int? = nil) throws {
         guard charges.count <= Self.maximumCharges else { throw NativeRuntimeError.malformedResponse }
         self.charges = charges; self.cleanupConfirmed = cleanupConfirmed
+        self.estimatedInputTokens = estimatedInputTokens
     }
 }
 
@@ -442,8 +445,8 @@ enum NativeLocalProviderKind: String, Codable, CaseIterable, Sendable {
 
 /// Non-secret provider routing only. Provider credentials belong in Keychain
 /// and are deliberately absent from durable provider metadata.
-struct NativeModelNetworkRoute: Codable, Equatable, Sendable {
-    enum Path: String, Codable, Sendable { case home, tailscale }
+struct NativeModelNetworkRoute: Codable, Hashable, Sendable {
+    enum Path: String, Codable, Hashable, Sendable { case home, tailscale }
     let path: Path
     var gatewayMAC: String? = nil
     var fallbackBaseURL: String? = nil
@@ -459,6 +462,8 @@ struct NativeLocalModelProvider: Codable, Equatable, Sendable {
     // Only NativeRuntimeWireProvider encodes the one-request route lease.
     private(set) var networkRoute: NativeModelNetworkRoute? = nil
     private(set) var namedReplyRoute: NativeNamedModelReplyRoute? = nil
+    var ollamaGeneralDefaultTokens: Int? = nil
+    var ollamaPreviousContext: NativeOllamaContextReadback? = nil
     private enum CodingKeys: String, CodingKey { case kind, providerId, modelId, baseUrl, namedAdapter }
 
     init(kind: NativeLocalProviderKind, providerId: String, modelId: String, baseUrl: String,
@@ -472,11 +477,15 @@ struct NativeLocalModelProvider: Codable, Equatable, Sendable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.kind == rhs.kind && lhs.providerId == rhs.providerId && lhs.modelId == rhs.modelId &&
-            lhs.baseUrl == rhs.baseUrl && lhs.networkRoute == rhs.networkRoute && lhs.namedAdapter == rhs.namedAdapter
+            lhs.baseUrl == rhs.baseUrl && lhs.networkRoute == rhs.networkRoute && lhs.namedAdapter == rhs.namedAdapter &&
+            lhs.ollamaGeneralDefaultTokens == rhs.ollamaGeneralDefaultTokens
     }
 
     var withoutNetworkRoute: Self {
-        .init(kind: kind, providerId: providerId, modelId: modelId, baseUrl: baseUrl, namedAdapter: namedAdapter)
+        var provider = Self(kind: kind, providerId: providerId, modelId: modelId, baseUrl: baseUrl, namedAdapter: namedAdapter)
+        provider.ollamaGeneralDefaultTokens = ollamaGeneralDefaultTokens
+        provider.ollamaPreviousContext = ollamaPreviousContext
+        return provider
     }
 
     static let developerDefault = NativeLocalModelProvider(
@@ -1023,6 +1032,31 @@ struct NativeInvalidToolCallDiagnostic: Equatable, Sendable {
     }
 }
 
+struct NativeOllamaContextReadback: Codable, Equatable, Sendable {
+    let requestedTokens: Int
+    let activeTokens: Int
+
+    private enum CodingKeys: String, CodingKey { case requestedTokens, activeTokens }
+
+    init(requestedTokens: Int, activeTokens: Int) throws {
+        guard (1_000...2_000_000).contains(requestedTokens), (1_000..<requestedTokens).contains(activeTokens) else {
+            throw NativeRuntimeError.malformedResponse
+        }
+        self.requestedTokens = requestedTokens
+        self.activeTokens = activeTokens
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.container(keyedBy: NativeRuntimeDynamicCodingKey.self)
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        guard Set(raw.allKeys.map(\.stringValue)) == ["requestedTokens", "activeTokens"] else {
+            throw NativeRuntimeError.malformedResponse
+        }
+        try self.init(requestedTokens: values.decode(Int.self, forKey: .requestedTokens),
+                      activeTokens: values.decode(Int.self, forKey: .activeTokens))
+    }
+}
+
 struct NativeRuntimeOutputEnvelope: Decodable {
     struct Limits: Decodable {
         struct TurnOutputBudgetSupport: Decodable {
@@ -1284,6 +1318,8 @@ struct NativeRuntimeOutputEnvelope: Decodable {
     let routePath: String?
     let routeTrigger: String?
     let reportedModelID: String?
+    let estimatedInputTokens: Int?
+    let ollamaContext: NativeOllamaContextReadback?
     let invalidToolCall: NativeInvalidToolCallDiagnostic?
 
     private enum CodingKeys: String, CodingKey {
@@ -1292,7 +1328,7 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         case phase, coveredCycles, summaryRequests, charges, cleanupConfirmed
         case version, stage, invocation, receiptCount, copies, path, trigger, httpStatus, providerCode, retryAfterSeconds, reportedModelID
         case reasoningTokens, reasoningTokensEstimated, providerOutputObserved, errorBodyType, transportCode, localNetworkEndpoint
-        case reason, preview
+        case reason, preview, estimatedInputTokens, ollamaContext
     }
 
     init(from decoder: Decoder) throws {
@@ -1305,13 +1341,13 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         case "accepted", "pong", "model-progress": allowed = ["type", "requestId"]
         case "delta", "reasoning-delta": allowed = ["type", "requestId", "text"]
         case "context-progress": allowed = ["type", "requestId", "phase", "coveredCycles", "summaryRequests"]
-        case "context-settled": allowed = ["type", "requestId", "charges", "cleanupConfirmed"]
+        case "context-settled": allowed = ["type", "requestId", "charges", "cleanupConfirmed", "estimatedInputTokens"]
         case "request-witness": allowed = ["type", "requestId", "version", "stage", "invocation", "receiptCount", "copies"]
         case "model-route": allowed = ["type", "requestId", "path", "trigger"]
         case "invalid-tool-call": allowed = ["type", "requestId", "reason", "preview"]
         case "tool-call", "browser-tool-call", "memory-tool-call": allowed = ["type", "requestId", "callId", "grantId", "toolName", "arguments"]
         case "extension-tool-call": allowed = ["type", "requestId", "callId", "grantId", "serverId", "toolName", "arguments"]
-        case "result": allowed = ["type", "requestId", "text", "finishReason", "usage", "proposal", "reportedModelID"]
+        case "result": allowed = ["type", "requestId", "text", "finishReason", "usage", "proposal", "reportedModelID", "estimatedInputTokens", "ollamaContext"]
         case "failure":
             allowed = ["type", "requestId", "code", "message", "supportedVersion",
                        "httpStatus", "providerCode", "retryAfterSeconds", "reasoningTokens", "reasoningTokensEstimated", "providerOutputObserved", "errorBodyType", "transportCode", "localNetworkEndpoint"]
@@ -1319,7 +1355,10 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         default: allowed = ["type", "requestId"]
         }
         let suppliedKeys = Set(raw.allKeys.map(\.stringValue))
-        guard ["tool-call", "browser-tool-call", "memory-tool-call", "extension-tool-call", "context-progress", "context-settled", "request-witness", "model-route", "model-progress", "invalid-tool-call"].contains(type) ? suppliedKeys == allowed : suppliedKeys.isSubset(of: allowed) else {
+        let requiredKeys = type == "context-settled" ? allowed.subtracting(["estimatedInputTokens"]) : allowed
+        guard ["tool-call", "browser-tool-call", "memory-tool-call", "extension-tool-call", "context-progress", "context-settled", "request-witness", "model-route", "model-progress", "invalid-tool-call"].contains(type)
+            ? (type == "context-settled" ? requiredKeys.isSubset(of: suppliedKeys) && suppliedKeys.isSubset(of: allowed) : suppliedKeys == allowed)
+            : suppliedKeys.isSubset(of: allowed) else {
             throw NativeRuntimeError.malformedResponse
         }
         if type == "context-progress" || type == "context-settled" || type == "request-witness" || type == "model-route" || type == "model-progress" || type == "invalid-tool-call" {
@@ -1344,8 +1383,17 @@ struct NativeRuntimeOutputEnvelope: Decodable {
                 }
                 charges.append(try items.decode(NativeRuntimeContextCharge.self))
             }
+            let settledEstimate: Int?
+            if values.contains(.estimatedInputTokens) {
+                settledEstimate = try values.decode(Int.self, forKey: .estimatedInputTokens)
+                guard let settledEstimate, settledEstimate >= 0,
+                      UInt64(settledEstimate) <= NativeRuntimeProtocolV1.maximumTokenCount else {
+                    throw NativeRuntimeError.malformedResponse
+                }
+            } else { settledEstimate = nil }
             contextSettlement = try NativeRuntimeContextSettlement(charges: charges,
-                cleanupConfirmed: values.decode(Bool.self, forKey: .cleanupConfirmed))
+                cleanupConfirmed: values.decode(Bool.self, forKey: .cleanupConfirmed),
+                estimatedInputTokens: settledEstimate)
         } else { contextSettlement = nil }
         if type == "request-witness" {
             guard try values.decode(Int.self, forKey: .version) == 1,
@@ -1492,6 +1540,19 @@ struct NativeRuntimeOutputEnvelope: Decodable {
         } else {
             usage = nil
         }
+
+        ollamaContext = values.contains(.ollamaContext)
+            ? try values.decode(NativeOllamaContextReadback.self, forKey: .ollamaContext) : nil
+
+        if type == "result", values.contains(.estimatedInputTokens) {
+            let estimate = try values.decode(Int.self, forKey: .estimatedInputTokens)
+            guard estimate >= 0, UInt64(estimate) <= NativeRuntimeProtocolV1.maximumTokenCount else {
+                throw NativeRuntimeError.malformedResponse
+            }
+            estimatedInputTokens = estimate
+        } else {
+            estimatedInputTokens = contextSettlement?.estimatedInputTokens
+        }
     }
 }
 
@@ -1552,10 +1613,14 @@ private struct NativeRuntimeWireProvider: Encodable {
     let apiKey: String?
     let networkRoute: NativeModelNetworkRoute?
     let namedAdapter: NativeNamedModelConnectionType?
+    let ollamaGeneralDefaultTokens: Int?
+    let ollamaPreviousContext: NativeOllamaContextReadback?
     init(_ provider: NativeLocalModelProvider, apiKey: String?) {
         kind = provider.kind; providerId = provider.providerId; modelId = provider.modelId
         baseUrl = provider.baseUrl; self.apiKey = apiKey; networkRoute = provider.networkRoute
         namedAdapter = provider.namedAdapter
+        ollamaGeneralDefaultTokens = provider.ollamaGeneralDefaultTokens
+        ollamaPreviousContext = provider.ollamaPreviousContext
     }
 }
 

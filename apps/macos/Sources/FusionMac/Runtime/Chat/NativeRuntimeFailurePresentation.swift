@@ -15,6 +15,7 @@ enum NativeRuntimeFailurePresentation {
             let category: NativeChatFailureDiagnostic.Category = switch code {
             case "provider-output-budget-overrun": .invalidResponse
             case "provider-newest-input-too-large": .contextExceeded
+            case "provider-model-memory-exceeded": .contextExceeded
             case "provider-tools-unsupported": .toolChoice
             default: .init(rawValue: code) ?? .unknown
             }
@@ -50,6 +51,8 @@ enum NativeRuntimeFailurePresentation {
             "The model server refused authentication. Check the API key and model access in Models settings."
         case "provider-request-rejected":
             "The model server rejected the request. Check the selected model and its support for the requested tools or images."
+        case "provider-model-memory-exceeded":
+            "Ollama could not load the model at this context size because there is not enough memory. Try a smaller limit in Model limits."
         case "provider-context-exceeded":
             "The request exceeded this model's context window. Reduce the prompt or attached context, or increase the model's configured context limit."
         case "provider-newest-input-too-large":
@@ -233,5 +236,105 @@ struct NativeProviderFailureDetails: Equatable, Sendable {
             " Last reported reset: \(Date(timeIntervalSince1970: TimeInterval($0)).ISO8601Format())."
         } ?? ""
         return " (\(parts.joined(separator: ", ")))." + delay + reset
+    }
+}
+
+
+/// Shared M85 context-limit error wording used identically in both the chat
+/// terminal failure row and the banner above the message box.
+enum NativeContextLimitErrorPresentation {
+    static let contextErrorCodes: Set<String> = [
+        "provider-context-exceeded",
+        "provider-newest-input-too-large",
+        "provider-model-memory-exceeded",
+    ]
+
+    static func isMemoryError(_ error: Error) -> Bool {
+        guard case .runtimeFailure(let code, _, _)? = error as? NativeRuntimeError else { return false }
+        return code == "provider-model-memory-exceeded"
+    }
+
+    static func suggestedSmallerLimit(for requestedTokens: Int) -> Int {
+        for step in [65_536, 32_768, 16_384, 8_192, 4_096] where requestedTokens > step {
+            return step
+        }
+        return max(1_024, requestedTokens / 2)
+    }
+
+    static func memoryFailureMessage(model: String, requestedTokens: Int?) -> String {
+        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "this model" : model
+        if let requestedTokens, requestedTokens > 0 {
+            let smaller = suggestedSmallerLimit(for: requestedTokens)
+            return "Ollama could not load \(modelName) with a \(requestedTokens.formatted())-token context window because there is not enough memory. Try a smaller limit such as \(smaller.formatted()) in Model limits."
+        }
+        return "Ollama could not load \(modelName) at this context size because there is not enough memory. Try a smaller limit in Model limits."
+    }
+
+    static func isContextLimitError(_ error: Error) -> Bool {
+        guard case .runtimeFailure(let code, _, _)? = error as? NativeRuntimeError else { return false }
+        return contextErrorCodes.contains(code)
+    }
+
+    static func sourceLabel(for provenance: NativeModelContextCapacityProvenance) -> String {
+        switch provenance {
+        case .manual: return "set by you"
+        case .advertised: return "reported by server"
+        case .fallback: return "automatic default"
+        }
+    }
+
+    static func estimatedNeededTokens(request: NativeRuntimeGenerateRequest) -> Int {
+        var bytes = request.prompt.utf8.count
+        for msg in request.history {
+            bytes += msg.content.utf8.count
+        }
+        return max(1, (bytes + 3) / 4)
+    }
+
+    static func message(
+        model: String,
+        neededTokens: Int?,
+        allowedTokens: Int?,
+        provenance: NativeModelContextCapacityProvenance?
+    ) -> String {
+        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "this model" : model
+        if let neededTokens, let allowedTokens, let provenance {
+            return "This message needs about \(neededTokens.formatted()) tokens. The limit for \(modelName) is \(allowedTokens.formatted()) (\(sourceLabel(for: provenance)))."
+        }
+        if let allowedTokens, let provenance {
+            return "This message is too large for \(modelName). The limit for \(modelName) is \(allowedTokens.formatted()) (\(sourceLabel(for: provenance)))."
+        }
+        return "This message is too large for \(modelName)'s context window. Open model limits to raise it."
+    }
+
+    static func message(
+        for request: NativeRuntimeGenerateRequest,
+        engineEstimatedInputTokens: Int? = nil,
+        error: Error? = nil
+    ) -> String {
+        let policy = request.contextPolicy
+        if case .runtimeFailure("provider-context-exceeded", _, let provider)? = error as? NativeRuntimeError,
+           provider?.httpStatus != nil || provider?.providerCode != nil {
+            if let estimate = engineEstimatedInputTokens, let policy, estimate > policy.capacityTokens {
+                return message(model: request.provider.modelId, neededTokens: estimate,
+                    allowedTokens: policy.capacityTokens, provenance: policy.capacityProvenance)
+            }
+            return serverRefusalMessage(model: request.provider.modelId, estimate: engineEstimatedInputTokens, policy: policy)
+        }
+        return message(
+            model: request.provider.modelId,
+            neededTokens: engineEstimatedInputTokens ?? estimatedNeededTokens(request: request),
+            allowedTokens: policy?.capacityTokens,
+            provenance: policy?.capacityProvenance
+        )
+    }
+
+    private static func serverRefusalMessage(model: String, estimate: Int?, policy: NativeRuntimeContextPolicy?) -> String {
+        var detail = "The model server rejected the context for \(model)."
+        if let policy {
+            let count = estimate.map { "estimated \($0.formatted()) input tokens and used" } ?? "used"
+            detail += " Fusion \(count) a limit of \(policy.capacityTokens.formatted()) tokens (\(sourceLabel(for: policy.capacityProvenance)))."
+        }
+        return detail + " Check the model’s context limit on the server."
     }
 }

@@ -123,6 +123,9 @@ struct NativeChatModelChoices: Codable, Equatable, Sendable {
     var provider: NativeLocalProviderKind
     var choices: [String: NativeChatModelChoice]
     var revision = UUID()
+    // Older preferences have no per-connection history. Their current route
+    // is captured the first time another connection of its kind is chosen.
+    var lastNamedChoices: [UUID: NativeChatModelChoice]? = nil
     var selected: NativeChatModelChoice? { choices[provider.rawValue] }
 
     func validate() throws {
@@ -130,6 +133,15 @@ struct NativeChatModelChoices: Codable, Equatable, Sendable {
         for (key, choice) in choices {
             guard choice.provider.rawValue == key else { throw NativeModelConnectionError.preferencesUnavailable }
             try choice.validate()
+        }
+        if let lastNamedChoices {
+            for (id, choice) in lastNamedChoices {
+                guard choice.connectionID == id, !choice.provider.isSubscription,
+                      choice.endpoint != nil, choice.modelID != nil else {
+                    throw NativeModelConnectionError.preferencesUnavailable
+                }
+                try choice.validate()
+            }
         }
     }
 }

@@ -6,6 +6,8 @@ packaging_contract="$packaging_app_root/Support/Packaging.conf"
   printf 'Fusion packaging check failed: packaging contract is missing or symbolic\n' >&2
   exit 1
 }
+# Only the staged updater contract supplies this pin.
+unset FUSION_UPDATER_BETA_NETWORK_SHA256
 # shellcheck source=../Support/Packaging.conf
 source "$packaging_contract"
 
@@ -22,7 +24,7 @@ freeze_packaging_contract() {
   [[ "$FUSION_INSTALL_PATH" == "/Applications/Fusion.app" ]] || \
     packaging_fail "unexpected install path"
   [[ "$FUSION_EXPECTED_VERSION" == "1.0.0" ]] || packaging_fail "unexpected candidate version"
-  [[ "$FUSION_EXPECTED_BUILD" == "534" ]] || packaging_fail "unexpected candidate build"
+  [[ "$FUSION_EXPECTED_BUILD" == "536" ]] || packaging_fail "unexpected candidate build"
   [[ "$FUSION_GITHUB_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ &&
      "$FUSION_GITHUB_OWNER" != *--* ]] || packaging_fail "invalid GitHub owner"
   [[ "$FUSION_UPDATE_FEED_URL" == "https://github.com/$FUSION_GITHUB_OWNER/fusion/releases/latest/download/fusion-macos-update.json" ]] || \
@@ -110,6 +112,57 @@ exact_path_in_lines() {
   return 1
 }
 
+stamp_build_track_plist() {
+  /usr/bin/python3 -B "$packaging_app_root/script/verify_release_build.py" --stamp --plist "$1" --track "$2" ||
+    packaging_fail "cannot stamp the package build track"
+}
+
+verify_build_track_plist() {
+  /usr/bin/python3 -B "$packaging_app_root/script/verify_release_build.py" --plist "$1" --track "$2" ||
+    packaging_fail "package build track or network declarations do not match"
+}
+
+verify_release_track() {
+  /usr/bin/python3 -B "$packaging_app_root/script/verify_release_build.py" --track "$2" \
+    --plist "$1/Contents/Info.plist" --executable "$1/Contents/MacOS/$FUSION_EXECUTABLE_NAME" --bundle "$1" ||
+    packaging_fail "release executable or plist does not match the package track"
+}
+
+verify_package_network() {
+  local plist="$1" track digest
+  # Source templates and previously issued packages have no track.
+  track=stable
+  if /usr/bin/plutil -type FusionBuildTrack "$plist" >/dev/null 2>&1; then
+    track="$(/usr/bin/plutil -extract FusionBuildTrack raw -expect string "$plist")" ||
+      packaging_fail "invalid build track"
+  fi
+  case "$track" in
+    stable)
+      [[ "$(packaging_plist_value "$plist" NSLocalNetworkUsageDescription)" == "$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION" ]] ||
+        packaging_fail "NSLocalNetworkUsageDescription must explain configured self-hosted model access"
+      if /usr/bin/plutil -type NSBonjourServices "$plist" >/dev/null 2>&1; then
+        packaging_fail "unexpected Bonjour declarations"
+      fi ;;
+    beta)
+      # The installed updater can accept either channel. Its signed contract
+      # pins the exact incoming Beta values without shipping the Beta copy,
+      # discovery names, or a Python dependency in the updater.
+      if [[ -n "${FUSION_UPDATER_BETA_NETWORK_SHA256:-}" ]]; then
+        [[ "$(/usr/bin/plutil -extract NSBonjourServices raw -expect array "$plist")" == 2 ]] ||
+          packaging_fail "wrong number of network services"
+        digest="$( {
+          /usr/bin/plutil -extract NSLocalNetworkUsageDescription raw -expect string "$plist"
+          /usr/bin/plutil -extract NSBonjourServices.0 raw -expect string "$plist"
+          /usr/bin/plutil -extract NSBonjourServices.1 raw -expect string "$plist"
+        } | /usr/bin/shasum -a 256 )"
+        [[ "${digest%% *}" == "$FUSION_UPDATER_BETA_NETWORK_SHA256" ]] || packaging_fail "incorrect Beta network declarations"
+      else
+        verify_build_track_plist "$plist" beta
+      fi ;;
+    *) packaging_fail "unexpected package build track" ;;
+  esac
+}
+
 verify_packaging_plist() {
   local plist="$1"
 
@@ -139,8 +192,7 @@ verify_packaging_plist() {
     packaging_fail "CFBundleShortVersionString must be exactly $FUSION_EXPECTED_VERSION"
   [[ "$(packaging_plist_value "$plist" CFBundleVersion)" == "$FUSION_EXPECTED_BUILD" ]] || \
     packaging_fail "CFBundleVersion must be exactly $FUSION_EXPECTED_BUILD"
-  [[ "$(packaging_plist_value "$plist" NSLocalNetworkUsageDescription)" == "$FUSION_LOCAL_NETWORK_USAGE_DESCRIPTION" ]] || \
-    packaging_fail "NSLocalNetworkUsageDescription must explain configured self-hosted model access"
+  verify_package_network "$plist"
   [[ "$(packaging_plist_value "$plist" NSAppTransportSecurity:NSAllowsLocalNetworking)" == "true" ]] || \
     packaging_fail "NSAllowsLocalNetworking must permit configured local model servers"
 }
@@ -227,11 +279,16 @@ install_new_regular_file() {
 }
 
 stage_updater_packaging_contract() {
-  local destination="$1"
+  local destination="$1" digest
+  digest="$(/usr/bin/python3 -B "$packaging_app_root/script/verify_release_build.py" --updater-network-digest)" ||
+    packaging_fail "cannot prepare updater network contract"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || packaging_fail "invalid updater network contract"
   assert_new_path "$destination"
   (set -o noclobber
-   /usr/bin/awk '!/^FUSION_[A-Z_]*UPDATE_FEED_URL=/ && !/^FUSION_GITHUB_OWNER=/' \
-     "$packaging_contract" > "$destination") || packaging_fail "cannot stage updater contract"
+   /usr/bin/awk -v digest="$digest" '
+     !/^FUSION_[A-Z_]*UPDATE_FEED_URL=/ && !/^FUSION_GITHUB_OWNER=/ { print }
+     END { print "FUSION_UPDATER_BETA_NETWORK_SHA256=" digest }
+   ' "$packaging_contract" > "$destination") || packaging_fail "cannot stage updater contract"
   [[ -f "$destination" && ! -L "$destination" && -s "$destination" ]] || \
     packaging_fail "staged updater contract is missing or empty"
   /bin/chmod 644 "$destination"

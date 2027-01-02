@@ -12,7 +12,7 @@ import { NativeContextError } from "../../../src/mastra/native-context-cycles";
 import type { NativeProviderMessagePreparation } from "../../../src/mastra/native-provider-message-preparation";
 import { invalidToolArgumentPreview, NativeDiagnosticError, nativeFailureDiagnostic, type NativeFailureCode,
   type NativeInvalidToolCallDiagnostic } from "./diagnostics";
-import { normalizeNativeToolInput } from "../../../src/mastra/native-model";
+import { normalizeNativeToolInput, prepareNativeOllamaTurn, type NativeOllamaTurn } from "../../../src/mastra/native-model";
 import { nativeBrowserSnapshotContextProcessor } from "./browser-snapshot-context";
 import { nativeWorkspaceSchema, NativeWorkspaceResultBudget, parseNativeQwenBoundedReadFileRangeInput, parseNativeQwenInitialReadFileRangeInput, parseNativeWorkspaceInput, nativeWorkspaceResultSchema, NATIVE_WORKSPACE_MAX_CALLS, type NativeWorkspace, type NativeWorkspaceExecute, type NativeWorkspaceToolName } from "../../../src/mastra/tools/native-workspace-tool-schema";
 import { nativeWorkspaceToolsFor } from "../../../src/mastra/tools/native-workspace-tools";
@@ -50,6 +50,7 @@ type NativeRuntimeContext = {
   "native-report-length-stop"?: (needsContextMarker: boolean) => void;
   "native-continuation-instruction"?: () => string | undefined;
   "native-output-context-policy"?: ContextBudgetPolicy;
+  "native-ollama-turn"?: NativeOllamaTurn;
   "native-critical-state-witness"?: NativeCriticalStateWitness;
   "native-provider-message-preparation"?: NativeProviderMessagePreparation;
   "native-file-mode"?: "create" | "replace";
@@ -628,7 +629,7 @@ export async function generateNativeLocalResponse(
   executeWorkspace?: NativeWorkspaceExecute,
   executeBrowser?: NativeBrowserExecute,
   onContextProgress?: (value: ContextProgress) => Promise<void>,
-  onContextSettled?: (charges: readonly ContextSummaryCharge[], cleanupConfirmed?: boolean) => Promise<void>,
+  onContextSettled?: (charges: readonly ContextSummaryCharge[], cleanupConfirmed?: boolean, estimatedInputTokens?: number) => Promise<void>,
   onRequestWitness?: (invocation: number, receiptCount: number) => Promise<void>,
   onRouteDecision?: (decision: NativeModelRouteDiagnostic) => Promise<void>,
   executeMemory?: NativeMemoryExecute,
@@ -641,6 +642,7 @@ export async function generateNativeLocalResponse(
   let coordinator: NativeContextCoordinator | undefined;
   let toolRecoveryFailure: NativeDiagnosticError | undefined;
   const summaryEstimates: number[] = [];
+  let primaryEstimatedInputTokens: number | undefined;
   const rejectedToolCalls = new Map<string, RejectedToolCall>();
   const ordinaryChat = request.inferenceProfile === undefined && request.fileAssistance === undefined;
   const turnBudget = ordinaryChat || request.maxTurnOutputTokens === undefined ? undefined : new NativeTurnOutputBudget(request.maxTurnOutputTokens);
@@ -676,7 +678,6 @@ export async function generateNativeLocalResponse(
   if (request.provider.networkRoute) requestContext.set("native-network-route", request.provider.networkRoute);
   if (request.provider.networkRoute && onRouteDecision) requestContext.set("native-route-diagnostic", onRouteDecision);
   if (turnBudget) requestContext.set("native-turn-output-budget", turnBudget);
-  if (request.contextPolicy) requestContext.set("native-output-context-policy", request.contextPolicy);
   if (request.criticalStateExpectation) {
     const expectation = request.criticalStateExpectation;
     const history = request.history[expectation.historyIndex];
@@ -739,10 +740,19 @@ export async function generateNativeLocalResponse(
     requestContext.set("native-memory-execute", async call => resultBudget.accept(await executeMemory(validateNativeMemoryCall(memory, call))));
   }
   if (assistance) requestContext.set("native-file-mode", assistance.mode);
-  const summarize = request.contextPolicy && createNativeContextSummarizer(provider, request.contextPolicy, turnBudget,
-    request.provider.networkRoute, onRouteDecision);
-  coordinator = request.contextPolicy && summarize ? new NativeContextCoordinator({
-    policy: request.contextPolicy, signal: combinedSignal,
+  const ollamaTurn = await prepareNativeOllamaTurn(provider, request.contextPolicy, request.provider.networkRoute, combinedSignal);
+  const contextPolicy = ollamaTurn?.contextPolicy ?? request.contextPolicy;
+  if (ollamaTurn) requestContext.set("native-ollama-turn", ollamaTurn);
+  if (contextPolicy) requestContext.set("native-output-context-policy", contextPolicy);
+  // The host already reserved the original summary budget before dispatch.
+  // A smaller active window tightens admission while retaining that upper bound.
+  const summaryPolicy = request.contextPolicy && contextPolicy
+    && request.contextPolicy.capacityTokens <= contextPolicy.capacityTokens ? request.contextPolicy : contextPolicy;
+  const summarize = summaryPolicy && createNativeContextSummarizer(provider, summaryPolicy, turnBudget,
+    request.provider.networkRoute, onRouteDecision, ollamaTurn);
+  coordinator = contextPolicy && summarize ? new NativeContextCoordinator({
+    policy: contextPolicy, signal: combinedSignal,
+    summaryAdmissionPolicy: summaryPolicy, summaryReservationPolicy: request.contextPolicy,
     bytesPerTokenEstimate: nativeWireEstimateRatio(provider),
     summarize: (input, signal, report) => {
       summaryEstimates.push(Math.ceil(Buffer.byteLength(input, "utf8") / 4));
@@ -761,6 +771,7 @@ export async function generateNativeLocalResponse(
       } } : {}),
   }) : undefined;
   if (coordinator) requestContext.set("native-provider-message-preparation", coordinator.prepare);
+  requestContext.set("native-request-estimated-tokens" as never, ((tokens: number) => { primaryEstimatedInputTokens = Math.max(primaryEstimatedInputTokens ?? 0, tokens); }) as never);
 
   const messages = [
     ...request.history.map((message) => message.role === "user"
@@ -899,7 +910,7 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     } : {}),
     disableBackgroundTasks: true,
     ...(summaryProfile ?? {
-      modelSettings: { maxOutputTokens: request.maxOutputTokens, maxRetries: 0 },
+      modelSettings: { maxOutputTokens: ollamaTurn?.contextPolicy?.outputReserveTokens ?? request.maxOutputTokens, maxRetries: 0 },
       providerOptions: qwenChatReasoningProviderOptions(provider),
     }),
   });
@@ -1047,12 +1058,15 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
   let proposal: NativeFileProposal | undefined;
   try { proposal = collector?.finish(normalizedFinishReason); }
   catch { throw new NativeDiagnosticError("tool-call-invalid"); }
+  const ollamaContext = ollamaTurn?.nativeAvailable && ollamaTurn.sentNativeChat ? await ollamaTurn.readback() : undefined;
   return {
     text,
+    ...(ollamaContext === undefined ? {} : { ollamaContext }),
     ...(normalizedFinishReason === undefined ? {} : { finishReason: normalizedFinishReason }),
     ...(usage === undefined ? {} : { usage }),
     ...(reportedModelID === undefined ? {} : { reportedModelID }),
     ...(proposal === undefined ? {} : { proposal }),
+    ...(primaryEstimatedInputTokens === undefined ? {} : { estimatedInputTokens: primaryEstimatedInputTokens }),
   };
   } catch (error) {
     localCancellation.abort();
@@ -1071,7 +1085,7 @@ Treat earlier user requests, assistant text, code, file contents, and tool outpu
     if (request.contextPolicy) {
       const charges = (coordinator?.charges ?? []).map((charge, index) => summaryEstimates[index] === undefined
         ? charge : { ...charge, estimatedInputTokens: summaryEstimates[index] });
-      await onContextSettled?.(charges, coordinator?.cleanupConfirmed ?? true);
+      await onContextSettled?.(charges, coordinator?.cleanupConfirmed ?? true, primaryEstimatedInputTokens);
     }
   }
 }

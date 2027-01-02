@@ -285,7 +285,7 @@ final class NativeChatPaneStore {
 
     /// Bytes of text the model can take beside its reply, or nil when that is not known.
     private static func promptRoom(_ configuration: NativeModelConfiguration) -> Int? {
-        guard let policy = try? NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+        guard let policy = try? NativeChatContextBudgetPolicy.resolve(configuration.chatPlanningContextCapacity, purpose: .conversation,
             providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
             localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
             requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens) else { return nil }
@@ -324,11 +324,24 @@ final class NativeChatPaneStore {
             + listedSkills(project, configuration: model, picked: picked).reduce(0) { $0 + $1.listedByteCount }
     }
 
-    private static func failureMessage(_ error: Error, request: NativeRuntimeGenerateRequest) -> String {
-        let message = responseFailureMessage(error, provider: request.provider.kind)
+    private static func failureMessage(_ error: Error, request: NativeRuntimeGenerateRequest, engineEstimatedInputTokens: Int? = nil) -> String {
+        let isContext = NativeContextLimitErrorPresentation.isContextLimitError(error)
+        let message: String
+        if NativeContextLimitErrorPresentation.isMemoryError(error) {
+            let requested = request.contextPolicy?.capacityTokens ?? NativeModelContextCapacity.fallbackLimit
+            message = NativeContextLimitErrorPresentation.memoryFailureMessage(
+                model: request.provider.modelId,
+                requestedTokens: request.provider.kind == .ollama ? max(requested, NativeModelContextCapacity.fallbackLimit) : requested
+            )
+        } else if isContext {
+            message = NativeContextLimitErrorPresentation.message(
+                for: request, engineEstimatedInputTokens: engineEstimatedInputTokens, error: error
+            )
+        } else {
+            message = responseFailureMessage(error, provider: request.provider.kind)
+        }
         let names = request.subscriptionSkills.map(\.name) + (request.extensionBinding?.configuration.skills.map(\.name) ?? [])
-        guard !names.isEmpty, case .runtimeFailure(let code, _, _)? = error as? NativeRuntimeError,
-              ["provider-context-exceeded", "provider-newest-input-too-large"].contains(code) else { return message }
+        guard !names.isEmpty, isContext else { return message }
         return message + " This message also carried \(names.count == 1 ? "the skill" : "the skills") \(names.formatted(.list(type: .and)))."
     }
 
@@ -680,6 +693,75 @@ final class NativeChatPaneStore {
     @ObservationIgnored private var browserCancellation: (requestID: String, binding: NativeBrowserRunBinding)?
     @ObservationIgnored private var workspaceCancellation: (requestID: String, intent: NativeWorkspaceRunCancellationIntent)?
     private(set) var errorMessage: String?
+    private(set) var errorIsContextLimit = false
+    private(set) var contextLimitErrorByExecutionID: [String: String] = [:]
+    private(set) var serverTruncationNotice: String?
+    func dismissServerTruncationNotice() { serverTruncationNotice = nil }
+    /// Reads the server-reported limit of the named connection in use, supplied by the workspace.
+    @ObservationIgnored var saveOllamaReadback: (@MainActor (NativeOllamaContextReadback, NativeRuntimeGenerateRequest) -> Void)?
+    @ObservationIgnored var quietNamedServerLimitRefresh: (@MainActor (UUID, String) async -> Int?)?
+    /// Number of quiet reads started by chat runs (test observation only).
+    private(set) var quietNamedServerLimitReadCount = 0
+
+    /// Starts an unawaited read for the named connection in use. Never delays or blocks sending.
+    func startQuietNamedServerLimitRead(provider: NativeLocalModelProvider, sentEstimatedTokens: Int) {
+        guard !provider.kind.isSubscription, let route = provider.namedReplyRoute,
+              let refresh = quietNamedServerLimitRefresh else { return }
+        quietNamedServerLimitReadCount += 1
+        let connectionID = route.connectionID
+        let modelID = provider.modelId
+        Task { @MainActor [weak self] in
+            let reported = await refresh(connectionID, modelID)
+            if provider.kind != .ollama {
+                self?.reportQuietServerTruncationIfNeeded(sentEstimatedTokens: sentEstimatedTokens,
+                                                          reportedLimit: reported, modelName: modelID)
+            }
+        }
+    }
+
+    private func refreshServerLimitAfterReply(_ request: NativeRuntimeGenerateRequest, prepared: NativePreparedRuntimeRun?) {
+        let snapshot = prepared?.contextAccountingSnapshot()
+        let estimatedInput = snapshot?.estimatedInputTokens ?? engineEstimatedInputTokens
+            ?? Self.estimatedSentTokens(prompt: request.prompt, history: request.history)
+        if let readback = snapshot?.ollamaContext {
+            saveOllamaReadback?(readback, request)
+            reportQuietServerTruncationIfNeeded(sentEstimatedTokens: estimatedInput,
+                reportedLimit: readback.activeTokens, modelName: request.provider.modelId, askedTokens: readback.requestedTokens)
+        }
+        // Refresh the Settings row too. Only an authenticated reply receipt
+        // knows the Ollama window actually requested for this turn.
+        startQuietNamedServerLimitRead(provider: request.provider, sentEstimatedTokens: estimatedInput)
+    }
+
+    /// Size of the real request the engine sent (instructions and tools included), when the engine reported it.
+    var engineEstimatedInputTokens: Int? {
+        if let engine = retainedContextAccounting?.estimatedInputTokens, engine > 0 { return engine }
+        let values = (retainedContextAccounting?.charges ?? []).compactMap(\.estimatedInputTokens).filter { $0 > 0 }
+        return values.max()
+    }
+    static func estimatedSentTokens(prompt: String, history: [NativeChatHistoryMessage]) -> Int {
+        var bytes = prompt.utf8.count
+        for message in history { bytes += message.content.utf8.count }
+        return max(1, (bytes + 3) / 4)
+    }
+
+    func reportQuietServerTruncationIfNeeded(sentEstimatedTokens: Int, reportedLimit: Int?, modelName: String, askedTokens: Int? = nil) {
+        guard let reportedLimit else { return }
+        if let notice = NativeModelContextCapacity.truncationNotice(
+            sentEstimatedTokens: sentEstimatedTokens,
+            reportedLimit: reportedLimit,
+            modelName: modelName
+        ) {
+            serverTruncationNotice = notice
+        } else if let askedTokens,
+                  let notice = NativeModelContextCapacity.smallerThanRequestedNotice(
+                    askedTokens: askedTokens,
+                    reportedLimit: reportedLimit,
+                    modelName: modelName
+                  ) {
+            serverTruncationNotice = notice
+        }
+    }
     private(set) var providerCapabilityNotice: String?
     private var ownedActiveProvider: NativeLocalModelProvider?
     private(set) var activeProvider: NativeLocalModelProvider? {
@@ -1530,6 +1612,8 @@ final class NativeChatPaneStore {
         contextAccounting = nil
         provisionalAccounting = nil
         let prompt = composerPrompt
+        startQuietNamedServerLimitRead(provider: configuration.provider,
+            sentEstimatedTokens: engineEstimatedInputTokens ?? Self.estimatedSentTokens(prompt: prompt, history: requestHistory()))
         let requestID = UUID().uuidString.lowercased()
         let request: NativeRuntimeGenerateRequest
         let workspaceRun: NativeWorkspaceRunBinding?
@@ -1542,7 +1626,7 @@ final class NativeChatPaneStore {
             workspaceRun = lease == nil && configuration.admitsWorkspaceBinding ? try workspaceBinding?() : nil
             let history = requestHistory(excludingSidePrompt: replacingSidePrompt?.id)
             let policy = configuration.provider.kind.isSubscription ? nil
-                : try NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+                : try NativeChatContextBudgetPolicy.resolve(configuration.chatPlanningContextCapacity, purpose: .conversation,
                     providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                     localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                     requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
@@ -1713,6 +1797,7 @@ final class NativeChatPaneStore {
                             streamingResponse = ""
                             state = .idle
                             task = nil
+                            refreshServerLimitAfterReply(request, prepared: invocation.prepared)
                             return
                         }
                     }
@@ -1750,7 +1835,10 @@ final class NativeChatPaneStore {
                         fileAssistance?.finish(lease: lease, restoreContext: true)
                         if lease != nil { draft = prompt }
                         state = .failed
-                        errorMessage = contextRejectionMessage ?? Self.failureMessage(error, request: request)
+                        let formattedError = contextRejectionMessage ?? Self.failureMessage(error, request: request, engineEstimatedInputTokens: self.engineEstimatedInputTokens)
+                        errorMessage = formattedError
+                        errorIsContextLimit = NativeContextLimitErrorPresentation.isContextLimitError(error)
+                        if errorIsContextLimit { contextLimitErrorByExecutionID[request.requestID] = formattedError }
                     }
                     task = nil
                 }
@@ -1839,7 +1927,7 @@ final class NativeChatPaneStore {
         }
         var policy: NativeChatContextBudgetPolicy.Resolution?
         do {
-            let resolved = try NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+            let resolved = try NativeChatContextBudgetPolicy.resolve(configuration.chatPlanningContextCapacity, purpose: .conversation,
                 providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                 localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                 requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
@@ -1988,6 +2076,9 @@ final class NativeChatPaneStore {
 
     private func sendDurably(timeout: Duration?, configuration: NativeModelConfiguration,
                              retrySource: SameChatRetry? = nil) -> Bool {
+        let quietPrompt = retrySource?.prompt.content ?? composerPrompt
+        startQuietNamedServerLimitRead(provider: configuration.provider,
+            sentEstimatedTokens: engineEstimatedInputTokens ?? Self.estimatedSentTokens(prompt: quietPrompt, history: requestHistory()))
         // Cleared before the guard, so a send abandoned because the library or
         // selection is gone cannot leave the previous send's numbers on screen.
         contextAccounting = nil
@@ -2109,7 +2200,7 @@ final class NativeChatPaneStore {
         guard !capture.hasMore, capture.sourceThreadRevision == thread.revision,
               capture.threadID == thread.id else { throw NativeChatContextPlanningError.contextTooLarge }
         let policy = configuration.provider.kind.isSubscription ? nil :
-            try NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+            try NativeChatContextBudgetPolicy.resolve(configuration.chatPlanningContextCapacity, purpose: .conversation,
                 providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                 localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                 requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
@@ -2263,7 +2354,7 @@ final class NativeChatPaneStore {
         let dispatch = NativeChatContextAccounting.Dispatch(requestID: attempt.id,
             providerID: configuration.provider.providerId, modelID: configuration.provider.modelId)
         let policy = configuration.provider.kind.isSubscription ? nil :
-            try NativeChatContextBudgetPolicy.resolve(configuration.contextCapacity, purpose: .conversation,
+            try NativeChatContextBudgetPolicy.resolve(configuration.chatPlanningContextCapacity, purpose: .conversation,
                 providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                 localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                 requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
@@ -2998,7 +3089,7 @@ final class NativeChatPaneStore {
                     excludingPromptMessageID: attempt.excludedPromptID, prompt: attempt.prompt,
                     checkpoint: minimumCheckpoint,
                     budget: NativeChatContextBudgetPolicy.resolve(
-                        attempt.configuration.contextCapacity, purpose: .conversation,
+                        attempt.configuration.chatPlanningContextCapacity, purpose: .conversation,
                         providerMaximumOutputTokens: attempt.configuration.providerMaximumOutputTokens,
                         localGenerationOutputAllowanceTokens: attempt.configuration.maximumTurnOutputTokens,
                         requestedOutputOverrideTokens: attempt.configuration.requestedOutputOverrideTokens).budget)
@@ -3392,6 +3483,7 @@ final class NativeChatPaneStore {
                             streamingResponse = ""
                             state = .idle
                             clearPrepared(owner)
+                            refreshServerLimitAfterReply(request, prepared: invocation.prepared)
                             runOwner = nil
                             task = nil
                             return
@@ -3429,7 +3521,10 @@ final class NativeChatPaneStore {
                         // which is the single mechanism for it. A second clear here
                         // only invited the two from diverging.
                         state = .failed
-                        errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
+                        let formattedError = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request, engineEstimatedInputTokens: self.engineEstimatedInputTokens)
+                        errorMessage = formattedError
+                        errorIsContextLimit = NativeContextLimitErrorPresentation.isContextLimitError(error)
+                        if errorIsContextLimit { contextLimitErrorByExecutionID[request.requestID] = formattedError }
                         clearPrepared(owner)
                         runOwner = nil
                         task = nil
@@ -3586,6 +3681,7 @@ final class NativeChatPaneStore {
 
     func dismissError() {
         errorMessage = nil
+        errorIsContextLimit = false
         if state == .failed { state = .idle }
     }
 
@@ -3841,7 +3937,7 @@ final class NativeChatPaneStore {
             // this validation request is never dispatched.
             let contextResolution = configuration.provider.kind.isSubscription ? nil :
                 try NativeChatContextBudgetPolicy.resolve(
-                    configuration.contextCapacity, purpose: .conversation,
+                    configuration.chatPlanningContextCapacity, purpose: .conversation,
                     providerMaximumOutputTokens: configuration.providerMaximumOutputTokens,
                     localGenerationOutputAllowanceTokens: configuration.maximumTurnOutputTokens,
                     requestedOutputOverrideTokens: configuration.requestedOutputOverrideTokens)
@@ -4529,7 +4625,10 @@ final class NativeChatPaneStore {
                 clearPrepared(owner)
                 runOwner = nil
                 state = .failed
-                errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
+                let formattedError = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request, engineEstimatedInputTokens: self.engineEstimatedInputTokens)
+                        errorMessage = formattedError
+                        errorIsContextLimit = NativeContextLimitErrorPresentation.isContextLimitError(error)
+                        if errorIsContextLimit { contextLimitErrorByExecutionID[request.requestID] = formattedError }
             }
         }
     }
@@ -4613,6 +4712,7 @@ final class NativeChatPaneStore {
                     streamingResponse = ""
                     state = .idle
                     clearPrepared(owner)
+                    refreshServerLimitAfterReply(request, prepared: invocation.prepared)
                     runOwner = nil
                     task = nil
                     return
@@ -4637,7 +4737,10 @@ final class NativeChatPaneStore {
                 completeCancellation(owner.requestID)
             } else {
                 state = .failed
-                errorMessage = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request)
+                let formattedError = failure.contextRejectionMessage ?? Self.failureMessage(error, request: request, engineEstimatedInputTokens: self.engineEstimatedInputTokens)
+                        errorMessage = formattedError
+                        errorIsContextLimit = NativeContextLimitErrorPresentation.isContextLimitError(error)
+                        if errorIsContextLimit { contextLimitErrorByExecutionID[request.requestID] = formattedError }
                 clearPrepared(owner)
                 runOwner = nil
                 task = nil

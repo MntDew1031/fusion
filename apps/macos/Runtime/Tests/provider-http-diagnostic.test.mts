@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -96,11 +97,12 @@ test("production CLI keeps six provider rows and eight failures out of stderr", 
   ] as const;
   let attempts = 0;
   const server = createServer((request, response) => {
+    if (omitOllamaStatusRoute(request, response)) return;
     const row = rows[Math.floor(attempts / failures.length)];
     const failure = failures[attempts % failures.length];
     attempts++;
     assert(row && failure, "unexpected provider request");
-    assert.equal(request.url, "/v1/chat/completions");
+    assert.ok(["/v1/chat/completions", "/api/chat"].includes(request.url ?? ""), String(request.url));
     assert.equal(request.headers.authorization, `Bearer ${credential}`);
     request.resume();
     request.on("end", () => {

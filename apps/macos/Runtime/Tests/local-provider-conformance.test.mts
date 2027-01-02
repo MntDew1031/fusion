@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer, type ServerResponse } from "node:http";
@@ -211,9 +212,10 @@ test("all four compatible SSE errors keep a matching synthetic API key out of de
   ] as const;
   let requests = 0;
   const server = createServer((incoming, response) => {
+    if (omitOllamaStatusRoute(incoming, response)) return;
     const fixture = cases[requests++];
     assert(fixture);
-    assert.equal(incoming.url, "/v1/chat/completions");
+    assert.ok(["/v1/chat/completions", "/api/chat"].includes(incoming.url ?? ""), String(incoming.url));
     assert.equal(incoming.headers.authorization, `Bearer ${fixture.key}`);
     incoming.resume();
     incoming.once("end", () => {
@@ -458,6 +460,7 @@ test("Cancellation closes each provider socket and only an explicit retry sends 
     let resolveSocketClose!: () => void;
     const socketClose = new Promise<void>(resolve => { resolveSocketClose = resolve; });
     const server = createServer((incoming, response) => {
+      if (omitOllamaStatusRoute(incoming, response)) return;
       incoming.resume(); incoming.once("end", () => {
         requests += 1;
         openEventStream(response);
@@ -514,7 +517,7 @@ test("six native compatible routes stream, Stop, Retry, and report bounded capab
     let closeFirst!: () => void;
     const firstClosed = new Promise<void>(resolve => { closeFirst = resolve; });
     const server = createServer((incoming, response) => {
-      assert.equal(incoming.url, "/v1/chat/completions");
+      assert.ok(["/v1/chat/completions", "/api/chat"].includes(incoming.url ?? ""), String(incoming.url));
       assert.equal(incoming.headers.authorization, "Bearer secret-fixture-key-12345");
       assert.equal(incoming.socket.remoteAddress, "127.0.0.1");
       incoming.resume(); incoming.once("end", () => {
@@ -552,10 +555,12 @@ test("six native compatible routes stream, Stop, Retry, and report bounded capab
     const loopback = `http://127.0.0.1:${address.port}/v1`;
     const baseUrl = endpoint ?? loopback;
     const generate: NativeGenerate = async (request, signal, onText) => {
+      const path = kind === "ollama" ? "/api/chat" : "/v1/chat/completions";
+      const expectedTarget = kind === "ollama" ? baseUrl.replace(/\/v1$/, "") + path : `${baseUrl}/chat/completions`;
       const transport: typeof fetch = (input, init) => {
-        assert.equal(String(input), `${baseUrl}/chat/completions`);
+        assert.equal(String(input), expectedTarget);
         assert.equal(init?.redirect, "error");
-        return fetch(`${loopback}/chat/completions`, init);
+        return fetch(`${loopback.replace(/\/v1$/, "")}${path}`, init);
       };
       const model = createNativeProviderModel(request.provider, { transport });
       const result = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: request.prompt }] }],
@@ -656,6 +661,7 @@ test("Subsequent request succeeds after provider failure", async (context) => {
   for (const kind of ["ollama", "llamacpp", "litellm", "custom"] as const) {
     let requests = 0;
     const server = createServer((incoming, response) => {
+    if (omitOllamaStatusRoute(incoming, response)) return;
       incoming.resume(); incoming.once("end", () => {
         requests += 1;
         if (requests === 1) {

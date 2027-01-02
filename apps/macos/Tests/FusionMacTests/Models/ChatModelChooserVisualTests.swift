@@ -1,11 +1,115 @@
 import AppKit
 import FusionCore
+import Observation
 import SwiftUI
 import XCTest
+import Vision
 @testable import FusionMac
 
 /// Opt-in native component evidence; no app bootstrap, accounts, library or network.
 @MainActor final class ChatModelChooserVisualTests: XCTestCase {
+    func testOpenNamedChooserKeepsFourClickableModelsInLightAndDark() async throws {
+        if try await runHostedAppKitEvidenceChildIfNeeded(self, method: #function) { return }
+        XCTAssertTrue(sidebarCleanupActivateHostedApp())
+        let records = [
+            NativeNamedModelConnection(id: UUID(), name: "LiteLLM", type: .openAICompatible,
+                baseURL: "http://127.0.0.1:31031/v1", models: (1...5).map {
+                    .init(id: "desk-\($0)", name: "Desk model \($0)")
+                }),
+            NativeNamedModelConnection(id: UUID(), name: "llama.cpp", type: .openAICompatible,
+                baseURL: "http://127.0.0.1:31032/v1"),
+            NativeNamedModelConnection(id: UUID(), name: "Ollama", type: .ollama,
+                baseURL: "http://127.0.0.1:31033", models: [.init(id: "orchard", name: "Orchard")]),
+            NativeNamedModelConnection(id: UUID(), name: "Disabled", type: .openAICompatible,
+                baseURL: "http://127.0.0.1:31034/v1", isEnabled: false)
+        ]
+        for (scheme, appearance, label) in [(ColorScheme.dark, NSAppearance.Name.darkAqua, "dark"),
+                                             (.light, .aqua, "light")] {
+            let state = NamedChooserPictureState(selected: records[0].id)
+            let size = CGSize(width: 360, height: 540)
+            let host = NSHostingView(rootView: NamedChooserPicturePanel(records: records, state: state)
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .background(Spectrum.surface).environment(\.colorScheme, scheme))
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = host
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close() }
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let closed = try chooserPicture(host)
+            try clickNamedChooser(at: chooserTextPoint("LiteLLM", bitmap: closed, size: size), in: window, number: 1)
+            try await Task.sleep(for: .milliseconds(300))
+            host.layoutSubtreeIfNeeded()
+            let open = try chooserPicture(host)
+            if let path = ProcessInfo.processInfo.environment["FUSION_CHOOSER_CAPTURES"] {
+                XCTAssertTrue(DisposableTestRoot.isCapturePath(path, prefix: "fusion-model-chooser-"))
+                if DisposableTestRoot.isCapturePath(path, prefix: "fusion-model-chooser-") {
+                    let picture = URL(fileURLWithPath: path, isDirectory: true)
+                        .appendingPathComponent("m71-chooser-open-\(label).png")
+                    try XCTUnwrap(open.representation(using: .png, properties: [:]))
+                        .write(to: picture, options: .withoutOverwriting)
+                }
+            }
+            let fourth = try chooserTextPoint("Desk model 4", bitmap: open, size: size)
+            try clickNamedChooser(at: fourth, in: window, number: 2)
+            XCTAssertEqual(state.model, "desk-4", "The fourth model is usable with the disclosure still open")
+            let route = try chooserTextPoint("llama.cpp", bitmap: open, size: size)
+            try clickNamedChooser(at: route, in: window, number: 3)
+            XCTAssertEqual(state.selected, records[1].id, "The named connection row receives the mouse action")
+            try await Task.sleep(for: .milliseconds(300))
+            let empty = try chooserPicture(host)
+            let settings = try chooserTextPoint("Open Models settings", bitmap: empty, size: size)
+            try clickNamedChooser(at: settings, in: window, number: 4)
+            XCTAssertEqual(state.settingsOpens, 1)
+        }
+    }
+
+    private func chooserPicture(_ view: NSView) throws -> NSBitmapImageRep {
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap
+    }
+
+    private func chooserTextPoint(_ label: String, bitmap: NSBitmapImageRep, size: CGSize) throws -> CGPoint {
+        let request = VNRecognizeTextRequest()
+        try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+        func compact(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
+        let results = request.results ?? []
+        let match = try XCTUnwrap(results.filter {
+            compact($0.topCandidates(1).first?.string ?? "").contains(compact(label))
+        }.max(by: { $0.boundingBox.midY < $1.boundingBox.midY }),
+            "Expected \(label) in the fixture. Rendered: \(results.compactMap { $0.topCandidates(1).first?.string })")
+        return CGPoint(x: size.width * match.boundingBox.midX, y: size.height * (1 - match.boundingBox.midY))
+    }
+
+    // Send only to the fixture's own AppKit window; no desktop input or screen capture.
+    private func clickNamedChooser(at point: CGPoint, in window: NSWindow, number: Int) throws {
+        let view = try XCTUnwrap(window.contentView)
+        let location = CGPoint(x: point.x, y: view.isFlipped ? point.y : view.bounds.height - point.y)
+        XCTAssertTrue(view.bounds.contains(location))
+        let windowPoint = view.convert(location, to: nil)
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [],
+                timestamp: timestamp, windowNumber: window.windowNumber, context: nil, eventNumber: number,
+                clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        window.becomeKey()
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        NSApp.sendEvent(try event(.leftMouseDown))
+        if let release = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) {
+            if release.eventNumber == number && release.windowNumber == window.windowNumber {
+                NSApp.sendEvent(release)
+            } else {
+                NSApp.postEvent(release, atStart: true)
+            }
+        }
+    }
+
     func testPickerRendersWithNoOptionalChatGPTOwner() async throws {
         let suite = "FusionChooserNilChatGPT-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -370,5 +474,34 @@ private struct ChooserVisualVault: NativeModelCredentialVault {
 private struct ChooserVisualCatalog: NativeModelCatalog {
     func models(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?) async throws -> [String] {
         ["example-legacy-qwen3.8:27b", "small-local-model"] + (1...50).map { "synthetic-coding-model-\($0)" }
+    }
+}
+
+@MainActor @Observable private final class NamedChooserPictureState {
+    var selected: UUID
+    var model: String? = "desk-1"
+    var settingsOpens = 0
+    init(selected: UUID) { self.selected = selected }
+}
+
+private struct NamedChooserPicturePanel: View {
+    let records: [NativeNamedModelConnection]
+    let state: NamedChooserPictureState
+
+    var body: some View {
+        let record = records.first { $0.id == state.selected }
+        let provider = record?.runtimeKind ?? .custom
+        let model = state.model ?? ""
+        let presentation = ChatModelChooserPresentation(provider: provider,
+            connection: record.map { .init(kind: provider, baseURL: $0.baseURL, modelID: model) },
+            chosen: model, catalog: nil, loading: false, error: nil, connected: true,
+            credentialPending: false, credentialFailed: false)
+        ChatModelChooserPanel(provider: .constant(provider),
+            destinations: [.codex: "Connected", .claude: "Connected"], chosen: model,
+            models: [], catalogIDs: [], presentation: presentation, canChoose: true, canRefresh: false,
+            choose: { _ in }, refresh: {}, settings: { state.settingsOpens += 1 }, unifiedChatGPT: true,
+            namedRecords: records, selectedNamedID: state.selected, canChooseNamed: true,
+            chooseNamed: { _, id in state.model = id },
+            selectNamedConnection: { id in state.selected = id; state.model = nil })
     }
 }

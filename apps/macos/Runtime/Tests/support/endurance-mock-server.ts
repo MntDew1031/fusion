@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./ollama-status-fixture.ts";
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { EnduranceScenario } from "./endurance-oracle";
@@ -95,6 +96,7 @@ export class EnduranceMockServer {
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    if (omitOllamaStatusRoute(req, res)) return;
     this.requestCount += 1;
     const chunks: Buffer[] = [];
     req.resume();

@@ -1,3 +1,4 @@
+import { nativeOllamaURL } from "./native-ollama-chat";
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import * as http from "node:http";
@@ -277,7 +278,7 @@ function send(socket: Socket, url: URL, method: string, headers: Headers, body: 
 
 /** One selected route, direct sockets, and no retry after HTTP bytes can be written. */
 export function createNativeAwayTransport(inputBaseURL: string, kind: string, route: NativeNetworkRoute | undefined,
-  deps: NativeAwayTransportDependencies = {}, resource: "/chat/completions" | "/messages" = "/chat/completions") {
+  deps: NativeAwayTransportDependencies = {}, resource: "/chat/completions" | "/messages" | "/api/chat" = "/chat/completions") {
   if (route && !["home", "tailscale", "local-name"].includes(route.path)) throw new NativeAwayTransportError();
   const path = route?.path ?? "direct";
   const original = route ? baseURL(inputBaseURL, path === "tailscale") : new URL(validatePrivateModelBaseUrl(inputBaseURL));
@@ -435,11 +436,15 @@ export function createNativeAwayTransport(inputBaseURL: string, kind: string, ro
     let diagnostic: NativeModelRouteDiagnostic = { path: "Unavailable", trigger: "request-rejected" };
     try {
       const request = new Request(input, init);
-      const completion = `${original.href.replace(/\/$/, "")}${resource}`;
-      if (request.url !== completion || request.method !== "POST") {
+      const nativeOllama = resource === "/api/chat";
+      const completion = nativeOllama
+        ? nativeOllamaURL(original.href, "/api/chat") : `${original.href.replace(/\/$/, "")}${resource}`;
+      const readOllama = nativeOllama && request.method === "GET"
+        && request.url === nativeOllamaURL(original.href, "/api/ps");
+      if (!readOllama && (request.url !== completion || request.method !== "POST")) {
         throw new NativeAwayTransportError("Model request destination is invalid.");
       }
-      const body = Buffer.from(await request.arrayBuffer());
+      const body = readOllama ? undefined : Buffer.from(await request.arrayBuffer());
       request.signal.throwIfAborted();
       let requestBase = selected;
       let requestTail = tail;
@@ -480,10 +485,13 @@ export function createNativeAwayTransport(inputBaseURL: string, kind: string, ro
           socket = await open(requestBase, true, request.signal);
         }
       }
-      const target = new URL(`${requestBase.href.replace(/\/$/, "")}${resource}`);
+      // Ollama's native chat lives at the server root, not under the /v1 base path.
+      const target = resource === "/api/chat"
+        ? new URL(nativeOllamaURL(requestBase.href, readOllama ? "/api/ps" : "/api/chat"))
+        : new URL(`${requestBase.href.replace(/\/$/, "")}${resource}`);
       const responsePeer = plainAddress(socketAddresses(socket).remote);
-      const response = await send(socket, target, "POST", request.headers, body, request.signal);
-      if (resource === "/messages") return response;
+      const response = await send(socket, target, request.method, request.headers, body, request.signal);
+      if (resource === "/messages" || resource === "/api/chat") return response;
       // Bind readback to this physical response route even if later POSTs select
       // a different endpoint. Reconnect runs the same socket admission again.
       const responseBase = requestBase, responseTail = requestTail;

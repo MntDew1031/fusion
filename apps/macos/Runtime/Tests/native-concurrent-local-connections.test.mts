@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { createServer, type ServerResponse } from "node:http";
 import { test } from "node:test";
@@ -13,8 +14,9 @@ for (const kind of ["ollama", "llamacpp", "litellm"] as const) {
     const requests = new Map<string, ServerResponse>();
     let posts = 0;
     const server = createServer((request, response) => {
+      if (omitOllamaStatusRoute(request, response)) return;
       assert.equal(request.method, "POST");
-      assert.equal(request.url, "/v1/chat/completions");
+      assert.ok(["/v1/chat/completions", "/api/chat"].includes(request.url ?? ""), String(request.url));
       let body = "";
       request.setEncoding("utf8");
       request.on("data", part => { body += part; });

@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -146,6 +147,7 @@ for (const kind of ["llamacpp", "ollama", "litellm", "custom"] as const) {
     const bodies: Record<string, any>[] = [];
     let ordinary = false;
     const server = createServer(async (request, response) => {
+      if (omitOllamaStatusRoute(request, response)) return;
       const pieces: Buffer[] = [];
       for await (const piece of request) pieces.push(piece);
       const body = JSON.parse(Buffer.concat(pieces).toString("utf8")); bodies.push(body);

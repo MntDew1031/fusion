@@ -132,6 +132,7 @@ struct ChatModelPicker: View {
                 return "This connection’s type changed. Choose it again to continue."
             }
             if unavailableModel { return NativeNamedModelRouteError.modelMissing.errorDescription }
+            if chosen.isEmpty { return nil }
         }
         if selection.choices(for: chatKey) == nil { return "This chat has no saved model choice. Choose a connection before sending." }
         if provider == .codex, usesUnifiedChatGPT, !signedIn { return nil }
@@ -325,7 +326,8 @@ struct ChatModelPicker: View {
                         manualState: { selection.customModelState(for: chatKey, local: local, typedID: $0) },
                         chooseManual: { choose($0, manualEntry: true) },
                         namedRecords: local.named?.records, selectedNamedID: namedID,
-                        canChooseNamed: !disabled && selection.isLoaded, chooseNamed: chooseNamed)
+                        canChooseNamed: !disabled && selection.isLoaded, chooseNamed: chooseNamed,
+                        selectNamedConnection: changeNamedConnection)
                     if let id = currentSubscriptionDefaultID {
                         Button("Use current default") { choose(id) }
                             .disabled(disabled || loading)
@@ -498,7 +500,7 @@ struct ChatModelPicker: View {
     var body: some View { subscriptionLifecycle }
 
     private func chooseNamed(_ connectionID: UUID, _ modelID: String) {
-        guard !disabled else { return }
+        guard !disabled, chooserPresentationIsCurrent else { return }
         do {
             try selection.selectNamedModel(connectionID: connectionID, modelID: modelID, local: local, chat: chatKey)
             choiceError = nil
@@ -508,6 +510,21 @@ struct ChatModelPicker: View {
         } catch {
             dismissedNotice = nil
             choiceError = error.localizedDescription
+        }
+    }
+
+    private func changeNamedConnection(_ id: UUID) {
+        guard !disabled, chooserPresentationIsCurrent else { return }
+        pendingChoice = nil
+        replacementNotice = nil
+        do {
+            try selection.selectNamedConnection(id, local: local, chat: chatKey)
+            choiceError = nil
+            dismissedNotice = nil
+            resetContextDraft()
+        } catch {
+            dismissedNotice = nil
+            choiceError = "The connection choice could not be saved."
         }
     }
 

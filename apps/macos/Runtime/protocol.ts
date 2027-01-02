@@ -4,7 +4,7 @@ import { nativeWorkspaceSchema, nativeWorkspaceIDSchema, parseNativeWorkspaceInp
 import { nativeMemorySchema, nativeMemoryResultSchema, validateNativeMemoryCall, NativeMemoryResultBudget, NATIVE_MEMORY_MAX_CALLS, NATIVE_MEMORY_TOOL_NAMES, type NativeMemory, type NativeMemoryExecute, type NativeMemoryCall, type NativeMemoryResult } from "../../../src/mastra/tools/native-memory-tool-schema";
 import { nativeBrowserSchema, nativeBrowserIDSchema, nativeBrowserCallSchema, nativeBrowserResultSchema, BrowserResultBudget, NATIVE_BROWSER_TOOL_NAMES, NATIVE_BROWSER_MAX_CALLS, NATIVE_BROWSER_RESULT_BYTES, NATIVE_BROWSER_RESULTS_PER_TURN_BYTES, validateNativeBrowserCall, type NativeBrowser, type NativeBrowserCall, type NativeBrowserExecute, type NativeBrowserResult } from "../../../src/mastra/tools/native-browser-tool-schema";
 import { validateNativeModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
-import { isNativeModelConnectionID, nativeNamedModelAdapterSchema, nativeNamedModelIdentityMatches,
+import { isNativeModelConnectionID, nativeNamedModelAdapterSchema, nativeOllamaContextSchema, nativeNamedModelIdentityMatches,
   nativeProviderKindSchema } from "../../../src/mastra/native-provider-config";
 import type { NativeModelRouteDiagnostic } from "../../../src/mastra/native-away-transport";
 export { validatePrivateModelBaseUrl } from "../../../src/mastra/native-model-endpoint";
@@ -76,6 +76,8 @@ const localProviderSchema = z.object({
   baseUrl: z.string().trim().min(1).max(500),
   apiKey: z.string().max(1_000).optional(),
   namedAdapter: nativeNamedModelAdapterSchema.optional(),
+  ollamaGeneralDefaultTokens: z.number().int().min(1_000).max(2_000_000).optional(),
+  ollamaPreviousContext: nativeOllamaContextSchema.optional(),
   networkRoute: z.discriminatedUnion("path", [
     z.object({
       path: z.literal("home"),
@@ -85,6 +87,7 @@ const localProviderSchema = z.object({
     z.object({ path: z.literal("tailscale") }).strict(),
   ]).optional(),
 }).strict().refine(nativeNamedModelIdentityMatches)
+  .refine(provider => provider.kind === "ollama" || (provider.ollamaGeneralDefaultTokens === undefined && provider.ollamaPreviousContext === undefined))
   .refine(provider => provider.kind !== "anthropic" || provider.namedAdapter === "anthropic-compatible" || Boolean(provider.apiKey?.trim()),
     { path: ["apiKey"], message: "Anthropic requires an API key." })
   .refine(provider => !isNativeModelConnectionID(provider.providerId) || provider.networkRoute?.path !== "home" ||
@@ -314,6 +317,8 @@ export type NativeGenerateResult = {
   usage?: NativeTokenUsage;
   proposal?: NativeFileProposal;
   reportedModelID?: string;
+  estimatedInputTokens?: number;
+  ollamaContext?: { requestedTokens: number; activeTokens: number };
 };
 export type NativeTextDelta = (text: string, kind?: "reasoning") => Promise<void>;
 export type NativeContextProgress = { phase: "summarizing" | "ready"; coveredCycles: number; summaryRequests: number };
@@ -363,6 +368,8 @@ const nativeGenerateResultSchema = z.object({
   usage: z.unknown().optional(),
   proposal: nativeFileProposalSchema.optional(),
   reportedModelID: z.string().regex(/^[A-Za-z0-9._:/-]{1,200}$/).optional(),
+  estimatedInputTokens: nativeTokenCountSchema.optional(),
+  ollamaContext: nativeOllamaContextSchema.optional(),
 }).strict();
 const unsafeFinishReasonScalar = /[\p{Cc}\p{Cf}]/u;
 
@@ -393,6 +400,8 @@ function normalizeNativeGenerateResult(value: unknown): NativeGenerateResult {
     ...(usage === undefined ? {} : { usage }),
     ...(result.proposal === undefined ? {} : { proposal: result.proposal }),
     ...(result.reportedModelID === undefined ? {} : { reportedModelID: result.reportedModelID }),
+    ...(result.estimatedInputTokens === undefined ? {} : { estimatedInputTokens: result.estimatedInputTokens }),
+    ...(result.ollamaContext === undefined ? {} : { ollamaContext: result.ollamaContext }),
   };
 }
 
@@ -1172,7 +1181,7 @@ export class NativeRuntimeProtocol {
         (call) => this.#executeWorkspace(request, active, call),
         (call) => this.#executeBrowser(request, active, call),
         (progress) => this.#contextProgress(request, active, progress),
-        (charges, cleanupConfirmed) => this.#contextSettled(request, active, charges, cleanupConfirmed),
+        (charges, cleanupConfirmed, estimatedInputTokens) => this.#contextSettled(request, active, charges, cleanupConfirmed, estimatedInputTokens),
         (invocation, receiptCount) => this.#requestWitness(request, active, invocation, receiptCount),
         (decision) => this.#routeDecision(request, active, decision),
         (call) => this.#executeMemory(request, active, call),
@@ -1210,6 +1219,8 @@ export class NativeRuntimeProtocol {
           usage: result.usage,
           ...(result.reportedModelID === undefined ? {} : { reportedModelID: result.reportedModelID }),
           ...(result.proposal === undefined ? {} : { proposal: result.proposal }),
+          ...(result.ollamaContext === undefined ? {} : { ollamaContext: result.ollamaContext }),
+          ...(result.estimatedInputTokens === undefined ? {} : { estimatedInputTokens: result.estimatedInputTokens }),
         };
         // The supervisor already holds the authenticated answer deltas.
         // Omit the duplicate terminal copy when escaping exceeds one frame.
@@ -1284,7 +1295,7 @@ export class NativeRuntimeProtocol {
     await this.#awaitEmission(emission, active);
   }
 
-  async #contextSettled(request: GenerateRequest, active: ActiveRun, candidate: readonly NativeContextCharge[], cleanupConfirmed = true) {
+  async #contextSettled(request: GenerateRequest, active: ActiveRun, candidate: readonly NativeContextCharge[], cleanupConfirmed = true, estimatedInputTokens?: number) {
     if (!request.contextPolicy || this.#active !== active || active.settling || active.contextSettled || this.#rejected) {
       throw new Error("Context settlement is not authorized.");
     }
@@ -1296,7 +1307,9 @@ export class NativeRuntimeProtocol {
       || charges.length > 16 || charges.some(charge => charge.reservedInputTokens !== policy.capacityTokens
         || charge.reservedOutputTokens !== reserve)) throw new Error("Context settlement is inconsistent.");
     active.contextSettled = true;
-    const emission = this.#emitAuthenticated({ type: "context-settled", requestId: request.requestId, charges, cleanupConfirmed });
+    const emission = this.#emitAuthenticated({ type: "context-settled", requestId: request.requestId, charges, cleanupConfirmed,
+      ...(typeof estimatedInputTokens === "number" && Number.isInteger(estimatedInputTokens) && estimatedInputTokens >= 0
+        ? { estimatedInputTokens } : {}) });
     if (!emission) throw new Error("Context settlement output is unavailable.");
     // Cancellation revokes continuation, not the final owned usage receipt.
     await this.#awaitEmission(emission, active);

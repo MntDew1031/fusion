@@ -222,7 +222,21 @@ struct NativeModelCatalogClient: NativeModelCatalog {
                 if error is NativeAwayStateError { throw error }
                 // Optional metadata cannot make a successful model list unusable.
             }
-        } else if kind == .llamacpp, !models.contains(where: { $0.contextLimit != nil }) {
+        } else if kind == .ollama {
+            var psRequest = request
+            psRequest.url = URL(string: canonical + "/api/ps")
+            do {
+                guard admit() else { throw NativeAwayStateError.unavailable }
+                let psData = try await load(psRequest)
+                models = try Self.enrichOllamaPs(models, with: psData)
+            } catch {
+                if Task.isCancelled || (error as? NativeModelConnectionError) == .cancelled { throw NativeModelConnectionError.cancelled }
+                if error is NativeAwayStateError { throw error }
+                // Active loaded-model metadata is optional; keep the successful model list.
+            }
+        } else if (kind == .llamacpp || (kind == .custom && namedType == .openAICompatible)),
+                  !models.contains(where: { $0.contextLimit != nil }),
+                  canonical.hasSuffix("/v1") {
             var propsRequest = request
             propsRequest.url = URL(string: String(canonical.dropLast(3)) + "/props")
             do {
@@ -247,6 +261,60 @@ struct NativeModelCatalogClient: NativeModelCatalog {
 
     func modelDetails(kind: NativeLocalProviderKind, baseURL: String, apiKey: String?, modelID: String) async throws -> NativeDiscoveredModel? {
         try await modelDetails(kind: kind, baseURL: baseURL, apiKey: apiKey, modelID: modelID, gate: nil)
+    }
+
+    /// Learns the context size Ollama uses by itself for one model:
+    /// reads /api/ps; if the model is not loaded, loads it once via /api/chat
+    /// without options and reads /api/ps again. Returns nil if unavailable.
+    func learnOllamaOwnContext(
+        baseURL: String,
+        apiKey: String?,
+        modelID: String,
+        gate: NativeRouteGate? = nil,
+        viaTailscale: Bool = false
+    ) async -> Int? {
+        guard !viaTailscale || gate != nil else { return nil }
+        guard var canonical = try? NativeModelEndpoint.canonicalBaseURL(baseURL, kind: .ollama) else { return nil }
+        while canonical.hasSuffix("/") { canonical.removeLast() }
+        if canonical.hasSuffix("/v1") { canonical = String(canonical.dropLast(3)) }
+        guard let psURL = URL(string: canonical + "/api/ps"),
+              let chatURL = URL(string: canonical + "/api/chat") else { return nil }
+        let session = URLSession(configuration: configuration())
+        defer { session.invalidateAndCancel() }
+        func readPs() async -> Int? {
+            if let gate, !gate(nil) { return nil }
+            var req = URLRequest(url: psURL)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 5
+            if let apiKey, !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+            guard let (data, response) = try? await session.data(for: req),
+                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  data.count <= Self.maximumBytes,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let entries = root["models"] as? [[String: Any]] else { return nil }
+            for entry in entries {
+                let name = entry["name"] as? String
+                let model = entry["model"] as? String
+                guard name?.utf8.elementsEqual(modelID.utf8) == true || model?.utf8.elementsEqual(modelID.utf8) == true else { continue }
+                if let raw = entry["context_length"], let limit = Self.parseAdvertisedContextLimit(raw) {
+                    return limit
+                }
+            }
+            return nil
+        }
+        if let active = await readPs() { return active }
+        if let gate, !gate(nil) { return nil }
+        var loadReq = URLRequest(url: chatURL)
+        loadReq.httpMethod = "POST"
+        loadReq.timeoutInterval = 15
+        loadReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey, !apiKey.isEmpty { loadReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        let payload: [String: Any] = ["model": modelID, "messages": [], "stream": false]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        loadReq.httpBody = body
+        guard let (_, response) = try? await session.data(for: loadReq),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+        return await readPs()
     }
 
     /// Ollama detail is explicit for one selected model; catalog refresh never fans out `/api/show`.
@@ -522,6 +590,41 @@ struct NativeModelCatalogClient: NativeModelCatalog {
         let values = fields.compactMap(parseAdvertisedContextLimit)
         guard values.count == fields.count, Set(values).count == 1, let value = values.first else { return .ambiguous }
         return .advertised(value)
+    }
+
+    private static func enrichOllamaPs(_ models: [NativeDiscoveredModel], with data: Data) throws -> [NativeDiscoveredModel] {
+        guard data.count <= maximumBytes,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = root["models"] as? [[String: Any]] else {
+            throw NativeModelConnectionError.invalidResponse
+        }
+        var activeContexts: [(id: String, limit: Int)] = []
+        for entry in entries {
+            guard let rawContext = entry["context_length"],
+                  let limit = parseAdvertisedContextLimit(rawContext) else { continue }
+            if let modelName = entry["model"] as? String {
+                activeContexts.append((modelName, limit))
+            }
+            if let name = entry["name"] as? String, name != (entry["model"] as? String) {
+                activeContexts.append((name, limit))
+            }
+        }
+        guard !activeContexts.isEmpty else { return models }
+        return models.map { model in
+            guard model.contextAdvertisement == .absent,
+                  let matched = activeContexts.first(where: { $0.id.utf8.elementsEqual(model.id.utf8) }) else {
+                return model
+            }
+            return NativeDiscoveredModel(
+                id: model.id,
+                contextAdvertisement: .advertised(matched.limit),
+                displayName: model.displayName,
+                maxOutputTokens: model.maxOutputTokens,
+                supportsReasoning: model.supportsReasoning,
+                supportsFunctionCalling: model.supportsFunctionCalling,
+                supportsVision: model.supportsVision
+            )
+        }
     }
 
     private static func enrichLlama(_ models: [NativeDiscoveredModel], with data: Data) throws -> [NativeDiscoveredModel] {

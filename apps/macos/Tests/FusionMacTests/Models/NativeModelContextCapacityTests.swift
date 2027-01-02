@@ -519,10 +519,9 @@ final class NativeModelContextCapacityTests: XCTestCase {
         XCTAssertEqual(discovered.map(\.id), ["llama3.2:latest", "qwen2.5:latest"])
         XCTAssertTrue(discovered.allSatisfy { $0.contextLimit == nil })
 
-        // Verify only a single request was made (to /api/tags), NO /api/show requests
+        // Verify discovery queries /api/tags and /api/ps only, with NO /api/show requests
         let requests = ContextCatalogURLProtocol.state.snapshot()
-        XCTAssertEqual(requests.count, 1)
-        XCTAssertEqual(requests.first?.url?.path, "/api/tags")
+        XCTAssertEqual(requests.map { $0.url?.path }, ["/api/tags", "/api/ps"])
     }
 
     // MARK: - 7. Configuration Propagation and Subscription Invariance

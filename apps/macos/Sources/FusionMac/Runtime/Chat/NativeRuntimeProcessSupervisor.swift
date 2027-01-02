@@ -150,7 +150,10 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             },
             cleanup: { await ticket.cleanup($0) },
             acknowledge: { ticket.acknowledgeCleanup() },
-            contextAccounting: { request.contextPolicy == nil ? nil : accounting.snapshot })
+            contextAccounting: {
+                let snapshot = accounting.snapshot
+                return request.contextPolicy == nil && snapshot.ollamaContext == nil ? nil : snapshot
+            })
     }
 
     nonisolated func reserveRun(requestID: String) throws -> NativeRuntimeRunTicket {
@@ -725,6 +728,13 @@ actor NativeRuntimeProcessSupervisor: NativeChatRuntime {
             }
             guard run.accepted, let text = envelope.text else {
                 finish(run, error: NativeRuntimeError.malformedResponse); return
+            }
+            if let readback = envelope.ollamaContext {
+                guard run.request.provider.kind == .ollama else {
+                    finish(run, error: .malformedResponse); return
+                }
+                do { try run.contextAccounting.record(ollamaContext: readback) }
+                catch { finish(run, error: .malformedResponse); return }
             }
             if let reportedModelID = envelope.reportedModelID {
                 guard run.request.inferenceProfile == nil,

@@ -1,3 +1,4 @@
+import { omitOllamaStatusRoute } from "./support/ollama-status-fixture.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -2090,6 +2091,7 @@ test("three malformed structured inputs yield the fixed invalid-streak refusal w
   let hostCalls = 0;
   let posts = 0;
   const server = createServer((request, response) => {
+    if (omitOllamaStatusRoute(request, response)) return;
     request.resume();
     request.on("end", () => {
       response.writeHead(200, { "content-type": "text/event-stream" });

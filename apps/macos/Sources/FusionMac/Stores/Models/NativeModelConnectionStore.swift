@@ -1,3 +1,4 @@
+import Darwin
 import CryptoKit
 import Foundation
 import Observation
@@ -188,7 +189,36 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
     @ObservationIgnored private let proofBindings: any NativeContextProofBindingVault
     @ObservationIgnored private var persistedContextProof: NativePersistedContextProof?
     @ObservationIgnored private var discoveryRevisions: [NativeLocalProviderKind: UUID] = [:]
+    private struct NamedAdvertisementScope: Hashable {
+        let route: NativeNamedModelReplyRoute
+        let baseURL: String
+        let modelID: String
+    }
     @ObservationIgnored private var verifiedAdvertisements: [AdvertisementScope: NativeVerifiedModelContextAdvertisement] = [:]
+    private struct OllamaReadbackScope: Hashable {
+        let providerID: String
+        let endpoint: Data
+        let modelID: Data
+        let namedRoute: NativeNamedModelReplyRoute?
+        let networkRoute: NativeModelNetworkRoute?
+        let credentialFingerprint: Data
+
+        init(_ provider: NativeLocalModelProvider, credentialFingerprint: Data) {
+            providerID = provider.providerId
+            endpoint = Data(provider.baseUrl.utf8)
+            modelID = Data(provider.modelId.utf8)
+            namedRoute = provider.namedReplyRoute
+            networkRoute = provider.networkRoute
+            self.credentialFingerprint = credentialFingerprint
+        }
+    }
+    // The next fresh runtime process receives this advisory receipt. A new
+    // /api/ps read must confirm it before the runtime uses it.
+    @ObservationIgnored private var ollamaReadbacks: [OllamaReadbackScope: NativeOllamaContextReadback] = [:]
+    @ObservationIgnored private var namedAdvertisedLimits: [NamedAdvertisementScope: Int] = [:]
+    /// Sidecar in the existing settings folder that keeps server-reported limits across restarts.
+    @ObservationIgnored private let namedReportedLimitsURL: URL?
+    @ObservationIgnored private var namedReportedLimitsLoaded = false
     @ObservationIgnored private var verifiedLiveProofs: [LiveProofScope: NativeModelContextLiveProof] = [:]
     @ObservationIgnored private var authenticatedNamedProofs: [UUID: NativePersistedContextProof] = [:]
     /// An opaque invalidation token for presentation that derives the current
@@ -230,6 +260,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
          initialConnections: [NativeModelConnection] = [.developerDefault],
          named: NativeNamedModelConnectionStore? = nil,
          namedMigration: NativeNamedModelMigration? = nil,
+         namedReportedLimitsURL: URL? = nil,
          admitConnection: @escaping @Sendable (NativeLocalProviderKind, String) throws -> Void = { _, _ in }) {
         self.admitConnection = admitConnection
         self.connections = named == nil ? initialConnections : []
@@ -237,6 +268,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         self.network = network
         self.named = named
         self.namedMigration = namedMigration
+        self.namedReportedLimitsURL = namedReportedLimitsURL
         self.preferences = preferences ?? UserDefaultsNativeModelPreferences()
         self.vault = vault ?? KeychainNativeModelCredentialVault()
         self.catalog = catalog; self.contextProbe = contextProbe
@@ -256,6 +288,12 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             for reservation in self.localWorkerReservations.values where reservation.scope.namedConnectionID == id {
                 reservation.admission.withdraw()
             }
+        }
+        named?.onReportedLimitScopeChange = { [weak self] id in
+            guard let self else { return }
+            self.namedAdvertisedLimits = self.namedAdvertisedLimits.filter { $0.key.route.connectionID != id }
+            self.ollamaReadbacks = self.ollamaReadbacks.filter { $0.key.namedRoute?.connectionID != id }
+            self.persistNamedReportedLimits()
         }
     }
     var networkLocation: NativeNetworkLocation { away.location }
@@ -378,6 +416,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                     selectedKind = record.runtimeKind
                 }
                 await loadNamedContextProofs(named)
+                loadPersistedNamedReportedLimits()
             } catch {
                 preferencesFailed = true
                 errorMessage = error.localizedDescription
@@ -433,6 +472,27 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             pendingCredentials.remove(c.kind)
         }
     }
+    func rememberOllamaReadback(_ receipt: NativeOllamaContextReadback, request: NativeRuntimeGenerateRequest) {
+        let provider = request.provider
+        guard provider.kind == .ollama else { return }
+        if let route = provider.namedReplyRoute {
+            guard let stored = named?.connection(route.connectionID), stored.isEnabled,
+                  NativeNamedModelReplyRoute(stored) == route else { return }
+        }
+        let scope = OllamaReadbackScope(provider, credentialFingerprint: Self.credentialFingerprint(request.apiKey))
+        if ollamaReadbacks[scope] == nil, ollamaReadbacks.count >= 64,
+           let evicted = ollamaReadbacks.keys.first { ollamaReadbacks.removeValue(forKey: evicted) }
+        ollamaReadbacks[scope] = receipt
+    }
+
+    private func attachingOllamaReadback(_ provider: NativeLocalModelProvider, apiKey: String?) -> NativeLocalModelProvider {
+        guard provider.kind == .ollama else { return provider }
+        var prepared = provider
+        let scope = OllamaReadbackScope(provider, credentialFingerprint: Self.credentialFingerprint(apiKey))
+        prepared.ollamaPreviousContext = ollamaReadbacks[scope]
+        return prepared
+    }
+
     func configuration(for kind: NativeLocalProviderKind? = nil) throws -> NativeModelConfiguration {
         _ = configurationRevision
         guard !changing else { throw NativeModelConnectionError.busy }
@@ -453,11 +513,13 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         guard !pendingCredentials.contains(c.kind) else { throw NativeModelConnectionError.credentialPending }
         guard !keyFailures.contains(c.kind) else { throw NativeModelConnectionError.keychainUnavailable }
         guard c.kind != .anthropic || keys[c.kind] != nil else { throw NativeModelConnectionError.authentication }
-        return .init(provider: c.provider, apiKey: keys[c.kind], contextCapacity: c.contextCapacity)
+        return .init(provider: attachingOllamaReadback(c.provider, apiKey: keys[c.kind]),
+                     apiKey: keys[c.kind], contextCapacity: c.contextCapacity)
     }
 
     func namedConfiguration(connectionID: UUID, modelID: String, refreshNetwork: Bool = true,
                             expectedEndpoint: String? = nil, manualLimit: Int? = nil,
+                            generalDefaultLimit: Int? = nil,
                             maximumOutput: Int? = nil) throws -> NativeModelConfiguration {
         guard isLoaded, !preferencesFailed, let named, let record = named.connection(connectionID) else {
             throw NativeNamedModelRouteError.missing
@@ -465,11 +527,22 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         guard record.isEnabled else { throw NativeNamedModelRouteError.disabled }
         guard expectedEndpoint?.utf8.elementsEqual(record.baseURL.utf8) ?? true else { throw NativeNamedModelRouteError.missing }
         guard record.option(modelID) != nil else { throw NativeNamedModelRouteError.modelMissing }
-        let provider = try namedProvider(record, model: modelID, refreshNetwork: refreshNetwork)
+        var provider = try namedProvider(record, model: modelID, refreshNetwork: refreshNetwork)
         let apiKey = try named.credential(for: connectionID, endpoint: provider.baseUrl)
         if record.exactLegacyKind == .anthropic && apiKey == nil { throw NativeModelConnectionError.authentication }
         let manual = manualLimit ?? record.customContextLimit
-        var capacity = NativeModelContextCapacity.resolve(manual: manual, advertised: nil)
+        let advertised = namedAdvertisedLimits[.init(
+            route: .init(record), baseURL: provider.baseUrl, modelID: modelID
+        )]
+        var capacity: NativeModelContextCapacity
+        if manual != nil || advertised != nil {
+            capacity = NativeModelContextCapacity.resolve(manual: manual, advertised: advertised)
+        } else if let generalDefaultLimit {
+            if provider.kind == .ollama { provider.ollamaGeneralDefaultTokens = generalDefaultLimit }
+            capacity = NativeModelContextCapacity.resolve(manual: generalDefaultLimit, advertised: nil)
+        } else {
+            capacity = NativeModelContextCapacity.resolve(manual: nil, advertised: nil)
+        }
         var scope: LiveProofScope?
         if provider.baseUrl.utf8.elementsEqual(record.baseURL.utf8), provider.networkRoute?.path != .tailscale,
            let context = namedContext(record, modelID: modelID, apiKey: apiKey, manual: manual),
@@ -480,8 +553,118 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
                 scope = namedProofScope(context.connection, record: record, apiKey: apiKey)
             }
         }
-        return .init(provider: provider, apiKey: apiKey, contextCapacity: capacity,
+        return .init(provider: attachingOllamaReadback(provider, apiKey: apiKey), apiKey: apiKey, contextCapacity: capacity,
                      maximumTurnOutputTokens: maximumOutput, contextProofScope: scope)
+    }
+
+    private struct PersistedNamedReportedLimit: Codable {
+        let connectionID: UUID
+        let baseURL: String
+        let modelID: String
+        /// Random revision of the saved key, not derived from the key itself.
+        let credentialRevision: UUID?
+        let limit: Int
+    }
+
+    private func loadPersistedNamedReportedLimits() {
+        guard !namedReportedLimitsLoaded, let url = namedReportedLimitsURL else { return }
+        namedReportedLimitsLoaded = true
+        guard let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode([PersistedNamedReportedLimit].self, from: data) else { return }
+        if String(decoding: data, as: UTF8.self).contains(#""credentialFingerprint""#) {
+            // Old sidecars carried a value derived from the key and lack a
+            // trustworthy key revision. Refresh those observations on demand.
+            persistNamedReportedLimits()
+            return
+        }
+        var kept = 0
+        for item in saved where NativeModelEndpoint.validContextLimit(item.limit) {
+            guard let record = named?.connection(item.connectionID),
+                  record.baseURL.utf8.elementsEqual(item.baseURL.utf8),
+                  record.credentialRevision == item.credentialRevision else { continue }
+            let scope = NamedAdvertisementScope(route: .init(record), baseURL: item.baseURL, modelID: item.modelID)
+            if namedAdvertisedLimits[scope] == nil { namedAdvertisedLimits[scope] = item.limit }
+            kept += 1
+        }
+        if kept != saved.count { persistNamedReportedLimits() }
+    }
+
+    private func persistNamedReportedLimits() {
+        guard let url = namedReportedLimitsURL else { return }
+        let saved = namedAdvertisedLimits.compactMap { scope, limit -> PersistedNamedReportedLimit? in
+            guard let record = named?.connection(scope.route.connectionID),
+                  NativeNamedModelReplyRoute(record) == scope.route,
+                  record.baseURL.utf8.elementsEqual(scope.baseURL.utf8) else { return nil }
+            return PersistedNamedReportedLimit(connectionID: record.id, baseURL: scope.baseURL, modelID: scope.modelID,
+                                               credentialRevision: record.credentialRevision, limit: limit)
+        }.sorted { ($0.connectionID.uuidString, $0.modelID) < ($1.connectionID.uuidString, $1.modelID) }
+        let fileManager = FileManager.default
+        let parent = url.deletingLastPathComponent()
+        let stage = parent.appendingPathComponent(".reported-limits-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+            try fileManager.createDirectory(at: stage, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+            defer { try? fileManager.removeItem(at: stage) }
+            let temporary = stage.appendingPathComponent("limits.json")
+            try JSONEncoder().encode(saved).write(to: temporary, options: .withoutOverwriting)
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+            _ = Darwin.rename(temporary.path, url.path)
+        } catch {
+            // Cached discovery is optional. Load rechecks the revision and address.
+        }
+    }
+
+    /// Returns the last server-reported context limit cached for this named connection and model.
+    func namedReportedLimit(connectionID: UUID, modelID: String) -> Int? {
+        guard let record = named?.connection(connectionID) else { return nil }
+        return namedAdvertisedLimits[.init(route: .init(record), baseURL: record.baseURL, modelID: modelID)]
+    }
+
+    /// Quietly refreshes the server-reported context limit for one named connection in use
+    /// (for example at chat run start or right after the first reply loads the model in Ollama).
+    /// Never throws, delays, or blocks sending a message.
+    @discardableResult
+    func refreshNamedServerLimitQuietly(connectionID: UUID, modelID: String) async -> Int? {
+        guard isLoaded, !preferencesFailed, let named, let record = named.connection(connectionID),
+              record.isEnabled, let client = catalog as? NativeModelCatalogClient else {
+            return nil
+        }
+        guard let provider = try? namedProvider(record, model: modelID, refreshNetwork: false) else {
+            return nil
+        }
+        let endpoint = provider.baseUrl
+        let key: String?
+        do { key = try named.credential(for: connectionID, endpoint: endpoint) }
+        catch { return nil }
+        let gate = provider.networkRoute.map { NativeRouteAdmission.gate($0, network: network) }
+        guard let discovered = try? await client.discoveredModels(
+            kind: provider.kind,
+            baseURL: endpoint,
+            apiKey: key,
+            gate: gate,
+            viaTailscale: provider.networkRoute?.path == .tailscale,
+            namedType: provider.namedAdapter
+        ) else {
+            return nil
+        }
+        guard let current = named.connection(connectionID), current.isEnabled, record.hasSameTestRoute(as: current),
+              let active = try? namedProvider(current, model: modelID, refreshNetwork: false),
+              active.baseUrl.utf8.elementsEqual(endpoint.utf8),
+              active.networkRoute == provider.networkRoute else { return nil }
+        var matchedLimit: Int?
+        for model in discovered {
+            guard case .advertised(let limit) = model.contextAdvertisement else { continue }
+            namedAdvertisedLimits[.init(
+                route: .init(current), baseURL: endpoint, modelID: model.id
+            )] = limit
+            if model.id.utf8.elementsEqual(modelID.utf8) {
+                matchedLimit = limit
+            }
+        }
+        if matchedLimit != nil { persistNamedReportedLimits() }
+        return matchedLimit
     }
 
     func namedAwayDecision(_ id: UUID) -> NativeAwayRouteDecision? {
@@ -556,6 +739,16 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
             gate: gate, viaTailscale: provider.networkRoute?.path == .tailscale, namedType: provider.namedAdapter)
         try Task.checkCancellation()
         if let id, named.connection(id) != existing { throw NativeModelConnectionError.cancelled }
+        if let existing, matches, existing.isEnabled, case .unchanged = keyUpdate {
+            namedAdvertisedLimits = namedAdvertisedLimits.filter { $0.key.route.connectionID != existing.id }
+            for model in discovered {
+                guard case .advertised(let limit) = model.contextAdvertisement else { continue }
+                namedAdvertisedLimits[.init(
+                    route: .init(existing), baseURL: endpoint, modelID: model.id
+                )] = limit
+            }
+            persistNamedReportedLimits()
+        }
         return discovered.map { .init(id: $0.id, name: $0.displayName ?? $0.id) }
     }
 
@@ -567,7 +760,9 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         let named = NativeNamedModelConnectionStore(persistence: persistence, vault: vault)
         let migration = NativeNamedModelMigration(persistence: persistence,
             legacyVault: KeychainNativeModelCredentialVault(), newVault: vault)
-        return NativeModelConnectionStore(initialConnections: [], named: named, namedMigration: migration)
+        return NativeModelConnectionStore(initialConnections: [], named: named, namedMigration: migration,
+            namedReportedLimitsURL: root.appendingPathComponent("model-connections-v2", isDirectory: true)
+                .appendingPathComponent("reported-limits.json"))
     }
     /// Captures the route, model, verified-advertisement state and matching
     /// credential at one model-store revision. Callers must obtain this just
@@ -679,7 +874,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         let provider = try networkProvider(snapshot.connection, permitsFallback: snapshot.liveContextProof == nil)
         let key = snapshot.configuration.apiKey
         let awayContext = try awayChatContext(provider, manualLimit: snapshot.connection.customContextLimit, apiKey: key)
-        return .init(provider: provider, apiKey: key,
+        return .init(provider: attachingOllamaReadback(provider, apiKey: key), apiKey: key,
                      contextCapacity: provider.networkRoute?.path == .tailscale ? awayContext.capacity : capacity,
                      contextProofScope: provider.networkRoute?.path == .tailscale ? awayContext.scope : snapshot.configuration.contextProofScope)
     }
@@ -715,7 +910,7 @@ struct NativeVerifiedModelContextAdvertisement: Equatable, Sendable {
         let provider = try networkProvider(connection, permitsFallback: proof == nil, refreshNetwork: refreshNetwork)
         let viaTailscale = provider.networkRoute?.path == .tailscale
         let awayContext = try awayChatContext(provider, manualLimit: connection.customContextLimit, apiKey: current.apiKey)
-        return .init(provider: provider, apiKey: current.apiKey,
+        return .init(provider: attachingOllamaReadback(provider, apiKey: current.apiKey), apiKey: current.apiKey,
                      contextCapacity: viaTailscale ? awayContext.capacity : capacity,
                      maximumTurnOutputTokens: choice.maximumTurnOutputTokens,
                      contextProofScope: viaTailscale ? awayContext.scope : (proofScope.targetLimit != nil ? proofScope : nil),

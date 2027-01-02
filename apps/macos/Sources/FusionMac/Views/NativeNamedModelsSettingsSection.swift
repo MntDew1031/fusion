@@ -331,6 +331,10 @@ struct NamedModelEditor: View {
             context = limits?.context.map(String.init) ?? ""
             reply = limits?.reply.map(String.init) ?? ""
         }
+        init(context: String, reply: String) {
+            self.context = context
+            self.reply = reply
+        }
 
         var values: NativeNamedModelLimits? {
             guard case .success(let context) = NativeModelEndpoint.parseUserContextLimit(context) else { return nil }
@@ -358,17 +362,24 @@ struct NamedModelEditor: View {
     @State private var testOutcome: NativeNamedModelTestResult = .untested
     @State private var testCompletedAt: Date?
     @State private var limitDrafts: [Data: LimitDraft] = [:]
-    @State private var showsLimits = false
+    @State private var expandedLimitModels: Set<Data> = []
 
     init(local: NativeModelConnectionStore, named: NativeNamedModelConnectionStore,
          selection: NativeChatModelSelectionStore?, record: NativeNamedModelConnection? = nil,
-         testSaveFailed: @escaping () -> Void) {
+         testSaveFailed: @escaping () -> Void,
+         previewExpandedModelIDs: [String] = [],
+         previewLimitDrafts: [String: (context: String, reply: String)] = [:]) {
         self.local = local
         self.named = named
         self.selection = selection
         self.record = record
         self.testSaveFailed = testSaveFailed
         _draft = State(initialValue: Draft(record))
+        // Picture rendering only: opens a model's Limits and pre-fills its fields.
+        _expandedLimitModels = State(initialValue: Set(previewExpandedModelIDs.map { Data($0.utf8) }))
+        _limitDrafts = State(initialValue: Dictionary(uniqueKeysWithValues: previewLimitDrafts.map {
+            (Data($0.key.utf8), LimitDraft(context: $0.value.context, reply: $0.value.reply))
+        }))
     }
 
     var body: some View {
@@ -486,16 +497,78 @@ struct NamedModelEditor: View {
                 NamedModelNoticeRow(notice: notice) { self.notice = nil }
             }
             ForEach(draft.models.map { ModelRow(model: $0) }) { row in
-                Toggle(isOn: visibility(for: row.id)) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.model.name).lineLimit(1)
-                        if !row.model.name.utf8.elementsEqual(row.model.id.utf8) {
-                            Text(row.model.id).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                let reported = record.flatMap { local.namedReportedLimit(connectionID: $0.id, modelID: row.model.id) }
+                let draftContextText = limitField(row.model, \.context).wrappedValue
+                let draftReplyText = limitField(row.model, \.reply).wrappedValue
+                let parsedUserContext: Int? = {
+                    if case .success(let val) = NativeModelEndpoint.parseUserContextLimit(draftContextText) { return val }
+                    return row.model.limits?.context
+                }()
+                let isExpanded = expandedLimitModels.contains(row.id)
+                let serverLabel = draft.type == .ollama ? "Ollama" : "server"
+                let generalDefault = selection?.choices(for: nil)?.choices[draft.type.legacyKind.rawValue]?.manualContextLimit
+                let automaticContext = NativeModelLimitCopy.automaticContext(generalDefault: generalDefault).value
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Toggle(isOn: visibility(for: row.id)) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.model.name)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if !row.model.name.utf8.elementsEqual(row.model.id.utf8) {
+                                    Text(row.model.id)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Text(NativeModelLimitCopy.rowSummary(
+                                    userContext: parsedUserContext,
+                                    reportedContext: reported,
+                                    serverLabel: serverLabel,
+                                    generalDefault: generalDefault,
+                                    ollama: serverLabel == "Ollama"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(Spectrum.secondary)
+                                .lineLimit(2)
+                            }
                         }
+                        .accessibilityIdentifier("models.named.model.visible")
+                        .help("Show this model in the picker")
+                        Spacer(minLength: 8)
+                        Button(isExpanded ? "Hide limits" : "Limits") {
+                            if isExpanded { expandedLimitModels.remove(row.id) }
+                            else { expandedLimitModels.insert(row.id) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("models.named.model.limitsButton")
+                    }
+                    if isExpanded {
+                        VStack(alignment: .leading, spacing: 10) {
+                            NativeTokenLimitFieldRow(
+                                label: NativeModelLimitCopy.contextLabel,
+                                text: limitField(row.model, \.context),
+                                placeholder: (reported ?? automaticContext).formatted(),
+                                explanation: NativeModelLimitCopy.contextExplanation,
+                                errorMessage: NativeModelLimitCopy.contextError(draftContextText),
+                                accessibilityID: "models.named.model.contextLimit"
+                            )
+                            NativeTokenLimitFieldRow(
+                                label: NativeModelLimitCopy.replyLabel,
+                                text: limitField(row.model, \.reply),
+                                placeholder: "8,192",
+                                explanation: NativeModelLimitCopy.replyExplanation,
+                                errorMessage: NativeModelLimitCopy.replyError(draftReplyText),
+                                accessibilityID: "models.named.model.replyLimit"
+                            )
+                        }
+                        .padding(10)
+                        .background(Spectrum.raised, in: RoundedRectangle(cornerRadius: Spectrum.Radius.sm, style: .continuous))
                     }
                 }
-                .accessibilityIdentifier("models.named.model.visible")
-                .help("Show this model in the picker")
+                .padding(.vertical, 4)
             }
             HStack {
                 TextField("Manual model ID", text: $draft.manual,
@@ -509,22 +582,6 @@ struct NamedModelEditor: View {
                     .buttonStyle(.borderless)
                     .disabled(draft.manual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("models.named.manual.add")
-            }
-            if !draft.models.isEmpty {
-                DisclosureGroup("Advanced model limits", isExpanded: $showsLimits) {
-                    ForEach(draft.models, id: \.wireID) { model in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(model.name).font(.callout.weight(.medium))
-                            TextField("Context window (tokens)", text: limitField(model, \.context),
-                                      prompt: Text("Automatic").foregroundColor(Spectrum.subtleText))
-                            TextField("Longest reply (tokens)", text: limitField(model, \.reply),
-                                      prompt: Text("Automatic").foregroundColor(Spectrum.subtleText))
-                        }
-                    }
-                    Text(validLimits ? "Leave blank for automatic. Longest reply allows 64–32,768 tokens." :
-                            "Enter a supported limit or leave the field blank.")
-                        .font(.caption).foregroundStyle(validLimits ? Spectrum.secondary : Spectrum.warning)
-                }
             }
         }
     }

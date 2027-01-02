@@ -188,6 +188,7 @@ struct ChatTerminalExecutionPresentation: Equatable, Sendable {
     let detail: String?
     let failureDetails: String?
     let localNetworkSettingsAvailable: Bool
+    let modelLimitsAvailable: Bool
 
     var title: String {
         if failureCode == .providerOutputIncomplete { return "Model server reached its output limit" }
@@ -212,7 +213,7 @@ struct ChatTerminalExecutionPresentation: Equatable, Sendable {
         "\(title) response.\(isRetryEligible ? " Retry available." : "")"
     }
 
-    init?(execution: NativeChatExecutionRecord, isRetryEligible: Bool) {
+    init?(execution: NativeChatExecutionRecord, isRetryEligible: Bool, contextLimitOverrideDetail: String? = nil) {
         switch execution.status {
         case .cancelled: kind = .cancelled
         case .error: kind = .failed
@@ -223,10 +224,21 @@ struct ChatTerminalExecutionPresentation: Equatable, Sendable {
         failureDetails = execution.failureDiagnostic?.details
         localNetworkSettingsAvailable = execution.failureCode == .providerConnectionFailedBeforeRequest &&
             execution.failureDiagnostic?.localNetworkEndpoint == true
+        modelLimitsAvailable = execution.failureDiagnostic?.category == .contextExceeded
         self.isRetryEligible = isRetryEligible
-        detail = localNetworkSettingsAvailable
-            ? "macOS may be blocking Fusion's Local Network access. Check System Settings → Privacy & Security → Local Network, then Retry."
-            : ChatSavedFailurePresentation.detail(for: execution.failureCode, diagnostic: execution.failureDiagnostic)
+        if localNetworkSettingsAvailable {
+            detail = "macOS may be blocking Fusion's Local Network access. Check System Settings → Privacy & Security → Local Network, then Retry."
+        } else if modelLimitsAvailable {
+            detail = contextLimitOverrideDetail
+                ?? NativeContextLimitErrorPresentation.message(
+                    model: execution.modelID ?? "this model",
+                    neededTokens: nil,
+                    allowedTokens: nil,
+                    provenance: nil
+                )
+        } else {
+            detail = ChatSavedFailurePresentation.detail(for: execution.failureCode, diagnostic: execution.failureDiagnostic)
+        }
     }
 }
 

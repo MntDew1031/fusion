@@ -1243,7 +1243,7 @@ final class NativeChatPaneStoreTests: XCTestCase {
             ("provider-authentication", 403, "refused authentication"),
             ("provider-rate-limited", 429, "retry after 120 seconds"),
             ("provider-model-unavailable", 404, "model ID"),
-            ("provider-context-exceeded", 413, "context window"),
+            ("provider-context-exceeded", 413, "The model server rejected the context for fixture-model. Fusion estimated 16 input tokens and used a limit of 16,384 tokens (automatic default). Check the model’s context limit on the server."),
             ("provider-tool-schema-rejected", 400, "tool schemas"),
             ("provider-request-rejected", 400, "tools or images"),
             ("provider-unreachable", nil, "could not connect"),
@@ -1284,6 +1284,12 @@ final class NativeChatPaneStoreTests: XCTestCase {
                 if code == "provider-unreachable" {
                     await runtime.emit(.delta("Partial before failure"), requestID: request.requestID)
                     try await eventually { pane.streamingResponse == "Partial before failure" }
+                }
+                if code == "provider-context-exceeded" {
+                    let settlement = try NativeRuntimeContextSettlement(
+                        charges: [], cleanupConfirmed: true, estimatedInputTokens: 16
+                    )
+                    await runtime.emit(.contextSettled(settlement), requestID: request.requestID)
                 }
                 await runtime.fail(.runtimeFailure(code: code, message: credential, provider: details), requestID: request.requestID)
                 try await eventually { pane.state == .failed }

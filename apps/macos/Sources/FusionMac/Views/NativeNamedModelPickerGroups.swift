@@ -5,6 +5,9 @@ struct NativeNamedModelPickerGroups: View {
     let selectionID: UUID?
     let selectedModel: String?
     let disabled: Bool
+    var focusesSelectedConnection = false
+    var embeddedSearch: String? = nil
+    var settings: (() -> Void)? = nil
     let choose: (UUID, String) -> Void
 
     @Environment(\.fusionReduceMotion) private var reduceMotion
@@ -13,6 +16,14 @@ struct NativeNamedModelPickerGroups: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
+        if let embeddedSearch {
+            rows(matching: embeddedSearch)
+        } else {
+            searchAndModels
+        }
+    }
+
+    private var searchAndModels: some View {
         VStack(alignment: .leading, spacing: Spectrum.Space.sm) {
             TextField("Find a connection or model", text: $query)
                 .textFieldStyle(.roundedBorder)
@@ -27,22 +38,14 @@ struct NativeNamedModelPickerGroups: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Spectrum.Space.md) {
-                        ForEach(records) { connection in
-                            let rows = matchingModels(connection)
-                            if query.isEmpty || !rows.isEmpty {
-                                group(connection, rows: rows)
-                            }
-                        }
-                        if !query.isEmpty && records.allSatisfy({ matchingModels($0).isEmpty }) {
-                            Text("No matching models")
-                                .font(.caption)
-                                .foregroundStyle(Spectrum.secondary)
-                        }
+                        rows(matching: query)
                     }
                     .padding(.vertical, Spectrum.Space.xs)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(height: focusesSelectedConnection ? 208 : nil)
                 .frame(maxHeight: 220)
+                .accessibilityIdentifier("chat.named.models")
             }
         }
         .accessibilityElement(children: .contain)
@@ -50,11 +53,41 @@ struct NativeNamedModelPickerGroups: View {
         .onAppear { searchFocused = true }
     }
 
-    private func matchingModels(_ connection: NativeNamedModelConnection) -> [NativeNamedModelOption] {
+    @ViewBuilder private func rows(matching search: String) -> some View {
+        let search = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scoped = search.isEmpty && focusesSelectedConnection && selectionID != nil
+            ? records.filter { $0.id == selectionID } : records
+        ForEach(scoped) { connection in
+            let matches = Self.matchingModels(connection, query: search)
+            if search.isEmpty || !matches.isEmpty {
+                group(connection, rows: matches)
+            }
+        }
+        if !search.isEmpty && scoped.allSatisfy({ Self.matchingModels($0, query: search).isEmpty }) {
+            Text("No matching models")
+                .font(.caption)
+                .foregroundStyle(Spectrum.secondary)
+        }
+    }
+
+    static func matchingModels(_ connection: NativeNamedModelConnection, query: String) -> [NativeNamedModelOption] {
         connection.models.filter {
             $0.isVisible && (query.isEmpty || connection.name.localizedCaseInsensitiveContains(query) ||
                 $0.name.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query))
         }
+    }
+
+    static func duplicateSuffix(_ connection: NativeNamedModelConnection,
+                                among records: [NativeNamedModelConnection]) -> String? {
+        let siblings = records.filter { $0.id != connection.id && $0.name == connection.name }
+        guard !siblings.isEmpty else { return nil }
+        let identifier = connection.id.uuidString.lowercased()
+        let similar = siblings.map { $0.id.uuidString.lowercased() }
+        for length in 6...identifier.count {
+            let prefix = identifier.prefix(length)
+            if !similar.contains(where: { $0.hasPrefix(prefix) }) { return String(prefix) }
+        }
+        return identifier
     }
 
     private func group(_ connection: NativeNamedModelConnection, rows: [NativeNamedModelOption]) -> some View {
@@ -64,8 +97,8 @@ struct NativeNamedModelPickerGroups: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Spectrum.secondary)
                     .accessibilityAddTraits(.isHeader)
-                if records.contains(where: { $0.id != connection.id && $0.name == connection.name }) {
-                    Text(connection.id.uuidString.lowercased().prefix(6))
+                if let suffix = Self.duplicateSuffix(connection, among: records) {
+                    Text(suffix)
                         .font(.caption2)
                         .foregroundStyle(Spectrum.secondary)
                 }
@@ -76,10 +109,17 @@ struct NativeNamedModelPickerGroups: View {
             }
             .padding(.horizontal, Spectrum.Space.sm)
             if rows.isEmpty {
-                Text("Choose which models to show in Settings.")
-                    .font(.caption2)
-                    .foregroundStyle(Spectrum.secondary)
-                    .padding(.horizontal, Spectrum.Space.sm)
+                VStack(alignment: .leading, spacing: Spectrum.Space.xs) {
+                    Text("No models are visible for this connection.")
+                        .foregroundStyle(Spectrum.secondary)
+                    if let settings {
+                        Button("Open Models settings", action: settings)
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("chat.named.emptySettings")
+                    }
+                }
+                .font(.caption)
+                .padding(.horizontal, Spectrum.Space.sm)
             }
             ForEach(rows, id: \.wireID) { model in
                 row(model, connection: connection)
@@ -90,6 +130,7 @@ struct NativeNamedModelPickerGroups: View {
     private func row(_ model: NativeNamedModelOption, connection: NativeNamedModelConnection) -> some View {
         let selected = selectionID == connection.id && selectedModel?.utf8.elementsEqual(model.id.utf8) == true
         let identifier = "chat.named.model.\(connection.id.uuidString.lowercased()).\(model.id)"
+        let title = Self.duplicateSuffix(connection, among: records).map { connection.name + " · " + $0 } ?? connection.name
         return Button {
             choose(connection.id, model.id)
         } label: {
@@ -115,7 +156,7 @@ struct NativeNamedModelPickerGroups: View {
         .disabled(disabled || !connection.isEnabled)
         .onHover { inside in hovered = inside ? identifier : hovered == identifier ? nil : hovered }
         .animation(FusionMotion.feedbackAnimation(reduceMotion: reduceMotion), value: hovered)
-        .accessibilityLabel("\(model.name), \(connection.name)")
+        .accessibilityLabel("\(model.name), \(title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }

@@ -14,7 +14,7 @@ APP = Path(__file__).resolve().parent.parent
 SCRATCH = APP / ".build" / "update-feed-packaging-tests"
 OWNER = "fusion-dev"
 VERSION = "1.0.0"
-BUILD = "534"
+BUILD = "536"
 PLACEHOLDER = "FUSION_UPDATE_FEED_URL_BUILD_PLACEHOLDER"
 DEV_INPUT = "FUSION_DEVELOPER_UPDATE_FEED_URL"
 
@@ -51,7 +51,7 @@ class UpdateFeedPackagingTests(unittest.TestCase):
         if beta_url is not None:
             contract = contract.replace(beta(owner), beta_url)
         (root / "Support/Packaging.conf").write_text(contract)
-        for name in ("packaging_common.sh", "packaging_update_feeds.sh", "create_update_manifest.sh"):
+        for name in ("packaging_common.sh", "packaging_update_feeds.sh", "create_update_manifest.sh", "verify_release_build.py"):
             shutil.copy2(APP / "script" / name, root / "script" / name)
         plist = root / "Info.plist"
         shutil.copy2(APP / "Support/Info.plist", plist)
@@ -181,13 +181,16 @@ class UpdateFeedPackagingTests(unittest.TestCase):
                                             profile=profile)
                     self.assertNotEqual(result.returncode, 0)
 
-    def make_manifest(self, root, profile, *extra):
+    def make_manifest(self, root, profile, *extra, embedded="stable"):
         """Runs the script on a synthetic app and returns its result and the manifest's bytes, if any."""
         plist = self.fixture(root)
         bundle_plist = root / "Fusion.app/Contents/Info.plist"
         bundle_plist.parent.mkdir(parents=True)
         shutil.copy2(plist, bundle_plist)
         self.assertEqual(self.stamp(root, bundle_plist, profile=profile).returncode, 0)
+        if embedded is not None:
+            result = self.run_shell(root, 'stamp_build_track_plist "$2" "$3"', bundle_plist, embedded, profile=profile)
+            self.assertEqual(result.returncode, 0, result.stderr)
         dmg = root / f"Fusion-{VERSION}.dmg"
         dmg.write_bytes(b"synthetic-dmg")
         before = bundle_plist.read_bytes()
@@ -207,13 +210,23 @@ class UpdateFeedPackagingTests(unittest.TestCase):
         for profile in ("private", "public"):
             for extra, tag in (((), "fusion"), (("--track", "stable"), "fusion"), (("--track", "beta"), "fusion-beta")):
                 with self.subTest(profile=profile, extra=extra), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
-                    result, manifest = self.make_manifest(Path(temporary), profile, *extra)
+                    result, manifest = self.make_manifest(Path(temporary), profile, *extra,
+                                                          embedded="beta" if tag == "fusion-beta" else "stable")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(manifest.decode(),
                                      f'{{"version":"{VERSION}","build":{BUILD},'
                                      f'"dmg_url":"https://github.com/{OWNER}/fusion/releases/download/{tag}-{VERSION}-{BUILD}/Fusion-{VERSION}.dmg",'
                                      f'"dmg_sha256":"{digest}","dmg_size":13,"minimum_macos":"14.0",'
                                      '"release_notes":"Synthetic release"}\n')
+
+    def test_manifest_requires_the_embedded_build_track(self):
+        for embedded, extra in ((None, ()), ("beta", ()), ("stable", ("--track", "beta")),
+                                ("beta", ("--track", "stable"))):
+            with self.subTest(embedded=embedded, extra=extra), tempfile.TemporaryDirectory(dir=SCRATCH) as temporary:
+                result, manifest = self.make_manifest(Path(temporary), "private", *extra, embedded=embedded)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("embedded build track must match", result.stderr)
+                self.assertIsNone(manifest)
 
     def test_manifest_refuses_another_track(self):
         for extra in (("--track", "developer"), ("--track", "Beta"), ("--track", ""), ("--track",),

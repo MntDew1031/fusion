@@ -121,6 +121,123 @@ import XCTest
         XCTAssertNil(try selection.configuration(local: local, chat: keys[0]).apiKey)
     }
 
+    func testNamedConnectionRemembersModelsByIDAndKeepsFutureRoutesScoped() async throws {
+        let suite = "FusionNamedPickerProof-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = try await PerChatSelectionFixture.make(recovery: true)
+        defer { profile.remove() }
+        let files = try ProjectDirectoryFixture()
+        defer { try? files.remove() }
+        let folder = try XCTUnwrap(NativeChatProjectReference.forFolder(files.root, displayName: "Picker fixture"))
+        let thread = try await profile.library.createThread(project: folder)
+        let project = profile.key(thread.id)
+        let primary = NativeNamedModelConnection(id: UUID(), name: "Workroom", type: .openAICompatible,
+            baseURL: "http://127.0.0.1:31121/v1",
+            models: [.init(id: "first", name: "First"), .init(id: "second", name: "Second")])
+        let other = NativeNamedModelConnection(id: UUID(), name: "Workroom", type: .openAICompatible,
+            baseURL: "http://127.0.0.1:31122/v1",
+            models: [.init(id: "fresh", name: "Fresh")], selectedModelID: "fresh")
+        let initialRoute = NativeChatModelChoice(provider: .custom, endpoint: primary.baseURL,
+            modelID: "second", connectionID: primary.id)
+        let initial = NativeChatModelChoices(provider: .custom, choices: ["custom": initialRoute])
+        // The published format has no per-connection history.
+        let oldBytes = try JSONEncoder().encode(LegacyChoices(defaults: initial,
+            owners: [project.owner: [project.thread: initial]]))
+        defaults.set(oldBytes, forKey: NativeChatModelSelectionStore.namedChatPreferencesKey)
+        let named = NativeNamedModelConnectionStore(persistence: RoutingNamedFile(.init(records: [primary, other])),
+            vault: RoutingNamedKeys())
+        let local = NativeModelConnectionStore(named: named)
+        await local.load()
+        let selection = NativeChatModelSelectionStore(defaults: defaults, synchronize: { true })
+        selection.load(local: local)
+        let running = try selection.configuration(local: local, chat: project, refreshNetwork: false)
+        XCTAssertEqual(running.provider.providerId, primary.id.uuidString.lowercased())
+
+        try selection.selectNamedConnection(other.id, local: local, chat: project)
+        XCTAssertEqual(selection.choice(for: project)?.connectionID, other.id)
+        XCTAssertNil(selection.choice(for: project)?.modelID, "The Settings seed is not a previously used model")
+        XCTAssertFalse(selection.routeAvailable(for: project, local: local))
+        XCTAssertThrowsError(try selection.configuration(local: local, chat: project))
+        try selection.selectNamedModel(connectionID: other.id, modelID: "fresh", local: local, chat: project)
+        XCTAssertEqual(try selection.configuration(local: local, chat: project, refreshNetwork: false).provider.providerId,
+                       other.id.uuidString.lowercased())
+        XCTAssertEqual(running.provider.modelId, "second")
+        XCTAssertEqual(running.provider.baseUrl, primary.baseURL)
+        XCTAssertEqual(selection.choice(for: nil), initialRoute)
+
+        let reopened = NativeChatModelSelectionStore(defaults: defaults, synchronize: { true })
+        reopened.load(local: local)
+        try reopened.selectNamedConnection(primary.id, local: local, chat: project)
+        XCTAssertEqual(reopened.choice(for: project), initialRoute)
+        try reopened.selectNamedConnection(other.id, local: local, chat: project)
+        XCTAssertEqual(reopened.choice(for: project)?.modelID, "fresh")
+
+        let workspace = WorkspaceStore()
+        workspace.nativeCloseIsProtected = { true }; workspace.nativeCompositionIsClear = { true }
+        workspace.bindChatLibrary(profile.library)
+        workspace.bindChatModels(reopened, local: local, codex: NativeCodexSubscriptionStore(
+            factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false }),
+            claude: NativeClaudeSubscriptionStore(
+                factory: { throw NativeModelConnectionError.notConfigured }, openBrowser: { _ in false }))
+        let pane = workspace.layout.workPanel.primaryPaneID
+        workspace.focus(pane)
+        let fresh = try XCTUnwrap(workspace.chatStore(for: pane))
+        fresh.select(threadID: nil)
+        XCTAssertNil(fresh.selectedThreadID)
+        let freshPicker = UUID()
+        XCTAssertTrue(workspace.beginChatModelChooserPresentation(freshPicker, paneID: pane, chat: fresh, modelKey: nil))
+        try reopened.selectNamedConnection(other.id, local: local)
+        XCTAssertNil(reopened.choice(for: nil)?.modelID, "The default scope has not used this connection yet")
+        try reopened.selectNamedConnection(primary.id, local: local)
+        XCTAssertEqual(reopened.choice(for: nil), initialRoute)
+
+        workspace.selectChat(threadID: thread.id)
+        let chat = try XCTUnwrap(workspace.chatStore(for: pane))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (chat.selectedThreadID != thread.id || !chat.folderThreadIsHydrated) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(chat.selectedThreadID, thread.id)
+        XCTAssertFalse(workspace.isChatModelChooserPresentationCurrent(freshPicker, paneID: pane, chat: fresh, modelKey: nil))
+        let projectPicker = UUID()
+        XCTAssertTrue(workspace.beginChatModelChooserPresentation(projectPicker, paneID: pane, chat: chat, modelKey: project))
+        XCTAssertTrue(workspace.isChatModelChooserPresentationCurrent(projectPicker, paneID: pane, chat: chat, modelKey: project))
+        workspace.retireChatModelChooserPresentation(projectPicker)
+        let open = try XCTUnwrap(workspace.openSideChat(from: pane))
+        await open.value
+        let sideChat = try XCTUnwrap(workspace.sideChat)
+        workspace.setPanelSideChatPresented(true)
+        let side = sideChat.modelKey
+        XCTAssertTrue(side.isVolatile)
+        let sidePicker = UUID()
+        XCTAssertTrue(workspace.beginChatModelChooserPresentation(sidePicker, paneID: sideChat.pane.paneID,
+                                                                 chat: sideChat.pane, modelKey: side))
+        let persisted = defaults.data(forKey: NativeChatModelSelectionStore.namedChatPreferencesKey)
+        try reopened.selectNamedConnection(primary.id, local: local, chat: side)
+        XCTAssertEqual(reopened.choice(for: side), initialRoute)
+        XCTAssertEqual(reopened.choice(for: project)?.connectionID, other.id)
+        XCTAssertEqual(reopened.choice(for: nil), initialRoute)
+        XCTAssertEqual(defaults.data(forKey: NativeChatModelSelectionStore.namedChatPreferencesKey), persisted)
+
+        var hidden = other.models[0]
+        hidden.isVisible = false
+        try await named.edit(id: other.id, name: other.name, type: other.type, baseURL: other.baseURL, models: [hidden])
+        try reopened.selectNamedConnection(other.id, local: local, chat: side)
+        XCTAssertNil(reopened.choice(for: side)?.modelID)
+        XCTAssertFalse(reopened.routeAvailable(for: side, local: local))
+        try await named.setEnabled(false, for: other.id)
+        XCTAssertThrowsError(try reopened.selectNamedConnection(other.id, local: local))
+        XCTAssertEqual(reopened.choice(for: nil), initialRoute)
+
+        try reopened.selectNamedConnection(primary.id, local: local)
+        XCTAssertEqual(reopened.choice(for: nil), initialRoute)
+        XCTAssertEqual(reopened.choice(for: project)?.connectionID, other.id)
+        workspace.retireChatModelChooserPresentation(sidePicker)
+        await workspace.closeSideChat()?.value
+        _ = await workspace.finishNativeClose()?.value
+    }
+
     private struct LegacyChoices: Codable {
         var version = 4
         let defaults: NativeChatModelChoices

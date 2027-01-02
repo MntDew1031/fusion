@@ -8,12 +8,14 @@ import { createNativeAwayTransport, NativePreRequestConnectionError,
 import { isPrivateNativeModelEndpoint, validateNativeModelBaseUrl } from "./native-model-endpoint";
 import { prepareNativeProviderMessages, type NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 import { NativeTurnOutputBudget, type NativeTurnOutputInvocation } from "./native-turn-output-budget";
-import { accountSerializedProviderBody, nativeWireEstimateRatio, snapshotAndValidatePolicy, type ContextBudgetPolicy } from "./native-context-budget";
+import { accountSerializedProviderBody, MIN_OUTPUT_RESERVE_TOKENS, nativeWireEstimateRatio, snapshotAndValidatePolicy, type ContextBudgetPolicy } from "./native-context-budget";
 import { NativeContextError } from "./native-context-cycles";
 import { NativeProviderResponseScope } from "./native-provider-response-scope";
 import { NativeCriticalStateWitness, NativeCriticalStateWitnessError } from "./native-critical-state-witness";
 import { nativeCompatibleToolRejection, NativeToolsUnsupportedError } from "./native-compatible-tools";
 import { nativeAnthropicMessagesHeaders, nativeAnthropicMessagesRequest, nativeAnthropicMessagesResponse } from "./native-anthropic-messages";
+import { isOllamaMemoryErrorText, NativeOllamaMemoryError, nativeOllamaChatRequest, nativeOllamaChatResponse, nativeOllamaFailureResponse,
+  nativeOllamaNumCtx, nativeOllamaURL, readOllamaContext, readOllamaResponseText } from "./native-ollama-chat";
 export type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 
 const sendHostedModelRequest: typeof fetch = (input, init) => {
@@ -30,6 +32,66 @@ const sendHostedModelRequest: typeof fetch = (input, init) => {
   const request = { ...init, headers, body, duplex: "half" as const };
   return fetch(input, request);
 };
+
+export type NativeOllamaTurn = {
+  readonly requestedNumCtx: number;
+  readonly contextPolicy?: ContextBudgetPolicy;
+  nativeAvailable: boolean;
+  sentNativeChat: boolean;
+  readback: () => Promise<{ requestedTokens: number; activeTokens: number } | undefined>;
+};
+
+export async function prepareNativeOllamaTurn(config: NativeProviderConfig, policy: ContextBudgetPolicy | undefined,
+  route: NativeNetworkRoute | undefined, signal: AbortSignal): Promise<NativeOllamaTurn | undefined> {
+  if (config.kind !== "ollama") return undefined;
+  const baseURL = validateNativeModelBaseUrl(config.baseUrl, config.kind, route?.path, config.namedAdapter);
+  if (!route && new URL(baseURL).hostname.endsWith(".local")) {
+    throw new Error("Save your home network in Providers and models before using a .local address.");
+  }
+  if (route?.path === "home" && route.fallbackBaseURL !== undefined) {
+    // A probe must not affect legacy endpoint switch decisions. In that case
+    // use the selected request's configured capacity and leave readback unset.
+    return { requestedNumCtx: nativeOllamaNumCtx(policy), contextPolicy: policy, nativeAvailable: true,
+      sentNativeChat: false, readback: async () => undefined };
+  }
+  if (config.apiKey !== undefined && !/^[\x21-\x7E]{1,1000}$/.test(config.apiKey)) {
+    throw new Error("Model configuration contains invalid characters.");
+  }
+  const headers = new Headers({ accept: "application/json" });
+  if (config.apiKey !== undefined) headers.set("authorization", `Bearer ${config.apiKey}`);
+  const transport = route || isPrivateNativeModelEndpoint(baseURL) || !config.namedAdapter
+    ? createNativeAwayTransport(baseURL, config.kind, route, {}, "/api/chat")
+    : sendHostedModelRequest;
+  const read = (loadIfNeeded: boolean) => readOllamaContext({ baseURL, modelId: config.modelId, headers, transport,
+    signal, loadIfNeeded });
+  // The Mac owns the preceding receipt. Each send uses a fresh child
+  // runtime, and the running model has to confirm that this clamp still holds.
+  const rememberedClamp = config.ollamaPreviousContext;
+  const generalDefault = config.ollamaGeneralDefaultTokens;
+  const explicit = policy?.capacityProvenance === "manual" && generalDefault === undefined;
+  const observed = !explicit || rememberedClamp ? await read(!explicit) : undefined;
+  signal.throwIfAborted();
+  const planningPolicy = generalDefault === undefined ? policy : observed === undefined
+    ? { capacityTokens: generalDefault, capacityProvenance: "manual" }
+    : undefined;
+  const wanted = nativeOllamaNumCtx(planningPolicy, observed);
+  const stillClamped = rememberedClamp !== undefined
+    && rememberedClamp.requestedTokens === wanted && rememberedClamp.activeTokens === observed;
+  const requestedNumCtx = stillClamped ? rememberedClamp.activeTokens : wanted;
+  const contextPolicy = policy && (stillClamped || !explicit)
+    ? { ...policy, capacityTokens: requestedNumCtx,
+      outputReserveTokens: requestedNumCtx < policy.capacityTokens
+        ? Math.min(policy.outputReserveTokens, Math.floor(requestedNumCtx / 2)) : policy.outputReserveTokens,
+      capacityProvenance: observed !== undefined && observed >= requestedNumCtx ? "advertised" as const
+        : generalDefault !== undefined && observed === undefined ? "manual" as const
+        : observed !== undefined || requestedNumCtx > policy.capacityTokens ? "fallback" as const : policy.capacityProvenance }
+    : policy;
+  return { requestedNumCtx, contextPolicy, nativeAvailable: true, sentNativeChat: false, readback: async () => {
+    const activeTokens = await read(false);
+    if (activeTokens === undefined || activeTokens >= requestedNumCtx) return undefined;
+    return { requestedTokens: wanted, activeTokens };
+  } };
+}
 
 /** Repair only a wrapping fence and commas immediately before a closing delimiter. */
 export function normalizeNativeToolInput(input: string): string {
@@ -69,6 +131,8 @@ export function nativeProviderModel<TContext>({ requestContext }: { requestConte
   const reportRoute = requestContext.get("native-route-diagnostic" as never);
   const claimFirstRequest = requestContext.get("native-claim-first-provider-request" as never);
   const criticalStateWitness = requestContext.get("native-critical-state-witness" as never);
+  const ollamaTurn = requestContext.get("native-ollama-turn" as never);
+  const reportEstimatedTokens = requestContext.get("native-request-estimated-tokens" as never);
   if (prepare !== undefined && typeof prepare !== "function") {
     throw new Error("Native provider message preparation is invalid.");
   }
@@ -84,8 +148,10 @@ export function nativeProviderModel<TContext>({ requestContext }: { requestConte
       contextPolicy: contextPolicy as ContextBudgetPolicy | undefined,
       criticalStateWitness: criticalStateWitness as NativeCriticalStateWitness | undefined,
       reportSummaryUsage: reportSummaryUsage as ((rawUsage: unknown) => void) | undefined,
+      ollamaTurn: ollamaTurn as NativeOllamaTurn | undefined,
       reportRoute: reportRoute as ((decision: NativeModelRouteDiagnostic) => Promise<void>) | undefined,
-      claimFirstRequest: claimFirstRequest as (() => boolean) | undefined });
+      claimFirstRequest: claimFirstRequest as (() => boolean) | undefined,
+      onRequestEstimatedTokens: reportEstimatedTokens as ((tokens: number) => void) | undefined });
 }
 
 export function createNativeProviderModel(candidate: NativeProviderConfig,
@@ -99,7 +165,9 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
     criticalStateWitness?: NativeCriticalStateWitness;
     reportSummaryUsage?: (rawUsage: unknown) => void;
     reportRoute?: (decision: NativeModelRouteDiagnostic) => Promise<void>;
-    claimFirstRequest?: () => boolean } = {}) {
+    claimFirstRequest?: () => boolean;
+    ollamaTurn?: NativeOllamaTurn;
+    onRequestEstimatedTokens?: (tokens: number) => void } = {}) {
   const prepareMessages = options.prepareMessages;
   const responseScope = options.responseScope;
   const turnBudget = options.turnBudget;
@@ -125,6 +193,9 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
   }
   const config = nativeProviderConfigSchema.parse(candidate);
   const anthropicMessages = config.namedAdapter === "anthropic-compatible";
+  // Old and named Ollama connections use Ollama native chat so options.num_ctx reaches the server.
+  const ollamaConnection = config.kind === "ollama";
+  let nativeAvailable = true;
   if (config.kind === "anthropic" && !anthropicMessages && !config.apiKey?.trim()) {
     throw new Error("An Anthropic API key is required.");
   }
@@ -156,6 +227,9 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
     ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined },
       anthropicMessages ? "/messages" : "/chat/completions")
     : sendHostedModelRequest);
+  const ollamaTransport = usesPrivateTransport && ollamaConnection
+    ? createNativeAwayTransport(baseURL, config.kind, route, { reportRoute: route ? options.reportRoute : undefined }, "/api/chat")
+    : transport;
   const destination = `${baseURL}/chat/completions`;
   const apiKey = config.apiKey;
   let omitSerialToolHint = false;
@@ -187,9 +261,23 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
           throw new Error("Native provider message preparation requires a serialized request.");
         }
         const signal = init?.signal ?? undefined;
-        if (prepareMessages) body = await prepareNativeProviderMessages(body, signal, prepareMessages);
+        if (prepareMessages) {
+          try {
+            body = await prepareNativeProviderMessages(body, signal, prepareMessages);
+          } catch (error) {
+            if (error instanceof NativeContextError && contextPolicy && typeof body === "string") {
+              try {
+                options.onRequestEstimatedTokens?.(accountSerializedProviderBody(body, contextPolicy, estimateRatio).estimatedInputTokens);
+              } catch { /* Retain the original failure if accounting cannot read the request. */ }
+            }
+            throw error;
+          }
+        }
         signal?.throwIfAborted();
         if (invocation) body = invocation.dispatch(body, contextPolicy, estimateRatio);
+        if (invocation && contextPolicy && typeof body === "string") {
+          try { options.onRequestEstimatedTokens?.(accountSerializedProviderBody(body, contextPolicy, estimateRatio).estimatedInputTokens); } catch { /* Best-effort size telemetry. */ }
+        }
       }
       const instruction = options.continuationInstruction?.();
       if (instruction !== undefined) {
@@ -206,10 +294,27 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
         else messages[system] = { ...messages[system], content: `${messages[system].content}\n\n${instruction}` };
         body = JSON.stringify({ ...prepared, messages });
       }
-      if (contextPolicy && !invocation) {
+      let effectiveContextPolicy = contextPolicy;
+      if (effectiveContextPolicy && !invocation) {
         if (typeof body !== "string") throw new Error("Native provider context request requires a serialized body.");
-        if (!accountSerializedProviderBody(body, contextPolicy, estimateRatio).isAdmitted) {
-          throw new NativeContextError("context-exceeded");
+        const accounting = accountSerializedProviderBody(body, effectiveContextPolicy, estimateRatio);
+        options.onRequestEstimatedTokens?.(accounting.estimatedInputTokens);
+        if (!accounting.isAdmitted) {
+          if (effectiveContextPolicy.capacityProvenance === "fallback") {
+            const available = effectiveContextPolicy.capacityTokens - accounting.estimatedInputTokens - accounting.safetyMarginTokens;
+            const adjustedReserve = Math.max(
+              MIN_OUTPUT_RESERVE_TOKENS,
+              Math.min(effectiveContextPolicy.outputReserveTokens, available),
+            );
+            const prepared = JSON.parse(body);
+            if (typeof prepared.max_tokens === "number" && adjustedReserve < prepared.max_tokens) {
+              prepared.max_tokens = adjustedReserve;
+              body = JSON.stringify(prepared);
+              effectiveContextPolicy = { ...effectiveContextPolicy, outputReserveTokens: adjustedReserve };
+            }
+          } else {
+            throw new NativeContextError("context-exceeded");
+          }
         }
       }
       // Ordinary chat keeps an output reservation for input-fit accounting,
@@ -226,33 +331,86 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
       let providerBody = body;
       let providerHeaders = init?.headers;
       let streaming = false;
+      let ollamaStreaming = false;
+      const ollamaRequestedNumCtx = options.ollamaTurn?.requestedNumCtx ?? nativeOllamaNumCtx(effectiveContextPolicy);
+      let ollamaNative = ollamaConnection && (options.ollamaTurn?.nativeAvailable ?? nativeAvailable);
+      if (ollamaNative) {
+        if (typeof body !== "string") throw new Error("Native provider requests require a serialized body.");
+        providerInput = nativeOllamaURL(baseURL, "/api/chat");
+        providerBody = nativeOllamaChatRequest(body, ollamaRequestedNumCtx);
+        ollamaStreaming = JSON.parse(body).stream === true;
+      }
       if (anthropicMessages) {
         if (typeof body !== "string") throw new Error("Native provider requests require a serialized body.");
         providerInput = baseURL + "/messages";
-        providerBody = nativeAnthropicMessagesRequest(body, contextPolicy?.outputReserveTokens);
+        providerBody = nativeAnthropicMessagesRequest(body, effectiveContextPolicy?.outputReserveTokens);
         providerHeaders = nativeAnthropicMessagesHeaders(init?.headers, apiKey);
         const finalBody = JSON.parse(providerBody);
         streaming = finalBody.stream === true;
-        if (contextPolicy) {
-          const allowance = invocation ? { ...contextPolicy, outputReserveTokens: finalBody.max_tokens } : contextPolicy;
-          if (!accountSerializedProviderBody(providerBody, allowance, estimateRatio).isAdmitted) {
-            throw new NativeContextError("context-exceeded");
+        if (effectiveContextPolicy) {
+          const allowance = invocation ? { ...effectiveContextPolicy, outputReserveTokens: finalBody.max_tokens } : effectiveContextPolicy;
+          const anthropicAccounting = accountSerializedProviderBody(providerBody, allowance, estimateRatio);
+          if (!anthropicAccounting.isAdmitted) {
+            if (effectiveContextPolicy.capacityProvenance === "fallback") {
+              const available = effectiveContextPolicy.capacityTokens - anthropicAccounting.estimatedInputTokens - anthropicAccounting.safetyMarginTokens;
+              const adjustedReserve = Math.max(
+                MIN_OUTPUT_RESERVE_TOKENS,
+                Math.min(allowance.outputReserveTokens, available),
+              );
+              if (typeof finalBody.max_tokens === "number" && adjustedReserve < finalBody.max_tokens) {
+                finalBody.max_tokens = adjustedReserve;
+                providerBody = JSON.stringify(finalBody);
+              }
+            } else {
+              throw new NativeContextError("context-exceeded");
+            }
           }
         }
       }
       // Never follow a redirect with the selected file context, prompt, or key.
       const requestInit: RequestInit = { ...init, body: providerBody, headers: providerHeaders, redirect: "error" };
       const first = options.claimFirstRequest?.() === true;
+      const send = (target: typeof providerInput, nextInit: RequestInit, selected: typeof fetch) =>
+        responseScope ? responseScope.fetch(target, nextInit, selected) : selected(target, nextInit);
       let response: Response;
       try {
-        response = await (responseScope ? responseScope.fetch(providerInput, requestInit, transport) : transport(providerInput, requestInit));
+        response = await send(providerInput, requestInit, ollamaNative ? ollamaTransport : transport);
       } catch (error) {
         if (first && error instanceof NativePreRequestConnectionError && !requestInit.signal?.aborted) {
           throw new NativePreRequestConnectionError(true, error.reachabilityCode, error.localNetworkEndpoint);
         }
         throw error;
       }
-      if (!anthropicMessages && compatibleEndpoint && typeof body === "string" && (response.status === 400 || response.status === 422)) {
+      if (ollamaNative && !response.ok) {
+        const status = response.status;
+        const errorText = await readOllamaResponseText(response, 8192).catch(() => undefined);
+        requestInit.signal?.throwIfAborted();
+        if ((status === 400 || status === 500) && errorText && isOllamaMemoryErrorText(errorText)) {
+          throw new NativeOllamaMemoryError(ollamaRequestedNumCtx);
+        }
+        if ((status === 400 || status === 422) && errorText && typeof body === "string") {
+          const proposed = JSON.parse(body);
+          if (Array.isArray(proposed.tools) && proposed.tools.length > 0 && proposed.tool_choice !== "none") {
+            const detail = new Response(errorText, { status, headers: { "content-type": "application/json" } });
+            if (await nativeCompatibleToolRejection(detail) === "tools-unsupported") throw new NativeToolsUnsupportedError();
+          }
+        }
+        // Retry only when the proxy clearly lacks the route. A model lookup
+        // failure or an unrecognized error must not send the prompt twice.
+        let routeMissing = errorText !== undefined && /^(?:404 page not found|not found)?$/i.test(errorText.trim());
+        if (!routeMissing && errorText) {
+          try { routeMissing = /^not found$/i.test(JSON.parse(errorText)?.error ?? ""); } catch { /* Unknown failure. */ }
+        }
+        if (status === 404 && routeMissing) {
+          nativeAvailable = false;
+          if (options.ollamaTurn) options.ollamaTurn.nativeAvailable = false;
+          ollamaNative = false;
+          response = await send(input, { ...requestInit, body, headers: init?.headers }, transport);
+        } else {
+          response = nativeOllamaFailureResponse(response, errorText);
+        }
+      }
+      if (!ollamaNative && !anthropicMessages && compatibleEndpoint && typeof body === "string" && (response.status === 400 || response.status === 422)) {
         const proposed = JSON.parse(body);
         if (Array.isArray(proposed.tools) && proposed.tools.length > 0 && proposed.tool_choice !== "none") {
           let rejection = await nativeCompatibleToolRejection(response);
@@ -282,6 +440,23 @@ export function createNativeProviderModel(candidate: NativeProviderConfig,
           try { await response.body?.cancel(); } catch { /* Preserve the fixed witness failure. */ }
           throw new NativeCriticalStateWitnessError();
         }
+      }
+      if (ollamaNative) {
+        // Compatible-speaking proxies and old fixtures can return SSE even at the native route.
+        if (/^text\/event-stream/i.test(response.headers.get("content-type") ?? "")) {
+          return nativeReasoningResponse(response, !responseScope, scopedConnection);
+        }
+        if (response.ok && options.ollamaTurn) options.ollamaTurn.sentNativeChat = true;
+        if (!ollamaStreaming && response.ok && /json/i.test(response.headers.get("content-type") ?? "")) {
+          const text = await readOllamaResponseText(response, 1_048_576);
+          let parsed: unknown;
+          try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+          if (parsed && typeof parsed === "object" && Array.isArray((parsed as { choices?: unknown }).choices)) {
+            return new Response(text, { status: response.status, headers: { "content-type": "application/json" } });
+          }
+          response = new Response(text, { status: response.status, headers: response.headers });
+        }
+        return nativeOllamaChatResponse(response, ollamaStreaming, ollamaRequestedNumCtx);
       }
       if (anthropicMessages) return nativeAnthropicMessagesResponse(response, streaming);
       if (scopedConnection && !response.ok) {

@@ -8,6 +8,7 @@ import { accountSerializedProviderBody, nativeWireEstimateRatio, type ContextBud
 import { contextSummaryPolicy, type ContextSummarize, type ContextSummaryCharge } from "./native-context-coordinator";
 import { NativeProviderResponseScope } from "./native-provider-response-scope";
 import { NativeContextError } from "./native-context-cycles";
+import type { NativeOllamaTurn } from "./native-model";
 import type { NativeProviderMessagePreparation } from "./native-provider-message-preparation";
 
 /** Preserve ordinary Qwen reasoning; disable it only for the recognized local
@@ -52,7 +53,7 @@ import type { NativeModelRouteDiagnostic, NativeNetworkRoute } from "./native-aw
  * compaction. The callback only accounts summary bodies, never calls a coordinator. */
 export function createNativeContextSummarizer(config: NativeProviderConfig, policy: ContextBudgetPolicy,
   turnBudget?: NativeTurnOutputBudget, networkRoute?: NativeNetworkRoute,
-  reportRoute?: (decision: NativeModelRouteDiagnostic) => Promise<void>): ContextSummarize {
+  reportRoute?: (decision: NativeModelRouteDiagnostic) => Promise<void>, ollamaTurn?: NativeOllamaTurn): ContextSummarize {
   const provider = Object.freeze(nativeProviderConfigSchema.parse(config));
   const ratio = nativeWireEstimateRatio(provider);
   const budget = contextSummaryPolicy(policy);
@@ -70,12 +71,14 @@ export function createNativeContextSummarizer(config: NativeProviderConfig, poli
       "native-provider-response-scope": NativeProviderResponseScope;
       "native-turn-output-budget"?: NativeTurnOutputBudget;
       "native-output-context-policy": ContextBudgetPolicy;
+      "native-ollama-turn"?: NativeOllamaTurn;
       "native-summary-usage-report": (rawUsage: unknown) => void }>();
     context.set("provider-config", provider);
     if (networkRoute) context.set("native-network-route", networkRoute);
     if (networkRoute && reportRoute) context.set("native-route-diagnostic", reportRoute);
     if (turnBudget) context.set("native-turn-output-budget", turnBudget);
     context.set("native-output-context-policy", budget);
+    if (ollamaTurn) context.set("native-ollama-turn", ollamaTurn);
     context.set("native-summary-usage-report", raw => reportUsage(reportedNativeTokenUsage(raw)));
     context.set("native-provider-message-preparation", preparation);
     const responseScope = new NativeProviderResponseScope(262_144);

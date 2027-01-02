@@ -3,6 +3,40 @@ import FusionCore
 @testable import FusionMac
 
 @MainActor final class ChatModelChooserTests: XCTestCase {
+    func testConnectionDisclosureOrdersNamedRecordsBeforeBothSubscriptions() {
+        let names = ["LiteLLM", "llama.cpp", "Ollama", "Disabled"]
+        let records = names.enumerated().map { index, name in
+            NativeNamedModelConnection(id: UUID(), name: name,
+                type: index == 2 ? .ollama : .openAICompatible,
+                baseURL: "http://127.0.0.1:\(31031 + index)", isEnabled: index != 3)
+        }
+        let rows = ChatModelChooserPanel.connectionRows(records)
+        XCTAssertEqual(rows.filter { row in
+            if case .provider = row { return true }
+            return false
+        }, [.provider(.codex), .provider(.claude)], "The existing subscription rows are the control")
+        XCTAssertEqual(rows, records.prefix(3).map(ChatModelChooserPanel.ConnectionRow.named) +
+            [.provider(.codex), .provider(.claude)])
+    }
+
+    func testSameNameConnectionsKeepDistinctLabelsAndIndependentSearchResults() throws {
+        let first = NativeNamedModelConnection(
+            id: try XCTUnwrap(UUID(uuidString: "AABBCC11-0000-4000-8000-000000000001")),
+            name: "Room", type: .openAICompatible, baseURL: "http://127.0.0.1:31210/v1",
+            models: [.init(id: "birch", name: "Birch")])
+        let other = NativeNamedModelConnection(
+            id: try XCTUnwrap(UUID(uuidString: "AABBCC22-0000-4000-8000-000000000002")),
+            name: "Room", type: .openAICompatible, baseURL: "http://127.0.0.1:31211/v1",
+            models: [.init(id: "cedar", name: "Cedar"), .init(id: "hidden", name: "Hidden", isVisible: false)])
+        let records = [first, other]
+        XCTAssertEqual(NativeNamedModelPickerGroups.duplicateSuffix(first, among: records), "aabbcc1")
+        XCTAssertEqual(NativeNamedModelPickerGroups.duplicateSuffix(other, among: records), "aabbcc2")
+        XCTAssertEqual(records.filter { !NativeNamedModelPickerGroups.matchingModels($0, query: "cedar").isEmpty }
+            .map(\.id), [other.id])
+        XCTAssertEqual(records.flatMap { NativeNamedModelPickerGroups.matchingModels($0, query: "Room") }
+            .map(\.id), ["birch", "cedar"])
+    }
+
     func test77CProviderPickerLabelsKeepStoredIdentifiers() {
         XCTAssertEqual(NativeLocalProviderKind.localCases.map(\.connectionPickerName), [
             "Ollama", "llama.cpp", "LiteLLM", "OpenAI compatible", "OpenAI (frontier models)", "OpenRouter", "Anthropic"

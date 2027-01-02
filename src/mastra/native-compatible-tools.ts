@@ -23,7 +23,8 @@ function classifyRejection(payload: unknown): ToolRejection | undefined {
   const message = typeof error?.message === "string" ? error.message : "";
   if ((typeof error?.code === "string" && unsupportedToolCodes.has(error.code))
       || (error?.param === "tools" && error.code === "unsupported_parameter")
-      || message === vllmAutoDisabled) {
+      || message === vllmAutoDisabled
+      || (typeof envelope?.error === "string" && /^[A-Za-z0-9._:/-]{1,200} does not support tools[.]?$/.test(envelope.error))) {
     return "tools-unsupported";
   }
   if (!parameterErrorCodes.has(error?.code)) return undefined;
